@@ -17,7 +17,7 @@ use app_core::{
 use self::disk::{Disk, Record};
 pub(crate) use self::disk::{remove_directory, size as directory_size};
 
-const MAX_HOT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_HOT_BYTES: u64 = 16 * 1024 * 1024;
 const ACCESS_BATCH: usize = 32;
 const MAX_HOT_ENTRIES: usize = 4096;
 
