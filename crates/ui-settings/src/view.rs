@@ -194,6 +194,8 @@ pub struct SettingsView {
     width: f32,
     pub(crate) settings: Settings,
     pub(crate) toolbar_height: Entity<gpui_kit::base::slider::SliderState>,
+    pub(crate) material_opacity: Entity<gpui_kit::base::slider::SliderState>,
+    pub(crate) material_effect: Entity<gpui_kit::base::slider::SliderState>,
     pub(crate) settings_error: Option<String>,
     pub(crate) persistence: SettingsPersistence,
     pub(crate) account_view: Entity<AccountView>,
@@ -236,6 +238,7 @@ impl Render for SettingsView {
         };
         let palette = Palette::current(window, cx);
         self.wallpaper.sync_opacity_slider(palette, window, cx);
+        self.sync_material_sliders(palette, window, cx);
         self.settings_page(active, self.width, palette, cx).into_any_element()
     }
 }
@@ -262,7 +265,50 @@ impl SettingsView {
                 .step(1.)
                 .default_value(f32::from(settings.window.toolbar_height))
         });
+        let effective_material = settings.theme.material.effective();
+        let window_dark =
+            settings.theme.effective_mode(window.appearance()) == gpui_kit::component::ThemeMode::Dark;
+        let material_opacity_value = settings
+            .theme
+            .material_opacity
+            .unwrap_or_else(|| effective_material.default_opacity(window_dark))
+            .min(100);
+        let material_effect_value = settings
+            .theme
+            .material_effect
+            .unwrap_or_else(|| effective_material.default_effect(window_dark))
+            .min(100);
+        let material_opacity = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(100.)
+                .step(1.)
+                .default_value(f32::from(material_opacity_value))
+        });
+        let material_effect = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(100.)
+                .step(1.)
+                .default_value(f32::from(material_effect_value))
+        });
         let subscriptions = vec![
+            cx.subscribe_in(&material_opacity, window, |view, _, event, window, cx| {
+                if let SliderEvent::Change(value) = event {
+                    let opacity = (value.end().round() as u8).min(100);
+                    view.edit_settings(window, cx, |settings| {
+                        settings.theme.material_opacity = Some(opacity);
+                    });
+                }
+            }),
+            cx.subscribe_in(&material_effect, window, |view, _, event, window, cx| {
+                if let SliderEvent::Change(value) = event {
+                    let effect = (value.end().round() as u8).min(100);
+                    view.edit_settings(window, cx, |settings| {
+                        settings.theme.material_effect = Some(effect);
+                    });
+                }
+            }),
             cx.subscribe_in(&toolbar_height, window, |view, _, event, window, cx| match event {
                 SliderEvent::Change(value) => {
                     cx.emit(SettingsEvent::PreviewToolbarHeight(Some(value.end().round() as u8)));
@@ -304,6 +350,8 @@ impl SettingsView {
             message_settings,
             custom_density: false,
             toolbar_height,
+            material_opacity,
+            material_effect,
             wallpaper: crate::appearance::WallpaperEditor::new(
                 settings.wallpaper.clone(),
                 wallpaper,
@@ -454,6 +502,36 @@ impl SettingsView {
             self.edit_settings(window, cx, |settings| settings.window.toolbar_height = height);
         }
         self.sync_toolbar_height(window, cx);
+    }
+
+    fn sync_material_sliders(&self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) {
+        let material = self.settings.theme.material.effective();
+        if material.is_solid() {
+            return;
+        }
+        let dark = palette.is_dark();
+        let opacity = f32::from(
+            self.settings
+                .theme
+                .material_opacity
+                .unwrap_or_else(|| material.default_opacity(dark))
+                .min(100),
+        );
+        let effect = f32::from(
+            self.settings
+                .theme
+                .material_effect
+                .unwrap_or_else(|| material.default_effect(dark))
+                .min(100),
+        );
+        if (self.material_opacity.read(cx).value().end() - opacity).abs() > f32::EPSILON {
+            self.material_opacity
+                .update(cx, |slider, cx| slider.set_value(opacity, window, cx));
+        }
+        if (self.material_effect.read(cx).value().end() - effect).abs() > f32::EPSILON {
+            self.material_effect
+                .update(cx, |slider, cx| slider.set_value(effect, window, cx));
+        }
     }
 
     fn sync_toolbar_height(&self, window: &mut Window, cx: &mut Context<Self>) {

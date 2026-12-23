@@ -523,6 +523,8 @@ pub(super) fn video_options(paused: bool) -> Options {
         video: Default::default(),
         output: OutputOptions {
             hardware: HardwareDecode::Off,
+            hardware_frames: Default::default(),
+            render_precision: Default::default(),
             super_resolution: Default::default(),
             hdr: Default::default(),
             interpolation: Default::default(),
@@ -1138,4 +1140,62 @@ fn dolby_vision_uses_native_hdr_and_sdr_output() {
         drop(player);
         backend.wait_for_stopped_players();
     }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn direct_shared_frames_render_capture_and_reuse_slots() {
+    use media_core::playback::SharedFrame;
+    use windows::Win32::Graphics::{
+        Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+        Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice},
+    };
+    let mut device = None;
+    let mut context = None;
+    if unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            Default::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+    }
+    .is_err()
+    {
+        return;
+    }
+    let device = device.unwrap();
+    let file = solid_video(128);
+    let mut options = video_options(false);
+    options.target =
+        Some(media_core::playback::Target::D3d11(video_frame::windows::Target::new(device)));
+    let backend = MpvBackend::default();
+    let (player, mut updates) = backend
+        .start(Source::File(file.path().to_owned()), String::new(), options, "GiliGili test")
+        .unwrap();
+    let shared = |updates: &mut Updates| {
+        let update = next_matching(updates, |update| update.frame.is_some());
+        let Some(Frame::Shared(SharedFrame::D3d11(frame))) = update.frame else {
+            panic!("expected D3D11 shared frame");
+        };
+        frame
+    };
+    for _ in 0..8 {
+        let frame = shared(&mut updates);
+        let pixels = complete(
+            player.capture(SharedFrame::D3d11(frame)),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap()
+        .into_bgra();
+        assert_eq!(pixels.dimensions(), (16, 16));
+        assert!(pixels.get_pixel(8, 8)[0] > 64);
+    }
+    drop(player);
+    backend.wait_for_stopped_players();
 }

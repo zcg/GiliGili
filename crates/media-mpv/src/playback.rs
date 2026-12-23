@@ -24,8 +24,8 @@ use libmpv2::{
 };
 use media_core::{
     playback::{
-        OutputGate, Backend, Command, Frame, FramePacer, Mode, Options, OutputOptions, Target, Phase,
-        Player, Reporter, StartupStage, StartupTrace, Status, SubtitleFile, Updates,
+        OutputGate, Backend, Command, Frame, FramePacer, Mode, Options, OutputOptions, RenderPrecision,
+        Target, Phase, Player, Reporter, StartupStage, StartupTrace, Status, SubtitleFile, Updates,
         stream::{PositionSample, Retry, START_TIMEOUT, StreamError, StreamEvent, StreamState},
     },
     source::{
@@ -678,6 +678,22 @@ fn run(slot: &SessionSlot, config: WorkerConfig) -> Result<(), String> {
         init.set_option("demuxer-max-back-bytes", if live { "0" } else { backwards.as_str() })?;
         init.set_option("demuxer-donate-buffer", "no")?;
         init.set_option("cache-secs", f64::from(output.buffer.seconds))?;
+        let frames = u16::from(output.hardware_frames).to_string();
+        match init.set_option("hwdec-extra-frames", frames.as_str()) {
+            Ok(()) | Err(MpvError::Raw(mpv_error::OptionNotFound)) => {}
+            Err(error) => return Err(error),
+        }
+        let precision = match output.render_precision {
+            RenderPrecision::Auto => None,
+            RenderPrecision::TenBit => Some("rgb10_a2"),
+            RenderPrecision::EightBit => Some("rgba8"),
+        };
+        if let Some(precision) = precision {
+            match init.set_option("fbo-format", precision) {
+                Ok(()) | Err(MpvError::Raw(mpv_error::OptionNotFound)) => {}
+                Err(error) => return Err(error),
+            }
+        }
         if online {
             init.set_option("cache", "yes")?;
             if !live && output.buffer.seconds >= 8 {

@@ -2112,6 +2112,9 @@ impl DetailView {
         let started = self.fullscreen.on_start.take_on_start(&current.phase);
         let phase = current.phase.clone();
         let phase_changed = status.phase != phase;
+        if phase_changed && matches!(phase, Phase::Playing) && !matches!(status.phase, Phase::Paused) {
+            cx.set_global(ui_core::services::ReclaimCaches);
+        }
         let transport_changed = status.presentation_changed(&current)
             || self.media.audio_only
                 && (status.position as u64 != current.position as u64

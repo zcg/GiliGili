@@ -1,4 +1,5 @@
 use gpui_kit::{App, Bounds, Pixels, Window};
+use super::WindowMaterial;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 pub fn pip_bounds(window: &Window) -> Bounds<Pixels> {
@@ -588,4 +589,114 @@ pub(super) fn restore(window: &Window, was_hidden: bool, cx: &App) -> bool {
 #[cfg(not(any(target_os = "macos", windows)))]
 pub(super) fn is_frontmost(window: &Window) -> bool {
     window.is_window_active() && window.is_visible()
+}
+
+#[cfg(windows)]
+pub(super) fn apply_window_material(window: &Window, material: WindowMaterial, dark: bool) {
+    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+
+    let Some(hwnd) = hwnd(window) else {
+        return;
+    };
+    let material = material.effective();
+    let system_backdrop = WindowMaterial::supports_mica();
+    unsafe {
+        if system_backdrop {
+            clear_window_composition(hwnd);
+            set_system_backdrop(hwnd, 0);
+        }
+        let dark_mode: i32 = i32::from(dark);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            &dark_mode as *const _ as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
+        match material {
+            WindowMaterial::Solid => {
+                clear_window_composition(hwnd);
+                if system_backdrop {
+                    set_system_backdrop(hwnd, 0);
+                }
+            }
+            WindowMaterial::Mica => {
+                if system_backdrop {
+                    set_system_backdrop(hwnd, 2);
+                }
+            }
+            WindowMaterial::MicaAlt => {
+                if system_backdrop {
+                    set_system_backdrop(hwnd, 4);
+                }
+            }
+            WindowMaterial::Acrylic => {
+                if system_backdrop {
+                    set_system_backdrop(hwnd, 3);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn set_system_backdrop(hwnd: windows_sys::Win32::Foundation::HWND, backdrop: i32) {
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+
+    const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &backdrop as *const _ as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
+#[cfg(windows)]
+unsafe fn clear_window_composition(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+
+    #[repr(C)]
+    struct WindowCompositionAttribData {
+        attrib: u32,
+        pv_data: *mut core::ffi::c_void,
+        cb_data: usize,
+    }
+
+    type SetWindowCompositionAttribute = unsafe extern "system" fn(
+        windows_sys::Win32::Foundation::HWND,
+        *mut WindowCompositionAttribData,
+    ) -> i32;
+
+    let module = unsafe { GetModuleHandleA(c"user32.dll".as_ptr() as *const u8) };
+    if module.is_null() {
+        return;
+    }
+    let Some(proc) =
+        (unsafe { GetProcAddress(module, c"SetWindowCompositionAttribute".as_ptr() as *const u8) })
+    else {
+        return;
+    };
+    let set_attribute: SetWindowCompositionAttribute = unsafe { std::mem::transmute(proc) };
+    let accent = AccentPolicy {
+        accent_state: 0,
+        accent_flags: 0,
+        gradient_color: 0,
+        animation_id: 0,
+    };
+    let mut data = WindowCompositionAttribData {
+        attrib: 19,
+        pv_data: &accent as *const _ as *mut core::ffi::c_void,
+        cb_data: std::mem::size_of::<AccentPolicy>(),
+    };
+    let _ = unsafe { set_attribute(hwnd, &mut data) };
 }

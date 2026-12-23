@@ -364,7 +364,7 @@ impl LiveView {
                 .p_2()
                 .border_l_1()
                 .border_color(rgb(palette.border))
-                .bg(rgb(palette.background))
+                .bg(palette.background_fill())
                 .text_color(rgb(palette.ink))
                 .overflow_hidden()
                 .occlude()

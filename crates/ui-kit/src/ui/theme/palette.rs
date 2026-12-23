@@ -14,6 +14,7 @@ use material_colors::{
     scheme::Scheme,
     theme::{Schemes, ThemeBuilder},
 };
+use platform::desktop::WindowMaterial;
 use ui_core::{
     preferences::{
         DarkTheme, LightTheme, ThemeColors, ThemePreset, ThemeSettings, WallpaperAdjustments,
@@ -72,6 +73,8 @@ struct WallpaperColors {
 pub struct Palette {
     colors: Option<WallpaperColors>,
     mode: ThemeMode,
+    material: WindowMaterial,
+    material_effect: u8,
     panel: Option<WallpaperPanel>,
     pub background: u32,
     pub chrome: u32,
@@ -311,6 +314,8 @@ impl Palette {
         };
         Self {
             mode,
+            material: WindowMaterial::Solid,
+            material_effect: 0,
             panel: None,
             colors: None,
             family,
@@ -776,7 +781,60 @@ impl Palette {
     }
 
     pub(super) fn for_mode(theme: &ThemeSettings, mode: ThemeMode) -> Self {
-        Self::for_preset(theme, theme.preset(mode))
+        Self::for_preset(theme, theme.preset(mode)).with_material(
+            theme.material.effective(),
+            theme.material_opacity,
+            theme.material_effect,
+        )
+    }
+
+    pub(in crate::ui) fn with_material(
+        mut self,
+        material: WindowMaterial,
+        opacity: Option<u8>,
+        effect: Option<u8>,
+    ) -> Self {
+        let material = material.effective();
+        let dark = self.is_dark();
+        if material.is_solid() {
+            return self;
+        }
+        let opacity = opacity.unwrap_or_else(|| material.default_opacity(dark)).min(100);
+        let effect = effect.unwrap_or_else(|| material.default_effect(dark)).min(100);
+        let backdrop = if dark { 0x202020 } else { 0xf3f3f3 };
+        let adjustments = WallpaperAdjustments {
+            interface_opacity: Some(opacity),
+            chrome_opacity: opacity,
+            ..Default::default()
+        };
+        self = self.with_wallpaper(adjustments, rgb(backdrop));
+        self.material = material;
+        self.material_effect = effect;
+        self
+    }
+
+    pub fn window_fill(self) -> Rgba {
+        let backdrop = if self.is_dark() { 0x202020 } else { 0xf3f3f3 };
+        match self.material {
+            WindowMaterial::Solid => rgb(self.background),
+            _ => rgb(backdrop).opacity(1. - f32::from(self.material_effect) / 100.),
+        }
+    }
+
+    pub fn background_fill(self) -> Rgba {
+        if self.has_wallpaper() {
+            self.surface_fill()
+        } else {
+            rgb(self.background)
+        }
+    }
+
+    pub fn workspace_fill(self) -> Rgba {
+        if self.material.is_solid() {
+            rgb(self.background)
+        } else {
+            rgb(self.background).opacity(0.)
+        }
     }
 
     pub fn for_preset(theme: &ThemeSettings, preset: ThemePreset) -> Self {

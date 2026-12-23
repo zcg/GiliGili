@@ -263,7 +263,7 @@ pub fn frame(palette: Palette) -> Div {
         .overflow_hidden()
         .border_1()
         .border_color(rgb(palette.ink).opacity(0.08))
-        .bg(rgb(palette.background))
+        .bg(palette.background_fill())
 }
 
 pub fn stage(height: f32, embedded: bool) -> Div {

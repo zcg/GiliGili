@@ -9,7 +9,6 @@ use video_frame::{
 };
 use windows::{
     Win32::{
-        Foundation::E_FAIL,
         Graphics::{
             Direct3D::{
                 D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_9_3,
@@ -24,7 +23,7 @@ use windows::{
             },
         },
     },
-    core::{Error, Interface},
+    core::Interface,
 };
 
 use super::{RenderContext, end_param, param, render_image};
@@ -176,14 +175,18 @@ impl<'mpv> D3d11Renderer<'mpv> {
         if let Output::Shared(shared) = &mut self.output {
             let feedback = shared.feedback.clone();
             let frame = match shared.acquire(&self.device, size, pq) {
-                Ok(Some(slot)) => match Arc::get_mut(slot) {
-                    Some(texture) => {
-                        draw(&self.render, Some(texture.render_target()))?;
+                Ok(Some(slot)) => {
+                    let slot = slot.clone();
+                    if let Err(error) = slot.acquire_for_write(&self.context) {
+                        Err(error)
+                    } else if let Err(error) = draw(&self.render, Some(slot.shared_target())) {
+                        let _ = slot.publish_with_presentation(&self.context, feedback, presentation);
+                        return Err(error);
+                    } else {
                         slot.publish_with_presentation(&self.context, feedback, presentation)
                             .map(|frame| Frame::Shared(SharedFrame::D3d11(Arc::new(frame))))
                     }
-                    None => Err(Error::new(E_FAIL, "D3D11 渲染槽位仍在使用中")),
-                },
+                }
                 Ok(None) => {
                     if has_frame {
                         draw(&self.render, None)?;
@@ -230,13 +233,13 @@ impl<'mpv> D3d11Renderer<'mpv> {
     }
 
     pub(super) fn capture(&self, frame: &video::Frame) -> Result<BgraImage, String> {
-        let texture = frame
-            .producer_texture(&self.device)
-            .map_err(|error| error.to_string())?;
         let size = frame.size();
         let pq = frame.presentation.range == video_frame::VideoRange::Pq;
         let staging = staging_texture(&self.device, size, pq)?;
-        read_pixels(&self.context, texture, &staging, size, pq)
+        frame
+            .copy_shared_to(&self.device, &self.context, &staging)
+            .map_err(|error| error.to_string())?;
+        read_staging(&self.context, &staging, size, pq)
     }
 }
 
@@ -336,11 +339,22 @@ fn read_pixels(
     size: [u32; 2],
     pq: bool,
 ) -> Result<BgraImage, String> {
+    unsafe {
+        context.CopyResource(staging, source);
+    }
+    read_staging(context, staging, size, pq)
+}
+
+fn read_staging(
+    context: &ID3D11DeviceContext,
+    staging: &ID3D11Texture2D,
+    size: [u32; 2],
+    pq: bool,
+) -> Result<BgraImage, String> {
     let row_bytes = size[0] as usize * 4;
     let mut pixels = Vec::with_capacity(row_bytes * size[1] as usize);
     let mut map = D3D11_MAPPED_SUBRESOURCE::default();
     unsafe {
-        context.CopyResource(staging, source);
         context
             .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map))
             .map_err(|error| error.to_string())?;

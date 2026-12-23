@@ -10,7 +10,8 @@ use media_core::playlist::EndBehavior;
 
 pub use media_core::playback::{EnhancementPreset, EnhancementTier};
 use media_core::playback::{
-    Buffer, HdrOutput, Interpolation, HardwareDecode, OutputOptions, SuperResolution, Volume,
+    Buffer, HardwareDecode, HardwareFrames, HdrOutput, Interpolation, OutputOptions, RenderPrecision,
+    SuperResolution, Volume,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -252,6 +253,8 @@ pub struct MediaPrefs {
     #[serde(flatten)]
     pub stream: StreamPrefs,
     pub hardware: HardwareDecode,
+    pub hardware_frames: HardwareFrames,
+    pub render_precision: RenderPrecision,
     #[serde(alias = "bangumi_super_resolution", deserialize_with = "enhancement_prefs")]
     pub enhancement: EnhancementPrefs,
     pub hdr: HdrOutput,
@@ -406,6 +409,8 @@ impl Default for MediaPrefs {
             layouts: PlaybackLayouts::default(),
             stream: StreamPrefs::default(),
             hardware: HardwareDecode::Auto,
+            hardware_frames: HardwareFrames::default(),
+            render_precision: RenderPrecision::default(),
             enhancement: EnhancementPrefs::default(),
             hdr: HdrOutput::default(),
             interpolation: Interpolation::default(),
@@ -459,6 +464,8 @@ impl MediaPrefs {
     pub fn output(&self, live: bool, super_resolution: SuperResolution) -> OutputOptions {
         OutputOptions {
             hardware: self.hardware,
+            hardware_frames: self.hardware_frames,
+            render_precision: self.render_precision,
             super_resolution,
             hdr: self.hdr,
             interpolation: if live {

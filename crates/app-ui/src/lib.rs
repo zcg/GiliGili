@@ -72,7 +72,6 @@ use offline_view::CachePage;
 use pgc_browse::PgcBrowse;
 use pgc_reviews::PgcReviews;
 use playback::SuspendedDetail;
-use preferences::AppearanceMode;
 pub use ui_core::preferences::Settings;
 use preferences::media::MediaChange;
 use search_view::{OpenContent, SearchView};
@@ -564,15 +563,16 @@ impl MainView {
 
     fn observe_appearance(window: &mut Window, cx: &Context<Self>) -> (AnyWindowHandle, Subscription) {
         let observer = cx.observe_window_appearance(window, |view, window, cx| {
-            if view.settings.theme.mode() == AppearanceMode::System {
-                view.apply_theme(window, cx);
-            }
+            view.apply_theme(window, cx);
         });
         (window.window_handle(), observer)
     }
 
     fn apply_theme(&self, window: &Window, cx: &mut Context<Self>) {
         let family = cx.global::<InterfaceFonts>().resolve(&self.settings).to_owned();
+        let dark = self.settings.theme.effective_mode(window.appearance())
+            == gpui_kit::component::ThemeMode::Dark;
+        desktop::Desktop::set_window_material(self.settings.theme.material, dark, cx);
         ui::theme::apply(&self.settings.theme, window, &family, cx);
         self.position_window_buttons(window);
     }
@@ -2451,7 +2451,7 @@ impl Render for MainView {
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .bg(rgb(palette.background))
+                .bg(palette.workspace_fill())
                 .text_color(rgb(palette.ink))
                 .text_base()
                 .font_family(cx.global::<InterfaceFonts>().resolve(&self.settings).to_owned())
@@ -2790,6 +2790,7 @@ fn run_with<B: Backend + 'static>(
         .detach();
         let offline_root = downloads::cache_path(settings.offline_cache_path.as_ref(), cx);
         let window_prefs = settings.window;
+        let window_material = settings.theme.material;
         sponsor::init(&settings.segments, cx);
         cx.set_global(CurrentSettings(settings));
         watch_sync::init(cx);
@@ -2822,8 +2823,13 @@ fn run_with<B: Backend + 'static>(
         let mut startup = MainView::prepare(session, accounts, cx);
         startup.wallpaper = wallpaper;
         let (presented, first_draw) = async_channel::bounded(1);
-        let opening =
-            desktop::Desktop::open(cx, window_prefs, placement, background, move |window, cx| {
+        let opening = desktop::Desktop::open(
+            cx,
+            window_prefs,
+            window_material,
+            placement,
+            background,
+            move |window, cx| {
                 #[cfg(target_os = "macos")]
                 if passive {
                     platform::desktop::present_in_background(window, cx);
@@ -2835,13 +2841,21 @@ fn run_with<B: Backend + 'static>(
                     }
                     let _ = presented.try_send(());
                 });
+                let dark = cx
+                    .global::<CurrentSettings>()
+                    .0
+                    .theme
+                    .effective_mode(window.appearance())
+                    == gpui_kit::component::ThemeMode::Dark;
+                desktop::Desktop::apply_window_material(window, window_material, dark);
                 cx.new(|cx| {
                     let mut view = MainView::new(startup, settings_error, true, window, cx);
                     view.opening_external_target = opening_external_target;
                     started(window, cx);
                     view
                 })
-            });
+            },
+        );
         cx.spawn(async move |cx| {
             if let Err(error) = opening.await {
                 local.record_error("无法打开主窗口", &error.to_string());

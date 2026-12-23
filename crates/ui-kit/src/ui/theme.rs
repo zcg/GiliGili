@@ -213,7 +213,7 @@ fn apply_colors(theme: &mut Theme, palette: Palette) {
     theme.segmented_thumb = palette.segment_fill().map(Into::into);
     theme.input_surface = palette.has_wallpaper().then(|| palette.control_fill().into());
     let colors = &mut theme.colors;
-    let background = rgb(palette.background).into();
+    let background = palette.window_fill().into();
     let chrome = palette.navigation_fill().into();
     let ink = rgb(palette.ink).into();
     let muted = rgb(palette.muted).into();

@@ -19,7 +19,7 @@ use crate::{
     preferences::media::{EnhancementPrefs, EnhancementTier, MediaPrefs, StreamPrefs},
 };
 use media_core::playback::{
-    Buffer, HardwareDecode, HdrOutput, Volume,
+    Buffer, HardwareDecode, HardwareFrames, HdrOutput, RenderPrecision, Volume,
     interpolation::{ComponentAction, Components, Engine, Quality},
 };
 
@@ -42,6 +42,8 @@ const INTERPOLATION_QUALITY: &str = "插帧质量";
 const COMPONENTS: &str = "插帧组件";
 const LOSSLESS: &str = "Lossless Scaling";
 const HARDWARE: &str = "硬件解码模式";
+const HARDWARE_FRAMES: &str = "硬解缓冲帧";
+const RENDER_PRECISION: &str = "渲染缓冲精度";
 const VIDEO_QUALITY: &str = "默认画质";
 const AUDIO_QUALITY: &str = "默认音质";
 const LIVE_QUALITY: &str = "直播默认画质";
@@ -156,6 +158,10 @@ pub(super) fn matches_quality(title: &str, query: &str) -> bool {
             "高级",
             "解码缓冲",
             "解码与网络缓冲",
+            HARDWARE_FRAMES,
+            RENDER_PRECISION,
+            "内存",
+            "显存",
         ]
         .into_iter()
         .chain(CODEC_CHOICES.map(|codec| codec_choice(codec).1))
@@ -269,11 +275,46 @@ impl SettingsView {
             },
             cx,
         );
+        let frames = u16::from(prefs.hardware_frames);
         let decoding = [
             SettingRow::new(CODEC, codec).help(codec_help(&prefs.stream)),
             SettingRow::new(HARDWARE, hardware).help(
                 "自动模式会尝试用显卡解码。出现绿屏或花屏时，可切换到兼容模式，仍有问题再关闭硬件解码。",
             ),
+            SettingRow::new(
+                HARDWARE_FRAMES,
+                step_control(
+                    "hardware-frames",
+                    HARDWARE_FRAMES,
+                    frames,
+                    HardwareFrames::RANGE,
+                    format!("{frames} 帧"),
+                    |view, value, window, cx| {
+                        view.edit_settings(window, cx, |settings| {
+                            settings.media.hardware_frames = value.into();
+                        });
+                    },
+                    cx,
+                ),
+            )
+            .help(
+                "硬件解码器预先分配的缓冲帧数。调低可减少显存和内存占用；高码率或高分辨率视频解码卡顿时可调高。",
+            ),
+            SettingRow::new(
+                RENDER_PRECISION,
+                segmented(
+                    "render-precision",
+                    RenderPrecision::ALL.map(|mode| (mode, mode.label())),
+                    prefs.render_precision,
+                    |view, value, window, cx| {
+                        view.edit_settings(window, cx, |settings| {
+                            settings.media.render_precision = value;
+                        });
+                    },
+                    cx,
+                ),
+            )
+            .help("渲染中间画面的精度。10 位（默认）兼顾画质与显存占用；自动使用 16 位浮点，画质最好；8 位最省显存。"),
         ];
         let buffers = [
             SettingRow::new(

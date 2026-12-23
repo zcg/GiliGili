@@ -17,7 +17,7 @@ use crate::{
     navigation::{Destination, FeedTab, FilmTab, HomeTab, LiveTab, MineTab, PgcMode},
     shortcuts::ShortcutBindings,
 };
-use platform::desktop::{SidebarPrefs, WindowPrefs};
+use platform::desktop::{SidebarPrefs, WindowMaterial, WindowPrefs};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -476,6 +476,12 @@ pub struct ThemeSettings {
     previous_light_theme: Option<LightTheme>,
     #[serde(skip_serializing_if = "Option::is_none")]
     previous_dark_theme: Option<DarkTheme>,
+    #[serde(skip_serializing_if = "WindowMaterial::is_solid")]
+    pub material: WindowMaterial,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub material_opacity: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub material_effect: Option<u8>,
 }
 
 impl ThemeSettings {
