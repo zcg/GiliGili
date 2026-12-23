@@ -95,10 +95,8 @@ impl DetailView {
                 self.control_popover(
                     "player-speed-popover",
                     ControlPanel::Speed,
-                    vod::text_button("speed-menu", label.clone(), cx)
-                        .w(px(48.))
+                    vod::speed_button("speed-menu", label.clone(), cx)
                         .accessibility_label(format!("倍速 · {label}"))
-                        .px_0()
                         .when(self.control_menu.active().is_none(), |button| button.tooltip("播放倍速")),
                     width.min(WIDTH * scale),
                     (self.control_menu.active() == Some(ControlPanel::Speed))
@@ -197,8 +195,7 @@ impl DetailView {
                     row.child(
                         Button::new("make-default-rate")
                             .ghost()
-                            .small()
-                            .text_xs()
+                            .xsmall()
                             .px_1()
                             .label("设为默认")
                             .on_click(cx.listener(move |view, _, _, cx| {

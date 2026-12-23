@@ -37,7 +37,7 @@ use ui_core::{
 use crate::ui::{self, Palette};
 
 use self::geometry::{Aspect, ResizeGrip, keep_inside, snap};
-use super::input::{PressedKeys, ScrollAction, focus_revealed_controls};
+use super::input::{PressedKeys, ScrollAction, editing_input, focus_revealed_controls, playback_character};
 
 const DRAG_THRESHOLD: Pixels = px(4.);
 #[cfg(target_os = "macos")]
@@ -1014,9 +1014,15 @@ impl<T: PipSource> MiniPlayer<T> {
             cx.notify();
             return;
         }
+        if editing_input(window) {
+            return;
+        }
         let Some(shortcut) = ShortcutBindings::resolve(key, cx) else {
             return;
         };
+        if playback_character(key) {
+            cx.stop_propagation();
+        }
         let accepted = self.source.update(cx, |view, cx| {
             shortcut == Shortcut::Like || view.pip_keys().accept(event, shortcut, cx)
         });
@@ -1433,9 +1439,12 @@ impl<T: PipSource> Render for MiniPlayer<T> {
         if presence.should_render() && !show_tools && !window.is_window_active() {
             window.request_animation_frame_while_inactive();
         }
-        let controls = presence
-            .should_render()
-            .then(|| self.controls(&content, presence.progress, show_tools, cx));
+        let controls = presence.should_render().then(|| {
+            let scale = cx.global::<ui_core::services::CurrentSettings>().0.scale();
+            let scale = super::control_scale(scale, f32::from(rect.size.width), 176.);
+            let scale = super::control_scale(scale, f32::from(rect.size.height) - 28., 80.);
+            ui::page::scaled_content(scale, self.controls(&content, presence.progress, show_tools, cx))
+        });
         let timeline = content.timeline.take().filter(|_| !self.locked).map(|timeline| {
             self.timeline(
                 timeline,

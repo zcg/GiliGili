@@ -45,6 +45,8 @@ pub mod icons;
 pub mod inline_text;
 pub(crate) mod image_cache;
 mod image_policy;
+mod list_images;
+pub use list_images::ListImages;
 pub mod keycaps;
 pub mod link_preview;
 pub mod motion;
@@ -78,6 +80,33 @@ pub const BASE_REM_SIZE: Pixels = px(BASE_REM_PX);
 
 pub const fn rem(px_at_default: f32) -> Rems {
     rems(px_at_default / BASE_REM_PX)
+}
+
+pub fn scale(window: &Window) -> f32 {
+    window.rem_size() / BASE_REM_SIZE
+}
+
+#[derive(PartialEq)]
+pub struct ListTypography {
+    pub rem_size: Pixels,
+    font: gpui_kit::Font,
+}
+
+impl ListTypography {
+    pub fn new(window: &Window) -> Self {
+        Self {
+            rem_size: window.rem_size(),
+            font: window.text_style().font(),
+        }
+    }
+
+    pub fn update(&mut self, window: &Window, list: &ListState) {
+        let next = Self::new(window);
+        if *self != next {
+            *self = next;
+            list.remeasure();
+        }
+    }
 }
 
 pub const INLINE_OBJECT: char = '\u{fffc}';
@@ -296,7 +325,7 @@ pub fn soft_pill(
 ) -> gpui_kit::base::Button {
     let accent: gpui_kit::Hsla = rgb(palette.accent).into();
     gpui_kit::base::Button::new(id)
-        .h(px(26.))
+        .h(rem(26.))
         .px_2()
         .flex()
         .items_center()
@@ -447,6 +476,27 @@ pub(crate) fn thumbnail_or_original<T>(
     }
 }
 
+pub(crate) fn is_gif_url(url: &str) -> bool {
+    app_core::image_url(url).is_some_and(|url| {
+        url.path().split('@').next().is_some_and(|path| {
+            path.rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("gif"))
+        })
+    })
+}
+
+fn static_cover<T>(
+    url: &str,
+    thumbnail: impl FnOnce() -> Result<Arc<[u8]>, RequestError>,
+    decode: impl FnOnce(Arc<[u8]>) -> Option<T>,
+    original: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if !url.contains('@') && is_gif_url(url) {
+        return original();
+    }
+    thumbnail_or_original(thumbnail(), decode, original)
+}
+
 impl Asset for CoverImage {
     type Source = CoverSource;
     type Output = Option<Arc<RenderImage>>;
@@ -456,19 +506,17 @@ impl Asset for CoverImage {
         let context = ImageCache::read_context(&Self::key(&source), cx);
         ui_core::network::load_image(context, move || {
             let catalog = app.catalog();
-            let decode = |bytes: Arc<[u8]>, size, fit| {
-                raster::decode(&bytes, |_| (size, fit)).map(|decoded| decoded.image)
-            };
-            let resized = |result, size, fit| {
-                thumbnail_or_original(
-                    result,
-                    |bytes| decode(bytes, size, fit),
-                    || decode(catalog.original_cover(&source.url).ok()?, size, fit),
-                )
-            };
             match source.variant {
                 CoverVariant::Contained(size) => {
-                    resized(catalog.width_cover(&source.url, size.width), size, Fit::Inside)
+                    let decode = |bytes: Arc<[u8]>| {
+                        raster::decode(&bytes, |_| (size, Fit::Inside)).map(|decoded| decoded.image)
+                    };
+                    static_cover(
+                        &source.url,
+                        || catalog.width_cover(&source.url, size.width),
+                        decode,
+                        || decode(catalog.original_cover(&source.url).ok()?),
+                    )
                 }
                 CoverVariant::Emote => emote::decode(&catalog.original_cover(&source.url).ok()?),
             }
@@ -502,7 +550,7 @@ pub fn video_cover(url: Option<&String>) -> Div {
 
 pub fn collection_cover(url: Option<&String>, palette: Palette) -> Div {
     let url = url.cloned();
-    deferred_cover(move |bounds, window, cx| {
+    deferred_content(move |bounds, window, cx| {
         let image = url.as_deref().and_then(|url| {
             let size = cover_size(bounds.size.width, bounds.size.height, window.scale_factor());
             load_sized_cover(url, size, window, cx)
@@ -540,7 +588,12 @@ pub fn warm_finished_recommendation_cover(url: &str, cx: &mut App) {
 }
 
 pub fn related_cover(url: Option<&String>, window: &Window) -> Div {
-    sidebar_cover(url, px(96.), px(54.), window)
+    sidebar_cover(
+        url,
+        rem(96.).to_pixels(window.rem_size()),
+        rem(54.).to_pixels(window.rem_size()),
+        window,
+    )
 }
 
 pub fn sidebar_cover(url: Option<&String>, width: Pixels, height: Pixels, window: &Window) -> Div {
@@ -681,8 +734,8 @@ fn present_cover(
     }
 }
 
-pub fn deferred_cover(
-    cover: impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) -> Div + 'static,
+pub fn deferred_content(
+    build: impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) -> Div + 'static,
 ) -> Div {
     div().size_full().child(
         canvas(
@@ -690,7 +743,7 @@ pub fn deferred_cover(
                 if bounds.is_empty() || !bounds.intersects(&window.content_mask().bounds) {
                     return None;
                 }
-                let mut element = cover(bounds, window, cx).into_any_element();
+                let mut element = build(bounds, window, cx).into_any_element();
                 let available = size(
                     AvailableSpace::Definite(bounds.size.width),
                     AvailableSpace::Definite(bounds.size.height),
@@ -777,11 +830,11 @@ pub fn button(id: impl Into<ElementId>, label: &str, primary: bool) -> Button {
     Button::new(id)
         .label(label.to_owned())
         .when(primary, |button| button.primary())
-        .min_h(px(32.))
+        .min_h(rem(32.))
         .max_w_full()
         .flex_none()
-        .text_size(px(13.))
-        .line_height(px(18.))
+        .text_size(rem(13.))
+        .line_height(rem(18.))
 }
 
 pub fn chip(
@@ -819,13 +872,13 @@ pub fn badge(
         .flex()
         .items_center()
         .flex_none()
-        .min_h(px(if account { 20. } else { 18. }))
-        .px(px(4.))
-        .rounded(px(4.))
+        .min_h(rem(if account { 20. } else { 18. }))
+        .px(rem(4.))
+        .rounded(rem(4.))
         .bg(rgb(background).opacity(palette.interface_alpha()))
         .text_color(rgb(foreground))
-        .text_size(px(if account { 12. } else { 11. }))
-        .line_height(px(16.))
+        .text_size(rem(if account { 12. } else { 11. }))
+        .line_height(rem(16.))
         .child(label.into())
 }
 
@@ -888,17 +941,17 @@ pub fn status_panel(
         .child(Icon::new(icon).size(px(24.)).text_color(tint))
         .child(
             div()
-                .text_size(px(16.))
-                .line_height(px(24.))
+                .text_size(rem(16.))
+                .line_height(rem(24.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.ink))
                 .child(title.to_owned()),
         )
         .children(message.map(|message| {
             div()
-                .max_w(px(400.))
-                .text_size(px(14.))
-                .line_height(px(22.))
+                .max_w(rem(400.))
+                .text_size(rem(14.))
+                .line_height(rem(22.))
                 .text_color(rgb(palette.muted))
                 .child(message.to_owned())
         }))
@@ -924,7 +977,9 @@ impl DialogSize {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Self::Large => 720.,
         };
-        px(width).min((window.viewport_size().width - px(48.)).max(px(1.)))
+        rem(width)
+            .to_pixels(window.rem_size())
+            .min((window.viewport_size().width - px(48.)).max(px(1.)))
     }
 }
 
@@ -1053,6 +1108,19 @@ pub fn after_next_draw(window: &Window, callback: impl FnOnce(&mut Window, &mut 
 mod tests {
     use super::*;
     use image::DynamicImage;
+
+    #[test]
+    fn static_gif_previews_read_the_original_only_once() {
+        for url in ["//i0.hdslb.com/test.gif", "https://i0.hdslb.com/test.GIF?token=fixture"] {
+            let preview =
+                static_cover(url, || panic!("unexpected thumbnail request"), |_| Some(1), || Some(2));
+            assert_eq!(preview, Some(2));
+        }
+        for url in ["//i0.hdslb.com/test.gif@200w.webp", "//i0.hdslb.com/test.jpg"] {
+            let preview = static_cover(url, || Ok(Arc::from([1])), |bytes| Some(bytes[0]), || None);
+            assert_eq!(preview, Some(1));
+        }
+    }
 
     #[test]
     fn thumbnail_fallback_skips_network_and_permission_failures() {

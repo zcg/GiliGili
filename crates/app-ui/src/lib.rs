@@ -313,12 +313,7 @@ impl MainView {
         let settings = cx.global::<CurrentSettings>().0.clone();
         let shared_settings = cx.observe_global_in::<CurrentSettings>(window, |view, window, cx| {
             let settings = &cx.global::<CurrentSettings>().0;
-            let reposition = view.settings.window.toolbar_height != settings.window.toolbar_height
-                || view.settings.scale != settings.scale;
-            view.settings = settings.clone();
-            if reposition {
-                view.position_window_buttons(window);
-            }
+            view.replace_settings(settings.clone(), window);
             if view.settings.wallpaper.path.is_some() {
                 view.settings_view(window, cx);
             }
@@ -526,9 +521,8 @@ impl MainView {
                 .observe_global::<FollowSnapshotChanged>(Self::follow_snapshot_changed),
             _incognito: cx.observe_global::<Incognito>(|view, cx| {
                 ui_core::feed::VideoIntent::clear(cx);
-                view.history.discard_recent(cx);
                 view.stop_card_previews(None, cx);
-                view.home_accounts_changed(cx);
+                view.home_privacy_changed(cx);
                 view.refresh_live_browse_account(cx);
                 view.refresh_pgc_privacy(cx);
                 cx.notify();
@@ -574,7 +568,12 @@ impl MainView {
             == gpui_kit::component::ThemeMode::Dark;
         desktop::Desktop::set_window_material(self.settings.theme.material, dark, cx);
         ui::theme::apply(&self.settings.theme, window, &family, cx);
-        self.position_window_buttons(window);
+    }
+
+    fn replace_settings(&mut self, settings: Settings, window: &Window) {
+        let previous = self.toolbar_height();
+        self.settings = settings;
+        self.position_window_buttons(window, previous);
     }
 
     fn toolbar_height(&self) -> f32 {
@@ -583,13 +582,15 @@ impl MainView {
         f32::from(height) * self.settings.scale().max(ui::toolbar::TOOLBAR_BUTTON / minimum)
     }
 
-    fn position_window_buttons(&self, _window: &Window) {
+    fn position_window_buttons(&self, _window: &Window, _previous: f32) {
         #[cfg(target_os = "macos")]
         {
             use gpui_kit::component::{TITLE_BAR_HEIGHT, TitleBar};
 
-            if let Some(mut position) = TitleBar::title_bar_options().traffic_light_position {
-                let height = px(self.toolbar_height());
+            let height = px(self.toolbar_height());
+            if height != px(_previous)
+                && let Some(mut position) = TitleBar::title_bar_options().traffic_light_position
+            {
                 position.y += (height - TITLE_BAR_HEIGHT) / 2.;
                 _window.set_traffic_light_position(position);
             }
@@ -635,7 +636,7 @@ impl MainView {
                     || self.settings.scale != next.scale
                     || self.settings.font_family != next.font_family;
                 Self::publish_settings(next.clone(), cx);
-                self.settings = next.clone();
+                self.replace_settings(next.clone(), window);
                 if window_style_changed {
                     self.apply_theme(window, cx);
                 }
@@ -689,7 +690,7 @@ impl MainView {
     }
 
     fn reload_restored_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings = cx.global::<CurrentSettings>().0.clone();
+        self.replace_settings(cx.global::<CurrentSettings>().0.clone(), window);
         let settings = &self.settings;
         let incognito = match (Incognito::from_settings(settings), *cx.global::<Incognito>()) {
             (Incognito::Off, Incognito::Temporary) => Incognito::Temporary,
@@ -1043,6 +1044,9 @@ impl MainView {
         match event {
             DynamicsEvent::Open(screen) => self.open_dynamics(screen.clone(), window, cx),
             DynamicsEvent::SelectFeed(_) => {}
+            DynamicsEvent::CommentWidth(width) => {
+                self.edit_settings(window, cx, |settings| settings.dynamic_comment_width = *width);
+            }
             DynamicsEvent::SignIn => {
                 self.open_settings(OpenSettings::Section(SettingsSection::Accounts), window, cx)
             }
@@ -1342,6 +1346,7 @@ impl MainView {
                 if matches!(
                     change,
                     MediaChange::PreferredCdn(..)
+                        | MediaChange::AnimeRepair(..)
                         | MediaChange::PlayerSidebarWidth(_)
                         | MediaChange::PlaylistCovers(_)
                 ) {
@@ -1769,6 +1774,8 @@ impl MainView {
     }
 
     pub(crate) fn attach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        self.position_window_buttons(window, f32::from(gpui_kit::component::TITLE_BAR_HEIGHT));
         self.sync_window_title(window, cx);
         if window.focused(cx).is_none() {
             window.focus(self.page_focus(), cx);
@@ -2193,6 +2200,7 @@ impl Render for MainView {
         self.set_theater_view(theater_view, window, cx);
         self.cancel_unavailable_history_swipe(window, cx);
         let scale = self.settings.scale();
+        window.set_rem_size(ui::BASE_REM_SIZE * scale);
         let [viewport, mut height] =
             navigation::chrome::workspace_size(window, self.toolbar_height(), player_fullscreen);
         let sidebar = self.sidebar_layout(!player_fullscreen && !theater, viewport, window, cx);
@@ -2205,6 +2213,7 @@ impl Render for MainView {
         if bottom_navigation {
             height = (height - navigation::chrome::BOTTOM_HEIGHT * scale).max(1.);
         }
+        let sidebar_height = height;
         let audio = self.background_audio(cx);
         if let Some(audio) = &audio {
             use background_playback::AudioPanel;
@@ -2215,7 +2224,7 @@ impl Render for MainView {
             {
                 self.audio_menu.close();
             }
-            height = (height - background_playback::AUDIO_HEIGHT).max(1.);
+            height = (height - background_playback::AUDIO_HEIGHT * scale).max(1.);
         } else {
             self.audio_menu.close();
         }
@@ -2242,7 +2251,6 @@ impl Render for MainView {
         } else {
             (palette, None)
         };
-        window.set_rem_size(ui::BASE_REM_SIZE * scale);
         if self.appearance_observer.0 != window.window_handle() {
             self.appearance_observer = Self::observe_appearance(window, cx);
             cx.defer_in(window, |view, window, cx| view.apply_theme(window, cx));
@@ -2264,7 +2272,9 @@ impl Render for MainView {
                     unreachable!()
                 };
                 let scroll = search.read(cx).results_scroll().cloned();
-                let pane = scroll.as_ref().map(|scroll| self.grid_pane(width, scroll, window, cx));
+                let pane = scroll.as_ref().map(|scroll| {
+                    self.grid_pane(width, preferences::GridKind::Shared, scroll, window, cx)
+                });
                 let grid = search.update(cx, |search, cx| {
                     search.set_embedded_player_visible(mini_player.is_some(), cx);
                     search.set_layout(width, pane.map(|pane| pane.width()), palette, &self.settings, cx)
@@ -2287,7 +2297,7 @@ impl Render for MainView {
                 messages.clone().into_any_element()
             }
             Route::List(page, state) => self
-                .page_view(page, &state, width, palette, window, cx)
+                .page_view(page, &state, [width, height], palette, window, cx)
                 .into_any_element(),
             Route::Detail { view: detail, .. } => {
                 detail.update(cx, |detail, cx| {
@@ -2370,8 +2380,9 @@ impl Render for MainView {
                 || !self.settings.hide_bottom_on_scroll
                 || self.bottom_navigation_focus.contains_focused(window, cx)))
         .then(|| self.bottom_navigation_bar(active, palette, cx));
-        let sidebar_bar =
-            sidebar.map(|layout| self.sidebar_bar(active, layout, audio.is_some(), palette, cx));
+        let sidebar_bar = sidebar.map(|layout| {
+            self.sidebar_bar(active, layout, sidebar_height, audio.is_some(), palette, cx)
+        });
         let toolbar = playback_toolbar.or_else(|| {
             (!player_fullscreen)
                 .then(|| self.toolbar(sidebar_width, titlebar.is_some(), palette, window, cx).0)
@@ -2744,14 +2755,14 @@ fn run_with<B: Backend + 'static>(
             .with_move_transition(false)
             .install(cx);
         ui::icons::install(cx);
-        let (data, fonts) = startup.finish().unwrap_or_else(|error| {
-            local.record_error("无法初始化网络", &error);
-            eprintln!("无法初始化网络。{error}");
-            std::process::exit(1);
-        });
+        let (data, startup::WindowResources { fonts, placement }) =
+            startup.finish().unwrap_or_else(|error| {
+                local.record_error("无法初始化网络", &error);
+                eprintln!("无法初始化网络。{error}");
+                std::process::exit(1);
+            });
         let startup::Data {
             accounts,
-            placement,
             session,
             mut settings,
             mut settings_error,

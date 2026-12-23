@@ -11,6 +11,45 @@ use media_core::source::{LocalMedia, Media};
 
 use super::*;
 
+#[test]
+fn observed_properties_merge_without_invalidating_unrelated_groups() {
+    let mut changes = PropertyChanges::default();
+    assert!(!changes.changed());
+    changes.observe("volume", PropertyData::Double(13.2));
+    changes.observe("volume", PropertyData::Double(23.7));
+    changes.observe("speed", PropertyData::Double(1.5));
+    changes.observe("seekable", PropertyData::Flag(true));
+    assert!(changes.changed());
+    assert!(!changes.geometry && !changes.subtitle && !changes.transport);
+    let mut status = Status::default();
+    changes.apply(&mut status);
+    assert_eq!(status.volume, Some(24));
+    assert_eq!(status.speed, 1.5);
+    assert!(status.seekable);
+    changes.observe("sub-text", PropertyData::None);
+    assert!(changes.subtitle && !changes.geometry && !changes.transport);
+    changes.observe("video-out-params/rotate", PropertyData::Int64(90));
+    assert!(changes.geometry && changes.subtitle && !changes.transport);
+}
+
+#[test]
+fn transport_and_unavailable_values_require_a_synchronous_snapshot() {
+    for name in [
+        "pause",
+        "seeking",
+        "paused-for-cache",
+        "eof-reached",
+        "duration",
+        "volume",
+        "speed",
+    ] {
+        let mut changes = PropertyChanges::default();
+        changes.observe(name, PropertyData::None);
+        changes.observe("volume", PropertyData::Double(45.0));
+        assert!(changes.transport);
+    }
+}
+
 fn cached_player(paused: bool) -> Mpv {
     let (mpv, configured) = initialize_mpv(|init| {
         init.set_option("pause", paused)?;
@@ -83,7 +122,7 @@ fn closing_active_audio_releases_the_meter_on_reuse_and_shutdown() {
         let (player, mut updates) = backend
             .start(Source::File(wav.path().to_owned()), String::new(), options, "test")
             .unwrap();
-        let id = backend.session.worker_id().unwrap();
+        let id = backend.sessions.get(0).worker_id().unwrap();
         assert_eq!(*worker.get_or_insert(id), id);
         let levels = player.output_gate().subscribe_levels();
         next_matching(&mut updates, |u| {
@@ -98,7 +137,7 @@ fn closing_active_audio_releases_the_meter_on_reuse_and_shutdown() {
         assert!(complete(updates.next(), deadline).is_none());
     }
     backend.wait_for_stopped_players();
-    assert!(backend.session.worker_id().is_none());
+    assert!(backend.sessions.get(0).worker_id().is_none());
 }
 
 #[test]
@@ -208,6 +247,136 @@ fn changing_the_shader_restarts_profiling_before_the_next_sample() {
         assert_eq!(status.super_resolution.selected, mode);
         assert_eq!(status.super_resolution.state, EnhancementState::Submitted);
         assert!(status.stats.delivery_interval.is_some());
+    }
+    drop(player);
+    backend.wait_for_stopped_players();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires bundled libmpv and Metal"]
+fn playing_video_delivers_original_frames_before_upscaling() {
+    use media_core::playback::SuperResolution;
+    let backend = MpvBackend::default();
+    let video = video();
+    let (player, mut updates) = start(&backend, video.path(), false);
+    player.resize(64., 64., 1.);
+    next_matching(&mut updates, |u| u.frame.is_some());
+    player.send(Command::SetSuperResolution(SuperResolution::Fsrcnnx));
+    let mut originals = 0;
+    next_matching(&mut updates, |update| {
+        if let Some(Frame::Shared(frame)) = &update.frame {
+            if frame.size() == [32, 32] {
+                return true;
+            }
+            assert_eq!(frame.size(), [16, 16]);
+            originals += 1;
+        }
+        false
+    });
+    assert!(originals >= 3, "only {originals} original frames");
+    drop(player);
+    backend.wait_for_stopped_players();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires bundled libmpv and Metal"]
+fn paused_resize_switches_between_restore_and_upscale() {
+    use media_core::playback::{EnhancementState, EnhancementTier::Quality, SuperResolution::*};
+    let backend = MpvBackend::default();
+    let mut video = tempfile::Builder::new().suffix(".mp4").tempfile().unwrap();
+    video
+        .write_all(include_bytes!("renderer/super_resolution/bt709.mp4"))
+        .unwrap();
+    let (player, mut updates) = start(&backend, video.path(), true);
+    player.resize(640., 360., 1.);
+    next_matching(&mut updates, |u| u.frame.is_some());
+    for mode in [Anime4kS, Anime4kM, Fsrcnnx, ArtCnnC4F16, ClassicAnime(Quality)] {
+        player.send(Command::SetSuperResolution(mode));
+        for (width, height, size) in [
+            (640., 360., [640, 360]),
+            (641., 361., [1280, 720]),
+            (480., 270., [640, 360]),
+        ] {
+            player.resize(width, height, 1.);
+            let mut submitted = false;
+            let mut rendered = false;
+            next_matching(&mut updates, |update| {
+                if let Some(status) = &update.status
+                    && status.super_resolution.selected == mode
+                {
+                    assert!(status.phase == Phase::Paused);
+                    submitted = status.super_resolution.state == EnhancementState::Submitted;
+                }
+                if let Some(Frame::Shared(frame)) = &update.frame {
+                    rendered = frame.size() == size;
+                }
+                submitted && rendered
+            });
+        }
+    }
+    drop(player);
+    backend.wait_for_stopped_players();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires bundled libmpv and Metal"]
+fn paused_player_repaints_when_switching_enhancement() {
+    use media_core::playback::{EnhancementTier::Quality, SharedFrame, SuperResolution::*};
+    let backend = MpvBackend::default();
+    let mut video = tempfile::Builder::new().suffix(".y4m").tempfile().unwrap();
+    video
+        .write_all(b"YUV4MPEG2 W1920 H1080 F24:1 Ip A1:1 C420jpeg\n")
+        .unwrap();
+    let mut pixels = vec![128; 1920 * 1080 * 3 / 2];
+    for (i, y) in pixels[..1920 * 1080].iter_mut().enumerate() {
+        *y = if (i % 1920 + i / 1920) % 64 < 32 { 72 } else { 152 };
+    }
+    for _ in 0..3 {
+        video.write_all(b"FRAME\n").unwrap();
+        video.write_all(&pixels).unwrap();
+    }
+    let (player, mut updates) = start(&backend, video.path(), true);
+    player.resize(1920., 1080., 1.);
+    let mut picture = |mode| {
+        let mut frame = None;
+        let mut position = None;
+        next_matching(&mut updates, |update| {
+            if let Some(status) = &update.status
+                && status.super_resolution.selected == mode
+            {
+                assert!(status.phase == Phase::Paused);
+                position = status.confirmed_position;
+            }
+            if let Some(Frame::Shared(SharedFrame::CoreVideo(output))) = &update.frame {
+                frame = Some(output.clone());
+            }
+            frame.is_some() && position.is_some()
+        });
+        let pixels = frame.unwrap().capture_within([640, 360]).unwrap().into_bgra();
+        (position.unwrap(), pixels)
+    };
+    let (paused_at, original) = picture(Off);
+    let mut previous = original.clone();
+    for mode in [
+        Anime4kS,
+        Anime4kM,
+        Off,
+        ClassicAnime(Quality),
+        Fsrcnnx,
+        ArtCnnC4F16,
+        Off,
+    ] {
+        player.send(Command::SetSuperResolution(mode));
+        let (position, pixels) = picture(mode);
+        assert_eq!(position, paused_at);
+        assert!(pixels != previous, "unchanged after switching to {mode:?}");
+        if mode == Off {
+            assert!(pixels == original);
+        }
+        previous = pixels;
     }
     drop(player);
     backend.wait_for_stopped_players();
@@ -535,6 +704,7 @@ pub(super) fn video_options(paused: bool) -> Options {
         target: Some(media_core::playback::Target::CoreVideo),
         #[cfg(not(target_os = "macos"))]
         target: None,
+        window_id: 0,
         mode_switch: false,
         startup_trace: None,
     }
@@ -616,14 +786,14 @@ fn prepared_worker_switches_paused_frames_and_isolates_the_old_controller() {
     let light = solid_video(200);
     let agent = "GiliGili test";
     backend.prepare_video(video_options(false), agent).unwrap();
-    let prepared = backend.session.worker_id().unwrap();
+    let prepared = backend.sessions.get(0).worker_id().unwrap();
     let (first, mut updates) = backend
         .start(online(dark.path()), "one".into(), video_options(true), agent)
         .unwrap();
     let (luma, status) = first_picture(first.as_ref(), &mut updates);
     assert!((20..100).contains(&luma), "dark frame: {luma}");
     assert!(status.phase == Phase::Paused);
-    assert_eq!(backend.session.worker_id(), Some(prepared));
+    assert_eq!(backend.sessions.get(0).worker_id(), Some(prepared));
     first.send(Command::Suspend);
     first.send(Command::SetVolume(18));
     next_matching(&mut updates, |u| {
@@ -635,7 +805,7 @@ fn prepared_worker_switches_paused_frames_and_isolates_the_old_controller() {
     let (second, mut replacement) = backend
         .start(online(light.path()), "two".into(), options, agent)
         .unwrap();
-    assert_eq!(backend.session.worker_id(), Some(prepared));
+    assert_eq!(backend.sessions.get(0).worker_id(), Some(prepared));
     assert!(!first.is_running());
     first.send(Command::SetPaused(false));
     drop(first);
@@ -647,7 +817,7 @@ fn prepared_worker_switches_paused_frames_and_isolates_the_old_controller() {
     assert_eq!((status.volume, status.speed), (Some(100), 1.5));
     drop(second);
     backend.wait_for_stopped_players();
-    assert!(backend.session.worker_id().is_none());
+    assert!(backend.sessions.get(0).worker_id().is_none());
 }
 
 #[test]
@@ -663,7 +833,7 @@ fn failed_load_can_retry_and_changed_buffer_settings_replace_the_worker() {
             agent,
         )
         .unwrap();
-    let worker = backend.session.worker_id().unwrap();
+    let worker = backend.sessions.get(0).worker_id().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let update = complete(updates.next(), deadline).unwrap();
@@ -676,7 +846,7 @@ fn failed_load_can_retry_and_changed_buffer_settings_replace_the_worker() {
         .start(online(video.path()), String::new(), video_options(true), agent)
         .unwrap();
     assert!(first_picture(retry.as_ref(), &mut updates).0 > 70);
-    assert_eq!(backend.session.worker_id(), Some(worker));
+    assert_eq!(backend.sessions.get(0).worker_id(), Some(worker));
     let mut changed = video_options(true);
     changed.output.buffer.seconds += 1;
     backend.prepare_video(changed, agent).unwrap();
@@ -686,7 +856,7 @@ fn failed_load_can_retry_and_changed_buffer_settings_replace_the_worker() {
     let (replacement, mut updates) = backend
         .start(online(video.path()), String::new(), options, agent)
         .unwrap();
-    assert_ne!(backend.session.worker_id(), Some(worker));
+    assert_ne!(backend.sessions.get(0).worker_id(), Some(worker));
     assert!(!retry.is_running());
     assert!(first_picture(replacement.as_ref(), &mut updates).0 > 70);
     drop(replacement);
@@ -706,7 +876,7 @@ fn one_shot_worker_delivers_terminal_error_before_closing() {
         )
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while backend.preview.worker_id().is_some() && Instant::now() < deadline {
+    while backend.previews.get(0).worker_id().is_some() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
     }
     let update = complete(updates.next(), deadline).unwrap();
@@ -812,13 +982,13 @@ fn interpolation_keeps_original_pts_and_recovers_from_speed_changes_and_seeks() 
             .as_ref()
             .is_some_and(|s| s.interpolation.state == State::Active)
     });
-    let worker = backend.session.worker_id().unwrap();
+    let worker = backend.sessions.get(0).worker_id().unwrap();
     let mut options = video_options(false);
     options.output.hardware = HardwareDecode::Auto;
     let (next, mut replacement) = backend
         .start(source(), String::new(), options, "GiliGili test")
         .unwrap();
-    assert_eq!(backend.session.worker_id(), Some(worker));
+    assert_eq!(backend.sessions.get(0).worker_id(), Some(worker));
     drop(player);
     let mut original_count = 0;
     while original_count < 10 {

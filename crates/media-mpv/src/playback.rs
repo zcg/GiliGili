@@ -20,7 +20,9 @@ use std::{
 };
 
 use libmpv2::{
-    Error as MpvError, Format, Mpv, MpvInitializer, events::Event, mpv_end_file_reason, mpv_error,
+    Error as MpvError, Format, Mpv, MpvInitializer,
+    events::{Event, PropertyData},
+    mpv_end_file_reason, mpv_error,
 };
 use media_core::{
     playback::{
@@ -37,7 +39,7 @@ use audio_add::AudioAdd;
 use diagnostics::{Measurements, playback_info};
 use library::load_library;
 use renderer::Renderer;
-use session::SessionSlot;
+use session::{SessionSlot, Sessions};
 use wake::{ClientWake, Wake};
 
 const RENDER_RETRY: Duration = Duration::from_millis(2);
@@ -70,8 +72,8 @@ type ComponentDownload = dyn Fn(&str) -> Result<Box<dyn io::Read>, String> + Sen
 pub struct MpvBackend {
     relay: Option<RelayFactory>,
     component_download: Option<Box<ComponentDownload>>,
-    session: Arc<SessionSlot>,
-    preview: Arc<SessionSlot>,
+    sessions: Sessions,
+    previews: Sessions,
 }
 
 struct Job {
@@ -394,7 +396,6 @@ impl MpvBackend {
 
     fn start_in(
         &self,
-        slot: &Arc<SessionSlot>,
         preview: bool,
         media: Source,
         title: String,
@@ -432,6 +433,8 @@ impl MpvBackend {
                 Source::Local(local) => matches!(local.tracks, LocalTracks::Video { audio: None, .. }),
                 Source::Online(media) => media.candidates.iter().all(|c| c.audio.is_none()),
             };
+        let sessions = if preview { &self.previews } else { &self.sessions };
+        let slot = sessions.get(options.window_id);
         let worker = slot.dispatch(
             config,
             Some(Job {
@@ -458,7 +461,7 @@ impl MpvBackend {
                 gate,
                 viewport: Cell::default(),
                 worker,
-                session: slot.clone(),
+                session: slot,
             }),
             updates,
         ))
@@ -480,7 +483,7 @@ impl Backend for MpvBackend {
     fn prepare_video(&self, options: Options, user_agent: &'static str) -> io::Result<()> {
         let config = WorkerConfig::online(&options, user_agent);
         if config.reusable() {
-            self.session.dispatch(config, None)?;
+            self.sessions.get(options.window_id).dispatch(config, None)?;
         }
         Ok(())
     }
@@ -492,7 +495,7 @@ impl Backend for MpvBackend {
         options: Options,
         user_agent: &'static str,
     ) -> io::Result<(Box<dyn Player>, Updates)> {
-        self.start_in(&self.session, false, media, title, options, user_agent)
+        self.start_in(false, media, title, options, user_agent)
     }
 
     fn start_preview(
@@ -502,7 +505,7 @@ impl Backend for MpvBackend {
         options: Options,
         user_agent: &'static str,
     ) -> io::Result<(Box<dyn Player>, Updates)> {
-        self.start_in(&self.preview, true, media, title, options, user_agent)
+        self.start_in(true, media, title, options, user_agent)
     }
 
     fn prepare_vtt(&self, text: &str) -> io::Result<SubtitleFile> {
@@ -512,8 +515,8 @@ impl Backend for MpvBackend {
     }
 
     fn wait_for_stopped_players(&self) {
-        self.session.wait_for_stopped();
-        self.preview.wait_for_stopped();
+        self.sessions.wait_for_stopped();
+        self.previews.wait_for_stopped();
     }
 }
 
@@ -770,15 +773,7 @@ fn run(slot: &SessionSlot, config: WorkerConfig) -> Result<(), String> {
         };
         let result = play(&mpv, renderer, &wake, job, relay.as_deref(), gain, &mut meter);
         if let Err(message) = result {
-            let video_routes_exhausted = !audio_only && relay.as_ref().is_some_and(|r| r.exhausted());
-            reporter.publish(
-                Some(Status {
-                    phase: Phase::Failed(message),
-                    video_routes_exhausted,
-                    ..Status::default()
-                }),
-                None,
-            );
+            reporter.publish(Some(Status { phase: Phase::Failed(message), ..Status::default() }), None);
         }
         reporter.close();
         if !reusable {
@@ -928,10 +923,13 @@ fn play<'a>(
                 }
                 return Ok(());
             }
-            if result.is_err()
-                && let Some(trace) = playback.startup_trace
-            {
-                trace.mark(StartupStage::CandidateFailed);
+            if result.is_err() {
+                if let Some(trace) = playback.startup_trace {
+                    trace.mark(StartupStage::CandidateFailed);
+                }
+                if playback.report_exhausted_routes() {
+                    return Ok(());
+                }
             }
             match result {
                 Ok(PlayOutcome::Finished) => return Ok(()),
@@ -1204,6 +1202,14 @@ impl Playback<'_> {
         Ok(command)
     }
 
+    fn report_exhausted_routes(&self) -> bool {
+        let Some(track) = self.relay.and_then(|relay| relay.exhausted(self.meter.is_some())) else {
+            return false;
+        };
+        self.reporter.publish(Some(track.failure(self.pause.paused)), None);
+        true
+    }
+
     fn desired_mute(&self) -> bool {
         self.segment_muted || self.gate.muted()
     }
@@ -1302,7 +1308,7 @@ impl Playback<'_> {
                     self.discard_frames(frames, measurements);
                     if let Some(renderer) = renderer {
                         renderer.trim();
-                        renderer.super_resolution.monitor = Default::default();
+                        renderer.super_resolution.interrupt();
                     }
                     changes.status = true;
                 }
@@ -1363,6 +1369,55 @@ enum PlayOutcome {
     Finished,
     Retarget,
     Stalled(Duration),
+}
+
+fn target_fps(status: &Status, pacer: &FramePacer) -> Option<f64> {
+    let fps = status.info.as_ref()?.video.as_ref()?.source_fps? * status.speed;
+    Some(pacer.refresh_rate().map_or(fps, |hz| fps.min(hz)))
+}
+
+#[derive(Default)]
+struct PropertyChanges {
+    geometry: bool,
+    subtitle: bool,
+    transport: bool,
+    volume: Option<u16>,
+    speed: Option<f64>,
+    seekable: Option<bool>,
+}
+
+impl PropertyChanges {
+    fn observe(&mut self, name: &str, value: PropertyData<'_>) {
+        match (name, value) {
+            ("dwidth" | "dheight" | "video-out-params/rotate", _) => self.geometry = true,
+            ("sub-text", _) => self.subtitle = true,
+            ("volume", PropertyData::Double(v)) if v.is_finite() => self.volume = Some(v.round() as u16),
+            ("speed", PropertyData::Double(v)) if v.is_finite() => self.speed = Some(v.max(0.01)),
+            ("seekable", PropertyData::Flag(v)) => self.seekable = Some(v),
+            _ => self.transport = true,
+        }
+    }
+
+    fn changed(&self) -> bool {
+        self.geometry
+            || self.subtitle
+            || self.transport
+            || self.volume.is_some()
+            || self.speed.is_some()
+            || self.seekable.is_some()
+    }
+
+    fn apply(&self, status: &mut Status) {
+        if let Some(volume) = self.volume {
+            status.volume = Some(volume);
+        }
+        if let Some(speed) = self.speed {
+            status.speed = speed;
+        }
+        if let Some(seekable) = self.seekable {
+            status.seekable = seekable;
+        }
+    }
 }
 
 fn play_url(
@@ -1536,12 +1591,13 @@ fn play_url(
             break;
         }
         playback.update_mute().map_err(stream_error)?;
-        if playback.relay.is_some_and(|relay| relay.exhausted()) {
-            return Err("当前画质的播放线路均不可用。".to_owned().into());
+        if playback.report_exhausted_routes() {
+            return Ok(PlayOutcome::Finished);
         }
 
         stream.begin_poll();
         let mut reconfigured = false;
+        let mut properties = PropertyChanges::default();
         let active = !playback.pause.is_suspended();
         let render_requested = wake.take_render();
         let read_events = wake.take_events();
@@ -1586,7 +1642,7 @@ fn play_url(
                     }
                     stream.observe(StreamEvent::Seeking);
                     if let Some(renderer) = renderer {
-                        renderer.super_resolution.monitor = Default::default();
+                        renderer.super_resolution.interrupt();
                     }
                     status_changed = true;
                 }
@@ -1595,7 +1651,8 @@ fn play_url(
                     stream.observe(StreamEvent::Restarted);
                     status_changed = true;
                 }
-                Event::PropertyChange { .. } | Event::QueueOverflow => status_changed = true,
+                Event::PropertyChange { name, change, .. } => properties.observe(name, change),
+                Event::QueueOverflow => status_changed = true,
                 Event::EndFile(reason) => stream
                     .end(reason == mpv_end_file_reason::Stop)
                     .map_err(|error| error.to_string())?,
@@ -1609,7 +1666,7 @@ fn play_url(
             video_visible = visible;
             playback.discard_frames(&mut frames, &mut measurements);
             if let Some(renderer) = renderer {
-                renderer.super_resolution.monitor = Default::default();
+                renderer.super_resolution.interrupt();
                 if visible {
                     renderer.redraw();
                     redraw = true;
@@ -1650,7 +1707,7 @@ fn play_url(
             if render_requested && let Some(renderer) = renderer {
                 renderer.advance_frame().map_err(PlayFailure::Render)?;
             }
-            if !status_changed && !reconfigured && !status_due {
+            if !status_changed && !properties.changed() && !reconfigured && !status_due {
                 continue;
             }
         }
@@ -1664,7 +1721,11 @@ fn play_url(
         let can_render = stream.loaded() && !stream.waiting_for_restart();
         if can_render
             && renderer.is_some()
-            && (reconfigured || status_changed || status_due || display_size.is_none())
+            && (reconfigured
+                || status_changed
+                || status_due
+                || properties.geometry
+                || display_size.is_none())
         {
             let size = dimensions(mpv, "dwidth", "dheight");
             let angle = mpv.get_property::<i64>("video-out-params/rotate").unwrap_or_default();
@@ -1685,7 +1746,9 @@ fn play_url(
                 || (stream.waiting_for_playback() && frames.pending.is_none())
                 || reconfigured
                 || redraw
-                || frames.retry.is_some_and(|retry| now >= retry || status_changed)
+                || frames
+                    .retry
+                    .is_some_and(|retry| now >= retry || status_changed || properties.changed())
                 || renderer.as_ref().is_some_and(Renderer::import_failed));
         #[cfg(not(target_os = "macos"))]
         let mut frame = playback.interpolation.due();
@@ -1705,6 +1768,8 @@ fn play_url(
             && render_due
             && let Some(renderer) = renderer
         {
+            renderer.super_resolution.progressive = !playback.pause.paused;
+            renderer.super_resolution.fps = target_fps(&status, &playback.geometry.pacer);
             let faster_than_display = status
                 .info
                 .as_ref()
@@ -1867,6 +1932,21 @@ fn play_url(
             }
         }
         let delivered_frame = advanced || frame.is_some();
+        if let Some(renderer) = renderer {
+            let sr = &mut renderer.super_resolution;
+            if !active
+                || !video_visible
+                || playback.pause.paused
+                || status.phase != Phase::Playing
+                || position_sample.seeking != Some(false)
+                || playback.seeks.latest.is_some()
+            {
+                sr.interrupt();
+            } else if sr.progressive && delivered_frame && sr.delivered(Instant::now()) {
+                sr.downgrade();
+                wake.request_render();
+            }
+        }
         let position_due = active
             && video_visible
             && ((running && now >= next_position) || (delivered_frame && stream.waiting_for_progress()));
@@ -1875,7 +1955,8 @@ fn play_url(
             measurements.frame();
             reporter.publish(None, frame.take());
         }
-        let refresh_status = became_ready || status_changed || reconfigured || status_due;
+        let calibrate = became_ready || status_changed || reconfigured || status_due;
+        let refresh_status = calibrate || properties.changed();
         let status_update = if stream.should_report(refresh_status || position_due) {
             next_position =
                 if !refresh_status && now >= next_position && now < next_position + POSITION_INTERVAL {
@@ -1885,8 +1966,14 @@ fn play_url(
                 };
             let mut current = status.clone();
             if refresh_status {
-                next_status = now + STATUS_INTERVAL;
-                read_status(mpv, &mut current, &mut position_sample);
+                if calibrate {
+                    next_status = now + STATUS_INTERVAL;
+                }
+                if calibrate || properties.transport {
+                    read_status(mpv, &mut current, &mut position_sample);
+                } else {
+                    properties.apply(&mut current);
+                }
                 current.display_size = display_size.map(|[width, height]| {
                     if matches!(rotation, 90 | 270) {
                         [height, width]
@@ -1897,11 +1984,13 @@ fn play_url(
                 current.info = info.clone();
                 current.subtitle_revision = playback.subtitle.revision;
                 current.subtitle_error = playback.subtitle.error.clone();
-                current.subtitle_text = (playback.subtitle.file.is_some()
-                    && playback.subtitle.error.is_none())
-                .then(|| mpv.get_property::<String>("sub-text").ok())
-                .flatten()
-                .filter(|text| !text.trim().is_empty());
+                if calibrate || properties.subtitle {
+                    current.subtitle_text = (playback.subtitle.file.is_some()
+                        && playback.subtitle.error.is_none())
+                    .then(|| mpv.get_property::<String>("sub-text").ok())
+                    .flatten()
+                    .filter(|text| !text.trim().is_empty());
+                }
                 if let Some(renderer) = renderer {
                     current.super_resolution = renderer.enhancement();
                     current.supports_super_resolution = renderer.super_resolution.available;
@@ -1943,12 +2032,7 @@ fn play_url(
                 );
                 if let Some(renderer) = renderer {
                     let sr = &mut renderer.super_resolution;
-                    let fps = info
-                        .video
-                        .as_ref()
-                        .and_then(|v| v.source_fps)
-                        .map(|fps| fps * current.speed)
-                        .map(|fps| playback.geometry.pacer.refresh_rate().map_or(fps, |hz| fps.min(hz)));
+                    let fps = target_fps(&current, &playback.geometry.pacer);
                     if !playing || sr.status.pipeline.is_none() || current.speed != status.speed {
                         sr.monitor = Default::default();
                     } else if sr.monitor.overloaded(observed_at, &current.stats, fps) {

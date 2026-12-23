@@ -12,8 +12,9 @@ use app_core::list::Progress;
 use ui_core::preferences::Settings;
 use ui_core::playback::ListAction;
 use gpui_kit::{
-    Anchor, AnyElement, App, Context, Div, ElementId, Entity, FontWeight, Pixels, RenderOnce, Rgba,
-    Rems, ScrollHandle, SharedString, Stateful, Window,
+    Anchor, AnyElement, App, Bounds, Context, Div, Element, ElementId, Entity, FontWeight,
+    GlobalElementId, InspectorElementId, LayoutId, Pixels, RenderOnce, Rgba, Rems, ScrollHandle,
+    SharedString, Stateful, Window,
     assets::IconName,
     base::{LogicalStyledExt, Tab, Tabs, input::InputState},
     black,
@@ -243,14 +244,21 @@ pub fn on_virtual_list_near_bottom(
 }
 
 impl PaginationTrigger {
-    fn reached(&self, viewport: gpui_kit::Bounds<Pixels>, bottom: Pixels, minimum: Pixels) -> bool {
-        let height = viewport.size.height;
-        let threshold = match self {
+    fn distance(&self, height: Pixels, minimum: Pixels) -> Pixels {
+        match self {
             Self::AtBottom => minimum,
             Self::HalfViewportBeforeBottom => (height / 2.).max(minimum),
             Self::OneViewportBeforeBottom => height,
-        };
-        height > px(0.) && bottom <= viewport.bottom() + threshold
+        }
+    }
+
+    pub fn virtual_list_overdraw(&self, height: Pixels) -> Pixels {
+        self.distance(height, px(0.)) + px(1.)
+    }
+
+    fn reached(&self, viewport: gpui_kit::Bounds<Pixels>, bottom: Pixels, minimum: Pixels) -> bool {
+        let height = viewport.size.height;
+        height > px(0.) && bottom <= viewport.bottom() + self.distance(height, minimum)
     }
 }
 
@@ -524,6 +532,69 @@ pub fn section_more_link(
         .cursor_pointer()
         .label(label)
         .child(Icon::new(IconName::ChevronRight).size(px(12.)))
+}
+
+pub fn scaled_content(scale: f32, child: impl IntoElement) -> AnyElement {
+    ScaledContent {
+        rem: super::BASE_REM_SIZE * scale,
+        child: child.into_any_element(),
+    }
+    .into_any_element()
+}
+
+struct ScaledContent {
+    rem: Pixels,
+    child: AnyElement,
+}
+
+impl Element for ScaledContent {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let layout =
+            window.with_rem_size(Some(self.rem), |window| self.child.request_layout(window, cx));
+        (layout, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.with_rem_size(Some(self.rem), |window| self.child.prepaint(window, cx));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.with_rem_size(Some(self.rem), |window| self.child.paint(window, cx));
+    }
 }
 
 pub fn content_width(width: f32, scale: f32) -> f32 {
@@ -1000,13 +1071,6 @@ fn thumbnail_surface(
     progress: Option<Progress>,
     palette: Palette,
 ) -> Div {
-    let played = match progress {
-        Some(Progress::Completed) => Some(1.),
-        Some(Progress::Elapsed(elapsed)) => duration
-            .filter(|time| !time.is_zero())
-            .map(|time| (elapsed.as_secs_f32() / time.as_secs_f32()).min(1.)),
-        None => None,
-    };
     div()
         .relative()
         .size_full()
@@ -1014,23 +1078,38 @@ fn thumbnail_surface(
         .overflow_hidden()
         .child(image)
         .child(super::CoverOutline(super::COVER_RADIUS))
-        .children(played.filter(|&played| played > 0.).map(|played| {
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .h(px(2.))
-                .bg(black().opacity(0.45))
-                .child(
-                    div()
-                        .h_full()
-                        .w(relative(played))
-                        .min_w(px(3.))
-                        .max_w_full()
-                        .bg(rgb(palette.primary_fill())),
-                )
-        }))
+        .children(cover_progress(duration, progress, palette))
+}
+
+pub fn cover_progress(
+    duration: Option<Duration>,
+    progress: Option<Progress>,
+    palette: Palette,
+) -> Option<Div> {
+    let played = match progress {
+        Some(Progress::Completed) => Some(1.),
+        Some(Progress::Elapsed(elapsed)) => duration
+            .filter(|time| !time.is_zero())
+            .map(|time| (elapsed.as_secs_f32() / time.as_secs_f32()).min(1.)),
+        None => None,
+    };
+    played.filter(|&played| played > 0.).map(|played| {
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .h(px(2.))
+            .bg(black().opacity(0.45))
+            .child(
+                div()
+                    .h_full()
+                    .w(relative(played))
+                    .min_w(px(3.))
+                    .max_w_full()
+                    .bg(rgb(palette.primary_fill())),
+            )
+    })
 }
 
 #[derive(IntoElement)]
@@ -1073,14 +1152,15 @@ pub enum AttachmentBadge {
     Duration(Duration),
 }
 
+pub const ATTACHMENT_WIDTH: f32 = 120.;
+pub const ATTACHMENT_ASPECT: f32 = ATTACHMENT_WIDTH / 68.;
+
 pub fn attachment_cover(url: &String, badge: Option<AttachmentBadge>) -> Div {
-    const WIDTH: f32 = 120.;
-    const HEIGHT: f32 = 68.;
     div()
         .relative()
-        .w(super::rem(WIDTH))
+        .w(super::rem(ATTACHMENT_WIDTH))
         .max_w_full()
-        .aspect_ratio(WIDTH / HEIGHT)
+        .aspect_ratio(ATTACHMENT_ASPECT)
         .flex_none()
         .rounded_md()
         .overflow_hidden()

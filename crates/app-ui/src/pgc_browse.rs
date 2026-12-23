@@ -40,7 +40,7 @@ use crate::{
     MainView, PageContent, PageState, PlaybackLink,
     browse_nav::{BrowseSubpage, FilmTab, PgcCardList as CardList, PgcMode as Mode},
     content::{
-        BrowseCardLayout, CardGrid, GridSelection, PaginationTrigger, adjacent_category,
+        BrowseCardLayout, CardGrid, GridSelection, PaginationTrigger, TitleLayout, adjacent_category,
         selection_outline,
     },
     navigation::{Route, Subpage, chrome::ToolbarTab},
@@ -73,6 +73,7 @@ impl Route {
 
 #[derive(Default)]
 pub(crate) struct PgcBrowse {
+    pub(crate) columns: ui::grid::BrowseColumns,
     keyboard: RefCell<GridSelection<SeasonLink>>,
     grid_reveal: RefCell<PgcGridReveal>,
     rail_reveal: RefCell<library::RailReveal>,
@@ -84,6 +85,7 @@ pub(crate) struct PgcBrowse {
 
 #[derive(Default)]
 struct PgcGridReveal {
+    titles: Option<TitleLayout>,
     covers: CoverReveal,
     follow_revision: Option<(BrowseKind, u64, u64)>,
 }
@@ -92,6 +94,7 @@ impl PgcGridReveal {
     fn prepare(&mut self, count: usize, follow_revision: Option<(BrowseKind, u64, u64)>) {
         if self.follow_revision != follow_revision {
             self.follow_revision = follow_revision;
+            self.titles = None;
             self.covers = CoverReveal::new(count);
         } else {
             self.covers.resize(count);
@@ -270,14 +273,22 @@ struct PagedCards {
     cards: Vec<PgcCard>,
     head: Option<(usize, bool)>,
     query_changed: bool,
+    retained: bool,
     status: AppendPage,
     refresh: Option<Task<()>>,
 }
 
 impl PagedCards {
+    fn retain_until_refresh(&mut self) {
+        self.refresh = None;
+        self.status.cancel();
+        self.retained = self.head.is_some() && !self.query_changed;
+    }
+
     fn replace_head(&mut self, page: CardPage, covers: Option<&mut CoverReveal>) -> bool {
         let head = (page.cards.len(), page.has_next);
-        if !self.query_changed
+        if !self.retained
+            && !self.query_changed
             && self.head == Some(head)
             && self.cards.get(..head.0) == Some(page.cards.as_slice())
         {
@@ -288,6 +299,7 @@ impl PagedCards {
         }
         self.cards = page.cards;
         self.head = Some(head);
+        self.retained = false;
         self.query_changed = false;
         self.status = AppendPage::after(NonZeroU32::MIN, page.has_next);
         true
@@ -372,6 +384,7 @@ struct PgcCardStyle {
     kind: BrowseKind,
     scale: f32,
     layout: BrowseCardLayout,
+    title_line: Pixels,
 }
 
 enum PgcRows<'a> {
@@ -503,10 +516,27 @@ impl<'a> PgcCardPreview<'a> {
 
 impl PgcCardStyle {
     fn new(kind: BrowseKind, grid: CardGrid, scale: f32, window: &Window) -> Self {
-        let cover = grid.width * 4. / 3.;
-        let layout = BrowseCardLayout::compact_poster(cover, scale, window);
+        let scale = BrowseCardLayout::poster_scale(grid.width, scale);
+        let layout = BrowseCardLayout::poster(grid.width, scale, window);
         let size = ui::cover_size(px(grid.width), layout.cover, window.scale_factor());
-        Self { kind, scale, layout, size }
+        Self {
+            kind,
+            scale,
+            layout,
+            size,
+            title_line: layout.title / 2.,
+        }
+    }
+
+    fn title_size(self) -> Pixels {
+        px(14. * self.scale)
+    }
+
+    fn with_wrap(mut self, wraps: bool) -> Self {
+        if !wraps {
+            self.layout.title = self.title_line;
+        }
+        self
     }
 
     fn radius(self) -> Pixels {
@@ -639,6 +669,7 @@ impl MainView {
                 state.index.filters = SnapshotRead::default();
                 state.index.cards = PagedCards::default();
                 state.schedule = Schedule::default();
+                *state.grid_reveal.get_mut() = PgcGridReveal::default();
                 if state.mode != Mode::Cards(CardList::Follows) {
                     page.reset_scroll();
                 }
@@ -657,8 +688,29 @@ impl MainView {
     }
 
     pub(crate) fn refresh_pgc_privacy(&mut self, cx: &mut Context<Self>) {
+        for (_, page) in self.history.pages() {
+            if let PageContent::Pgc(state) = &page.content {
+                let mut state = state.borrow_mut();
+                state.index.filters.retain_until_refresh();
+                state.schedule.days.retain_until_refresh();
+                state.recommendations.retain_until_refresh();
+                state.index.cards.retain_until_refresh();
+            }
+        }
+        if let Some(kind) = self.history.current().pgc_kind()
+            && let Some(page) = self.pgc_page()
+        {
+            Self::enter_pgc(page, kind, cx);
+        }
+        let interrupted = self
+            .history
+            .current()
+            .pgc_kind()
+            .is_some_and(|kind| self.pgc_library.refreshing(kind));
         self.pgc_library.invalidate_reads();
-        self.ensure_pgc_follows(true, cx);
+        if interrupted {
+            self.ensure_pgc_follows(true, cx);
+        }
     }
 
     fn ensure_pgc_follows(&mut self, refresh: bool, cx: &mut Context<Self>) {
@@ -736,7 +788,7 @@ impl MainView {
                 cx.notify();
             });
         });
-        state.cards_mut(list).status = AppendPage::Loading { _task: task };
+        state.cards_mut(list).status = AppendPage::Loading { page, _task: task };
         cx.notify();
     }
 
@@ -754,6 +806,7 @@ impl MainView {
         let cards = state.cards(list);
         if mode == LoadMode::Open
             && (cards.refresh.is_some()
+                || cards.retained && !cards.query_changed
                 || matches!(&request, CardRequest::Index(_, filters) if !filters.is_default())
                     && cards.head.is_some()
                     && !cards.query_changed
@@ -775,6 +828,7 @@ impl MainView {
             && let Some(page) = cached
         {
             state.cards_mut(list).replace_head(page, None);
+            state.grid_reveal.get_mut().titles = None;
             cx.notify();
         }
         if !fetch {
@@ -812,6 +866,9 @@ impl MainView {
                     Ok(page) => {
                         request.write_snapshot(api.snapshots(), uid, revision, &page);
                         if cards.replace_head(page, retain.then(|| &mut grid_reveal.get_mut().covers)) {
+                            if retain {
+                                grid_reveal.get_mut().titles = None;
+                            }
                             cx.notify();
                         }
                     }
@@ -827,7 +884,7 @@ impl MainView {
         if cards.head.is_some() {
             cards.refresh = Some(task);
         } else {
-            cards.status = AppendPage::Loading { _task: task };
+            cards.status = AppendPage::Loading { page: NonZeroU32::MIN, _task: task };
             cx.notify();
         }
     }
@@ -961,6 +1018,7 @@ impl MainView {
                     let next = Schedule::pick_day(schedule.selected, days);
                     if let Some(next) = next.filter(|next| next.timestamp == previous.timestamp) {
                         if next.cards != previous.cards {
+                            grid_reveal.get_mut().titles = None;
                             retain_posters(
                                 &mut grid_reveal.get_mut().covers,
                                 &previous.cards,
@@ -1167,11 +1225,10 @@ impl MainView {
             return div();
         };
         let state = page.pgc().borrow();
-        let row_count = {
-            let rows = self.pgc_rows(kind, &state);
-            state.keyboard.borrow_mut().layout(rows.targets());
-            rows.len()
-        };
+        let rows = self.pgc_rows(kind, &state);
+        state.keyboard.borrow_mut().layout(rows.targets());
+        let has_items = rows.len() > 0;
+        let cards = self.pgc_grid(kind, &rows, grid, palette, window, cx);
         match state.mode {
             Mode::Cards(CardList::Index) => {
                 let (controls, contents) = match &state.index.filters.read {
@@ -1184,7 +1241,7 @@ impl MainView {
                             palette,
                             cx,
                         )),
-                        self.pgc_card_list(kind, CardList::Index, grid, palette, window, cx),
+                        self.pgc_card_list(kind, CardList::Index, cards, palette, cx),
                     ),
                     status => (None, self.pgc_index_notice(page, kind, status, palette, cx)),
                 };
@@ -1199,9 +1256,7 @@ impl MainView {
                 };
                 sections.render().child(contents)
             }
-            Mode::Cards(CardList::Follows) => {
-                self.follow_contents(kind, row_count, grid, palette, window, cx)
-            }
+            Mode::Cards(CardList::Follows) => self.follow_contents(kind, has_items, cards, palette, cx),
             Mode::Cards(CardList::Recommendations) if kind == BrowseKind::Anime => BrowseSections::new()
                 .render()
                 .children(self.continue_following(grid, palette, window, cx))
@@ -1218,19 +1273,12 @@ impl MainView {
                             palette,
                             cx,
                         ))
-                        .child(self.pgc_card_list(
-                            kind,
-                            CardList::Recommendations,
-                            grid,
-                            palette,
-                            window,
-                            cx,
-                        )),
+                        .child(self.pgc_card_list(kind, CardList::Recommendations, cards, palette, cx)),
                 ),
             Mode::Cards(list) => BrowseSections::new()
                 .render()
-                .child(self.pgc_card_list(kind, list, grid, palette, window, cx)),
-            Mode::Schedule => self.pgc_schedule(page, &state.schedule, grid, palette, window, cx),
+                .child(self.pgc_card_list(kind, list, cards, palette, cx)),
+            Mode::Schedule => self.pgc_schedule(page, &state.schedule, cards, palette, cx),
         }
     }
 
@@ -1295,9 +1343,8 @@ impl MainView {
         &self,
         kind: BrowseKind,
         list: CardList,
-        grid: CardGrid,
+        cards: Div,
         palette: Palette,
-        window: &Window,
         cx: &Context<Self>,
     ) -> Div {
         let Some(page) = self.pgc_page() else {
@@ -1344,9 +1391,7 @@ impl MainView {
             .flex()
             .flex_col()
             .gap_3()
-            .when(!empty, |section| {
-                section.child(self.pgc_grid(kind, state.cards.len(), grid, palette, window, cx))
-            })
+            .when(!empty, |section| section.child(cards))
             .children(footer);
         let Some(next) = state.status.available().filter(|_| !state.query_changed) else {
             return body;
@@ -1528,9 +1573,8 @@ impl MainView {
         &self,
         page: &Rc<PageState>,
         state: &Schedule,
-        grid: CardGrid,
+        cards: Div,
         palette: Palette,
-        window: &Window,
         cx: &Context<Self>,
     ) -> Div {
         let refresh = || {
@@ -1553,9 +1597,7 @@ impl MainView {
             return BrowseSections::new().render().child(notice);
         };
         let contents = match state.selected_day() {
-            Some(day) if !day.cards.is_empty() => {
-                self.pgc_grid(BrowseKind::Anime, day.cards.len(), grid, palette, window, cx)
-            }
+            Some(day) if !day.cards.is_empty() => cards,
             Some(_) => ui::notice(palette, "当天暂无更新", None),
             None => ui::notice(palette, "暂无更新日期", None),
         };
@@ -1609,107 +1651,132 @@ impl MainView {
     fn pgc_grid(
         &self,
         kind: BrowseKind,
-        count: usize,
+        cards: &PgcRows<'_>,
         grid: CardGrid,
         palette: Palette,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let scale = self.settings.scale();
         let Some(page) = self.pgc_page() else {
             return div();
         };
         let state = page.pgc().borrow();
-        let style = PgcCardStyle::new(kind, grid, scale, window);
+        let style = PgcCardStyle::new(kind, grid, self.settings.scale(), window);
+        let scale = style.scale;
+        let count = cards.len();
+        let columns = usize::from(grid.columns);
+        let follow_revision =
+            matches!(cards, PgcRows::Following(_)).then(|| self.pgc_library.cover_revision(kind));
+        let mut reveal = state.grid_reveal.borrow_mut();
+        reveal.prepare(count, follow_revision);
+        let titles = TitleLayout::prepare(
+            &mut reveal.titles,
+            count,
+            grid.width,
+            style.title_size(),
+            self.card_title_style(FontWeight::MEDIUM, window, cx),
+        );
+        let heights = (0..count).step_by(columns).map(|start| {
+            let wraps = (start..(start + columns).min(count))
+                .any(|index| titles.wraps(index, &cards.card(index).title, window));
+            style.with_wrap(wraps).layout.height()
+        });
         let visit = Rc::downgrade(page);
         let view = cx.weak_entity();
         div().w_full().child(
-            grid.visible_rows(count, style.layout.height(), scale, window, move |rows, window, cx| {
-                view.update(cx, |view, cx| {
-                    let Some(page) = view.active_page(&visit) else {
-                        return Vec::new();
-                    };
-                    let state = page.pgc().borrow();
-                    let mut keyboard = state.keyboard.borrow_mut();
-                    keyboard.retain_visible_focus(rows.card_range(), window);
-                    if rows.is_empty() {
-                        return Vec::new();
-                    }
-                    let cards = view.pgc_rows(kind, &state);
-                    let follow_revision = matches!(cards, PgcRows::Following(_))
-                        .then(|| view.pgc_library.cover_revision(style.kind));
-                    let mut covers = state.grid_reveal.borrow_mut();
-                    covers.prepare(cards.len(), follow_revision);
-                    let cover = |index| cards.card(index).cover.as_ref();
-                    rows.preload_covers(style.layout.cover, style.cover_style(), cover, window, cx);
-                    let batch = covers.covers.prepare(
-                        rows.cover_viewport(style.layout.cover, &page.scroll),
-                        style.cover_style(),
-                        |index| (index, cover(index)),
-                        window,
-                        cx,
-                    );
-                    rows.render(|index| {
-                        let preview = cards.preview(index);
-                        let card = preview.card();
-                        let selected = keyboard.active() == Some(&card.target);
-                        let tile = div()
-                            .id(("pgc-card-menu", index))
-                            .relative()
-                            .child(ui::wallpaper::card_background(palette))
-                            .child(
-                                Self::pgc_card(
-                                    &page,
-                                    ("pgc-card", index),
-                                    &preview,
-                                    PgcPoster::Grid { batch: &batch, index },
-                                    style,
-                                    palette,
-                                    cx,
-                                )
-                                .track_focus(&keyboard.card_focus(&card.target, cx)),
-                            )
-                            .when(selected, |card| card.child(selection_outline(palette)));
-                        let tile = keyboard.track_hover(tile, card.target);
-                        if let PgcCardPreview::Following(item, _) = preview {
-                            view.follow_tile(tile, &page, item, kind, selected, cx)
-                        } else {
-                            let play = preview.play(&page, kind, cx);
-                            let quick_look = preview.quick_look(&page, kind, cx);
-                            let target = card.target;
-                            let known = match target {
-                                SeasonLink::Season(id) => Some(id),
-                                _ => card.season_id,
-                            }
-                            .is_some_and(|id| view.pgc_library.follows(kind, id));
-                            let follow = SeasonAction::new(card, kind, known, cx);
-                            let action = follow.clone();
-                            let play = Rc::new(play);
-                            let menu = CardMenu::new(None, move |menu, _, cx| {
-                                let play = play.clone();
-                                let mut menu = menu.item(
-                                    PopupMenuItem::new("播放")
-                                        .on_click(move |event, window, cx| play(event, window, cx)),
-                                );
-                                if let Some(cover) = quick_look(cx) {
-                                    menu = menu
-                                        .menu("视频速览与封面", Box::new(CoverActivation::Open(cover)));
-                                }
-                                if let Some(action) = &action {
-                                    menu = menu.item(action.item());
-                                }
-                                menu.separator()
-                                    .item(ui::feedback::copy_text_item("复制链接", target.address()))
-                            })
-                            .with_target(LinkTarget::parse(&target.address()).as_ref());
-                            menu.attach(tile.group(CardOverlay::GROUP).children(
-                                follow.map(|action| action.overlay(palette, scale).selected(selected)),
-                            ))
+            grid.visible_rows_with_row_gap(
+                count,
+                heights,
+                CardGrid::row_gap(scale, window),
+                move |rows, window, cx| {
+                    view.update(cx, |view, cx| {
+                        let Some(page) = view.active_page(&visit) else {
+                            return Vec::new();
+                        };
+                        let state = page.pgc().borrow();
+                        let mut keyboard = state.keyboard.borrow_mut();
+                        keyboard.retain_visible_focus(rows.card_range(), window);
+                        if rows.is_empty() {
+                            return Vec::new();
                         }
+                        let cards = view.pgc_rows(kind, &state);
+                        let mut covers = state.grid_reveal.borrow_mut();
+                        let cover = |index| cards.card(index).cover.as_ref();
+                        rows.preload_covers(style.layout.cover, style.cover_style(), cover, window, cx);
+                        let batch = covers.covers.prepare(
+                            rows.cover_viewport(style.layout.cover, &page.scroll),
+                            style.cover_style(),
+                            |index| (index, cover(index)),
+                            window,
+                            cx,
+                        );
+                        rows.render_with_height(|index, height| {
+                            let style = style.with_wrap(height == style.layout.height());
+                            let preview = cards.preview(index);
+                            let card = preview.card();
+                            let selected = keyboard.active() == Some(&card.target);
+                            let tile = div()
+                                .id(("pgc-card-menu", index))
+                                .relative()
+                                .child(ui::wallpaper::card_background(palette))
+                                .child(
+                                    Self::pgc_card(
+                                        &page,
+                                        ("pgc-card", index),
+                                        &preview,
+                                        PgcPoster::Grid { batch: &batch, index },
+                                        style,
+                                        palette,
+                                        cx,
+                                    )
+                                    .track_focus(&keyboard.card_focus(&card.target, cx)),
+                                )
+                                .when(selected, |card| card.child(selection_outline(palette)));
+                            let tile = keyboard.track_hover(tile, card.target);
+                            if let PgcCardPreview::Following(item, _) = preview {
+                                view.follow_tile(tile, &page, item, style, selected, cx)
+                            } else {
+                                let play = preview.play(&page, kind, cx);
+                                let quick_look = preview.quick_look(&page, kind, cx);
+                                let target = card.target;
+                                let known = match target {
+                                    SeasonLink::Season(id) => Some(id),
+                                    _ => card.season_id,
+                                }
+                                .is_some_and(|id| view.pgc_library.follows(kind, id));
+                                let follow = SeasonAction::new(card, kind, known, cx);
+                                let action = follow.clone();
+                                let play = Rc::new(play);
+                                let menu = CardMenu::new(None, move |menu, _, cx| {
+                                    let play = play.clone();
+                                    let mut menu = menu.item(
+                                        PopupMenuItem::new("播放")
+                                            .on_click(move |event, window, cx| play(event, window, cx)),
+                                    );
+                                    if let Some(cover) = quick_look(cx) {
+                                        menu = menu.menu(
+                                            "视频速览与封面",
+                                            Box::new(CoverActivation::Open(cover)),
+                                        );
+                                    }
+                                    if let Some(action) = &action {
+                                        menu = menu.item(action.item());
+                                    }
+                                    menu.separator()
+                                        .item(ui::feedback::copy_text_item("复制链接", target.address()))
+                                })
+                                .with_target(LinkTarget::parse(&target.address()).as_ref());
+                                menu.attach(
+                                    tile.group(CardOverlay::GROUP).children(follow.map(|action| {
+                                        action.overlay(palette, scale).selected(selected)
+                                    })),
+                                )
+                            }
+                        })
                     })
-                })
-                .unwrap_or_default()
-            })
+                    .unwrap_or_default()
+                },
+            )
             .keyboard(0, &page.scroll, &mut state.keyboard.borrow_mut()),
         )
     }
@@ -1729,15 +1796,15 @@ impl MainView {
         tile: gpui_kit::Stateful<Div>,
         page: &Rc<PageState>,
         item: &FollowedSeason,
-        kind: BrowseKind,
+        style: PgcCardStyle,
         selected: bool,
         cx: &Context<Self>,
     ) -> gpui_kit::AnyElement {
+        let PgcCardStyle { kind, scale, .. } = style;
         let menu = CardMenu::new(None, self.follow_menu(item, kind, cx))
             .with_target(LinkTarget::parse(&item.card.target.address()).as_ref());
         let visit = Rc::downgrade(page);
         let id = item.id;
-        let scale = self.settings.scale();
         let play = ui::toolbar::icon_button("follow-play", IconName::Play, "继续观看", 28. * scale)
             .on_click(cx.listener(move |view, _, window, cx| {
                 cx.stop_propagation();
@@ -1762,7 +1829,6 @@ impl MainView {
     ) -> Button {
         let PgcCardStyle { kind, scale, layout, .. } = style;
         let card = preview.card();
-        let compact = matches!(preview, PgcCardPreview::Following(_, FollowCardPresentation::Compact));
         let (followed, details) = match preview {
             PgcCardPreview::Following(item, presentation) => {
                 (Some(*item), follow_details(item, kind, *presentation))
@@ -1799,7 +1865,7 @@ impl MainView {
                     .bottom_0()
                     .left_0()
                     .right_0()
-                    .h(px(3.))
+                    .h(px(3. * scale))
                     .bg(black().opacity(0.6))
                     .child(div().h_full().w(relative(progress)).bg(rgb(palette.primary_fill())))
             });
@@ -1839,10 +1905,13 @@ impl MainView {
                         .opacity(tile.visual.text)
                         .mt(layout.gap)
                         .h(layout.title)
-                        .text_size(px(14. * scale))
+                        .overflow_hidden()
+                        .whitespace_normal()
+                        .text_size(style.title_size())
                         .font_weight(FontWeight::MEDIUM)
-                        .truncate()
-                        .line_height(layout.title)
+                        .line_height(style.title_line)
+                        .line_clamp(2)
+                        .text_overflow(gpui_kit::TextOverflow::Truncate("…".into()))
                         .child(title),
                 )
                 .child(
@@ -1850,8 +1919,9 @@ impl MainView {
                         .opacity(tile.visual.text)
                         .mt(layout.metadata_gap)
                         .pr(ui::rem(22.))
-                        .when(compact, |subtitle| subtitle.min_h(layout.metadata).w_full())
-                        .when(!compact, |subtitle| subtitle.h(layout.metadata).truncate())
+                        .w_full()
+                        .h(layout.metadata)
+                        .truncate()
                         .text_size(px(12. * scale))
                         .line_height(layout.metadata)
                         .text_color(rgb(palette.muted))
@@ -1869,7 +1939,7 @@ impl MainView {
             } else {
                 card.title.clone()
             })
-            .when(followed.is_none() && kind == BrowseKind::Anime, |button| {
+            .when(followed.is_none(), |button| {
                 let tooltip = if details.is_empty() {
                     card.title.clone()
                 } else {
@@ -1886,7 +1956,7 @@ impl MainView {
                     div()
                         .w_full()
                         .h(layout.height())
-                        .child(ui::deferred_cover(move |_, _, cx| {
+                        .child(ui::deferred_content(move |_, _, cx| {
                             let tile = match batch.get() {
                                 Some(batch) => batch.render(index, url.as_ref(), cx),
                                 None => CoverTile {
@@ -1939,6 +2009,14 @@ mod tests {
         assert!(!cards.replace_head(first(), None));
         assert_eq!(cards.cards.len(), 2);
         assert!(matches!(cards.status, AppendPage::Finished));
+
+        let next = std::num::NonZeroU32::new(3).unwrap();
+        cards.status = AppendPage::Loading { page: next, _task: gpui_kit::Task::ready(()) };
+        cards.retain_until_refresh();
+        assert_eq!(cards.status.available(), Some(next));
+        assert_eq!(cards.cards.len(), 2);
+        assert!(cards.replace_head(first(), None));
+        assert_eq!(cards.cards.len(), 1);
 
         let store = Snapshots::stale();
         request.write_snapshot(&store, None, 0, &first());

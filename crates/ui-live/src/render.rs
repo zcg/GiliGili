@@ -50,6 +50,7 @@ const ROOM_INFORMATION_SPACE: f32 = 76.;
 
 impl Render for LiveView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.chat.update_typography(window);
         let fullscreen = self.is_player_fullscreen(window);
         let theater = self.is_theater(window);
         let expanded = fullscreen || theater;
@@ -96,7 +97,9 @@ impl Render for LiveView {
                 if !view.shortcut_region(shortcut, window, cx) {
                     return;
                 }
-                if view.handle_playback_key(shortcut, event, window, cx) {
+                if view.handle_playback_key(shortcut, event, window, cx)
+                    || player::input::playback_character(&event.keystroke)
+                {
                     cx.stop_propagation();
                 }
             }))
@@ -125,10 +128,10 @@ impl Render for LiveView {
                     .child(self.control_overlay(stage, window, cx))
                     .children(
                         (theater && self.title_placement == PlaybackTitlePlacement::Page)
-                            .then(|| self.theater_title_fallback(chat)),
+                            .then(|| self.theater_title_fallback(chat, ui::scale(window))),
                     )
                     .children(self.player_window.notice(palette.player()).map(|notice| {
-                        div().absolute().left_0().bottom(px(CONTROLS_HEIGHT)).child(notice)
+                        div().absolute().left_0().bottom(ui::rem(CONTROLS_HEIGHT)).child(notice)
                     })),
                 cx,
             );
@@ -148,7 +151,8 @@ impl Render for LiveView {
         let ColumnWidths { main: player_width, sidebar } =
             shell.column_widths(self.width, Some(InlineSidebar::Live), self.chat_width);
         let viewport_height = (self.height - 2. * inset).max(1.);
-        let stacked_height = viewport_height - STACKED_CHROME_SPACE;
+        let stacked_height = viewport_height - STACKED_CHROME_SPACE * scale;
+        let chat_min_height = STACKED_CHAT_MIN_HEIGHT * scale;
         let stage_height = if self.audio_only {
             0.
         } else {
@@ -156,7 +160,7 @@ impl Render for LiveView {
                 viewport_height - ROOM_INFORMATION_SPACE * scale
             } else {
                 let minimum = if self.has_notice() { 220. } else { 120. };
-                (stacked_height - STACKED_CHAT_MIN_HEIGHT).max(minimum)
+                (stacked_height - chat_min_height).max(minimum)
             };
             (player_width / player::ASPECT_RATIO).min(limit).max(1.)
         };
@@ -209,7 +213,7 @@ impl Render for LiveView {
             return shell.columns(root, left, Some(right)).into_any_element();
         }
 
-        let chat_height = (stacked_height - stage_height).max(STACKED_CHAT_MIN_HEIGHT);
+        let chat_height = (stacked_height - stage_height).max(chat_min_height);
         root.child(
             ui::scroll_area_without_scrollbar(
                 &self.scroll,
@@ -233,10 +237,10 @@ impl Render for LiveView {
 }
 
 impl LiveView {
-    fn theater_title_fallback(&self, chat: Option<ExpandedSidebar>) -> Div {
+    fn theater_title_fallback(&self, chat: Option<ExpandedSidebar>, scale: f32) -> Div {
         let inset = chat.map_or(0., ExpandedSidebar::overlay_width);
         div().absolute().top_2().left_2().right(px(8. + inset)).flex().child(
-            self.room_title_row()
+            self.room_title_row(scale)
                 .min_w_0()
                 .rounded(px(6.))
                 .bg(gpui_kit::rgba(color::OVERLAY))
@@ -278,13 +282,13 @@ impl LiveView {
             .stage(available, expanded, recovery, output, self.fit, cx)
             .children(fullscreen.then(|| self.fullscreen_super_chat(available[0])).flatten())
             .children(self.hint.render(window, cx).map(|hint| {
-                hint.when(fullscreen, |hint| hint.top(px(player::FULLSCREEN_HEADER_HEIGHT)))
+                hint.when(fullscreen, |hint| hint.top(ui::rem(player::FULLSCREEN_HEADER_HEIGHT)))
             }))
             .children(shutdown::Timer::badge(&self.timer, cx).map(|badge| {
                 div()
                     .absolute()
                     .when(fullscreen, |badge| {
-                        badge.top(px(player::FULLSCREEN_HEADER_HEIGHT + 8.)).left_2()
+                        badge.top(ui::rem(player::FULLSCREEN_HEADER_HEIGHT + 8.)).left_2()
                     })
                     .when(!fullscreen, |badge| badge.top_2().right_2())
                     .child(badge.bg(gpui_kit::rgba(color::OVERLAY)))
@@ -357,16 +361,19 @@ impl LiveView {
                 let view = view.clone();
                 menu.item(
                     PopupMenuItem::new("在独立窗口播放")
+                        .icon(IconName::ExternalLink)
                         .disabled(!detach)
                         .action(Box::new(ui_core::actions::DetachPlayer)),
                 )
-                .item(PopupMenuItem::new("应用内全屏").on_click(
-                    move |_, window, cx| {
-                        let _ = view.update(cx, |view, cx| {
-                            view.change_fullscreen(FullscreenMode::InApp, window, cx)
-                        });
-                    },
-                ))
+                .item(
+                    PopupMenuItem::new("应用内全屏")
+                        .icon(Icon::empty().path("iconoir/expand.svg"))
+                        .on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |view, cx| {
+                                view.change_fullscreen(FullscreenMode::InApp, window, cx)
+                            });
+                        }),
+                )
             })
             .into_any_element()
     }
@@ -475,7 +482,7 @@ impl LiveView {
     ) -> Div {
         let fullscreen = self.is_player_fullscreen(window);
         let theater = self.is_theater(window);
-        let compact = available[0] < 480.;
+        let compact = available[0] < 480. * ui::scale(window);
         let active = self.active();
         let playing = active.is_some_and(|active| !active.paused);
         let danmaku = self.prefs.live_display.danmaku;
@@ -561,7 +568,7 @@ impl LiveView {
             });
         div()
             .w_full()
-            .h(px(CONTROLS_HEIGHT))
+            .h(ui::rem(CONTROLS_HEIGHT))
             .flex()
             .items_center()
             .px(px(if compact { 4. } else { 12. }))
@@ -710,11 +717,16 @@ impl LiveView {
                     ToolPage::Share => (330., self.share_panel(palette, cx)),
                 };
                 Some(
-                    self.player_menu_scroll("live-tool-options", width, available).child(
+                    self.player_menu_scroll(
+                        "live-tool-options",
+                        width * cx.global::<ui_core::services::CurrentSettings>().0.scale(),
+                        available,
+                    )
+                    .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap_2()
+                            .gap_1()
                             .when(page != ToolPage::Menu, |panel| {
                                 panel.child(
                                     player::menu_row(
@@ -768,7 +780,7 @@ impl LiveView {
                 tools.child(
                     player::menu_row(
                         Button::new("live-detach").label("在独立窗口播放"),
-                        "open-new-window",
+                        "external-link",
                     )
                     .disabled(!self.can_detach())
                     .on_click(cx.listener(|view, _, window, cx| {
@@ -840,7 +852,7 @@ impl LiveView {
         } else {
             player::vod::text_button("live-stream", label.to_owned(), cx)
                 .px_2()
-                .max_w(px(92.))
+                .max_w(ui::rem(92.))
                 .accessibility_label("线路与清晰度")
         }
         .when(self.control_menu.active().is_none(), |trigger| {
@@ -900,8 +912,12 @@ impl LiveView {
             cx,
         );
         let content = content.map(|content| {
-            self.player_menu_scroll("live-volume-options", MENU_WIDTH, available)
-                .child(content)
+            self.player_menu_scroll(
+                "live-volume-options",
+                MENU_WIDTH * cx.global::<ui_core::services::CurrentSettings>().0.scale(),
+                available,
+            )
+            .child(content)
         });
         self.playback_popover(Panel::Volume, trigger, content, cx)
     }
@@ -943,7 +959,7 @@ impl LiveView {
             .flex()
             .flex_col()
             .gap_1()
-            .child(div().text_sm().text_color(muted).child("清晰度"))
+            .child(player::menu_heading("清晰度", palette))
             .children(streams.qualities.iter().map(|(code, label)| {
                 let code = *code;
                 player::menu_choice(
@@ -960,7 +976,7 @@ impl LiveView {
             .child(
                 div().border_t_1().border_color(palette.panel_border()).pt_1().child(
                     player::menu_row(Button::new("live-line-menu").label("播放线路"), "network")
-                        .child(Icon::new(IconName::ChevronRight).size(px(14.)).text_color(muted))
+                        .child(Icon::new(IconName::ChevronRight).size(ui::rem(14.)).text_color(muted))
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.open_control_panel(Panel::Lines, window, cx);
                         })),
@@ -1065,8 +1081,9 @@ impl LiveView {
             } else {
                 "live-danmaku-options"
             };
-            let width = (available[0] - 40.).clamp(1., 292.);
-            let height = (available[1] - CONTROLS_HEIGHT - 24.).max(96.);
+            let scale = cx.global::<ui_core::services::CurrentSettings>().0.scale();
+            let width = (available[0] - 40.).clamp(1., 292. * scale);
+            let height = (available[1] - CONTROLS_HEIGHT * scale - 24.).max(96.);
             player::popover_scroll(id, width, height).child(self.display_panel(style, palette, cx))
         });
         self.playback_popover(Panel::Danmaku, trigger, content, cx)
@@ -1096,13 +1113,7 @@ impl LiveView {
                 },
             )))
         };
-        let panel = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .text_size(px(13.))
-            .line_height(px(16.))
-            .font_features(ui::tabular_numbers());
+        let panel = div().flex().flex_col().gap_1().font_features(ui::tabular_numbers());
         if style {
             return panel
                 .child(
@@ -1270,26 +1281,29 @@ impl LiveView {
                     .flex_wrap()
                     .gap_2()
                     .child(copy_button("copy-live-link", "复制直播间链接", self.url(), |button| {
-                        button.primary().text_size(px(13.)).min_w(px(120.)).min_h_8()
+                        player::menu_action(button.primary()).min_w(ui::rem(120.))
                     }))
-                    .child(ui::button("open-live-browser", "在浏览器中打开", false).on_click(
-                        cx.listener(|view, _, window, cx| {
-                            view.dismiss_control_menu(window, cx);
-                            cx.open_url(&view.url());
-                        }),
-                    ))
+                    .child(
+                        player::menu_action(Button::new("open-live-browser").label("在浏览器中打开"))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.dismiss_control_menu(window, cx);
+                                cx.open_url(&view.url());
+                            })),
+                    )
                     .child(copy_button(
                         "share-live-text",
                         "复制分享文案",
                         format!("{}\n{}", self.title(), self.url()),
-                        |button| button.text_size(px(13.)).min_w(px(108.)).min_h_8(),
+                        |button| player::menu_action(button).min_w(ui::rem(108.)),
                     ))
-                    .child(ui::button("share-live-message", "分享至站内私信", false).on_click(
-                        cx.listener(|view, _, window, cx| {
-                            view.dismiss_control_menu(window, cx);
-                            window.dispatch_action(Box::new(ShareMessage(view.room_share_card())), cx);
-                        }),
-                    )),
+                    .child(
+                        player::menu_action(Button::new("share-live-message").label("分享至站内私信"))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.dismiss_control_menu(window, cx);
+                                window
+                                    .dispatch_action(Box::new(ShareMessage(view.room_share_card())), cx);
+                            })),
+                    ),
             )
     }
 }

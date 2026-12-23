@@ -4,7 +4,10 @@ mod translation;
 
 use quality_select::QualityAction;
 
-use std::{num::NonZeroU64, time::Duration};
+use std::{
+    num::NonZeroU64,
+    time::{Duration, Instant},
+};
 
 use app_core::{
     Application, RequestError,
@@ -25,12 +28,13 @@ use gpui_kit::{
     prelude::*,
     px, rems, rgb,
 };
+use media_core::playback::stream::{RecoveryStep, RouteRecovery, RouteTrack};
 use media_core::source::LocalMedia;
 use ui_core::playback::CdnSample;
 
 use ui_core::services::CurrentSettings;
 use ui_core::preferences::media::{
-    CdnChoice, CdnKind, EnhancementPreset, MediaChange, MediaPrefs, StreamPrefs,
+    AnimeScope, CdnChoice, CdnKind, EnhancementPreset, MediaChange, MediaPrefs, StreamPrefs,
 };
 use ui_kit::ui::{
     self,
@@ -55,6 +59,7 @@ pub(super) enum ResolvedPlayback {
 pub(super) struct MediaState {
     pub(super) audio_only: bool,
     streams: Option<SelectedStreams>,
+    pub(super) recovery: RouteRecovery,
     pub(super) super_resolution: Option<EnhancementPreset>,
     cdn: CdnChoice,
     cdn_probe: CdnProbe,
@@ -71,13 +76,18 @@ struct SelectedStreams {
 }
 
 impl SelectedStreams {
-    fn fallback(&self, status: &media_core::playback::Status) -> Option<Selection> {
-        if !self.automatic || !status.video_routes_exhausted || !matches!(status.phase, Phase::Failed(_))
-        {
-            return None;
+    fn fallback(&self, track: RouteTrack) -> Option<Selection> {
+        let mut selection = self.selection;
+        match track {
+            RouteTrack::Video if self.automatic => {
+                selection.video = self.catalog.lower_video(selection, &self.profile.codecs)?;
+            }
+            RouteTrack::Audio if self.audio_preference == AudioQualityPreference::Automatic => {
+                selection.audio = Some(self.catalog.lower_audio(selection)?);
+            }
+            _ => return None,
         }
-        let video = self.catalog.lower_video(self.selection, &self.profile.codecs)?;
-        Some(Selection { video, ..self.selection })
+        Some(selection)
     }
 
     fn fixed_quality(&self) -> Option<u32> {
@@ -207,6 +217,7 @@ impl MediaState {
     }
 
     pub(super) fn clear_streams(&mut self) {
+        self.recovery = RouteRecovery::default();
         self.streams = None;
         self.cdn_probe = CdnProbe::default();
         self.translation = translation::TranslationState::default();
@@ -239,6 +250,7 @@ impl DetailView {
         if prefs.hdr == self.media_prefs.hdr
             && prefs.interpolation == self.media_prefs.interpolation
             && prefs.enhancement == self.media_prefs.enhancement
+            && prefs.anime_repair == self.media_prefs.anime_repair
         {
             return;
         }
@@ -246,6 +258,14 @@ impl DetailView {
         let previous_interpolation = self.media_prefs.interpolation;
         self.media_prefs.interpolation = prefs.interpolation;
         let previous_hdr = self.media_prefs.hdr;
+        if let Some(scope) = self.anime_scope(cx)
+            && prefs.anime_repair.contains(&scope)
+            && !self.media_prefs.anime_repair.contains(&scope)
+            && !matches!(self.media.super_resolution, Some(EnhancementPreset::Anime(_)))
+        {
+            self.media.reset_picture();
+        }
+        self.media_prefs.anime_repair.clone_from(&prefs.anime_repair);
         self.media_prefs.enhancement = prefs.enhancement;
         self.media_prefs.hdr = prefs.hdr;
         if let Playback::Active { player, .. } = &self.playback {
@@ -270,25 +290,49 @@ impl DetailView {
         }
     }
 
-    fn enhancement_kind(&self, cx: &Context<Self>) -> Option<SeasonKind> {
+    fn enhancement_context(&self, cx: &Context<Self>) -> (Option<SeasonKind>, Option<AnimeScope>) {
+        use super::PlaybackKind;
+        use app_core::download::GroupKind;
         match self.playback_kind() {
-            super::PlaybackKind::Season(kind) => Some(kind),
-            super::PlaybackKind::OfflineVideo => self.cached_entry(cx).and_then(|entry| {
+            PlaybackKind::Season(kind) => {
+                let season = self.mode.season().filter(|_| kind == SeasonKind::Anime);
+                (Some(kind), season.map(|s| AnimeScope::Season(s.work.id)))
+            }
+            PlaybackKind::Vod => (None, self.collection_id().map(AnimeScope::Collection)),
+            PlaybackKind::OfflineVideo => {
+                let Some(entry) = self.cached_entry(cx) else {
+                    return (None, None);
+                };
                 let episode = &entry.episode;
-                episode
-                    .group
-                    .as_ref()
-                    .and_then(|group| group.season_kind)
-                    .or_else(|| episode.episode_id.map(|_| SeasonKind::Anime))
-            }),
-            _ => None,
+                let group = episode.group.as_ref();
+                let kind = group
+                    .and_then(|g| g.season_kind)
+                    .or_else(|| episode.episode_id.map(|_| SeasonKind::Anime));
+                let scope = group.and_then(|g| match g.kind {
+                    GroupKind::Collection => Some(AnimeScope::Collection(g.id)),
+                    GroupKind::Bangumi if kind == Some(SeasonKind::Anime) => {
+                        Some(AnimeScope::Season(g.id))
+                    }
+                    GroupKind::Bangumi => None,
+                });
+                (kind, scope)
+            }
+            PlaybackKind::LocalFile | PlaybackKind::OfflineAudio => (None, None),
         }
     }
 
-    pub(super) fn super_resolution(&self, cx: &Context<Self>) -> SuperResolution {
+    pub(super) fn anime_scope(&self, cx: &Context<Self>) -> Option<AnimeScope> {
+        self.enhancement_context(cx).1
+    }
+
+    fn video_enhancement(&self, cx: &Context<Self>) -> (EnhancementPreset, SuperResolution) {
+        let (kind, scope) = self.enhancement_context(cx);
         self.media_prefs
-            .enhancement
-            .resolve(self.enhancement_kind(cx), self.media.super_resolution)
+            .video_enhancement(kind, scope, self.media.super_resolution)
+    }
+
+    pub(super) fn super_resolution(&self, cx: &Context<Self>) -> SuperResolution {
+        self.video_enhancement(cx).1
     }
 
     pub(super) fn player_volume(&self) -> media_core::playback::Volume {
@@ -399,6 +443,17 @@ impl DetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.media.recovery = RouteRecovery::default();
+        self.start_selection(start, quality_switch, window, cx);
+    }
+
+    fn start_selection(
+        &mut self,
+        start: media_core::playback::Start,
+        quality_switch: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(path) = self.mode.file_path() {
             self.start_player(
                 Source::File(path.to_owned()),
@@ -440,6 +495,19 @@ impl DetailView {
     }
 
     fn set_streams(&mut self, selection: Selection, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(start) = self.selection_start() {
+            self.media.recovery = RouteRecovery::default();
+            self.switch_streams(selection, start, window, cx);
+        }
+    }
+
+    fn switch_streams(
+        &mut self,
+        selection: Selection,
+        start: media_core::playback::Start,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(streams) = &mut self.media.streams else {
             return;
         };
@@ -455,22 +523,50 @@ impl DetailView {
         if self.control_menu.active() == Some(ControlPanel::Cdn) {
             self.start_cdn_probe(cx);
         }
-        self.restart_selection(quality_switch, window, cx);
+        self.start_selection(start, quality_switch, window, cx);
     }
 
-    pub(super) fn fallback_quality(
+    pub(super) fn recover_routes(
         &mut self,
-        status: &media_core::playback::Status,
+        track: RouteTrack,
+        start: media_core::playback::Start,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.media.audio_only {
-            return false;
-        }
-        let Some(selection) = self.active_streams().and_then(|streams| streams.fallback(status)) else {
+        let Load::Ready(video) = &self.detail else {
             return false;
         };
-        self.set_streams(selection, window, cx);
+        if !self.playback_kind().is_online() || self.active_streams().is_none() {
+            return false;
+        }
+        let Some(cid) = self
+            .interaction
+            .active_cid()
+            .or_else(|| video.start.as_ref().ok().map(|s| s.cid))
+        else {
+            return false;
+        };
+        match self.media.recovery.advance(Instant::now()) {
+            Some(RecoveryStep::Refresh) => {
+                eprintln!("CDN 线路耗尽，刷新播放地址 track={track:?}");
+                self.load_media(
+                    video.detail.bvid.clone(),
+                    cid,
+                    super::PlaybackLoad::Refresh(start),
+                    window,
+                    cx,
+                );
+            }
+            Some(RecoveryStep::LowerQuality) => {
+                let Some(selection) = self.active_streams().and_then(|streams| streams.fallback(track))
+                else {
+                    return false;
+                };
+                eprintln!("CDN 刷新后线路耗尽，降低一档 track={track:?}");
+                self.switch_streams(selection, start, window, cx);
+            }
+            None => return false,
+        }
         true
     }
 
@@ -765,7 +861,7 @@ impl DetailView {
             cx,
         )
         .px_2()
-        .max_w(px(max_label_width))
+        .max_w(ui::rem(max_label_width))
         .accessibility_label(caption.clone())
         .when(self.control_menu.active().is_none(), |button| {
             if let Some(key) = self.shortcut_label(ui_core::shortcuts::Shortcut::Quality, cx) {
@@ -889,7 +985,7 @@ impl DetailView {
         let palette = self.palette.player();
         let ink = rgb(palette.ink);
         let muted = rgb(palette.muted);
-        let heading = |label| div().text_size(rems(0.85)).text_color(muted).child(label);
+        let heading = |label| ui::player::menu_heading(label, palette);
         div()
             .flex()
             .flex_col()
@@ -951,18 +1047,15 @@ impl DetailView {
                 let name = host.map_or_else(|| "默认".into(), |host| lines.name(host));
                 panel.child(
                     div().pt_1().border_t_1().border_color(palette.panel_border()).child(
-                        Button::new("quality-cdn")
-                            .ghost()
-                            .small()
-                            .w_full()
-                            .px_1()
-                            .justify_start()
+                        ui::player::menu_button(Button::new("quality-cdn"))
                             .label("线路 (CDN)")
                             .accessibility_label(format!("线路 (CDN) · {name}"))
                             .when_some(host, |row, host| row.tooltip(host.to_owned()))
                             .child(div().flex_1())
                             .child(div().min_w_0().truncate().text_xs().text_color(ink).child(name))
-                            .child(Icon::new(IconName::ChevronRight).size(px(14.)).text_color(muted))
+                            .child(
+                                Icon::new(IconName::ChevronRight).size(ui::rem(14.)).text_color(muted),
+                            )
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.open_control_panel(ControlPanel::Cdn, window, cx)
                             })),
@@ -983,7 +1076,6 @@ impl DetailView {
         let current = self.current_cdn();
         let preferred = CdnKind::Video.preferred(&cx.global::<CurrentSettings>().0.media);
         let lines = CdnLines::new(hosts.iter().map(String::as_str), &self.media.cdn_probe).compact();
-        let muted = rgb(self.palette.player().muted);
         div()
             .flex()
             .flex_col()
@@ -994,14 +1086,8 @@ impl DetailView {
                     .border_b_1()
                     .border_color(rgb(self.palette.player().border))
                     .child(
-                        Button::new("cdn-back")
-                            .ghost()
-                            .small()
-                            .w_full()
-                            .px_1()
+                        ui::player::menu_row(Button::new("cdn-back").label("切换线路"), "chevron-left")
                             .accessibility_label("返回画质与音质")
-                            .child(Icon::new(IconName::ChevronLeft).size(px(14.)).text_color(muted))
-                            .child(div().flex_1().child("切换线路"))
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.open_control_panel(ControlPanel::Quality, window, cx)
                             })),
@@ -1047,8 +1133,7 @@ impl DetailView {
         };
         let palette = self.palette.player();
         let temporary = self.media.super_resolution;
-        let effective =
-            temporary.unwrap_or_else(|| self.media_prefs.enhancement.preset(self.enhancement_kind(cx)));
+        let effective = self.video_enhancement(cx).0;
         let option = |preset: Option<EnhancementPreset>, label: &'static str| {
             let name = preset.map_or(label, |p| p.mode().label());
             let selected = preset == Some(effective);
@@ -1091,9 +1176,8 @@ impl DetailView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .text_size(rems(0.85))
-                    .text_color(rgb(self.palette.player().muted))
-                    .child(div().flex_none().child("画面增强"))
+                    .text_color(rgb(palette.muted))
+                    .child(ui::player::menu_heading("画面增强", palette).flex_none())
                     .when_some(note, |row, note| {
                         row.child(div().min_w_0().truncate().text_xs().child(note))
                     }),
@@ -1126,7 +1210,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_automatic_video_steps_down_after_route_exhaustion() {
+    fn only_the_exhausted_automatic_track_steps_down() {
         let mut catalog = StreamCatalog {
             volume: None,
             video: Vec::new(),
@@ -1158,19 +1242,27 @@ mod tests {
             automatic: true,
             audio_preference: AudioQualityPreference::Automatic,
         };
-        let mut status = media_core::playback::Status {
-            phase: Phase::Failed(String::new()),
-            ..Default::default()
-        };
-        assert_eq!(streams.fallback(&status), None);
-        status.video_routes_exhausted = true;
+        for quality in [30280, 30216, 30232] {
+            streams.catalog.audio.push(app_core::streams::AudioTrack {
+                key: None,
+                quality,
+                label: String::new(),
+                bitrate_bps: None,
+                urls: vec![format!("https://cdn.example/{quality}")],
+            });
+        }
+        streams.selection.audio = Some(0);
         streams.automatic = false;
-        assert_eq!(streams.fallback(&status), None);
+        assert_eq!(streams.fallback(RouteTrack::Video), None);
+        let audio = streams.fallback(RouteTrack::Audio).unwrap();
+        assert_eq!(audio, Selection { video: 0, audio: Some(2) });
+        streams.audio_preference = AudioQualityPreference::Fixed(30280);
+        assert_eq!(streams.fallback(RouteTrack::Audio), None);
         streams.automatic = true;
-        let next = streams.fallback(&status).unwrap();
-        assert_eq!(next.video, 1);
+        let next = streams.fallback(RouteTrack::Video).unwrap();
+        assert_eq!(next, Selection { video: 1, audio: Some(0) });
         streams.selection = next;
-        assert_eq!(streams.fallback(&status), None);
+        assert_eq!(streams.fallback(RouteTrack::Video), None);
     }
 
     #[test]

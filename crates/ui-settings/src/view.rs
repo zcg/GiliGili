@@ -239,7 +239,10 @@ impl Render for SettingsView {
         let palette = Palette::current(window, cx);
         self.wallpaper.sync_opacity_slider(palette, window, cx);
         self.sync_material_sliders(palette, window, cx);
-        self.settings_page(active, self.width, palette, cx).into_any_element()
+        ui_kit::ui::page::scaled_content(
+            self.content_scale(),
+            self.settings_page(active, self.width, palette, cx),
+        )
     }
 }
 
@@ -445,6 +448,10 @@ impl SettingsView {
         self.active = None;
         self.theme_editor = None;
         self.shortcut_editor.cancel_capture();
+    }
+
+    pub(crate) fn content_scale(&self) -> f32 {
+        ui_kit::ui::settings::reading_scale(self.width, self.settings.scale())
     }
 
     pub fn set_width(&mut self, width: f32, cx: &mut Context<Self>) {

@@ -2,6 +2,7 @@ use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Div, Window,
     component::{
         Disableable, Icon, Selectable,
+        button::{Button, ButtonVariants},
         menu::{ContextMenuExt, PopupMenuItem},
     },
     div,
@@ -15,6 +16,7 @@ use media_core::{
 
 use ui_core::{actions::OpenSettings, navigation::SettingsSection as Section};
 
+use ui_core::preferences::media::{AnimeScope, MediaChange};
 use ui_core::services::CurrentSettings;
 use ui_core::shortcuts::Shortcut;
 use ui_kit::ui::{self, player::statistics};
@@ -63,7 +65,7 @@ impl DetailView {
                     }
                 },
             )))
-            .item(row("截图当前帧", "camera", can_capture, DetailView::take_screenshot))
+            .item(row("截取当前帧", "camera", can_capture, DetailView::take_screenshot))
             .separator()
             .item(row("顺时针旋转 90°", "rotate-cw", video, |view, _, cx| view.rotate_clockwise(cx)))
             .item(row("单集循环", "repeat", active, |view, _, cx| view.toggle_repeat(cx)).checked(repeat))
@@ -71,7 +73,7 @@ impl DetailView {
                 view.open_control_panel(ControlPanel::Info, window, cx);
             }));
             let menu = if video {
-                menu.separator().item(row("在独立窗口播放", "open-new-window", detach, DetailView::detach_player))
+                menu.separator().item(row("独立窗口播放", "external-link", detach, DetailView::detach_player))
             } else { menu };
             if can_in_app {
                 menu.item(row(
@@ -101,7 +103,7 @@ impl DetailView {
         let theater_available = self.theater_available(window);
         let compact = layout == ControlLayout::Compact;
         let scale = cx.global::<CurrentSettings>().0.scale().max(1.);
-        let tools_width = 252. * scale;
+        let tools_width = 260. * scale;
         let active = self.control_menu.active();
         let tools = |width, content| (ControlPanel::Tools, width, content);
         let (trigger, panel_width, content) = match active {
@@ -109,14 +111,15 @@ impl DetailView {
                 tools_width,
                 Some(self.session_tools(status, fullscreen, theater_available, layout, window, cx)),
             ),
-            Some(ControlPanel::OtherTools) => {
-                tools(260., Some(self.other_tools(status, fullscreen, theater_available, cx)))
+            Some(ControlPanel::Picture) => tools(tools_width, Some(self.picture_options(cx))),
+            Some(ControlPanel::OtherTools | ControlPanel::Seek) => {
+                tools(tools_width, Some(self.other_tools(status, fullscreen, theater_available, cx)))
             }
             Some(ControlPanel::Timer) => tools(300., Some(div().child(self.timer.clone()))),
-            Some(ControlPanel::Queue) => tools(295., Some(self.queue_options(cx))),
+            Some(ControlPanel::Queue) => tools(tools_width, Some(self.queue_options(cx))),
             Some(ControlPanel::Translation) => tools(295., Some(self.translation_options(cx))),
             Some(ControlPanel::Info) => tools(
-                statistics::WIDTH,
+                statistics::WIDTH * scale,
                 Some(self.statistics(
                     cx.listener(|view, _, window, cx| {
                         view.open_control_panel(ControlPanel::Tools, window, cx)
@@ -124,8 +127,9 @@ impl DetailView {
                     cx,
                 )),
             ),
-            Some(ControlPanel::Seek) => tools(280., Some(self.seek_editor(cx))),
-            Some(ControlPanel::Segments) => tools(540., self.segment_panel(cx)),
+            Some(ControlPanel::Segments) => {
+                tools(self.segment_panel_width() * scale, self.segment_panel(cx))
+            }
             Some(ControlPanel::DanmakuOptions) => {
                 tools(316., Some(self.render_danmaku_settings(fullscreen, window, cx)))
             }
@@ -156,19 +160,43 @@ impl DetailView {
             {
                 return body;
             }
+            let title = match active {
+                Some(ControlPanel::Picture) => "画面调整",
+                Some(ControlPanel::Queue) => "播放顺序与循环",
+                Some(ControlPanel::Segments) if self.editing_segments() => "提交片段",
+                Some(ControlPanel::Segments) => "空降片段",
+                _ => "返回播放工具",
+            };
+            let back = self.menu_row(
+                Button::new("tools-back")
+                    .label(title)
+                    .accessibility_label("返回播放工具")
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.open_control_panel(ControlPanel::Tools, window, cx);
+                    })),
+                "chevron-left",
+                None,
+                cx,
+            );
             div()
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(self.menu_row(
-                    ui_kit::ui::button("tools-back", "返回本场播放工具", false).on_click(cx.listener(
-                        |view, _, window, cx| {
-                            view.open_control_panel(ControlPanel::Tools, window, cx);
-                        },
-                    )),
-                    "chevron-left",
-                    None,
-                    cx,
+                .child(div().flex().items_center().child(back.flex_1().min_w_0()).when(
+                    active == Some(ControlPanel::Segments),
+                    |row| {
+                        row.child(
+                            ui::player::menu_action(Button::new("close-segment-panel"))
+                                .ghost()
+                                .w(ui::player::MENU_ROW_HEIGHT)
+                                .icon(Icon::empty().path("iconoir/xmark.svg"))
+                                .accessibility_label("关闭空降片段")
+                                .tooltip("关闭空降片段")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.dismiss_control_menu(window, cx)
+                                })),
+                        )
+                    },
                 ))
                 .child(body)
         });
@@ -228,6 +256,36 @@ impl DetailView {
         Some(format!("{} · CID {cid}", video.detail.bvid))
     }
 
+    fn tool_submenu(
+        &self,
+        button: Button,
+        icon: &'static str,
+        shortcut: Option<Shortcut>,
+        panel: ControlPanel,
+        summary: Option<String>,
+        cx: &Context<Self>,
+    ) -> Button {
+        self.menu_row(
+            button.on_click(cx.listener(move |view, _, window, cx| {
+                view.open_control_panel(panel, window, cx);
+            })),
+            icon,
+            shortcut,
+            cx,
+        )
+        .when_some(summary, |row, text| {
+            row.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(self.palette.player().muted))
+                    .child(text),
+            )
+        })
+        .child(Icon::empty().path("iconoir/chevron-right.svg").size(ui::rem(14.)))
+    }
+
     fn session_tools(
         &self,
         status: Option<&Status>,
@@ -240,10 +298,11 @@ impl DetailView {
         let row = |button, icon, shortcut| self.menu_row(button, icon, shortcut, cx);
         let button = |id, label| ui::button(id, label, false);
         let video = !self.media.audio_only;
-        let timer = self.timer.read(cx).label();
+        let timer = self.timer.read(cx).remaining_label().unwrap_or_else(|| "未开启".into());
+        let divider = || div().my_1().h(px(1.)).flex_none().bg(rgb(self.palette.player().border));
         let repeat = self.end_behavior() == Some(EndBehavior::RepeatCurrent);
         let footer = row(
-            button("open-player-preferences", "打开全部播放器设置").on_click(cx.listener(
+            button("open-player-preferences", "播放器设置…").on_click(cx.listener(
                 |view, _, window, cx| {
                     view.close_control_panel();
                     window.dispatch_action(Box::new(OpenSettings::Section(Section::Playback)), cx);
@@ -257,26 +316,69 @@ impl DetailView {
             .flex()
             .flex_col()
             .gap_1()
+            .when(layout.compact(), |panel| {
+                panel.child(self.overflow_tools(
+                    status.is_some(),
+                    fullscreen,
+                    theater_available,
+                    layout == ControlLayout::CompactMedia,
+                    cx,
+                ))
+            })
             .when(video, |panel| {
                 panel
                     .child(row(
-                        button("detach-player", "在独立窗口播放")
+                        button("detach-player", "独立窗口播放")
                             .disabled(!self.can_detach(cx))
                             .on_click(cx.listener(|view, _, window, cx| view.detach_player(window, cx))),
-                        "open-new-window",
+                        "external-link",
                         None,
                     ))
                     .children(
                         self.audio_mode_button(cx)
                             .map(|button| row(button, "sound-high", Some(Shortcut::AudioOnly))),
                     )
+                    .child(divider())
             })
-            .when(layout.compact(), |panel| {
-                panel.child(self.overflow_tools(
-                    status.is_some(),
-                    fullscreen,
-                    theater_available,
-                    layout == ControlLayout::CompactQueue,
+            .child(
+                row(
+                    button("repeat-current", "单集循环")
+                        .selected(repeat)
+                        .toggled(repeat)
+                        .on_click(cx.listener(|view, _, _, cx| view.toggle_repeat(cx))),
+                    "repeat",
+                    Some(Shortcut::Repeat),
+                )
+                .when(repeat, |row| {
+                    row.child(Icon::empty().path("iconoir/check.svg").size(ui::rem(14.)))
+                }),
+            )
+            .when(self.episode_step_available() || self.media.audio_only, |panel| {
+                panel.child(self.tool_submenu(
+                    button("queue-options", "播放顺序与循环"),
+                    "list-video",
+                    None,
+                    ControlPanel::Queue,
+                    Some(self.queue_summary()),
+                    cx,
+                ))
+            })
+            .child(self.tool_submenu(
+                button("sleep-timer", "定时关闭"),
+                "clock",
+                None,
+                ControlPanel::Timer,
+                Some(timer),
+                cx,
+            ))
+            .child(divider())
+            .when(video, |panel| {
+                panel.child(self.tool_submenu(
+                    button("picture-options", "画面调整"),
+                    "frame",
+                    None,
+                    ControlPanel::Picture,
+                    Some(self.picture.summary()),
                     cx,
                 ))
             })
@@ -284,63 +386,22 @@ impl DetailView {
                 self.segments_button(cx)
                     .map(|button| row(button.tooltip(notice.message()), "list-video", None))
             }))
-            .when(video, |panel| {
-                panel
-                    .child(self.picture_options(cx))
-                    .child(row(
-                        button("mirror-picture", "镜像翻转")
-                            .selected(self.video_options().mirrored)
-                            .toggled(self.video_options().mirrored)
-                            .on_click(cx.listener(|view, _, _, cx| view.toggle_mirror(cx))),
-                        "frame",
-                        None,
-                    ))
-                    .child(div().h(px(1.)).bg(rgb(self.palette.player().border)))
-            })
-            .child(
-                row(
-                    button("sleep-timer", &timer).on_click(cx.listener(|view, _, window, cx| {
-                        view.open_control_panel(ControlPanel::Timer, window, cx)
-                    })),
-                    "clock",
-                    None,
-                )
-                .child(Icon::empty().path("iconoir/chevron-right.svg").size(px(14.))),
-            )
-            .child(row(
-                button("repeat-current", "单集循环")
-                    .selected(repeat)
-                    .toggled(repeat)
-                    .on_click(cx.listener(|view, _, _, cx| view.toggle_repeat(cx))),
-                "repeat",
-                Some(Shortcut::Repeat),
-            ))
-            .when(self.episode_step_available() || self.media.audio_only, |panel| {
-                panel.child(row(
-                    button("queue-options", "播放顺序与循环").on_click(cx.listener(
-                        |view, _, window, cx| view.open_control_panel(ControlPanel::Queue, window, cx),
-                    )),
-                    "list-video",
-                    None,
-                ))
-            })
             .when(video && (!fullscreen || self.options.show_screenshot), |panel| {
                 panel.child(row(
                     self.screenshot_button(cx)
-                        .label("截图当前帧")
+                        .label("截取当前帧")
                         .disabled(status.is_none()),
                     "camera",
                     Some(Shortcut::Screenshot),
                 ))
             })
-            .child(row(
-                button("playback-information", statistics::title(!video))
-                    .disabled(status.is_none())
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.open_control_panel(ControlPanel::Info, window, cx)
-                    })),
+            .child(self.tool_submenu(
+                button("playback-information", "播放统计").disabled(status.is_none()),
                 "chart-pie",
                 Some(Shortcut::Stats),
+                ControlPanel::Info,
+                None,
+                cx,
             ))
             .when(fullscreen && video, |panel| {
                 panel.children(self.external_video_link().map(|link| {
@@ -365,26 +426,16 @@ impl DetailView {
                     )
                 }))
             })
-            .child(
-                self.menu_row(
-                    button("other-player-actions", "其他播放操作").on_click(cx.listener(
-                        |view, _, window, cx| {
-                            view.open_control_panel(ControlPanel::OtherTools, window, cx)
-                        },
-                    )),
-                    "more-horiz",
-                    None,
-                    cx,
-                )
-                .child(Icon::empty().path("iconoir/chevron-right.svg").size(px(14.))),
-            )
-            .child(
-                div()
-                    .pt_1()
-                    .border_t_1()
-                    .border_color(rgb(self.palette.player().border))
-                    .child(footer),
-            )
+            .child(self.tool_submenu(
+                button("other-player-actions", "更多操作"),
+                "more-horiz",
+                None,
+                ControlPanel::OtherTools,
+                None,
+                cx,
+            ))
+            .child(divider())
+            .child(footer)
     }
 
     fn overflow_tools(
@@ -396,15 +447,7 @@ impl DetailView {
         cx: &Context<Self>,
     ) -> Div {
         let submenu = |id, label, icon, shortcut, panel| {
-            self.menu_row(
-                ui::button(id, label, false).on_click(cx.listener(move |view, _, window, cx| {
-                    view.open_control_panel(panel, window, cx);
-                })),
-                icon,
-                shortcut,
-                cx,
-            )
-            .child(Icon::empty().path("iconoir/chevron-right.svg").size(px(14.)))
+            self.tool_submenu(ui::button(id, label, false), icon, shortcut, panel, None, cx)
         };
         let video = !self.media.audio_only;
         div()
@@ -511,6 +554,42 @@ impl DetailView {
             })
     }
 
+    fn anime_repair_button(&self, status: Option<&Status>, cx: &Context<Self>) -> Option<Button> {
+        use media_core::playback::{DynamicRange, SuperResolution};
+        let scope = self.anime_scope(cx)?;
+        let enabled = self.media_prefs.anime_repair.contains(&scope);
+        let target = match scope {
+            AnimeScope::Season(_) => "本季",
+            AnimeScope::Collection(_) => "本合集",
+        };
+        let hdr = status
+            .and_then(|s| s.info.as_ref()?.video.as_ref()?.color.dynamic_range)
+            .is_some_and(|range| range != DynamicRange::Sdr);
+        let note = if hdr {
+            "HDR 跳过"
+        } else if enabled && !matches!(self.super_resolution(cx), SuperResolution::ClassicAnime(_)) {
+            "本次停用"
+        } else {
+            target
+        };
+        let button = ui::button("classic-anime", "老番修复", false)
+            .selected(enabled)
+            .toggled(enabled)
+            .tooltip("高于 720p 时先降采样至 720p，再修复线条并按需超分。")
+            .on_click(cx.listener(move |view, _, _, cx| {
+                if view.anime_scope(cx) == Some(scope) {
+                    cx.emit(MediaChange::AnimeRepair(scope, !enabled));
+                }
+            }));
+        Some(
+            self.menu_row(button, "clapperboard", None, cx)
+                .child(div().text_xs().text_color(rgb(self.palette.player().muted)).child(note))
+                .when(enabled, |button| {
+                    button.child(Icon::empty().path("iconoir/check.svg").size(ui::rem(14.)))
+                }),
+        )
+    }
+
     fn other_tools(
         &self,
         status: Option<&Status>,
@@ -547,9 +626,7 @@ impl DetailView {
                         });
                         group.children(buttons)
                     })
-                    .when(status.is_some_and(seek::can_seek), |group| {
-                        group.child(row(self.seek_button(cx), "clock", None))
-                    })
+                    .when(status.is_some_and(seek::can_seek), |group| group.child(self.seek_row(cx)))
                     .children(status.and_then(|status| self.chapter_button(status, cx)))
                     .children(
                         self.segment_notice(cx)
@@ -580,6 +657,7 @@ impl DetailView {
                     .pt_1()
                     .border_t_1()
                     .border_color(rgb(self.palette.player().border))
+                    .when(has_video, |group| group.children(self.anime_repair_button(status, cx)))
                     .when(fullscreen, |group| {
                         group.child(row(
                             button("lock-controls", "锁定控件").on_click(

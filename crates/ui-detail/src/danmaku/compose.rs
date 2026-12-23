@@ -189,8 +189,8 @@ impl DetailView {
                 preview: preview.map(|url| {
                     div()
                         .flex_none()
-                        .w(px(44.))
-                        .h(px(22.))
+                        .w(ui_kit::ui::rem(44.))
+                        .h(ui_kit::ui::rem(22.))
                         .child(ui_kit::ui::emote::image(url.as_str()))
                         .into_any_element()
                 }),
@@ -528,8 +528,6 @@ impl DetailView {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .text_size(px(13.))
-                .line_height(px(16.))
                 .child(player::danmaku_setting("弹幕字号").child(
                     player::danmaku_presets(palette).children(SIZES.map(|(size, label)| {
                         preset(StyleChoice::Size(size), label, composer.size == size)
@@ -548,11 +546,11 @@ impl DetailView {
                 .tooltip(label)
                 .toggled(selected)
                 .p_0()
-                .size(px(23.))
+                .size(ui_kit::ui::rem(23.))
                 .rounded_full()
                 .child(
                     div()
-                        .size(px(21.))
+                        .size(ui_kit::ui::rem(21.))
                         .rounded_full()
                         .p(px(2.))
                         .border_1()
@@ -607,12 +605,7 @@ impl DetailView {
                 .child(div().flex().justify_between().items_center().child("专属样式").when(
                     !text.is_empty(),
                     |title| {
-                        title.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(rgb(palette.muted))
-                                .child("再次点击取消"),
-                        )
+                        title.child(div().text_xs().text_color(rgb(palette.muted)).child("再次点击取消"))
                     },
                 ))
                 .child(div().grid().grid_cols(2).gap_2().children(expressions.enumerate().map(
@@ -640,7 +633,7 @@ impl DetailView {
             .toggled(selected)
             .w_full()
             .min_w_0()
-            .h(px(36.))
+            .h(ui_kit::ui::rem(36.))
             .px_1()
             .when(selected, |card| card.border_1().border_color(rgb(palette.accent)))
             .when(!selected, |card| card.bg(palette.surface_fill()))
@@ -653,11 +646,11 @@ impl DetailView {
                     .child(
                         div()
                             .flex_none()
-                            .w(px(48.))
-                            .h(px(22.))
+                            .w(ui_kit::ui::rem(48.))
+                            .h(ui_kit::ui::rem(22.))
                             .child(ui_kit::ui::emote::image(url.as_str())),
                     )
-                    .child(div().min_w_0().truncate().text_size(px(13.)).child(label.clone())),
+                    .child(div().min_w_0().truncate().text_sm().child(label.clone())),
             )
             .on_click(cx.listener(move |view, _, window, cx| view.choose_expression(&label, window, cx)))
     }

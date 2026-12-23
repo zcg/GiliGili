@@ -69,10 +69,15 @@ impl DetailView {
     }
 
     pub(crate) fn subtitle_panel(&self, window: &Window, cx: &Context<Self>) -> (f32, Option<Div>) {
+        let scale = ui::scale(window);
         match self.control_menu.active() {
-            Some(ControlPanel::Subtitles) => (MENU_WIDTH, Some(self.subtitle_options(window, cx))),
-            Some(ControlPanel::SubtitleList) => (400., Some(self.subtitle_popover_list(cx))),
-            _ => (MENU_WIDTH, None),
+            Some(ControlPanel::Subtitles) => {
+                (MENU_WIDTH * scale, Some(self.subtitle_options(window, cx)))
+            }
+            Some(ControlPanel::SubtitleList) => {
+                (400. * scale, Some(self.subtitle_popover_list(scale, cx)))
+            }
+            _ => (MENU_WIDTH * scale, None),
         }
     }
 
@@ -122,7 +127,7 @@ impl DetailView {
                                 Button::new("open-subtitle-list").label("字幕列表"),
                                 "file-text",
                             )
-                            .child(Icon::new(IconName::ChevronRight).size(px(14.)))
+                            .child(Icon::new(IconName::ChevronRight).size(ui::rem(14.)))
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.control_menu.replace_content(ControlPanel::SubtitleList);
                                 view.prepare_subtitle_list(window, cx);
@@ -174,6 +179,7 @@ impl DetailView {
                     .on_click(cx.listener(|view, _, _, cx| view.select_subtitle(Selection::Default, cx)))
             });
         let mut languages = player::popover_scroll("subtitle-languages", MENU_WIDTH, 168.)
+            .w_full()
             .flex()
             .flex_col()
             .gap_1();
@@ -195,7 +201,6 @@ impl DetailView {
                 });
             languages = languages.child(
                 player::menu_choice(("subtitle-track", index), selected, palette, title)
-                    .flex_none()
                     .accessibility_label(track.title())
                     .when(matches!(track.source, TrackSource::Local), |row| row.tooltip(track.title()))
                     .on_click(cx.listener(move |view, _, _, cx| {
@@ -247,7 +252,7 @@ impl DetailView {
             .disabled(self.subtitles.dialog.is_some());
         Some(
             player::menu_row(export, "download")
-                .child(Icon::new(IconName::ChevronRight).size(px(14.)))
+                .child(Icon::new(IconName::ChevronRight).size(ui::rem(14.)))
                 .dropdown_menu_with_anchor(Anchor::TopCenter, move |mut menu, window, cx| {
                     if tracks.len() == 1 {
                         return formats(menu, first);

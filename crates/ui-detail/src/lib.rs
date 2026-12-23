@@ -67,6 +67,7 @@ use app_core::{
     comments::{Content, Subject, SubjectKind},
     history::{PlaybackSettings, ResumePoint, WatchProgress, WatchedMedia},
     links::{Bvid, CommentAnchor, VideoId, VideoLink},
+    network::NetworkFailure,
     pgc::SeasonLink,
     streams::CatalogRequest,
 };
@@ -373,6 +374,7 @@ enum PlaybackLoad {
     New { start: Start, merge_resume: bool },
     Restore { start: Start, merge_resume: bool },
     AccountSwitch(Start),
+    Refresh(Start),
 }
 
 enum Playback {
@@ -637,7 +639,7 @@ impl DetailView {
             cx,
         );
         if matches!(open, content_links::SeasonOpen::PlayerWindow) {
-            view.use_player_window_layout();
+            view.cancel_auto_fullscreen();
         }
         view.prepare_season_episode(cx);
         if matches!(open, ui_core::content_links::SeasonOpen::Episodes) {
@@ -758,7 +760,7 @@ impl DetailView {
             cx.observe_global::<Incognito>(Self::browse_context_changed),
             cx.observe_global::<AccountChanges>(Self::browse_context_changed),
             cx.observe_global::<WatchedCleared>(Self::watched_context_changed),
-            cx.observe(&cloud_history, |view, _, cx| view.collection_sync_changed(cx)),
+            cx.observe(&cloud_history, |view, _, cx| view.episode_sync_changed(cx)),
         ];
         let scroll = ScrollHandle::new();
         let sidebar_scroll = ScrollHandle::new();
@@ -943,7 +945,7 @@ impl DetailView {
             if let Some(season) = season_visit {
                 return api
                     .seasons()
-                    .season(season.episode, account.cookie.as_ref())
+                    .playback_season(season.episode, &account)
                     .map(DetailMetadata::Season);
             }
             if let Some(next) = next
@@ -994,10 +996,7 @@ impl DetailView {
             )?;
             let season = detail
                 .redirected_episode
-                .map(|episode| {
-                    api.seasons()
-                        .season(SeasonLink::Episode(episode), account.cookie.as_ref())
-                })
+                .map(|episode| api.seasons().playback_season(SeasonLink::Episode(episode), &account))
                 .transpose()?;
             Ok(match season {
                 Some(season) => DetailMetadata::Season(season),
@@ -1161,11 +1160,15 @@ impl DetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let prefetched = self.prefetched_catalog.take();
+        let refreshing = matches!(load, PlaybackLoad::Refresh(_));
+        if !refreshing {
+            self.media.recovery = Default::default();
+        }
+        let prefetched = self.prefetched_catalog.take().filter(|_| !refreshing);
         let next = self
             .next_episode
             .take()
-            .filter(|next| self.mode.video_link().is_some_and(|link| next.matches(link)));
+            .filter(|next| !refreshing && self.mode.video_link().is_some_and(|link| next.matches(link)));
         let Load::Ready(video) = &self.detail else {
             return;
         };
@@ -1186,7 +1189,9 @@ impl DetailView {
         let switching = matches!(load, PlaybackLoad::AccountSwitch(_));
         let restoring = matches!(load, PlaybackLoad::Restore { .. });
         let (start, retry, merge_resume) = match load {
-            PlaybackLoad::AccountSwitch(start) => (start, Some(start), false),
+            PlaybackLoad::AccountSwitch(start) | PlaybackLoad::Refresh(start) => {
+                (start, Some(start), false)
+            }
             PlaybackLoad::New { start, merge_resume }
             | PlaybackLoad::Restore { start, merge_resume } => {
                 let retry = match self.playback {
@@ -1204,6 +1209,7 @@ impl DetailView {
                 watch::Plan::new(
                     &video.detail,
                     cid,
+                    self.mode.season(),
                     self.mode.video_link().is_some_and(|link| link.part.is_some()),
                     merge_resume,
                     cx,
@@ -1266,7 +1272,7 @@ impl DetailView {
             }
             self.private_playback = cx.global::<Incognito>().is_enabled();
         }
-        if switching {
+        if switching || refreshing {
             self.media.cancel_translation();
         }
         let translation = self.media.selected_translation();
@@ -1371,15 +1377,22 @@ impl DetailView {
                 }
             }
         });
-        if !resume_online && !resolve_context {
+        if !refreshing && !resume_online && !resolve_context {
             self.prefetch_danmaku_target(start.position.unwrap_or_default(), cx);
         }
-        if !resolve_context && self.playback_kind() != PlaybackKind::OfflineAudio {
+        if !refreshing && !resolve_context && self.playback_kind() != PlaybackKind::OfflineAudio {
             self.load_playback_context(&bvid, aid, cid, episode.is_some(), cx);
         }
         let mut owner = PlaybackWindow::new(window, cx);
         self.playback_request = Some(cx.spawn_in(window, async move |view, cx| {
-            let media = media.await;
+            let media = if refreshing {
+                media
+                    .within(cx.background_executor(), media_core::playback::stream::VOD_TIMEOUT)
+                    .await
+                    .unwrap_or(Err(RequestError::Network(NetworkFailure::Timeout)))
+            } else {
+                media.await
+            };
             if let Some(trace) = trace {
                 trace.mark(StartupStage::MediaReceived);
             }
@@ -1430,7 +1443,9 @@ impl DetailView {
                                     .position
                                     .map_or(StartPosition::Beginning, StartPosition::Resume),
                             });
-                            view.update_lists(cx);
+                            if episode.is_none() {
+                                view.update_lists(cx);
+                            }
                         }
                         if resolve_context {
                             view.load_playback_context(&bvid, aid, cid, episode.is_some(), cx);
@@ -1451,11 +1466,17 @@ impl DetailView {
                             .select(PlaybackItem::Versioned(WatchedMedia::Part { bvid, cid }));
                         view.start_player(source, title, start, None, window, cx);
                     }
-                    Err(error) => {
+                    Err(mut error) => {
                         view.end_startup(StartupStage::PlaybackFailed);
                         view.clear_timeline(cx);
                         if switching {
                             view.media.clear_streams();
+                        }
+                        if refreshing
+                            && let RequestError::Retryable(message)
+                            | RequestError::InvalidResponse(message) = &mut error
+                        {
+                            *message = "无法获取播放地址，请稍后刷新。".into();
                         }
                         view.playback = Playback::Failed { error, retry };
                     }
@@ -1526,6 +1547,7 @@ impl DetailView {
             video: self.video_options(),
             output,
             target: window.video_target(),
+            window_id: window.window_handle().window_id().as_u64(),
             mode_switch,
             startup_trace: self.startup_trace,
         }
@@ -1590,6 +1612,9 @@ impl DetailView {
             application(cx).catalog().user_agent(),
         ) {
             Ok((player, mut updates)) => {
+                if online && let Some(deadline) = self.media.recovery.deadline() {
+                    updates.limit_recovery(deadline);
+                }
                 if !self.media.audio_only {
                     if !self.player_window.in_pip() {
                         VideoFrame::bind_display(&self.frame, player.as_ref(), window, cx);
@@ -1788,7 +1813,8 @@ impl DetailView {
         self.refresh_options(cx);
         self.refresh_video_relation(cx);
         self.refresh_season_follow(false, cx);
-        self.request_collection_history(cx);
+        self.refresh_episode_history(cx);
+        self.request_episode_history(cx);
         if let Some(comments) = &self.comments {
             comments.update(cx, |comments, cx| comments.activate(cx));
         }
@@ -2012,8 +2038,13 @@ impl DetailView {
         } else {
             video.save_position(progress, cx.global::<LocalHistory>())
         };
-        if error.is_none() {
-            self.refresh_collection_history(cx);
+        if error.is_none() && (self.mode.season().is_some() || self.episode_queue.has_history_rows()) {
+            if progress == WatchProgress::Completed || !matches!(self.playback, Playback::Active { .. })
+            {
+                self.refresh_episode_history(cx);
+            } else {
+                cx.notify();
+            }
         }
         error
     }
@@ -2032,16 +2063,14 @@ impl DetailView {
         }
         let previewing = self.previewing_segment();
         let trial = self.media.is_preview();
-        if let Some(status) = update.status.as_ref().filter(|s| matches!(s.phase, Phase::Failed(_)))
-            && self.fallback_quality(status, window, cx)
-        {
-            return;
+        let failed = update.status.as_ref().filter(|s| matches!(s.phase, Phase::Failed(_)));
+        let mut retry = failed.and_then(|_| self.selection_start());
+        if let (Some(routes), Some(start)) = (failed.and_then(|s| s.exhausted_routes), &mut retry) {
+            start.paused = routes.paused || self.paused_while_hidden;
+            if self.recover_routes(routes.track, *start, window, cx) {
+                return;
+            }
         }
-        let retry = update
-            .status
-            .as_ref()
-            .filter(|status| matches!(status.phase, Phase::Failed(_)))
-            .and_then(|_| self.selection_start());
         if !matches!(self.playback, Playback::Active { .. }) {
             return;
         }
@@ -2096,8 +2125,9 @@ impl DetailView {
         let awaiting_seek = matches!(*progress, Progress::Seeking { revision, .. }
                 if current.seek_revision < revision);
         let confirmed = current.confirmed_position.is_some() && !awaiting_seek;
+        self.media.recovery.observe(&current, Instant::now());
         if confirmed
-            && matches!(current.phase, Phase::Playing | Phase::Paused)
+            && current.phase == Phase::Playing
             && let Some(info) = &current.info
         {
             self.api.remember_vod_routes(info);
@@ -2467,7 +2497,7 @@ impl DetailView {
             #[cfg(target_os = "macos")]
             MenuAction::Screenshot => self.save_screenshot(window, cx),
             #[cfg(target_os = "macos")]
-            MenuAction::Rotate => self.rotate_clockwise(cx),
+            MenuAction::Rotate => self.rotate_counterclockwise(cx),
             #[cfg(target_os = "macos")]
             MenuAction::CopyTimeLink => {
                 self.copy_time_link(window, cx);
@@ -2818,6 +2848,14 @@ impl DetailView {
         )
     }
 
+    fn loading_label(&self, default: &'static str) -> &'static str {
+        if self.media.recovery.deadline().is_some() {
+            "正在重新连接…"
+        } else {
+            default
+        }
+    }
+
     fn player(&self, layout: PlayerLayout, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let size = layout.stage();
         let fullscreen_layout = layout.fullscreen();
@@ -2944,7 +2982,7 @@ impl DetailView {
                     (!holding && (cover.is_some() || self.history_poster.is_some()))
                         .then(|| self.player_poster(cover, fullscreen)),
                 )
-                .child(player::Waiting::loading())
+                .child(player::Waiting::from_label(Some(self.loading_label("加载中"))))
                 .into_any_element(),
             Playback::Active { player, status, progress, .. }
                 if status.phase == Phase::Ended
@@ -3041,16 +3079,31 @@ impl DetailView {
                     | RequestError::Retryable(_)
                     | RequestError::InvalidResponse(_)),
                 ..
-            } => stage
-                .child(
-                    ui::status(Palette::DARK, ui::Notice::Error, "播放失败", Some(&error.to_string()))
-                        .child(
-                            ui::button("retry-play", "重试", true)
-                                .on_click(cx.listener(|this, _, window, cx| this.play(window, cx))),
-                        )
-                        .size_full(),
-                )
-                .into_any_element(),
+            } => {
+                let message = match error {
+                    RequestError::Network(NetworkFailure::Timeout) => {
+                        media_core::playback::stream::CONNECTION_TIMEOUT_MESSAGE.to_owned()
+                    }
+                    _ => error.to_string(),
+                };
+                let notice = if self.playback_kind().is_online() {
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .px_4()
+                        .text_center()
+                        .text_sm()
+                        .text_color(rgb(player_color::INK))
+                        .child(message)
+                } else {
+                    ui::status(Palette::DARK, ui::Notice::Error, "播放失败", Some(&message)).child(
+                        ui::button("retry-play", "重试", true)
+                            .on_click(cx.listener(|this, _, window, cx| this.play(window, cx))),
+                    )
+                };
+                stage.child(notice.size_full()).into_any_element()
+            }
             Playback::Failed {
                 error:
                     error @ (RequestError::Unavailable(_)
@@ -3149,9 +3202,25 @@ fn join_metadata(fields: impl IntoIterator<Item = Option<String>>) -> Option<Str
     (!text.is_empty()).then_some(text)
 }
 
-fn sidebar_time_width(last: Option<Duration>) -> gpui_kit::Pixels {
-    let extra = last.map_or(0, |time| timestamp(time.as_secs_f64()).len().saturating_sub("00:00".len()));
-    px(38. + extra as f32 * 7.)
+fn sidebar_time_width(last: Option<Duration>) -> impl Fn(&Window) -> gpui_kit::Pixels {
+    let width = std::cell::OnceCell::new();
+    move |window| {
+        *width.get_or_init(|| {
+            let sample = timestamp(last.unwrap_or_default().as_secs_f64())
+                .replace(|c: char| c.is_ascii_digit(), "8");
+            let mut font = window.text_style().font();
+            font.features = ui::tabular_numbers();
+            let run = gpui_kit::TextRun { len: sample.len(), font, ..Default::default() };
+            let size = gpui_kit::rems(0.75).to_pixels(window.rem_size());
+            let measured = window.text_system().shape_line(sample.into(), size, &[run], None).width;
+            let minimum = if last.is_some_and(|at| at.as_secs() >= 3600) {
+                52.
+            } else {
+                38.
+            };
+            measured.max(ui::rem(minimum).to_pixels(window.rem_size())).ceil()
+        })
+    }
 }
 
 fn timestamp(seconds: f64) -> String {
@@ -3169,6 +3238,32 @@ fn timestamp(seconds: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{ContentAccess, NarrowContentTab};
+
+    #[test]
+    fn sidebar_timestamps_fit_the_column_at_each_zoom_and_duration() {
+        use gpui_kit::{TestAppContext, TestDispatcher, TextRun, px, rems};
+        use std::time::Duration;
+        use super::{sidebar_time_width, timestamp, ui};
+
+        let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+        let cx = app.add_empty_window();
+        cx.update(|window, _| {
+            for scale in [0.5, 1., 1.25, 1.5, 1.75, 2.] {
+                window.set_rem_size(ui::BASE_REM_SIZE * scale);
+                for seconds in [0, 3599, 3600, 35999, 36000, 359999] {
+                    let column = sidebar_time_width(Some(Duration::from_secs(seconds)))(window);
+                    let label = timestamp(seconds as f64);
+                    let mut font = window.text_style().font();
+                    font.features = ui::tabular_numbers();
+                    let run = TextRun { len: label.len(), font, ..Default::default() };
+                    let size = rems(0.75).to_pixels(window.rem_size());
+                    let actual = window.text_system().shape_line(label.into(), size, &[run], None);
+                    assert!(column >= actual.width, "{seconds}s at {scale}");
+                    assert!(column >= px(38. * scale));
+                }
+            }
+        });
+    }
 
     #[test]
     fn playlist_hint_requires_the_requested_video_and_part_even_with_a_card() {

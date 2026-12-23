@@ -154,7 +154,7 @@ const PICTURE: &[ShortcutSpec] = &[
     (Shortcut::Pip, "切换画中画", &["p"]),
     (Shortcut::Screenshot, "截图", &["s"]),
     (Shortcut::Quality, "切换清晰度", &["shift-q"]),
-    (Shortcut::Rotate, "顺时针旋转画面", &["shift-r"]),
+    (Shortcut::Rotate, "逆时针旋转画面", &["shift-r"]),
     (Shortcut::Lock, "锁定或解锁全屏／画中画控件", &["l"]),
 ];
 
@@ -923,6 +923,26 @@ impl ShortcutBindings {
         })
     }
 
+    pub fn conflicts_with_list(&self, action: Shortcut, contexts: &[gpui_kit::KeyContext]) -> bool {
+        let Some(Some(key)) = self.0.get(&action) else {
+            return false;
+        };
+        FIXED.iter().any(|fixed| {
+            matches!(
+                fixed.scope,
+                FixedScope::Sidebar
+                    | FixedScope::SidebarSections(_)
+                    | FixedScope::Comments
+                    | FixedScope::CommentReplies
+                    | FixedScope::PanePlayback
+            ) && fixed.keys.contains(&key.as_str())
+                && self.fixed_keys(fixed).any(|bound| bound == key)
+                && fixed.binding().is_some_and(|(_, context, protect)| {
+                    context_predicate(context, protect).depth_of(contexts).is_some()
+                })
+        })
+    }
+
     pub fn resolve(event: &Keystroke, cx: &App) -> Option<Shortcut> {
         let key = canonical_key(event)?;
         let bindings = &cx.global::<CurrentSettings>().0.shortcuts;
@@ -1266,6 +1286,31 @@ mod tests {
         stack.push(KeyContext::parse("Input").unwrap());
         assert!(jump.depth_of(&stack).is_none());
         assert!(jump.depth_of(&[KeyContext::parse("CommentList").unwrap()]).is_none());
+    }
+
+    #[test]
+    fn custom_playback_keys_yield_to_the_active_list_only() {
+        let comments = [KeyContext::parse("CommentList PlayerLists").unwrap()];
+        let sidebar = [KeyContext::parse("RightSidebar PlayerLists").unwrap()];
+        let mut bindings = ShortcutBindings::default();
+        for (key, comment, side) in [
+            ("s", true, false),
+            ("/", true, false),
+            ("h", false, true),
+            ("j", true, true),
+            ("enter", true, true),
+            ("shift-right", true, true),
+            ("ctrl-k", false, true),
+            ("x", false, false),
+        ] {
+            bindings.assign(Shortcut::Fullscreen, key.into());
+            assert_eq!(
+                bindings.conflicts_with_list(Shortcut::Fullscreen, &comments),
+                comment,
+                "{key}"
+            );
+            assert_eq!(bindings.conflicts_with_list(Shortcut::Fullscreen, &sidebar), side, "{key}");
+        }
     }
 
     #[test]

@@ -253,7 +253,7 @@ impl Render for CommentsView {
                         )
                         .when(self.episodes_open, |body| {
                             let width = f32::from(self.content_width(window));
-                            let scale = f32::from(window.rem_size()) / f32::from(ui::BASE_REM_SIZE);
+                            let scale = ui::scale(window);
                             let columns = (width / (160. * scale)).floor().clamp(1., 5.) as u16;
                             let grid = ui::grid::CardGrid::fit(width, 6. * scale, columns);
                             let episodes = grid.items(
@@ -322,7 +322,7 @@ impl Render for CommentsView {
 impl CommentsView {
     pub(super) fn content_width(&self, window: &Window) -> Pixels {
         let width = px(self.width);
-        if self.player_pane && self.scroll.presentation == super::CommentsPresentation::Page {
+        if self.resizable_width && self.scroll.presentation == super::CommentsPresentation::Page {
             return width.max(px(1.));
         }
         let width = if self.source.is_none() {
@@ -518,7 +518,9 @@ impl CommentsView {
             }))
             .map(|element| self.scroll.active().top.attach(element))
             .w_full()
-            .when(!self.player_pane || in_sidebar, |section| section.max_w(COMMENTS_MAX_WIDTH))
+            .when(!self.resizable_width || in_sidebar, |section| {
+                section.max_w(COMMENTS_MAX_WIDTH)
+            })
             .mx_auto()
             .min_w_0()
             .flex()
