@@ -3,9 +3,11 @@
 pub mod comments;
 pub mod content_links;
 pub mod design;
+pub mod export;
 pub mod format;
 pub mod gallery;
 pub mod grid;
+pub mod layout;
 pub mod messages;
 pub mod navigation;
 pub mod split_sidebar;

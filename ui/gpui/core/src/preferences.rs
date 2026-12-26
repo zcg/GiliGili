@@ -6,7 +6,7 @@ pub use ui_model::messages::{badge as message_badge, badge::MessagePrefs};
 
 use std::{collections::BTreeMap, path::PathBuf};
 
-use app_core::NetworkPrefs;
+use app_core::{NetworkPrefs, updates::UpdateChannel};
 use app_core::backup::{BackupSettings, WebDavPrefs};
 use app_core::pgc_browse::FollowFilter;
 use chrono::{DateTime, Utc};
@@ -130,7 +130,10 @@ impl Default for NavigationPrefs {
     fn default() -> Self {
         Self {
             layout: NavigationLayout::Sidebar,
-            destinations: Placement::defaults(&Destination::ALL),
+            destinations: Destination::ALL
+                .into_iter()
+                .map(|item| Placement { item, visible: item.default_visible() })
+                .collect(),
             home_views: Placement::defaults(&HomeTab::ALL),
             startup: Destination::Home,
             resume_session: false,
@@ -157,8 +160,14 @@ impl NavigationPrefs {
         if matches!(self.film_start, Some(FilmTab::Category(_))) {
             self.film_start = Some(FilmTab::Category(FilmTab::DEFAULT_CATEGORY));
         }
-        let missing_film = !self.destinations.iter().any(|entry| entry.item == Destination::Film);
+        let existing: Vec<_> = self.destinations.iter().map(|entry| entry.item).collect();
+        let missing_film = !existing.contains(&Destination::Film);
         Placement::normalize(&mut self.destinations, &Destination::ALL);
+        for entry in &mut self.destinations {
+            if !existing.contains(&entry.item) && !entry.item.default_visible() {
+                entry.visible = false;
+            }
+        }
         if missing_film
             && let Some(film) = self
                 .destinations
@@ -187,9 +196,15 @@ impl NavigationPrefs {
             .destinations
             .iter()
             .filter(|entry| entry.item.editable_in(self.layout));
+        let sidebar = self.layout == NavigationLayout::Sidebar;
         entries
             .clone()
-            .filter(|entry| entry.item.reorderable_in(self.layout))
+            .filter(move |entry| {
+                entry.item.reorderable_in(self.layout) && (!sidebar || !entry.item.is_library())
+            })
+            .chain(entries.clone().filter(move |entry| {
+                sidebar && entry.item.is_library() && entry.item.reorderable_in(self.layout)
+            }))
             .chain(entries.filter(|entry| !entry.item.reorderable_in(self.layout)))
     }
 
@@ -203,7 +218,7 @@ impl NavigationPrefs {
 
     pub fn move_destination(&mut self, source: Destination, target: Destination) {
         Placement::move_to(&mut self.destinations, source, target, |item| {
-            item.reorderable_in(self.layout)
+            source.can_move_with(item, self.layout)
         });
     }
 
@@ -705,6 +720,7 @@ impl WallpaperAdjustments {
 pub struct Settings {
     pub window: WindowPrefs,
     pub auto_check_updates: bool,
+    pub update_channel: UpdateChannel,
     pub shortcuts: ShortcutBindings,
     pub navigation: NavigationPrefs,
     #[serde(flatten)]
@@ -751,6 +767,7 @@ impl Default for Settings {
         Self {
             window: WindowPrefs::default(),
             auto_check_updates: true,
+            update_channel: UpdateChannel::installed(),
             shortcuts: ShortcutBindings::default(),
             navigation: NavigationPrefs::default(),
             theme: ThemeSettings::default(),
@@ -1262,6 +1279,10 @@ mod tests {
                 Destination::Live,
                 Destination::Anime,
                 Destination::Film,
+                Destination::WatchLater,
+                Destination::Favorites,
+                Destination::History,
+                Destination::Offline,
                 Destination::Messages,
             ]
         );
@@ -1275,7 +1296,7 @@ mod tests {
         prefs.layout = NavigationLayout::Bottom;
         prefs.move_destination(Destination::Messages, Destination::Home);
         assert_eq!(prefs.editable_destinations().next().unwrap().item, Destination::Messages);
-        prefs.move_destination(Destination::Search, Destination::Film);
+        prefs.move_destination(Destination::Search, Destination::Offline);
         assert_eq!(prefs.editable_destinations().last().unwrap().item, Destination::Search);
     }
 
@@ -1312,10 +1333,13 @@ mod tests {
     fn startup_update_check_defaults_on_and_remembers_opt_out() {
         let mut settings: Settings = serde_json::from_str("{}").unwrap();
         assert!(settings.auto_check_updates);
+        assert_eq!(settings.update_channel, super::UpdateChannel::installed());
+        settings.update_channel = super::UpdateChannel::Preview;
         settings.auto_check_updates = false;
         let restored: Settings =
             serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
         assert!(!restored.auto_check_updates);
+        assert_eq!(restored.update_channel, super::UpdateChannel::Preview);
     }
 
     #[test]
@@ -1675,5 +1699,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn screenshot_preferences_omit_defaults_and_normalize_custom_values() {
+        let default_json = serde_json::to_value(Settings::default()).unwrap();
+        assert!(default_json["media"].get("screenshot").is_none());
+
+        let mut loaded: Settings = serde_json::from_value(serde_json::json!({
+            "media": {
+                "screenshot": {
+                    "format": "webp",
+                    "quality": 20,
+                    "template": "  {time}_{id}  "
+                }
+            }
+        }))
+        .unwrap();
+        loaded.normalize();
+        assert_eq!(loaded.media.screenshot.format, super::media::ScreenshotFormat::Webp);
+        assert_eq!(loaded.media.screenshot.quality, 60);
+        assert_eq!(loaded.media.screenshot.template, "{time}_{id}");
     }
 }

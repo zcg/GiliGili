@@ -3,7 +3,7 @@ name: Release publish
 on:
   push:
     tags:
-      - 'v*'
+      - 'v[0-9]+.[0-9]+.[0-9]+'
 
 permissions:
   contents: read
@@ -31,7 +31,7 @@ jobs:
       - name: Check workspace version
         run: |
           version=$(sed -n '/^\[workspace.package\]$/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
-          if [[ -z "$version" || "$GITHUB_REF_NAME" != "v$version" ]]; then
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "$GITHUB_REF_NAME" != "v$version" ]]; then
             printf 'Tag %s does not match Cargo.toml workspace version %s\n' "$GITHUB_REF_NAME" "$version" >&2
             exit 1
           fi
@@ -106,7 +106,6 @@ jobs:
           verify_tag
           base="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
           notes=$'### 下载安装\n\n| 系统 | 架构 | 下载 |\n| :--- | :--- | :--- |'
-          components=
           declare -A labels=()
           download_row() {
             local target=$1 platform=$2 arch=$3 installers='' file name format link
@@ -133,11 +132,6 @@ jobs:
               fi
               notes+=$'\n'"| **$platform** | $arch | $installers |"
             fi
-            name="rife-$target.ggf"
-            if [[ -f "$packages/release/$name" ]]; then
-              labels[$name]="$platform · $arch · RIFE 插帧组件"
-              components+="${components:+ · }[$platform $arch]($base/$name)"
-            fi
           }
           download_row macos-arm64 macOS 'Apple Silicon' 'Apple 芯片'
           download_row macos-x64 macOS Intel 'Intel 芯片'
@@ -147,18 +141,14 @@ jobs:
           download_row linux-arm64 Linux ARM64
           download_row arch-x64 'Arch Linux' x64
 
-          if [[ -n "$components" ]]; then
-            notes+=$'\n\n<details>\n<summary><b>可选组件 · RIFE 视频插帧</b></summary>\n\n'
-            notes+="$components"$'\n\n</details>'
-          fi
-
           assets=()
           for file in "$packages"/release/*; do
             name=${file##*/}
             assets+=("$file${labels[$name]:+#${labels[$name]}}")
           done
+          previous=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
           draft_url=$(gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
-            --generate-notes --notes "$notes" -- "${assets[@]}")
+            --generate-notes --notes-start-tag "$previous" --notes "$notes" -- "${assets[@]}")
           draft_id=$(gh api --method GET --paginate --slurp "repos/$GITHUB_REPOSITORY/releases" -f per_page=100 \
             | jq -er --arg url "$draft_url" --arg tag "$GITHUB_REF_NAME" '
                 [.[][] | select(.draft and .html_url == $url and .tag_name == $tag)]

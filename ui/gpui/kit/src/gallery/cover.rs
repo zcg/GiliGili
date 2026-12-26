@@ -469,12 +469,12 @@ impl Gallery {
             return;
         };
         let image = photo.original.clone();
-        let stem = self
-            .panel
-            .cover
-            .bvid()
-            .map_or_else(|| "bilibili".to_string(), |id| id.to_string());
-        let name = format!("{stem}-cover.{}", image.format().extension());
+        let id = self.panel.cover.bvid().map(|id| id.to_string()).unwrap_or_default();
+        let name = ui_core::export::cover_filename(
+            Some(&self.panel.cover.title),
+            &id,
+            image.format().extension(),
+        );
         self.save(Save::Cover { name, image, prompt }, window, cx);
     }
 

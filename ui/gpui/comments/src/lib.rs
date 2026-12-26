@@ -175,17 +175,106 @@ impl Reader {
     }
 }
 
-enum Pagination {
+enum ContentPhase {
+    Pending(Source),
+    Resolving { source: Source, _task: Task<()> },
+    Failed { source: Source, error: RequestError },
+    Ready { source: Option<Source>, content: Content },
+}
+
+impl ContentPhase {
+    fn source(&self) -> Option<Source> {
+        match self {
+            Self::Pending(source) | Self::Resolving { source, .. } | Self::Failed { source, .. } => {
+                Some(*source)
+            }
+            Self::Ready { source, .. } => *source,
+        }
+    }
+
+    fn content(&self) -> Option<&Content> {
+        match self {
+            Self::Ready { content, .. } => Some(content),
+            Self::Pending(_) | Self::Resolving { .. } | Self::Failed { .. } => None,
+        }
+    }
+
+    fn is_resolving(&self) -> bool {
+        matches!(self, Self::Resolving { .. })
+    }
+}
+
+enum PageState {
+    Idle,
+    LoadingInitial { _task: Task<()> },
+    LoadingAnchor { _anchor: Id, _task: Task<()> },
+    Failed(RequestError),
+    Ready { page: Page, append: AppendState },
+}
+
+enum AppendState {
     Automatic,
     Manual,
+    Loading { _task: Task<()> },
+    Refreshing { _task: Task<()> },
+    Locating { _anchor: Id, _task: Task<()> },
     Failed(RequestError),
     RefreshFailed,
+}
+
+impl PageState {
+    fn page(&self) -> Option<&Page> {
+        match self {
+            Self::Ready { page, .. } => Some(page),
+            Self::Idle | Self::LoadingInitial { .. } | Self::LoadingAnchor { .. } | Self::Failed(_) => {
+                None
+            }
+        }
+    }
+
+    fn page_mut(&mut self) -> Option<&mut Page> {
+        match self {
+            Self::Ready { page, .. } => Some(page),
+            Self::Idle | Self::LoadingInitial { .. } | Self::LoadingAnchor { .. } | Self::Failed(_) => {
+                None
+            }
+        }
+    }
+
+    fn is_loading(&self) -> bool {
+        match self {
+            Self::LoadingInitial { .. } | Self::LoadingAnchor { .. } => true,
+            Self::Ready {
+                append:
+                    AppendState::Loading { .. }
+                    | AppendState::Refreshing { .. }
+                    | AppendState::Locating { .. },
+                ..
+            } => true,
+            Self::Idle
+            | Self::Failed(_)
+            | Self::Ready {
+                append:
+                    AppendState::Automatic
+                    | AppendState::Manual
+                    | AppendState::Failed(_)
+                    | AppendState::RefreshFailed,
+                ..
+            } => false,
+        }
+    }
 }
 
 enum Panel {
     Comments,
     Thread(Box<Thread>),
     Blocked,
+}
+
+impl Panel {
+    fn blocks_navigation(&self) -> bool {
+        matches!(self, Self::Blocked)
+    }
 }
 
 struct ReturnToComments {
@@ -279,14 +368,12 @@ pub struct CommentsView {
     shortcut_hints: ui_kit::ui::keycaps::FixedHints,
     keyboard: KeyboardList,
     feed_layout: feed::FeedLayout,
-    player_pane: bool,
+    player_pane: Option<FocusHandle>,
     resizable_width: bool,
     api: Application,
-    source: Option<Source>,
     url: Url,
-    content: Load<Content>,
-    page: Load<Page>,
-    pagination: Pagination,
+    content: ContentPhase,
+    page: PageState,
     panel: Panel,
     section_heading: Option<SectionHeading>,
     seek_timestamp: Option<SeekTimestamp>,
@@ -310,7 +397,6 @@ pub struct CommentsView {
     episodes_open: bool,
     download_panel: Option<AnyView>,
     integrations: Integrations,
-    request: Option<Task<()>>,
     thread_request: Option<Task<()>>,
     sent: Sent,
     work: Option<Task<()>>,
@@ -376,9 +462,7 @@ impl CommentsView {
     }
 
     pub fn history_snapshot(&self) -> Option<HistoryComments> {
-        let Load::Ready(page) = &self.page else {
-            return None;
-        };
+        let page = self.page.page()?;
         if self.sent.active() {
             return None;
         }
@@ -416,9 +500,11 @@ impl CommentsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (source, content, history) = match origin {
-            CommentOrigin::Page(source) => (Some(source), Load::Loading, None),
-            CommentOrigin::Inline(content, history) => (None, Load::Ready(content), history),
+        let (content, history) = match origin {
+            CommentOrigin::Page(source) => (ContentPhase::Pending(source), None),
+            CommentOrigin::Inline(content, history) => {
+                (ContentPhase::Ready { source: None, content }, history)
+            }
         };
         let keyboard_focus = cx.focus_handle().tab_stop(true);
         let mut view = Self {
@@ -426,14 +512,12 @@ impl CommentsView {
             keyboard: KeyboardList::new(&keyboard_focus, window, cx),
             feed_layout: feed::FeedLayout::default(),
             keyboard_focus,
-            player_pane: false,
+            player_pane: None,
             resizable_width: false,
             api: application(cx),
-            source,
             url,
             content,
-            page: Load::Loading,
-            pagination: Pagination::Automatic,
+            page: PageState::Idle,
             panel: Panel::Comments,
             section_heading: None,
             seek_timestamp: None,
@@ -465,7 +549,6 @@ impl CommentsView {
             episodes_open: false,
             download_panel: None,
             integrations: *cx.global::<Integrations>(),
-            request: None,
             thread_request: None,
             sent: Sent::default(),
             export: None,
@@ -480,7 +563,10 @@ impl CommentsView {
         if let Some(history) = history {
             if view.uid() == history.reader && view.subject() == Some(history.subject) {
                 view.sort = history.sort;
-                view.page = Load::Ready(history.page.clone());
+                view.page = PageState::Ready {
+                    page: history.page.clone(),
+                    append: AppendState::Automatic,
+                };
                 view.history_anchor = history.anchor;
                 view.history_truncated = history.truncated;
                 view.selected = history.selected;
@@ -535,10 +621,11 @@ impl CommentsView {
     }
 
     pub fn total_count(&self) -> Option<u64> {
-        match &self.page {
-            Load::Ready(page) => page.total,
-            _ => None,
-        }
+        self.page.page().and_then(|page| page.total)
+    }
+
+    fn request_in_flight(&self) -> bool {
+        self.content.is_resolving() || self.page.is_loading()
     }
 
     pub fn set_presentation(&mut self, presentation: CommentsPresentation, cx: &mut Context<Self>) {
@@ -562,7 +649,7 @@ impl CommentsView {
     pub fn activate(&mut self, cx: &mut Context<Self>) {
         self.load_blocked(cx);
         let pending = std::mem::take(&mut self.history_pending);
-        if !self.sync_reader(cx) && pending && !matches!(self.page, Load::Ready(_)) {
+        if !self.sync_reader(cx) && pending && self.page.page().is_none() {
             self.start(cx);
         }
         cx.notify();
@@ -570,7 +657,7 @@ impl CommentsView {
 
     fn observe_page(&mut self) {
         let uid = self.uid();
-        if let Load::Ready(page) = &self.page {
+        if let Some(page) = self.page.page() {
             for row in &page.items {
                 self.sent.index.observe(uid, row);
             }
@@ -580,13 +667,16 @@ impl CommentsView {
     fn start(&mut self, cx: &mut Context<Self>) {
         self.check_sent(cx);
         self.history_pending = false;
-        if let Some(source) = self.source
-            && !matches!(self.content, Load::Ready(_))
-        {
-            self.content = Load::Loading;
+        let unresolved = match &self.content {
+            ContentPhase::Pending(source)
+            | ContentPhase::Resolving { source, .. }
+            | ContentPhase::Failed { source, .. } => Some(*source),
+            ContentPhase::Ready { .. } => None,
+        };
+        if let Some(source) = unresolved {
             let api = self.api.clone();
             let cookie = self.cookie();
-            self.request = Some(cx.spawn(async move |view, cx| {
+            let task = cx.spawn(async move |view, cx| {
                 let content = cx
                     .background_executor()
                     .spawn_read(Priority::Interactive, async move {
@@ -594,14 +684,17 @@ impl CommentsView {
                     })
                     .await;
                 let _ = view.update(cx, |view, cx| {
-                    view.request.take();
-                    view.content = content.into();
+                    view.content = match content {
+                        Ok(content) => ContentPhase::Ready { source: Some(source), content },
+                        Err(error) => ContentPhase::Failed { source, error },
+                    };
                     if view.content().is_some() {
                         view.start(cx);
                     }
                     cx.notify();
                 });
-            }));
+            });
+            self.content = ContentPhase::Resolving { source, _task: task };
         } else if let Some(anchor) = self.opening.take() {
             self.open_anchor(anchor, cx);
         } else {
@@ -611,10 +704,7 @@ impl CommentsView {
     }
 
     fn content(&self) -> Option<&Content> {
-        match &self.content {
-            Load::Ready(content) => Some(content),
-            _ => None,
-        }
+        self.content.content()
     }
 
     fn cookie(&self) -> Option<HeaderValue> {
@@ -634,15 +724,17 @@ impl CommentsView {
         self.reader = Reader::selected(&self.api);
         let changed = previous != self.uid();
         if changed {
-            self.request.take();
             self.thread_request.take();
+            self.work.take();
+            self.checks.clear();
             self.sent = Sent::default();
             self.panel = Panel::Comments;
-            self.page = Load::Loading;
+            self.page = PageState::Idle;
             self.history_anchor = None;
             self.history_truncated = false;
             self.clear_selection();
             self.keyboard.reset();
+            self.notice = None;
             self.row_notice = None;
             self.composers.reset_account();
             self.start(cx);
@@ -676,9 +768,9 @@ impl CommentsView {
         self.resizable_width = true;
     }
 
-    pub fn as_player_pane(mut self) -> Self {
+    pub fn as_player_pane(mut self, player_focus: FocusHandle) -> Self {
         self.set_resizable_width();
-        self.player_pane = true;
+        self.player_pane = Some(player_focus);
         self
     }
 
@@ -690,7 +782,7 @@ impl CommentsView {
         if self.work.is_some() || self.sync_reader(cx) {
             return;
         }
-        if !matches!(self.content, Load::Ready(_)) {
+        if self.content().is_none() {
             self.start(cx);
         } else if let Panel::Thread(thread) = &mut self.panel {
             self.keyboard.cancel_advance();
@@ -706,12 +798,12 @@ impl CommentsView {
     }
 
     fn next_offset(&self) -> Option<&str> {
-        let Load::Ready(page) = &self.page else {
+        let PageState::Ready { page, append } = &self.page else {
             return None;
         };
         if self.sent.active()
             || matches!(self.panel, Panel::Blocked)
-            || matches!(self.pagination, Pagination::RefreshFailed)
+            || matches!(append, AppendState::RefreshFailed)
         {
             return None;
         }
@@ -719,17 +811,17 @@ impl CommentsView {
     }
 
     fn prefetch_offset(&self) -> Option<&str> {
-        if self.request.is_some()
-            || self.work.is_some()
-            || !matches!(self.pagination, Pagination::Automatic)
-        {
+        if self.work.is_some() || self.content.is_resolving() {
             return None;
         }
+        let PageState::Ready { append: AppendState::Automatic, .. } = &self.page else {
+            return None;
+        };
         self.next_offset()
     }
 
     fn append_page(&mut self, cx: &mut Context<Self>) {
-        if self.request.is_none()
+        if !self.request_in_flight()
             && self.work.is_none()
             && self.next_offset().is_some()
             && !self.sync_reader(cx)
@@ -748,9 +840,7 @@ impl CommentsView {
         };
         let offset = if reset {
             self.keyboard.cancel_advance();
-            if !matches!(self.page, Load::Ready(_)) {
-                self.page = Load::Loading;
-            }
+            self.notice = None;
             None
         } else if let Some(next) = self.next_offset() {
             Some(next.to_owned())
@@ -760,11 +850,7 @@ impl CommentsView {
         let api = self.api.clone();
         let cookie = self.cookie();
         let sort = self.sort;
-        self.pagination = Pagination::Automatic;
-        if reset {
-            self.notice = None;
-        }
-        self.request = Some(cx.spawn(async move |view, cx| {
+        let task = cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
                 .spawn_read(Priority::page(!reset && locate.is_none()), async move {
@@ -777,25 +863,24 @@ impl CommentsView {
                 })
                 .await;
             let _ = view.update(cx, |view, cx| {
-                view.request.take();
                 match (result.0, &mut view.page) {
-                    (Ok(page), Load::Ready(current)) if !reset => {
-                        view.pagination = append_page_items(current, page);
+                    (Ok(incoming), PageState::Ready { page: current, append }) if !reset => {
+                        *append = append_page_items(current, incoming);
                     }
                     (Ok(page), _) => {
                         view.history_truncated = false;
                         view.feed_layout = feed::FeedLayout::default();
-                        view.page = Load::Ready(page);
+                        view.page = PageState::Ready { page, append: AppendState::Automatic };
                         view.keyboard.request_reveal();
                     }
-                    (Err(error), Load::Ready(_)) if !reset => {
-                        view.pagination = Pagination::Failed(error);
+                    (Err(error), PageState::Ready { append, .. }) if !reset => {
+                        *append = AppendState::Failed(error);
                     }
-                    (Err(error), Load::Ready(_)) => {
-                        view.pagination = Pagination::RefreshFailed;
+                    (Err(error), PageState::Ready { append, .. }) => {
+                        *append = AppendState::RefreshFailed;
                         view.notice = Some(error.to_string());
                     }
-                    (Err(error), _) => view.page = Load::Failed(error),
+                    (Err(error), _) => view.page = PageState::Failed(error),
                 }
                 match result.1 {
                     Some(Ok(row)) => {
@@ -803,11 +888,13 @@ impl CommentsView {
                             view.open_thread(Thread::new(root, Some(ThreadTarget::Link(row.id))), cx);
                         } else {
                             let id = row.id;
-                            if !matches!(view.page, Load::Ready(_)) {
-                                view.page =
-                                    Load::Ready(Page { items: Vec::new(), next: None, total: None });
+                            if view.page.page().is_none() {
+                                view.page = PageState::Ready {
+                                    page: Page { items: Vec::new(), next: None, total: None },
+                                    append: AppendState::Automatic,
+                                };
                             }
-                            if let Load::Ready(page) = &mut view.page
+                            if let Some(page) = view.page.page_mut()
                                 && !page.items.iter().any(|item| item.id == id)
                             {
                                 page.items.insert(0, row);
@@ -825,7 +912,25 @@ impl CommentsView {
                 }
                 cx.notify();
             });
-        }));
+        });
+        match &mut self.page {
+            PageState::Ready { append, .. } => {
+                *append = match (reset, locate) {
+                    (true, Some(anchor)) => AppendState::Locating { _anchor: anchor, _task: task },
+                    (true, None) => AppendState::Refreshing { _task: task },
+                    (false, _) => AppendState::Loading { _task: task },
+                };
+            }
+            PageState::Idle
+            | PageState::LoadingInitial { .. }
+            | PageState::LoadingAnchor { .. }
+            | PageState::Failed(_) => {
+                self.page = match locate {
+                    Some(anchor) => PageState::LoadingAnchor { _anchor: anchor, _task: task },
+                    None => PageState::LoadingInitial { _task: task },
+                };
+            }
+        }
         cx.notify();
     }
 
@@ -916,7 +1021,7 @@ impl CommentsView {
         self.composers.cancel_reply();
         self.notice = None;
         self.clear_selection();
-        if self.request.is_none() && matches!(self.page, Load::Loading) {
+        if matches!(self.page, PageState::Idle) && self.content().is_some() {
             self.load_page(true, cx);
         }
         if let Panel::Thread(thread) = previous
@@ -948,8 +1053,8 @@ impl CommentsView {
         }
     }
 
-    pub fn has_panel(&self) -> bool {
-        !matches!(self.panel, Panel::Comments)
+    pub fn blocks_navigation(&self) -> bool {
+        self.panel.blocks_navigation()
     }
 
     fn dismiss_thread(&mut self, root: Id, window: &mut Window, cx: &mut Context<Self>) {
@@ -961,7 +1066,7 @@ impl CommentsView {
     }
 
     pub fn dismiss_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.has_panel() {
+        if matches!(self.panel, Panel::Comments) {
             return false;
         }
         self.close_panel(window, cx);
@@ -1031,7 +1136,8 @@ impl CommentsView {
 
     fn visible(&self, row: &Comment) -> bool {
         let description = self
-            .source
+            .content
+            .source()
             .is_none()
             .then(|| self.content())
             .flatten()
@@ -1091,7 +1197,7 @@ impl CommentsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.request.is_none() && self.thread_request.is_none() {
+        if !self.request_in_flight() && self.thread_request.is_none() {
             let next = if previous == target { Vote::None } else { target };
             self.action(id, Action::Vote { previous, next }, window, cx);
         }
@@ -1156,7 +1262,7 @@ impl CommentsView {
             }
             Action::Delete => {
                 let mut removed = 1;
-                if let Load::Ready(page) = &mut self.page
+                if let Some(page) = self.page.page_mut()
                     && let Some(index) = page.items.iter().position(|row| row.id == id)
                 {
                     removed = page.items.remove(index).reply_count.saturating_add(1);
@@ -1185,12 +1291,12 @@ impl CommentsView {
                     self.edit_comment(root, |row| row.reply_count = row.reply_count.saturating_sub(1));
                 }
                 self.change_comment_count(subject, CommentCountChange::Removed(removed), cx);
-                if matches!(self.page, Load::Loading) && matches!(self.panel, Panel::Comments) {
+                if matches!(self.page, PageState::Idle) && matches!(self.panel, Panel::Comments) {
                     self.load_page(true, cx);
                 }
             }
             Action::Pin(pin) => {
-                if let Load::Ready(page) = &mut self.page {
+                if let Some(page) = self.page.page_mut() {
                     clear_owner_pin(&mut page.items, id, pin);
                 }
                 if let Filter::Ready(rows) = &mut self.sent.filter {
@@ -1208,7 +1314,7 @@ impl CommentsView {
                         row.pin = None;
                     }
                 });
-                if let Load::Ready(page) = &mut self.page {
+                if let Some(page) = self.page.page_mut() {
                     page.items.sort_by_key(|row| match row.pin {
                         Some(Pin::Owner) => 0,
                         Some(Pin::Platform) => 1,
@@ -1232,7 +1338,7 @@ impl CommentsView {
         cx: &mut Context<Self>,
     ) {
         if self.subject() == Some(subject)
-            && let Load::Ready(page) = &mut self.page
+            && let Some(page) = self.page.page_mut()
         {
             page.total = page.total.map(|total| change.apply(total));
         }
@@ -1240,7 +1346,7 @@ impl CommentsView {
     }
 
     fn edit_comment(&mut self, id: Id, mut edit: impl FnMut(&mut Comment)) {
-        if let Load::Ready(page) = &mut self.page
+        if let Some(page) = self.page.page_mut()
             && let Some(row) = page.items.iter_mut().find(|row| row.id == id)
         {
             edit(row);
@@ -1284,7 +1390,7 @@ fn clear_owner_pin(rows: &mut [Comment], id: Id, pin: bool) {
     }
 }
 
-fn append_page_items(current: &mut Page, incoming: Page) -> Pagination {
+fn append_page_items(current: &mut Page, incoming: Page) -> AppendState {
     let previous = current.items.len();
     let mut seen: std::collections::HashSet<_> = current.items.iter().map(|row| row.id).collect();
     current
@@ -1293,9 +1399,9 @@ fn append_page_items(current: &mut Page, incoming: Page) -> Pagination {
     current.next = incoming.next;
     current.total = incoming.total.or(current.total);
     if current.items.len() == previous && current.next.is_some() {
-        Pagination::Manual
+        AppendState::Manual
     } else {
-        Pagination::Automatic
+        AppendState::Automatic
     }
 }
 
@@ -1309,6 +1415,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inline_replies_leave_page_navigation_available() {
+        let thread = Panel::Thread(Box::new(Thread::new(Id::MIN, None)));
+        assert!(!Panel::Comments.blocks_navigation());
+        assert!(!thread.blocks_navigation());
+        assert!(Panel::Blocked.blocks_navigation());
+    }
+
+    #[test]
     fn an_empty_append_pauses_prefetch_without_losing_the_next_cursor() {
         let mut page = Page {
             items: vec![],
@@ -1320,7 +1434,7 @@ mod tests {
             next: Some("second".into()),
             total: None,
         };
-        assert!(matches!(append_page_items(&mut page, empty), Pagination::Manual));
+        assert!(matches!(append_page_items(&mut page, empty), AppendState::Manual));
         assert_eq!(page.next.as_deref(), Some("second"));
         assert_eq!(page.total, Some(42));
         let end = Page { items: vec![], next: None, total: Some(40) };

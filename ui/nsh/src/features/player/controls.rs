@@ -5,14 +5,85 @@ use ui_nsh_widgets::player::{
 };
 
 impl Player {
+    pub(super) fn resume_button(self) -> impl IntoElement {
+        let state = computed(move || {
+            if self.surface.get() != PlayerSurface::None {
+                return None;
+            }
+            self.with_native(|native| {
+                let native = native?;
+                if native.is_ended() && !self.playlist.queued() && self.next_season().is_some() {
+                    return Some(None);
+                }
+                if native.output_ready() && native.is_ready() {
+                    return self.resume_notice.get().map(Some);
+                }
+                None
+            })
+        });
+        dynamic(move || {
+            let time = state.get()?;
+            let tv = self.shell.tv;
+            let (name, id, text) = match time {
+                Some(time) => {
+                    let action = if tv && self.is_fullscreen() {
+                        "按左键从头播放"
+                    } else {
+                        "从头播放"
+                    };
+                    (
+                        "从头播放",
+                        "resume-restart",
+                        format!("续播至 {}   {action}", clock(time)),
+                    )
+                }
+                None => ("播放下一季", "play-next-season", "播放下一季".into()),
+            };
+            Some(
+                view()
+                    .absolute()
+                    .left(px(16.))
+                    .bottom(px(if tv { 134. } else { 76. }))
+                    .rounded(px(tokens::radius::SM))
+                    .bg(tokens::player::floating_btn_bg())
+                    .px(px(12.))
+                    .py(px(10.))
+                    .role(AccessibilityRole::Button)
+                    .label(name)
+                    .test_id(id)
+                    .on_press(move || {
+                        if time.is_some() {
+                            self.restart_resume()
+                        } else {
+                            self.step(Move::Next)
+                        }
+                    })
+                    .child(label(text, if tv { 18. } else { 14. }, tokens::player::INK)),
+            )
+        })
+    }
+
+    pub(super) fn restart_resume(self) {
+        self.resume_notice.set(None);
+        self.seek_to(0.);
+    }
+
     pub(super) fn buffering_message(self) -> impl IntoElement {
         let loading = computed(move || {
-            self.status
-                .with(|s| !s.released && !s.output_ready() && s.phase != "error")
+            self.session.with(|state| match state {
+                SessionState::Idle | SessionState::Failed { .. } => false,
+                SessionState::CheckingResume { .. } | SessionState::Resolving { .. } => true,
+                SessionState::Active { native, .. } => {
+                    !native.is_released()
+                        && !native.output_ready()
+                        && !matches!(native.state, NativeState::Error { .. })
+                }
+            })
         });
         let buffering = computed(move || {
-            self.status
-                .with(|s| s.output_ready() && s.phase == "buffering")
+            self.with_native(|s| {
+                s.is_some_and(|s| s.output_ready() && matches!(s.state, NativeState::Buffering))
+            })
         });
         when(
             move || (loading.get() || buffering.get()) && self.scrub.with(Option::is_none),
@@ -27,13 +98,13 @@ impl Player {
     }
 
     fn menu_active(self, tool: Tool) -> bool {
-        self.menu.get().and_then(|menu| self.menu_tool(menu)) == Some(tool)
+        self.active_menu().and_then(|menu| self.menu_tool(menu)) == Some(tool)
     }
 
     fn hud_focused(self, tool: Tool) -> bool {
         self.tool.get() == Some(tool)
             && (self.shell.family == UiFamily::Phone
-                || (self.menu.get().is_none() && !self.more_open.get()))
+                || (self.active_menu().is_none() && !self.more_open()))
     }
 
     pub(super) fn more_button(self) -> View {
@@ -42,7 +113,7 @@ impl Player {
             SETTINGS,
             "更多工具",
             move || self.hud_focused(Tool::More),
-            move || self.more_open.get(),
+            move || self.more_open(),
             move || self.hud_press(Tool::More),
         )
         .element_ref(&self.triggers.more)
@@ -50,18 +121,21 @@ impl Player {
     }
 
     pub(super) fn hud_press(self, tool: Tool) {
-        if tool == Tool::More && self.more_open.get_untracked() && self.use_popover() {
+        if tool == Tool::More && self.more_open_untracked() && self.use_popover() {
             self.close_more_tools();
             return;
         }
-        if self.menu.get_untracked().and_then(|m| self.popover_tool(m)) == Some(tool)
+        if self
+            .active_menu_untracked()
+            .and_then(|m| self.popover_tool(m))
+            == Some(tool)
             && tool != Tool::Danmaku
             && !(self.shell.tv && tool == Tool::Sound)
         {
             let hovering = self.triggers.hover.get().is_some();
             self.triggers.pin();
             if !hovering {
-                self.menu.set(None);
+                self.set_surface(PlayerSurface::None);
                 self.reveal();
             }
             return;
@@ -84,10 +158,10 @@ impl Player {
         let elapsed = computed(move || {
             self.scrub
                 .get()
-                .unwrap_or_else(|| self.status.with(|s| s.position_ms))
+                .unwrap_or_else(|| self.session.with(SessionState::position_ms))
                 / 1000
         });
-        let total = computed(move || self.status.with(|s| s.duration_ms) / 1000);
+        let total = computed(move || self.duration_ms() / 1000);
         let size = move || {
             px(if ctx.get().is_tv() {
                 TypeScale::TEN_FOOT.label
@@ -137,7 +211,7 @@ impl Player {
             self.width.get();
             self.part.get();
             self.order_changed.get();
-            self.full.get();
+            self.is_fullscreen();
             self.mode.get();
             self.shell.ui_ctx.get();
             self.toolbar()
@@ -178,7 +252,7 @@ impl Player {
         .test_id(id)
     }
     pub(super) fn transport_row(self, bar: Memo<Toolbar>) -> View {
-        let playing = computed(move || self.status.with(|s| s.playing));
+        let playing = computed(move || self.is_playing());
         let play = hud_action(
             self.shell.ui_ctx,
             move || HudAction::playback(playing.get()),
@@ -215,7 +289,7 @@ impl Player {
         let tv = self.shell.tv;
         let inset = move |left| {
             let insets = ctx.get().playback_hud_insets();
-            px(if !self.full.get() {
+            px(if !self.is_fullscreen() {
                 4.
             } else if left {
                 insets.left
@@ -234,7 +308,7 @@ impl Player {
             .left_0()
             .right_0()
             .pb(move || {
-                px(if self.full.get() {
+                px(if self.is_fullscreen() {
                     ctx.get().playback_hud_insets().bottom
                 } else {
                     0.
@@ -250,7 +324,7 @@ impl Player {
                 if tv {
                     bottom_scrim(152.)
                 } else {
-                    let height = if self.full.get() {
+                    let height = if self.is_fullscreen() {
                         136. + ctx.get().safe_area.bottom
                     } else if ctx.get().is_tablet() {
                         132.
@@ -270,7 +344,7 @@ impl Player {
         let tv = self.shell.tv;
         let spacing = move || {
             px(
-                if ctx.get().is_tablet() && !self.full.get() && self.width.get() >= 680. {
+                if ctx.get().is_tablet() && !self.is_fullscreen() && self.width.get() >= 680. {
                     4.
                 } else {
                     0.
@@ -464,9 +538,10 @@ impl Player {
         .child(when(
             move || bar.get().visible(Tool::Expand),
             move || {
-                when(self.full, move || {
-                    self.action_icon(Tool::Expand, SMALL, "退出全屏", "player-collapse")
-                })
+                when(
+                    move || self.is_fullscreen(),
+                    move || self.action_icon(Tool::Expand, SMALL, "退出全屏", "player-collapse"),
+                )
                 .otherwise(move || {
                     self.action_icon(Tool::Expand, BIG, "全屏", "player-fullscreen")
                         .ml(spacing)
@@ -476,22 +551,29 @@ impl Player {
     }
 
     pub(super) fn played_fraction(self) -> f32 {
-        self.status.with(|s| {
-            self.scrub.get().unwrap_or(s.position_ms).min(s.duration_ms) as f32
-                / s.duration_ms.max(1) as f32
+        self.session.with(|state| {
+            let duration = state.duration_ms();
+            self.scrub
+                .get()
+                .unwrap_or_else(|| state.position_ms())
+                .min(duration) as f32
+                / duration.max(1) as f32
         })
     }
 
     pub(super) fn progress_track(self) -> View {
         let buffer = move || {
-            self.status
-                .with(|s| s.buffered_ms.min(s.duration_ms) as f32 / s.duration_ms.max(1) as f32)
+            self.with_native(|s| {
+                s.map_or(0., |s| {
+                    s.buffered_ms.min(s.duration_ms) as f32 / s.duration_ms.max(1) as f32
+                })
+            })
         };
         Rail::playback(3.).view(move || self.played_fraction(), buffer)
     }
 
     fn progress_bar(self) -> View {
-        let inline = move || self.shell.policy().is_tablet() && !self.full.get();
+        let inline = move || self.shell.policy().is_tablet() && !self.is_fullscreen();
         let bar = stored(1.0_f32);
         view()
             .w_full()

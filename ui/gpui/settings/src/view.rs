@@ -219,6 +219,7 @@ pub struct SettingsView {
     pub(crate) feed_settings: FeedSettings,
     pub(crate) search_settings: SearchSettings,
     pub(crate) segment_settings: SegmentSettings,
+    pub(crate) screenshot_settings: crate::screenshot::ScreenshotSettings,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -385,6 +386,11 @@ impl SettingsView {
             feed_settings: FeedSettings::new(&settings.feed.filters, window, cx),
             search_settings: SearchSettings::new(cx),
             segment_settings: SegmentSettings::new(&settings.segments, window, cx),
+            screenshot_settings: crate::screenshot::ScreenshotSettings::new(
+                &settings.media.screenshot,
+                window,
+                cx,
+            ),
             settings,
             _subscriptions: subscriptions,
         }
@@ -556,10 +562,15 @@ impl SettingsView {
         }
         self.danmaku_rule_editor.discard_stale(&settings.danmaku.rules);
         let height_changed = self.settings.window.toolbar_height != settings.window.toolbar_height;
+        let screenshot_changed = self.settings.media.screenshot != settings.media.screenshot;
         self.settings = settings.clone();
         self.sync_rule_lists(window, cx);
         if height_changed {
             self.sync_toolbar_height(window, cx);
+        }
+        if screenshot_changed {
+            self.screenshot_settings
+                .sync(&self.settings.media.screenshot, window, cx);
         }
         if self.wallpaper_changed() {
             self.sync_wallpaper(window, cx);
@@ -580,6 +591,8 @@ impl SettingsView {
             self.data_settings.sync(&settings.webdav.prefs, window, cx);
             self.maintenance = MaintenanceSettings::new(settings, window, cx);
             self.segment_settings = SegmentSettings::new(&settings.segments, window, cx);
+            self.screenshot_settings =
+                crate::screenshot::ScreenshotSettings::new(&settings.media.screenshot, window, cx);
             self.feed_settings = FeedSettings::new(&settings.feed.filters, window, cx);
             self.comment_keywords.clear(window, cx);
             self.dynamic_keywords.clear(window, cx);

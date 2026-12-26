@@ -15,7 +15,7 @@ use ui_kit::ui::player::{
     overlay::{ControlPolicy, ExpandedSidebar, ControlsOverlay, PlayerControls, bottom_scrim},
 };
 
-use super::{DetailView, Playback, PlaybackSurface, Progress, video::ActionSite};
+use super::{DetailView, PlaybackSurface, Progress, video::ActionSite};
 
 const SCRIM_HEIGHT: f32 = 96.;
 const DOCK_MAX_WIDTH: f32 = 960.;
@@ -155,9 +155,14 @@ impl PlayerControls for DetailView {
         self.toggle(window, cx);
     }
 
-    fn step_volume(&mut self, delta: f32, window: &mut Window, cx: &mut Context<Self>) -> u16 {
+    fn step_volume(
+        &mut self,
+        delta: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> player::VolumeHint {
         self.on_volume_action(player::volume::VolumeAction::Step(delta), window, cx);
-        self.player_volume().level
+        self.volume_hint()
     }
 
     fn control_policy(&self, window: &Window, cx: &gpui_kit::App) -> Option<ControlPolicy> {
@@ -167,11 +172,10 @@ impl PlayerControls for DetailView {
         {
             return None;
         }
-        let playing = matches!(
-            &self.playback,
-            Playback::Active { status, progress: Progress::Following | Progress::Seeking { .. }, .. }
-                if status.phase == Phase::Playing
-        );
+        let playing = self.playback.active().is_some_and(|active| {
+            matches!(active.progress, Progress::Following | Progress::Seeking { .. })
+                && active.status.phase == Phase::Playing
+        });
         let fullscreen = self.is_player_fullscreen(window);
         let held = !playing
             || self.media.audio_only
@@ -259,10 +263,7 @@ impl DetailView {
     ) -> Div {
         let transitioning = window.is_fullscreen_transitioning();
         let locked = self.controls_locked(window);
-        let active = match &self.playback {
-            Playback::Active { status, .. } => Some(status),
-            _ => None,
-        };
+        let active = self.playback.active().map(|active| &active.status);
         let immediate = locked
             || transitioning
             || (window.last_input_was_keyboard() && self.controls_focus.contains_focused(window, cx));

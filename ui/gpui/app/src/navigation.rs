@@ -28,7 +28,7 @@ use crate::{
 };
 
 pub(crate) use inactive::InactiveRoute;
-pub(crate) use returning::PlaybackReturn;
+pub(crate) use returning::{PlaybackCoordinator, PosterCapture};
 pub(crate) use snapshots::{PageSnapshot, PageSnapshotCache};
 pub(crate) use ui_core::navigation::{
     Destination, HomeTab, Library, MessageTab, MineTab, Page, PrimaryNavigationPosition, VisitKey,
@@ -42,6 +42,15 @@ const MAX_VISITS: usize = 64;
 pub(crate) type DetailSubscriptions = Rc<[Subscription; 7]>;
 
 impl Route {
+    pub(crate) fn has_overlay(&self, cx: &App) -> bool {
+        match self {
+            Self::Comments { view, .. } => view.read(cx).blocks_navigation(),
+            Self::Article { view, .. } => view.read(cx).has_overlay(cx),
+            Self::Dynamics { view, .. } => view.read(cx).has_overlay(cx),
+            _ => false,
+        }
+    }
+
     pub(crate) fn image_claim_scope(&self) -> ImageClaimScope {
         match self {
             Route::Dynamics { .. }
@@ -52,6 +61,12 @@ impl Route {
             _ => ImageClaimScope::Visit,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FavoritesOwner {
+    Mine(MineTab),
+    Section,
 }
 
 #[derive(Clone)]
@@ -77,7 +92,7 @@ pub enum Route {
     Favorites {
         view: Entity<crate::favorites_view::FavoritesView>,
         _events: Rc<Subscription>,
-        mine: Option<MineTab>,
+        owner: Option<FavoritesOwner>,
     },
     Detail {
         view: Entity<DetailView>,
@@ -144,7 +159,8 @@ impl Route {
     fn destination(&self) -> Option<Destination> {
         match self {
             Self::List(page, _) => Some(page.destination()),
-            Self::Favorites { mine: Some(_), .. } => Some(Destination::Me),
+            Self::Favorites { owner: Some(FavoritesOwner::Mine(_)), .. } => Some(Destination::Me),
+            Self::Favorites { owner: Some(FavoritesOwner::Section), .. } => Some(Destination::Favorites),
             Self::Live { .. } | Self::Archived(ArchivedRoute::Live(_)) => Some(Destination::Live),
             Self::Archived(ArchivedRoute::Inactive(route)) => route.destination(),
             Self::Dynamics { .. } => Some(Destination::Dynamics),
@@ -155,9 +171,17 @@ impl Route {
     pub(crate) fn mine_tab(&self) -> Option<MineTab> {
         match self {
             Self::List(Page::Mine(tab), _) => Some(*tab),
-            Self::Favorites { mine, .. } => *mine,
+            Self::Favorites { owner: Some(FavoritesOwner::Mine(tab)), .. } => Some(*tab),
             Self::Archived(ArchivedRoute::Inactive(route)) => route.mine_tab(),
             _ => None,
+        }
+    }
+
+    pub(crate) fn favorites_owner(&self) -> Option<FavoritesOwner> {
+        match self {
+            Self::Favorites { owner, .. } => *owner,
+            Self::List(Page::Section(Destination::Favorites), _) => Some(FavoritesOwner::Section),
+            _ => self.mine_tab().map(FavoritesOwner::Mine),
         }
     }
 }
@@ -255,7 +279,11 @@ impl Subpage {
             (Self::Settings(_), Route::List(Page::Settings(_), _)) => true,
             (Self::Browse(tab), Route::List(page, _)) => *page == tab.page(),
             (Self::Search(_), Route::List(Page::Section(Destination::Search), _)) => true,
-            (Self::Mine(tab), Route::List(Page::Mine(page), _)) => *page == tab.page(),
+            (Self::Mine(tab), Route::List(page, _)) => {
+                *page == Page::Mine(tab.page())
+                    || (matches!(tab, crate::mine::MineSubpage::Offline(_))
+                        && page.library() == Some(Library::Offline))
+            }
             (Self::Space(tab), Route::List(Page::Mine(MineTab::Media), _)) => tab.is_media(),
             (Self::Dynamics(_), Route::Dynamics { .. })
             | (Self::Space(_), Route::Space { .. } | Route::List(Page::Mine(MineTab::Profile), _)) => {
@@ -347,7 +375,15 @@ impl History {
         if !matches!(
             target,
             Page::Mine(MineTab::Library(_))
-                | Page::Section(Destination::Anime | Destination::Film | Destination::Live)
+                | Page::Section(
+                    Destination::Anime
+                        | Destination::Film
+                        | Destination::Live
+                        | Destination::WatchLater
+                        | Destination::Favorites
+                        | Destination::History
+                        | Destination::Offline
+                )
         ) {
             return None;
         }
@@ -911,5 +947,37 @@ mod tests {
         assert!(history.subpage() == Some(Subpage::Search(Category::Bangumi)));
         assert!(history.travel(1));
         assert!(history.subpage() == Some(Subpage::Search(Category::Film)));
+    }
+
+    #[test]
+    fn standalone_library_sections_stay_independent_from_mine_tabs_and_keep_offline_subpages() {
+        for destination in [
+            Destination::WatchLater,
+            Destination::Favorites,
+            Destination::History,
+            Destination::Offline,
+        ] {
+            let page = Page::Section(destination);
+            let route = PageState::list(page, ScrollHandle::new(), PageContent::Plain);
+            assert_eq!(route.destination(), Some(destination));
+            assert_eq!(route.mine_tab(), None);
+            assert_eq!(
+                route.favorites_owner(),
+                (destination == Destination::Favorites).then_some(FavoritesOwner::Section)
+            );
+        }
+
+        let offline = PageState::list(
+            Page::Section(Destination::Offline),
+            ScrollHandle::new(),
+            PageContent::Plain,
+        );
+        let queue =
+            Subpage::Mine(crate::mine::MineSubpage::Offline(crate::offline_view::OfflineTab::Queue));
+        assert!(queue.belongs_to(&offline));
+        let mut history = History::new(offline.clone());
+        history.push_at(offline, Some(queue.clone()));
+        assert_eq!(history.destination(), Some(Destination::Offline));
+        assert!(history.subpage() == Some(queue));
     }
 }

@@ -21,7 +21,7 @@ use ui_core::services::CurrentSettings;
 use ui_core::shortcuts::Shortcut;
 use ui_kit::ui::{self, player::statistics};
 
-use super::super::{FullscreenMode, Load, Playback, seek};
+use super::super::{FullscreenMode, Load, seek};
 use super::{ControlLayout, ControlPanel, DetailView};
 
 impl DetailView {
@@ -35,7 +35,7 @@ impl DetailView {
         if self.controls_locked(window) {
             return stage.into_any_element();
         }
-        let active = matches!(self.playback, Playback::Active { .. });
+        let active = self.playback.is_active();
         let video = !self.media.audio_only;
         let can_capture = video && self.frame.read(cx).current.is_some();
         let can_copy = self.share_position().is_some();
@@ -65,7 +65,7 @@ impl DetailView {
                     }
                 },
             )))
-            .item(row("截取当前帧", "camera", can_capture, DetailView::take_screenshot))
+            .item(row("截取当前画面", "camera", can_capture, DetailView::take_screenshot))
             .separator()
             .item(row("顺时针旋转 90°", "rotate-cw", video, |view, _, cx| view.rotate_clockwise(cx)))
             .item(row("单集循环", "repeat", active, |view, _, cx| view.toggle_repeat(cx)).checked(repeat))
@@ -82,7 +82,7 @@ impl DetailView {
                     },
                 ))
             } else { menu }
-        }).into_any_element()
+        }).occlude(true).into_any_element()
     }
 
     fn detach_player(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -214,10 +214,7 @@ impl DetailView {
         cx: &Context<Self>,
     ) -> Div {
         statistics::Panel {
-            status: match &self.playback {
-                Playback::Active { status, .. } => Some(status),
-                _ => None,
-            },
+            status: self.playback.active().map(|active| active.status.as_ref()),
             media_id: self.statistics_media_id(),
             mode: Mode::vod(self.media.audio_only),
             rates: if self.media.audio_only {
@@ -389,7 +386,7 @@ impl DetailView {
             .when(video && (!fullscreen || self.options.show_screenshot), |panel| {
                 panel.child(row(
                     self.screenshot_button(cx)
-                        .label("截取当前帧")
+                        .label("截取当前画面")
                         .disabled(status.is_none()),
                     "camera",
                     Some(Shortcut::Screenshot),

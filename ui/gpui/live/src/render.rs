@@ -20,7 +20,7 @@ use ui_kit::ui::player::{MiniPlayerContent, frame::render_frame};
 
 use ui_core::actions::ShareMessage;
 use ui_core::preferences::media::{CdnKind, LiveDisplay, SuperChatDisplay};
-use ui_core::shortcuts::{Shortcut, ShortcutBindings};
+use ui_core::shortcuts::Shortcut;
 use ui_kit::ui::player::shutdown;
 use ui_kit::ui::{
     self, Palette,
@@ -56,19 +56,22 @@ impl Render for LiveView {
         let expanded = fullscreen || theater;
         let palette = self.palette;
         self.sync_control_visibility(false, window, cx);
+        let hidden =
+            !self.controls_shown(window) && !self.controls_locked && self.focus.is_focused(window);
+        let mut root_context = gpui_kit::KeyContext::default();
+        root_context.add("LivePage");
+        if hidden {
+            root_context.add(HIDDEN_CONTROLS);
+        }
         let root = div()
             .id("live-room")
-            .when(
-                !self.controls_shown(window) && !self.controls_locked && self.focus.is_focused(window),
-                |root| {
-                    root.key_context(HIDDEN_CONTROLS).on_action(cx.listener(
-                        |view, action: &FullscreenTab, window, cx| {
-                            view.show_controls(window, cx);
-                            focus_revealed_controls(action.0, window, cx);
-                        },
-                    ))
-                },
-            )
+            .key_context(root_context)
+            .when(hidden, |root| {
+                root.on_action(cx.listener(|view, action: &FullscreenTab, window, cx| {
+                    view.show_controls(window, cx);
+                    focus_revealed_controls(action.0, window, cx);
+                }))
+            })
             .capture_key_down(cx.listener(|view, event: &gpui_kit::KeyDownEvent, window, cx| {
                 if view.pressed_keys.capture_playback_space_down(
                     event,
@@ -88,20 +91,7 @@ impl Render for LiveView {
                 );
             }))
             .on_key_down(cx.listener(|view, event: &gpui_kit::KeyDownEvent, window, cx| {
-                if view.player_window.in_pip() || player::input::editing_input(window) {
-                    return;
-                }
-                let Some(shortcut) = ShortcutBindings::resolve(&event.keystroke, cx) else {
-                    return;
-                };
-                if !view.shortcut_region(shortcut, window, cx) {
-                    return;
-                }
-                if view.handle_playback_key(shortcut, event, window, cx)
-                    || player::input::playback_character(&event.keystroke)
-                {
-                    cx.stop_propagation();
-                }
+                view.on_key_down(event, window, cx);
             }))
             .on_key_up(cx.listener(|view, event, _, cx| {
                 if view.on_key_up(event) {
@@ -256,6 +246,9 @@ impl LiveView {
         div()
             .id("live-chat-region")
             .track_focus(self.chat_region())
+            .when(self.can_focus_player(), |region| {
+                region.on_any_mouse_down(player::input::keep_player_focus_on_pointer(self.focus.clone()))
+            })
             .key_context("LiveChat")
             .bg(self.palette.surface_fill())
             .border_1()
@@ -281,7 +274,7 @@ impl LiveView {
         let stage = self
             .stage(available, expanded, recovery, output, self.fit, cx)
             .children(fullscreen.then(|| self.fullscreen_super_chat(available[0])).flatten())
-            .children(self.hint.render(window, cx).map(|hint| {
+            .children(self.hint.render(self.palette.player().accent, window, cx).map(|hint| {
                 hint.when(fullscreen, |hint| hint.top(ui::rem(player::FULLSCREEN_HEADER_HEIGHT)))
             }))
             .children(shutdown::Timer::badge(&self.timer, cx).map(|badge| {
@@ -309,7 +302,18 @@ impl LiveView {
             .on_mouse_move(cx.listener(|view, _, window, cx| {
                 view.show_controls(window, cx);
             }))
+            .capture_any_mouse_down(cx.listener(|view, event: &gpui_kit::MouseDownEvent, window, cx| {
+                if event.button == MouseButton::Left {
+                    let suppress = view.control_menu.active().is_some()
+                        || view.editing_player_chat(window, cx)
+                        || gpui_kit::base::GlobalState::is_in_deferred_context(cx);
+                    view.overlay.capture_stage_press(suppress);
+                }
+            }))
             .on_click(cx.listener(|view, event: &ClickEvent, window, cx| {
+                if matches!(event, ClickEvent::Mouse(_)) && view.overlay.take_suppressed_stage_press() {
+                    return;
+                }
                 if window.last_input_was_touch() && !view.controls_locked && event.standard_click() {
                     view.touch_tap(
                         matches!(event, ClickEvent::Mouse(mouse) if mouse.up.click_count == 2),
@@ -333,6 +337,14 @@ impl LiveView {
                 }),
             )
             .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view, _, _, _| view.overlay.clear_stage_press()),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|view, _, _, _| view.overlay.clear_stage_press()),
+            )
+            .on_mouse_up(
                 MouseButton::Middle,
                 cx.listener(|view, _, window, cx| {
                     if !view.audio_only {
@@ -353,13 +365,24 @@ impl LiveView {
             });
         let view = cx.weak_entity();
         let detach = self.can_detach();
+        let can_capture = self.frame.read(cx).current.is_some();
         if self.audio_only || self.controls_locked {
             return stage.into_any_element();
         }
         stage
             .context_menu(move |menu, _, _| {
+                let screenshot = view.clone();
                 let view = view.clone();
                 menu.item(
+                    PopupMenuItem::new("截取当前画面")
+                        .icon(Icon::empty().path("iconoir/camera.svg"))
+                        .disabled(!can_capture)
+                        .on_click(move |_, window, cx| {
+                            let _ = screenshot.update(cx, |view, cx| view.take_screenshot(window, cx));
+                        }),
+                )
+                .separator()
+                .item(
                     PopupMenuItem::new("在独立窗口播放")
                         .icon(IconName::ExternalLink)
                         .disabled(!detach)
@@ -375,6 +398,7 @@ impl LiveView {
                         }),
                 )
             })
+            .occlude(true)
             .into_any_element()
     }
 
@@ -761,6 +785,14 @@ impl LiveView {
 
     fn live_tools(&self, fullscreen: bool, palette: Palette, cx: &Context<Self>) -> Div {
         let active = self.active().is_some();
+        let can_capture = !self.audio_only && self.frame.read(cx).current.is_some();
+        let show_screenshot = !fullscreen
+            || cx
+                .global::<ui_core::services::LocalHistory>()
+                .store()
+                .ok()
+                .and_then(|store| store.player_options().ok())
+                .is_none_or(|options| options.show_screenshot);
         let tools = div()
             .flex()
             .flex_col()
@@ -775,6 +807,17 @@ impl LiveView {
                             })),
                     )
                     .child(self.tool_page(ToolPage::Picture, "resize-corner", "画面比例", palette, cx))
+            })
+            .when(!self.audio_only && show_screenshot, |tools| {
+                tools.child(
+                    player::menu_row(Button::new("live-screenshot").label("截取当前画面"), "camera")
+                        .children(player::menu_shortcut(Shortcut::Screenshot, cx))
+                        .disabled(!can_capture)
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.dismiss_control_menu(window, cx);
+                            view.take_screenshot(window, cx);
+                        })),
+                )
             })
             .when(!self.audio_only, |tools| {
                 tools.child(
@@ -1387,6 +1430,10 @@ impl PipSource for LiveView {
             timeline: None,
             can_refresh: true,
         }
+    }
+
+    fn pip_volume(&self) -> player::VolumeHint {
+        self.volume_hint()
     }
 
     fn pip_action(&mut self, action: PipAction, window: &mut Window, cx: &mut Context<Self>) {

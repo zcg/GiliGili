@@ -29,7 +29,7 @@ pub(crate) use theater::TheaterView;
 use platform::desktop::SidebarPrefs;
 pub(crate) use ui_kit::ui::toolbar::{ToolbarButton, ToolbarTab};
 
-use super::{Destination, PrimaryNavigationPosition, reselect::Reselect};
+use super::{Destination, Library, PrimaryNavigationPosition, reselect::Reselect};
 use crate::{
     MainView, NavigatePrimary, account_view, messages_view,
     preferences::NavigationLayout,
@@ -395,12 +395,12 @@ impl MainView {
         let SidebarLayout { width, label_reveal, resizable, .. } = layout;
         let rail = Sidebar::rail_width(scale);
         let horizontal_inset = (rail - RAIL_BUTTON_SIZE * scale) / 2.;
-        let count = self.settings.navigation.primary_destinations().count()
-            + self.settings.navigation.sidebar_tools().count();
+        let main: Vec<_> = self.settings.navigation.primary_destinations().collect();
+        let library: Vec<_> = self.settings.navigation.sidebar_library().collect();
+        let tools: Vec<_> = self.settings.navigation.sidebar_tools().collect();
+        let count = main.len() + library.len() + tools.len();
         let [gap, vertical_inset, separator] = sidebar_spacing(height, scale, label_reveal, count);
         let expanded = self.settings.window.sidebar.expanded;
-        let main = self.settings.navigation.primary_destinations();
-        let tools = self.settings.navigation.sidebar_tools();
         let sidebar = div()
             .flex()
             .flex_none()
@@ -419,11 +419,40 @@ impl MainView {
                     .min_h_0()
                     .py(px(vertical_inset))
                     .px(px(horizontal_inset))
-                    .child(div().id("sidebar-scroll").flex_1().min_h_0().overflow_y_scroll().child(
-                        div().flex().flex_col().gap(px(gap)).children(main.map(|destination| {
-                            self.navigation_item(destination, active, Some(label_reveal), palette, cx)
-                        })),
-                    ))
+                    .child(
+                        div().id("sidebar-scroll").flex_1().min_h_0().overflow_y_scroll().child(
+                            div()
+                                .min_h_full()
+                                .flex()
+                                .flex_col()
+                                .justify_between()
+                                .gap(px(gap))
+                                .child(div().flex().flex_col().gap(px(gap)).children(
+                                    main.into_iter().map(|destination| {
+                                        self.navigation_item(
+                                            destination,
+                                            active,
+                                            Some(label_reveal),
+                                            palette,
+                                            cx,
+                                        )
+                                    }),
+                                ))
+                                .when(!library.is_empty(), |upper| {
+                                    upper.child(div().flex().flex_col().gap(px(gap)).children(
+                                        library.into_iter().map(|destination| {
+                                            self.navigation_item(
+                                                destination,
+                                                active,
+                                                Some(label_reveal),
+                                                palette,
+                                                cx,
+                                            )
+                                        }),
+                                    ))
+                                }),
+                        ),
+                    )
                     .child(
                         div()
                             .flex()
@@ -434,7 +463,7 @@ impl MainView {
                             .gap(px(gap))
                             .border_t_1()
                             .border_color(palette.panel_border())
-                            .children(tools.map(|destination| {
+                            .children(tools.into_iter().map(|destination| {
                                 self.navigation_item(
                                     destination,
                                     active,
@@ -552,6 +581,11 @@ impl MainView {
             .h(px(BOTTOM_HEIGHT * scale))
             .border_t_1()
             .track_focus(&self.bottom_navigation_focus)
+            .on_any_mouse_down(cx.listener(|view, _, window, cx| {
+                if !window.default_prevented() && view.focus_playback_page_on_pointer(window, cx) {
+                    window.prevent_default();
+                }
+            }))
             .children(
                 destinations
                     .into_iter()
@@ -679,6 +713,7 @@ impl MainView {
             ),
             key => (icon, key),
         };
+        let tooltip = destination.library().map_or(destination.label(), Library::label);
         let button = nav_button(
             ("navigate", destination as usize),
             icon,
@@ -688,8 +723,9 @@ impl MainView {
             scale,
             palette,
         )
+        .tooltip(tooltip)
         .when_some(position, |button, position| {
-            button.tooltip_with_action(destination.label(), &NavigatePrimary(position), Some("Global"))
+            button.tooltip_with_action(tooltip, &NavigatePrimary(position), Some("Global"))
         })
         .when(me, |button| button.tooltip(label.clone()))
         .on_hover(cx.listener(move |view, hovered, _, cx| {
@@ -1085,4 +1121,95 @@ fn sidebar_motion_keeps_content_centered_and_commits_width_once() {
     cx.update(|_, cx| cx.set_reduce_motion(true));
     prefs.expanded = false;
     assert_eq!(sample(cx, prefs, 800., now, RAIL), RAIL);
+}
+
+#[test]
+fn sidebar_library_items_anchor_above_the_tools_divider_when_space_allows() {
+    use gpui_kit::{TestAppContext, TestDispatcher};
+
+    struct Layout {
+        height: f32,
+    }
+
+    impl Render for Layout {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let [gap, vertical_inset, separator] = sidebar_spacing(self.height, 1., 0., 10);
+            let slot = |name: &'static str| {
+                div()
+                    .h(px(RAIL_BUTTON_SIZE))
+                    .w_full()
+                    .debug_selector(move || name.into())
+            };
+            div()
+                .flex()
+                .flex_col()
+                .w(px(RAIL))
+                .h(px(self.height))
+                .py(px(vertical_inset))
+                .child(
+                    div().id("sidebar-scroll").flex_1().min_h_0().overflow_y_scroll().child(
+                        div()
+                            .min_h_full()
+                            .flex()
+                            .flex_col()
+                            .justify_between()
+                            .gap(px(gap))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(gap))
+                                    .child(slot("home"))
+                                    .child(slot("film")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(gap))
+                                    .child(slot("watch_later"))
+                                    .child(slot("favorites")),
+                            ),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .flex_col()
+                        .mt(px(separator))
+                        .pt(px(separator))
+                        .gap(px(gap))
+                        .border_t_1()
+                        .debug_selector(|| "tools".into())
+                        .child(slot("messages"))
+                        .child(slot("settings"))
+                        .child(slot("me")),
+                )
+        }
+    }
+
+    let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+    let (view, cx) = app.add_window_view(|_, _| Layout { height: 760. });
+    let measure = |cx: &mut gpui_kit::VisualTestContext, height| {
+        view.update(cx, |layout, cx| {
+            layout.height = height;
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        (
+            cx.debug_bounds("film").unwrap(),
+            cx.debug_bounds("watch_later").unwrap(),
+            cx.debug_bounds("favorites").unwrap(),
+            cx.debug_bounds("tools").unwrap(),
+        )
+    };
+
+    let (film, watch_later, favorites, tools) = measure(cx, 760.);
+    assert!(watch_later.top() - film.bottom() > px(100.));
+    assert!((tools.top() - favorites.bottom() - px(10.)).abs() <= px(1.5));
+
+    let (film, watch_later, favorites, _) = measure(cx, 320.);
+    assert!(watch_later.top() >= film.bottom());
+    assert!(favorites.top() >= watch_later.bottom());
 }

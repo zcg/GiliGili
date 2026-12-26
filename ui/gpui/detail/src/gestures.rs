@@ -8,7 +8,7 @@ use gpui_kit::{
 
 use ui_core::services::LocalHistory;
 
-use super::{DetailView, Playback, fullscreen::HoldTrigger, input::Direction};
+use super::{DetailView, fullscreen::HoldTrigger, input::Direction};
 
 const DOUBLE_CLICK_DELAY: Duration = Duration::from_millis(500);
 
@@ -32,6 +32,17 @@ impl DetailView {
         }
     }
 
+    pub(super) fn capture_stage_press(&mut self, window: &Window, cx: &Context<Self>) {
+        let suppress = self.control_menu.active().is_some()
+            || self.has_action_popover_open()
+            || self.editing_danmaku(window, cx)
+            || gpui_kit::base::GlobalState::is_in_deferred_context(cx);
+        if suppress {
+            self.pending_stage_click.take();
+        }
+        self.overlay.capture_stage_press(suppress);
+    }
+
     pub(super) fn stage_clicks(&self, cx: &Context<Self>) -> Div {
         let view = cx.weak_entity();
         let hold = canvas(
@@ -49,6 +60,9 @@ impl DetailView {
                             if !window.default_prevented() && hitbox.is_hovered(window) =>
                         {
                             owner.update(cx, |view, cx| {
+                                if view.overlay.stage_press_suppressed() {
+                                    return;
+                                }
                                 view.pending_stage_click.take();
                                 view.begin_speed_hold(HoldTrigger::Touch, window, cx);
                                 if view.speed_hold.applied() {
@@ -101,14 +115,14 @@ impl DetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(event, ClickEvent::Mouse(_)) && self.overlay.take_suppressed_stage_press() {
+            return;
+        }
         if !event.standard_click() || self.controls_locked(window) || self.speed_hold.applied() {
             return;
         }
         let double_click = matches!(event, ClickEvent::Mouse(mouse) if mouse.up.click_count == 2);
-        if window.last_input_was_touch()
-            && !self.media.audio_only
-            && matches!(self.playback, Playback::Active { .. })
-        {
+        if window.last_input_was_touch() && !self.media.audio_only && self.playback.is_active() {
             self.pending_stage_click.take();
             if double_click && let Some(direction) = direction {
                 self.seek_stage(direction, cx);
@@ -123,8 +137,7 @@ impl DetailView {
         if let Some(pending) = self.pending_stage_click.take() {
             if double_click {
                 let seek_direction = direction.filter(|direction| {
-                    Some(*direction) == pending.direction
-                        && matches!(self.playback, Playback::Active { .. })
+                    Some(*direction) == pending.direction && self.playback.is_active()
                 });
                 if let Some(direction) = seek_direction {
                     self.seek_stage(direction, cx);

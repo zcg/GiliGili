@@ -38,10 +38,11 @@ use ui_kit::ui::{
     Palette,
     cdn::{CdnProbe, playing_cdn},
     player::{
-        BackgroundAudio, Hint, MiniPlayerToggle,
+        BackgroundAudio, Hint, MiniPlayerToggle, VolumeHint,
         frame::VideoFrame,
         input::{FullscreenMode, PressedKeys},
         menu::{ControlMenu, MenuPanel},
+        overlay::{ControlsOverlay, PlayerControls},
         pip::PlayerWindow,
         shutdown, statistics,
         volume::{VolumeAction, VolumeControl},
@@ -51,7 +52,6 @@ use ui_kit::ui::{
 use self::{anchor::Anchor, chat::Chat, messages::Messages};
 pub use presentation::RoomStatus;
 use presentation::ExpandedChat;
-use ui_kit::ui::player::overlay::ControlsOverlay;
 use related::RelatedRooms;
 pub use snapshot::{LiveSnapshot, LiveVisit};
 
@@ -187,7 +187,6 @@ pub struct LiveView {
     fullscreen_focus: Option<FocusHandle>,
     hint: Hint,
     volume: VolumeControl,
-    screenshot: Option<Task<()>>,
     fit: PictureFit,
     streams: Option<AvailableStreams>,
     quality: Option<u32>,
@@ -311,7 +310,6 @@ impl LiveView {
             fullscreen_focus: None,
             hint: Default::default(),
             volume,
-            screenshot: None,
             fit: controls.map_or(PictureFit::Auto, |controls| controls.fit),
             start_paused: controls.is_some_and(|controls| controls.paused),
             streams: None,
@@ -512,7 +510,6 @@ impl LiveView {
         self.details_open = false;
         self.hint.clear();
         self.volume.reset_input();
-        self.screenshot.take();
         self.state = State::Idle;
         self.streams = None;
         self.close_control_panel();
@@ -690,11 +687,17 @@ impl LiveView {
                 return;
             }
             #[cfg(target_os = "macos")]
+            TrackCommand::Menu(MenuAction::Screenshot) => {
+                if !self.audio_only {
+                    self.take_screenshot(window, cx);
+                }
+                return;
+            }
+            #[cfg(target_os = "macos")]
             TrackCommand::Menu(
                 MenuAction::Captions
                 | MenuAction::Rate(_)
                 | MenuAction::Repeat
-                | MenuAction::Screenshot
                 | MenuAction::Rotate
                 | MenuAction::CopyTimeLink
                 | MenuAction::Stats,
@@ -730,6 +733,10 @@ impl LiveView {
         self.volume.effective(self.prefs.volume)
     }
 
+    fn volume_hint(&self) -> VolumeHint {
+        self.volume.hint(self.prefs.volume)
+    }
+
     fn on_volume_action(&mut self, action: VolumeAction, window: &mut Window, cx: &mut Context<Self>) {
         let change = self.volume.apply(action, &mut self.prefs.volume, window, cx);
         if let Some(level) = change.level {
@@ -746,6 +753,14 @@ impl LiveView {
         }
         if let Some(level) = change.committed {
             cx.emit(MediaChange::Volume(level));
+        }
+        if action.shows_hud()
+            && self.surface == PlaybackSurface::Page
+            && !self.player_window.in_pip()
+            && !self.audio_only
+            && !self.control_menu.is_open_for(Panel::Volume)
+        {
+            self.show_volume_hint(self.volume_hint(), window, cx);
         }
     }
 
@@ -996,6 +1011,10 @@ impl LiveView {
         &self.focus
     }
 
+    pub fn can_focus_player(&self) -> bool {
+        !self.audio_only && !self.player_window.in_pip()
+    }
+
     fn can_open_pip(&self, window: &Window) -> bool {
         !self.audio_only
             && self.surface != PlaybackSurface::Embedded
@@ -1018,11 +1037,18 @@ impl LiveView {
     fn sync_menu_controls(&self, window: &Window, cx: &App) {
         if let Some(active) = self.active() {
             let pip = self.menu_pip(window, cx);
+            #[cfg(target_os = "macos")]
+            let video = (!self.audio_only).then(|| media_session::VideoMenuControls {
+                screenshot: self.frame.read(cx).current.is_some(),
+                rotate: false,
+                stats: false,
+            });
             active.media_track.update_menu_controls(|controls| {
                 controls.pip = pip;
                 #[cfg(target_os = "macos")]
                 {
                     controls.theater = self.theater_shortcut_available(window).then_some(self.theater);
+                    controls.video = video;
                 }
             });
         }
@@ -1071,6 +1097,12 @@ impl LiveView {
         let pip = self.menu_pip(window, cx);
         #[cfg(target_os = "macos")]
         let theater = self.theater_shortcut_available(window).then_some(self.theater);
+        #[cfg(target_os = "macos")]
+        let video = (!self.audio_only).then(|| media_session::VideoMenuControls {
+            screenshot: self.frame.read(cx).current.is_some(),
+            rotate: false,
+            stats: false,
+        });
         let State::Active(active) = &mut self.state else {
             return false;
         };
@@ -1091,7 +1123,7 @@ impl LiveView {
                 &status,
                 None,
                 true,
-                MenuControls {
+                Some(MenuControls {
                     muted: level == 0,
                     pip,
                     #[cfg(target_os = "macos")]
@@ -1099,8 +1131,10 @@ impl LiveView {
                     danmaku: (!self.audio_only).then_some(self.prefs.live_display.danmaku),
                     #[cfg(target_os = "macos")]
                     pinned: self.player_window.is_pinned(),
+                    #[cfg(target_os = "macos")]
+                    video,
                     ..Default::default()
-                },
+                }),
                 None,
             );
             let started = self.auto_fullscreen.take_on_start(&status.phase);
@@ -1115,7 +1149,13 @@ impl LiveView {
             self.sync_playback_resources(window, cx);
             self.sync_trace(window, cx);
         } else {
-            active.media_track.update_menu_controls(|controls| controls.pip = pip);
+            active.media_track.update_menu_controls(|controls| {
+                controls.pip = pip;
+                #[cfg(target_os = "macos")]
+                {
+                    controls.video = video;
+                }
+            });
         }
         if changed {
             cx.notify();

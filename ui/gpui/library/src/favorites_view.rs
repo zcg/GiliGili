@@ -8,9 +8,11 @@ use directory::{CollapsedGroups, Directory};
 use paging::{Append, Page, Resources};
 
 use std::{
+    cell::Cell,
     collections::{BTreeSet, HashMap},
     num::NonZeroU64,
     path::PathBuf,
+    rc::Rc,
     sync::Arc,
     time::Duration,
 };
@@ -19,9 +21,9 @@ use app_core::{
     Application, RequestError, VideoCard,
     accounts::Purpose,
     favorites::{
-        FavoriteCategory, FavoriteOrder, FavoritePage, FavoriteResource, FavoriteScope, Folder,
-        FolderChange, FolderDraft, MANUAL_SORT_LIMIT, NoteKind, PAGE_SIZE, ResourceId, SubscriptionId,
-        Transfer, default_folder,
+        FavoriteCategory, FavoriteEntryTarget, FavoriteOrder, FavoritePage, FavoriteResource,
+        FavoriteScope, Folder, FolderChange, FolderDraft, MANUAL_SORT_LIMIT, NoteKind, PAGE_SIZE,
+        ResourceId, SubscriptionId, Transfer, default_folder,
     },
     links::{LinkTarget, VideoLink},
     list::ListAction,
@@ -33,7 +35,11 @@ use app_core::{
 use gpui_kit::{
     App, Context, Entity, EventEmitter, PathPromptOptions, ScrollHandle, Subscription, Task, Window,
     base::input::{InputEvent, InputState, TextareaState},
-    component::WindowExt,
+    component::{
+        Disableable, Sizable, WindowExt,
+        button::{Button, ButtonVariants},
+        notification::{Notification, NotificationDelivery},
+    },
     prelude::*,
 };
 use http::HeaderValue;
@@ -41,7 +47,7 @@ use reorder::OrderList;
 
 use ui_core::accounts::VideoIdentity;
 
-use ui_core::snapshot::{LoadMode, Read, publish_follow_change};
+use ui_core::snapshot::{LoadMode, publish_follow_change};
 use ui_core::accounts::AccountChanges;
 use ui_core::incognito::Incognito;
 use ui_kit::ui::{self, ConfirmAction, Palette, page::MediaLayout};
@@ -159,6 +165,7 @@ enum SearchScope {
 
 #[derive(Default)]
 struct CollectionDetails {
+    continuation: Option<(ui_core::playback::ResumeScope, app_core::list::Continuation)>,
     info: Option<Folder>,
     subscribed: Option<bool>,
 }
@@ -264,6 +271,73 @@ fn write_folder_change(
     }
 }
 
+struct RemovedResource {
+    uid: NonZeroU64,
+    folder: NonZeroU64,
+    id: ResourceId,
+    item: FavoriteResource,
+    index: usize,
+    keyword: String,
+    order: FavoriteOrder,
+    reverse: bool,
+    undone: Cell<bool>,
+}
+
+#[derive(Default)]
+enum PageState {
+    #[default]
+    Idle,
+    Loading {
+        _task: Task<()>,
+    },
+    Ready {
+        page: Page,
+        refresh: Option<Task<()>>,
+    },
+    Failed(RequestError),
+}
+
+impl PageState {
+    fn ready(page: Page) -> Self {
+        Self::Ready { page, refresh: None }
+    }
+
+    fn from_result(result: Result<Page, RequestError>) -> Self {
+        match result {
+            Ok(page) => Self::ready(page),
+            Err(error) => Self::Failed(error),
+        }
+    }
+
+    fn page(&self) -> Option<&Page> {
+        match self {
+            Self::Ready { page, .. } => Some(page),
+            Self::Idle | Self::Loading { .. } | Self::Failed(_) => None,
+        }
+    }
+
+    fn page_mut(&mut self) -> Option<&mut Page> {
+        match self {
+            Self::Ready { page, .. } => Some(page),
+            Self::Idle | Self::Loading { .. } | Self::Failed(_) => None,
+        }
+    }
+
+    fn is_loading(&self) -> bool {
+        matches!(self, Self::Loading { .. })
+    }
+
+    fn is_refreshing(&self) -> bool {
+        matches!(self, Self::Ready { refresh: Some(_), .. })
+    }
+
+    fn cancel_refresh(&mut self) {
+        if let Self::Ready { refresh, .. } = self {
+            *refresh = None;
+        }
+    }
+}
+
 pub struct FavoritesView {
     directory: Option<Directory>,
     reset_input: bool,
@@ -280,7 +354,6 @@ pub struct FavoritesView {
     search_delay: Option<Task<()>>,
     folders: Vec<Folder>,
     folder_refresh: Option<Task<()>>,
-    page_refresh: Option<Task<()>>,
     content_revision: u64,
     details: CollectionDetails,
     layout: MediaLayout,
@@ -289,10 +362,13 @@ pub struct FavoritesView {
     uid: Option<NonZeroU64>,
     revision: u64,
     work: Option<Task<()>>,
-    data: Read<Page>,
+    pending_removals: HashMap<(NonZeroU64, ResourceId), Task<()>>,
+    pending_undos: HashMap<(NonZeroU64, ResourceId), Task<()>>,
+    data: PageState,
     panel: Option<Panel>,
     palette: Palette,
     width: f32,
+    content_width: Option<f32>,
     scroll: ScrollHandle,
 }
 
@@ -429,7 +505,6 @@ impl FavoritesView {
             search_delay: None,
             folders: Vec::new(),
             folder_refresh: None,
-            page_refresh: None,
             content_revision: 0,
             details: CollectionDetails::default(),
             layout: options.layout,
@@ -438,10 +513,13 @@ impl FavoritesView {
             uid: None,
             revision,
             work: None,
-            data: Read::Idle,
+            pending_removals: HashMap::new(),
+            pending_undos: HashMap::new(),
+            data: PageState::Idle,
             panel: None,
             palette: Palette::LIGHT,
             width: 720.,
+            content_width: None,
             scroll: ScrollHandle::new(),
         };
         if view.searchable() && view.input.read(cx).value().trim() != view.keyword {
@@ -471,12 +549,22 @@ impl FavoritesView {
         }
     }
 
-    pub fn set_layout(&mut self, width: f32, palette: Palette, cx: &mut Context<Self>) {
-        if (self.palette, self.width) != (palette, width) {
+    pub fn set_layout(
+        &mut self,
+        width: f32,
+        content_width: Option<f32>,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> ui_kit::ui::grid::CardGrid {
+        if (self.palette, self.width, self.content_width) != (palette, width, content_width) {
             self.palette = palette;
             self.width = width;
+            self.content_width = content_width;
             cx.notify();
         }
+        let settings = &cx.global::<ui_core::services::CurrentSettings>().0;
+        let width = content_width.unwrap_or_else(|| (width - self.directory_width(width, cx)).max(1.));
+        self.layout.row_grid_with_metadata(width, settings, false).0
     }
 
     pub fn activate(&mut self, cx: &mut Context<Self>) {
@@ -492,7 +580,9 @@ impl FavoritesView {
 
     fn refresh_stale_folder(&mut self, cx: &mut Context<Self>) {
         if !self.busy()
-            && self.page_refresh.is_none()
+            && self.pending_removals.is_empty()
+            && self.pending_undos.is_empty()
+            && !self.data.is_refreshing()
             && self.batch_selection.is_none()
             && let Some(id) = self.current_folder()
             && self
@@ -500,7 +590,7 @@ impl FavoritesView {
                 .as_ref()
                 .and_then(|directory| directory.loaded)
                 .is_some_and(|at| at.elapsed() >= snapshots::LIBRARY_FRESH)
-            && matches!(&self.data, Read::Ready(Page::Resources(resources)) if resources.items.len() <= PAGE_SIZE as usize && !matches!(resources.next, Append::Loading { .. }))
+            && matches!(self.data.page(), Some(Page::Resources(resources)) if resources.items.len() <= PAGE_SIZE as usize && !matches!(resources.next, Append::Loading { .. }))
             && self.scroll.offset().y == gpui_kit::Pixels::ZERO
             && let Ok(Some(reader)) = VideoIdentity::selected(&ui_core::services::application(cx))
             && self.uid == Some(reader.mid())
@@ -516,6 +606,8 @@ impl FavoritesView {
         }
         self.revision = revision;
         self.work = None;
+        self.pending_removals.clear();
+        self.pending_undos.clear();
         self.folder_refresh = None;
         self.folders.clear();
         if self.directory.is_some() {
@@ -542,7 +634,141 @@ impl FavoritesView {
     }
 
     fn busy(&self) -> bool {
-        matches!(self.data, Read::Loading { .. }) || self.work.is_some()
+        self.data.is_loading() || self.work.is_some()
+    }
+
+    pub(super) fn is_resource_pending(&self, folder: NonZeroU64, id: ResourceId) -> bool {
+        self.pending_removals.contains_key(&(folder, id))
+            || self.pending_undos.contains_key(&(folder, id))
+    }
+
+    fn adjust_folder_count(&mut self, folder: NonZeroU64, delta: i64, cx: &mut Context<Self>) {
+        if delta == 0 {
+            return;
+        }
+        if let Some(entry) = self.folders.iter_mut().find(|entry| entry.id == folder) {
+            entry.media_count = entry.media_count.saturating_add_signed(delta);
+        }
+        if let Some(info) = &mut self.details.info
+            && info.id == folder
+        {
+            info.media_count = info.media_count.saturating_add_signed(delta);
+        }
+        if let Some(directory) = &mut self.directory {
+            directory.invalidate_recent(&[folder]);
+        }
+        let persist = cx.try_global::<Incognito>().is_none_or(|mode| !mode.is_enabled());
+        if persist && let Some(uid) = self.uid {
+            let api = ui_core::services::application(cx);
+            let store = api.snapshots();
+            let revision = store.revision();
+            let snapshot = snapshots::favorite_folders(uid);
+            if let Some(mut folders) = snapshot.read(store).into_value()
+                && let Some(entry) = folders.iter_mut().find(|entry| entry.id == folder)
+            {
+                entry.media_count = entry.media_count.saturating_add_signed(delta);
+                snapshot.write_at(store, revision, &folders);
+            }
+        }
+    }
+
+    fn refresh_folder_counts_silently(&mut self, cx: &mut Context<Self>) {
+        let Some(uid) = self.uid else {
+            return;
+        };
+        if self.directory.is_none() {
+            return;
+        }
+        let api = ui_core::services::application(cx);
+        let Ok(Some(identity)) = VideoIdentity::selected(&api) else {
+            return;
+        };
+        if identity.mid() != uid {
+            return;
+        }
+        let revision = self.revision;
+        let snapshot_revision = api.snapshots().revision();
+        let persist = cx.try_global::<Incognito>().is_none_or(|mode| !mode.is_enabled());
+        let cookie = identity.account().cookie.clone();
+        self.folder_refresh = Some(cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn_read(Priority::Background, async move {
+                    api.favorites().owned_favorite_folders(uid, &cookie)
+                })
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                if revision != AccountChanges::revision(cx, Purpose::Main) {
+                    view.refresh_account(cx);
+                    return;
+                }
+                view.folder_refresh = None;
+                if let Ok(folders) = result {
+                    if persist {
+                        let api = ui_core::services::application(cx);
+                        let store = api.snapshots();
+                        snapshots::favorite_folders(uid).write_at(store, snapshot_revision, &folders);
+                    }
+                    if let Some(info) = &mut view.details.info
+                        && let Some(updated) = folders.iter().find(|folder| folder.id == info.id)
+                    {
+                        info.media_count = updated.media_count;
+                    }
+                    view.install_folders(folders);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn apply_in_place_resource_removal(
+        &mut self,
+        folder: NonZeroU64,
+        ids: &[ResourceId],
+        cx: &mut Context<Self>,
+    ) -> Vec<(usize, FavoriteResource)> {
+        self.content_revision = self.content_revision.saturating_add(1);
+        let reverse = self.reversed();
+        let viewing = self.folder_id() == Some(folder) && !self.searching_all();
+        let removed = if viewing && let Some(Page::Resources(resources)) = self.data.page_mut() {
+            let removed = resources.remove(ids, reverse);
+            if let Some(selection) = &mut self.batch_selection {
+                for id in ids {
+                    selection.remove(id);
+                }
+                for (id, position) in selection.iter_mut() {
+                    if let Some(&new_index) = resources.positions.get(id) {
+                        *position = new_index;
+                    }
+                }
+                if resources.items.is_empty() && matches!(resources.next, Append::Finished) {
+                    self.batch_selection = None;
+                }
+            }
+            removed
+        } else {
+            Vec::new()
+        };
+        let delta = if removed.is_empty() {
+            ids.len()
+        } else {
+            removed.len()
+        };
+        self.adjust_folder_count(folder, -(delta as i64), cx);
+        removed
+    }
+
+    fn remove_entries_in_place(
+        &mut self,
+        tab: FavoritesTab,
+        predicate: impl Fn(&FavoriteEntryTarget) -> bool,
+    ) {
+        if self.tab != tab {
+            return;
+        }
+        if let Some(Page::Entries { items, .. }) = self.data.page_mut() {
+            items.retain(|entry| !entry.action.as_ref().is_some_and(&predicate));
+        }
     }
 
     pub fn dismiss_panel(&mut self, cx: &mut Context<Self>) -> bool {
@@ -568,7 +794,7 @@ impl FavoritesView {
     }
 
     pub fn refreshing(&self) -> bool {
-        matches!(self.data, Read::Loading { .. }) || self.page_refresh.is_some()
+        self.data.is_loading() || self.data.is_refreshing()
     }
 
     pub fn can_refresh(&self) -> bool {
@@ -679,7 +905,7 @@ impl FavoritesView {
     }
 
     fn load_with_folders(&mut self, mode: LoadMode, cx: &mut Context<Self>) {
-        self.page_refresh = None;
+        self.data.cancel_refresh();
         self.scroll.set_offset(Default::default());
         let api = ui_core::services::application(cx);
         if let Some(directory) = &mut self.directory {
@@ -696,7 +922,7 @@ impl FavoritesView {
                 self.uid = None;
                 self.folders.clear();
                 self.details = CollectionDetails::default();
-                self.data = Read::Failed(error);
+                self.data = PageState::Failed(error);
                 cx.notify();
                 return;
             }
@@ -793,7 +1019,7 @@ impl FavoritesView {
                         }
                     }
                     Err(error) if !silent => {
-                        view.data = Read::Failed(error);
+                        view.data = PageState::Failed(error);
                         cx.notify();
                     }
                     Err(_) => {
@@ -805,7 +1031,7 @@ impl FavoritesView {
         if silent {
             self.folder_refresh = Some(task);
         } else {
-            self.data = Read::Loading { _task: task };
+            self.data = PageState::Loading { _task: task };
             cx.notify();
         }
     }
@@ -817,17 +1043,25 @@ impl FavoritesView {
         identity: Option<Arc<VideoIdentity>>,
         cx: &mut Context<Self>,
     ) {
-        self.page_refresh = None;
+        self.data.cancel_refresh();
         let location = self.location.clone();
         let category = self.tab.category(self.follow, self.notes);
         let source = self.source();
         let directory = self.directory.is_some();
         let all = self.searching_all();
+        let scope = ui_core::playback::ResumeScope::read(cx);
+        let history = (!cx.global::<ui_core::incognito::Incognito>().is_enabled()
+            && self.keyword.is_empty()
+            && matches!(location, Location::Detail { id: SubscriptionId::Season(_), .. }))
+        .then(|| ui_core::services::LocalHistory::playback_identity(&api));
+        let cloud = ui_core::watch_sync::recent_watch_history(cx)
+            .filter(|snapshot| history == Some(app_core::accounts::Identity::Saved(snapshot.uid)))
+            .map(|snapshot| snapshot.entries.clone());
         let known_subscription = mode == LoadMode::Open && self.directory.as_ref().is_some_and(|directory| {
             matches!(location, Location::Detail { id, origin: DetailOrigin::Subscription, .. } if directory.subscriptions.iter().any(|entry| entry.id == id))
         });
         if directory && category.is_none() && identity.is_some() && source.is_none() {
-            self.data = Read::Ready(Page::Resources(Resources::default()));
+            self.data = PageState::ready(Page::Resources(Resources::default()));
             cx.notify();
             return;
         }
@@ -890,7 +1124,33 @@ impl FavoritesView {
                                     _ => None,
                                 };
                                 if !all {
-                                    details = CollectionDetails { info, subscribed };
+                                    let continuation = history.and_then(|identity| {
+                                        let episodes: Vec<_> = resources
+                                            .items
+                                            .iter()
+                                            .cloned()
+                                            .filter_map(FavoriteResource::episode)
+                                            .collect();
+                                        let store = api.playback_reader().ok()?;
+                                        let target = app_core::list::EpisodeHistory::load(
+                                            &episodes,
+                                            identity,
+                                            store.as_ref(),
+                                            cloud.as_ref().map_or(&[], |w| w.videos.as_slice()),
+                                        )
+                                        .ok()?
+                                        .continuation();
+                                        if target == app_core::list::Continuation::Replay
+                                            && !matches!(resources.next, paging::Append::Finished)
+                                        {
+                                            return Some((
+                                                scope,
+                                                app_core::list::Continuation::Next(episodes.len()),
+                                            ));
+                                        }
+                                        Some((scope, target))
+                                    });
+                                    details = CollectionDetails { info, subscribed, continuation };
                                 }
                             }
                             if fetch_folders && let Some(account) = &account {
@@ -908,19 +1168,17 @@ impl FavoritesView {
                     view.refresh_account(cx);
                     return;
                 }
-                view.data = result
-                    .map(|(folders, details, data)| {
-                        if let Some(folders) = folders {
-                            view.folders = folders;
-                        }
-                        view.details = details;
-                        data
-                    })
-                    .into();
+                view.data = PageState::from_result(result.map(|(folders, details, data)| {
+                    if let Some(folders) = folders {
+                        view.folders = folders;
+                    }
+                    view.details = details;
+                    data
+                }));
                 cx.notify();
             });
         });
-        self.data = Read::Loading { _task: task };
+        self.data = PageState::Loading { _task: task };
         cx.notify();
     }
 
@@ -1101,7 +1359,11 @@ impl FavoritesView {
                 publish_follow_change(cx, change, revision);
                 if view.tab == tab {
                     view.panel = None;
-                    view.first(cx);
+                    if next != view.follow {
+                        view.remove_entries_in_place(tab, |action| {
+                            matches!(action, FavoriteEntryTarget::Pgc { season: id, .. } if *id == season)
+                        });
+                    }
                 }
             },
         );
@@ -1113,6 +1375,11 @@ impl FavoritesView {
         };
         let tab = self.tab;
         let reverse = self.reversed();
+        let scope = ui_core::playback::ResumeScope::read(cx);
+        let continuation = action == ListAction::Continue
+            && !cx.global::<ui_core::incognito::Incognito>().is_enabled()
+            && matches!(source, Source::MemberSeason { .. } | Source::SubscribedSeason(..));
+        let sync = ui_core::watch_sync::scope(cx).is_some();
         self.run(
             window,
             cx,
@@ -1125,13 +1392,23 @@ impl FavoritesView {
                 if reverse {
                     episodes.reverse();
                 }
-                Ok(episodes)
+                let target = if continuation {
+                    let identity = ui_core::services::LocalHistory::playback_identity(api);
+                    Some(api.episode_history(&episodes, identity, sync)?.continuation())
+                } else {
+                    None
+                };
+                Ok((episodes, target))
             },
-            move |view, episodes, window, cx| {
-                if view.tab != tab {
+            move |view, (episodes, target), window, cx| {
+                if view.tab != tab || scope != ui_core::playback::ResumeScope::read(cx) {
                     return;
                 }
-                match ui_core::playback::ListPlayback::new(episodes, action, cx) {
+                let playback = match target {
+                    Some(target) => ui_core::playback::ListPlayback::continuing(episodes, target),
+                    None => ui_core::playback::ListPlayback::new(episodes, action, cx),
+                };
+                match playback {
                     Some(playback) => cx.emit(FavoritesEvent::Playlist(playback)),
                     None => window.push_notification("暂无可连续播放的视频。", cx),
                 }
@@ -1140,8 +1417,8 @@ impl FavoritesView {
     }
 
     fn set_resource_selection(&mut self, id: ResourceId, checked: bool, cx: &mut Context<Self>) {
-        let (Some(selection), Read::Ready(Page::Resources(resources))) =
-            (&mut self.batch_selection, &self.data)
+        let (Some(selection), Some(Page::Resources(resources))) =
+            (&mut self.batch_selection, self.data.page())
         else {
             return;
         };
@@ -1197,6 +1474,222 @@ impl FavoritesView {
         .detach();
     }
 
+    pub(super) fn remove_single_resource(
+        &mut self,
+        folder: NonZeroU64,
+        id: ResourceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy()
+            || self.refresh_account(cx)
+            || self.folder_id() != Some(folder)
+            || self.owned_folder().is_none()
+            || self.is_resource_pending(folder, id)
+        {
+            return;
+        }
+        let Some(uid) = self.uid else {
+            cx.emit(FavoritesEvent::SignIn);
+            return;
+        };
+        let api = ui_core::services::application(cx);
+        let revision = self.revision;
+        let keyword = self.keyword.clone();
+        let order = self.order;
+        let reverse = self.reversed();
+        let task = cx.spawn_in(window, async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let identity = VideoIdentity::selected(&api)?;
+                    let Some(identity) = identity.filter(|identity| identity.mid() == uid) else {
+                        return Err(RequestError::Retryable("主账号已切换，请重新操作。".into()));
+                    };
+                    let account = identity.account();
+                    api.favorites()
+                        .set_favorite_resources(&account, &[id], &[], &[folder])?;
+                    api.invalidate_folders(account.mid, &[folder]);
+                    Ok(())
+                })
+                .await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.pending_removals.remove(&(folder, id));
+                if revision != AccountChanges::revision(cx, Purpose::Main) {
+                    view.refresh_account(cx);
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        let removed = view.apply_in_place_resource_removal(folder, &[id], cx);
+                        if let Some((index, item)) = removed.into_iter().next()
+                            && item.target.is_some()
+                        {
+                            let receipt = Rc::new(RemovedResource {
+                                uid,
+                                folder,
+                                id,
+                                item,
+                                index,
+                                keyword,
+                                order,
+                                reverse,
+                                undone: Cell::new(false),
+                            });
+                            let owner = cx.weak_entity();
+                            window.push_notification(
+                                Notification::success("已移出收藏夹")
+                                    .id::<RemovedResource>()
+                                    .delivery(NotificationDelivery::InApp)
+                                    .action(move |_, _, cx| {
+                                        let owner = owner.clone();
+                                        let receipt = receipt.clone();
+                                        Button::new("undo-favorite-removal-toast")
+                                            .small()
+                                            .ghost()
+                                            .label("撤销")
+                                            .disabled(
+                                                receipt.undone.get()
+                                                    || owner.upgrade().is_none_or(|view| {
+                                                        let view = view.read(cx);
+                                                        view.busy()
+                                                            || view.is_resource_pending(
+                                                                receipt.folder,
+                                                                receipt.id,
+                                                            )
+                                                    }),
+                                            )
+                                            .on_click(cx.listener(move |note, _, window, cx| {
+                                                let started = owner.update(cx, |view, cx| {
+                                                    view.undo_resource_removal(&receipt, window, cx)
+                                                });
+                                                if matches!(started, Ok(true)) {
+                                                    note.dismiss(window, cx);
+                                                }
+                                            }))
+                                    })
+                                    .autohide(true),
+                                cx,
+                            );
+                        } else {
+                            window.push_notification("已移出收藏夹", cx);
+                        }
+                    }
+                    Err(error) => window.push_notification(error.to_string(), cx),
+                }
+                cx.notify();
+            });
+        });
+        self.pending_removals.insert((folder, id), task);
+        cx.notify();
+    }
+
+    fn undo_resource_removal(
+        &mut self,
+        receipt: &Rc<RemovedResource>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if receipt.undone.get() || self.busy() || self.is_resource_pending(receipt.folder, receipt.id) {
+            return false;
+        }
+        if self.refresh_account(cx) || self.uid != Some(receipt.uid) {
+            window.push_notification("请切回移除时使用的账号。", cx);
+            return false;
+        }
+        receipt.undone.set(true);
+        let api = ui_core::services::application(cx);
+        let revision = self.revision;
+        let receipt = receipt.clone();
+        let key = (receipt.folder, receipt.id);
+        let uid = receipt.uid;
+        let folder = receipt.folder;
+        let id = receipt.id;
+        let task = cx.spawn_in(window, async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let identity = VideoIdentity::selected(&api)?;
+                    let Some(identity) = identity.filter(|identity| identity.mid() == uid) else {
+                        return Err(RequestError::Unavailable("请切回移除时使用的账号。".into()));
+                    };
+                    let account = identity.account();
+                    api.favorites()
+                        .set_favorite_resources(&account, &[id], &[folder], &[])?;
+                    api.invalidate_folders(account.mid, &[folder]);
+                    Ok(())
+                })
+                .await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.pending_undos.remove(&key);
+                if revision != AccountChanges::revision(cx, Purpose::Main) {
+                    view.refresh_account(cx);
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        view.content_revision = view.content_revision.saturating_add(1);
+                        view.adjust_folder_count(folder, 1, cx);
+                        let same_view = view.folder_id() == Some(folder)
+                            && !view.searching_all()
+                            && view.keyword == receipt.keyword
+                            && view.order == receipt.order
+                            && view.reversed() == receipt.reverse;
+                        if same_view && let Some(Page::Resources(resources)) = view.data.page_mut() {
+                            resources.restore(receipt.index, receipt.item.clone());
+                            if let Some(selection) = &mut view.batch_selection {
+                                for (selected_id, position) in selection.iter_mut() {
+                                    if let Some(&new_index) = resources.positions.get(selected_id) {
+                                        *position = new_index;
+                                    }
+                                }
+                            }
+                        }
+                        let message = if receipt.order == FavoriteOrder::Added {
+                            "已重新收藏（刷新后将位于收藏夹顶部）"
+                        } else {
+                            "已撤销，已重新加入收藏夹"
+                        };
+                        window.push_notification(message, cx);
+                    }
+                    Err(error) => {
+                        receipt.undone.set(false);
+                        window.push_notification(format!("撤销失败。{error}"), cx);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.pending_undos.insert(key, task);
+        cx.notify();
+        true
+    }
+
+    pub(super) fn confirm_invalid_resource_removal(
+        &self,
+        folder: NonZeroU64,
+        id: ResourceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.folder_id() != Some(folder)
+            || self.owned_folder().is_none()
+            || self.is_resource_pending(folder, id)
+        {
+            return;
+        }
+        self.confirm_removal(
+            window,
+            cx,
+            "移出这条已失效内容？",
+            Some("失效内容移出后无法通过撤销重新收藏。"),
+            "移除",
+            move |view, window, cx| {
+                view.submit_resource_removal(folder, vec![id], "已移出失效内容".into(), window, cx);
+            },
+        );
+    }
+
     fn confirm_resource_removal(
         &self,
         folder: NonZeroU64,
@@ -1215,12 +1708,80 @@ impl FavoritesView {
             Some("其他收藏夹中的收藏会保留。"),
             "移除",
             move |view, window, cx| {
-                view.change(window, cx, format!("已移除 {count} 项收藏"), move |api, account| {
-                    api.favorites()
-                        .set_favorite_resources(account, &resources, &[], &[folder])?;
-                    api.invalidate_folders(account.mid, &[folder]);
-                    Ok(())
-                });
+                view.submit_resource_removal(
+                    folder,
+                    resources,
+                    format!("已移除 {count} 项收藏"),
+                    window,
+                    cx,
+                );
+            },
+        );
+    }
+
+    fn submit_resource_removal(
+        &mut self,
+        folder: NonZeroU64,
+        resources: Vec<ResourceId>,
+        receipt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.uid.is_none() {
+            cx.emit(FavoritesEvent::SignIn);
+            return;
+        }
+        let ids = resources.clone();
+        self.run(
+            window,
+            cx,
+            move |api, account| {
+                let account =
+                    account.ok_or_else(|| RequestError::Unavailable("请先登录主账号。".into()))?;
+                api.favorites()
+                    .set_favorite_resources(account, &resources, &[], &[folder])?;
+                api.invalidate_folders(account.mid, &[folder]);
+                Ok(())
+            },
+            move |view, (), window, cx| {
+                view.apply_in_place_resource_removal(folder, &ids, cx);
+                window.push_notification(receipt, cx);
+            },
+        );
+    }
+
+    pub(super) fn confirm_entry_removal(
+        &self,
+        action: FavoriteEntryTarget,
+        label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = self.tab;
+        self.confirm_removal(
+            window,
+            cx,
+            "取消收藏这项内容？",
+            None,
+            label,
+            move |view, window, cx| {
+                if view.uid.is_none() {
+                    cx.emit(FavoritesEvent::SignIn);
+                    return;
+                }
+                view.run(
+                    window,
+                    cx,
+                    move |api, account| {
+                        let account = account
+                            .ok_or_else(|| RequestError::Unavailable("请先登录主账号。".into()))?;
+                        api.favorite_categories().remove_favorite_entry(account, action)
+                    },
+                    move |view, (), window, cx| {
+                        window.push_notification("已取消收藏", cx);
+                        view.remove_entries_in_place(tab, |entry| *entry == action);
+                    },
+                );
             },
         );
     }
@@ -1243,6 +1804,7 @@ impl FavoritesView {
         if count == 0 {
             return;
         }
+        let tab = self.tab;
         self.confirm_removal(
             window,
             cx,
@@ -1250,9 +1812,29 @@ impl FavoritesView {
             Some("此操作无法撤销。"),
             "删除",
             move |view, window, cx| {
-                view.change(window, cx, format!("已删除 {count} 条笔记"), move |api, account| {
-                    api.favorite_categories().delete_notes(account, kind, &ids)
-                });
+                if view.uid.is_none() {
+                    cx.emit(FavoritesEvent::SignIn);
+                    return;
+                }
+                let deleted = ids.clone();
+                view.run(
+                    window,
+                    cx,
+                    move |api, account| {
+                        let account = account
+                            .ok_or_else(|| RequestError::Unavailable("请先登录主账号。".into()))?;
+                        api.favorite_categories().delete_notes(account, kind, &ids)
+                    },
+                    move |view, (), window, cx| {
+                        for id in &deleted {
+                            view.selected_notes.remove(id);
+                        }
+                        view.remove_entries_in_place(tab, |entry| {
+                            matches!(entry, FavoriteEntryTarget::Note { kind: k, id } if *k == kind && deleted.contains(id))
+                        });
+                        window.push_notification(format!("已删除 {count} 条笔记"), cx);
+                    },
+                );
             },
         );
     }
@@ -1269,18 +1851,50 @@ impl FavoritesView {
         if resources.is_empty() || from == target.id {
             return;
         }
+        if self.uid.is_none() {
+            cx.emit(FavoritesEvent::SignIn);
+            return;
+        }
         let action = match operation {
             Transfer::Copy => "复制",
             Transfer::Move => "移动",
         };
         let receipt = format!("已{action} {} 项到「{}」", resources.len(), target.title);
         let to = target.id;
-        self.change(window, cx, receipt, move |api, account| {
-            api.favorites()
-                .transfer_favorite_resources(account, operation, from, to, &resources)?;
-            api.invalidate_folders(account.mid, &[from, to]);
-            Ok(())
-        });
+        let ids = resources.clone();
+        self.run(
+            window,
+            cx,
+            move |api, account| {
+                let account =
+                    account.ok_or_else(|| RequestError::Unavailable("请先登录主账号。".into()))?;
+                api.favorites()
+                    .transfer_favorite_resources(account, operation, from, to, &resources)?;
+                api.invalidate_folders(account.mid, &[from, to]);
+                Ok(())
+            },
+            move |view, (), window, cx| {
+                match operation {
+                    Transfer::Copy => {
+                        view.content_revision = view.content_revision.saturating_add(1);
+                        if let Some(selection) = &mut view.batch_selection {
+                            selection.clear();
+                        }
+                        if let Some(directory) = &mut view.directory {
+                            directory.invalidate_recent(&[to]);
+                        }
+                    }
+                    Transfer::Move => {
+                        view.apply_in_place_resource_removal(from, &ids, cx);
+                        if let Some(directory) = &mut view.directory {
+                            directory.invalidate_recent(&[from, to]);
+                        }
+                    }
+                }
+                view.refresh_folder_counts_silently(cx);
+                window.push_notification(receipt, cx);
+            },
+        );
     }
 
     fn edit_folder(&mut self, folder: Option<Folder>, window: &mut Window, cx: &mut Context<Self>) {

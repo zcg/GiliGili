@@ -112,17 +112,12 @@ struct MainWindow {
 
 impl Global for MainWindow {}
 
-pub(super) fn attach_main(window: &Window, show: fn(&mut App), cx: &mut App) {
-    let handle = Some(window.window_handle());
+pub(super) fn sync_main(handle: Option<AnyWindowHandle>, show: fn(&mut App), cx: &mut App) {
     if let Some(main) = cx.try_global::<MainWindow>() {
         main.handle.send_replace(handle);
-    } else {
+    } else if handle.is_some() {
         cx.set_global(MainWindow { handle: watch::Sender::new(handle), show });
     }
-}
-
-pub(super) fn detach_main(cx: &App) {
-    cx.global::<MainWindow>().handle.send_replace(None);
 }
 
 pub struct WaylandOwner {
@@ -137,8 +132,12 @@ impl WaylandOwner {
             .then(|| Self { handle: main.handle.subscribe(), show: main.show })
     }
 
+    pub fn is_detached(&self) -> bool {
+        self.handle.borrow().is_none()
+    }
+
     pub fn reveal(&self, cx: &AsyncApp) {
-        if self.handle.borrow().is_none() {
+        if self.is_detached() {
             cx.update(self.show);
         }
     }

@@ -5,28 +5,22 @@ pub(crate) use colors::ThemeEditor;
 pub(crate) use wallpaper::WallpaperEditor;
 
 use gpui_kit::{
-    Context, Div, Entity, IntoElement, Stateful, Window,
-    component::{
-        Sizable, ThemeMode,
-        button::{Button, ButtonVariants},
-    },
-    div,
-    prelude::*,
-    rems, rgb,
+    Context, Div, Entity, IntoElement, Stateful, Window, component::ThemeMode, div, prelude::*, rems,
+    rgb,
 };
 
 use platform::desktop::WindowMaterial;
 
 use crate::{
     Card, InterfaceFonts, SettingsView,
-    controls::{disclosure_button, segmented, segmented_control, toggle_chip},
+    controls::{
+        disclosure_row, edit_button, edit_toggle, inset_panel, segmented, segmented_control, toggle_chip,
+    },
     preferences::{AppearanceMode, CardDensity, DarkTheme, LightTheme, ThemeColors, ThemePreset},
     ui::Palette,
 };
 
-use ui_kit::ui::settings::{
-    CONTROL_HEIGHT, CONTROL_RADIUS, SECTION_PADDING, SettingRow, action_flow, hint, row_inset,
-};
+use ui_kit::ui::settings::{SettingRow, action_flow, hint, row_inset};
 
 const MODE_LABEL: &str = "外观模式";
 const MATERIAL_LABEL: &str = "窗口材质";
@@ -34,6 +28,7 @@ const MATERIAL_OPACITY_LABEL: &str = "界面不透明度";
 const MATERIAL_EFFECT_LABEL: &str = "材质效果";
 const SOURCE_LABEL: &str = "配色来源";
 const DENSITY_LABEL: &str = "卡片密度";
+const CUSTOM_DENSITY: &str = "自定义卡片密度";
 const WIDTH_LABEL: &str = "卡片最小宽度";
 const MODES: [(ThemeMode, &str); 2] = [(ThemeMode::Light, "浅色"), (ThemeMode::Dark, "深色")];
 
@@ -136,7 +131,7 @@ pub(super) fn matches_display(title: &str, query: &str) -> bool {
         .into_iter()
         .any(matches),
         DENSITY_LABEL => {
-            CardDensity::ALL.into_iter().any(|preset| matches(preset.label())) || matches("自定义")
+            CardDensity::ALL.into_iter().any(|preset| matches(preset.label())) || matches(CUSTOM_DENSITY)
         }
         WIDTH_LABEL => ["自定义", "浏览卡片最小宽度", "搜索卡片最小宽度", "px"]
             .into_iter()
@@ -144,21 +139,6 @@ pub(super) fn matches_display(title: &str, query: &str) -> bool {
         "界面字体" => matches("导入字体"),
         _ => false,
     }
-}
-
-fn inset(palette: Palette) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .min_w_0()
-        .mx(rems(SECTION_PADDING / 14.))
-        .mb_3()
-        .rounded(CONTROL_RADIUS)
-        .bg(if palette.has_wallpaper() {
-            palette.surface_fill()
-        } else {
-            rgb(palette.ink).opacity(0.035)
-        })
 }
 
 fn swatch(palette: Palette, label: impl IntoElement) -> Div {
@@ -294,7 +274,7 @@ impl SettingsView {
         if matches(Card::Wallpaper, wallpaper::LABEL) {
             let mut row = div().child(self.wallpaper.controls(palette, cx));
             if let Some(effects) = self.wallpaper.adjustment_rows(palette, cx) {
-                row = row.child(inset(palette).children(effects));
+                row = row.child(inset_panel(palette).children(effects));
             }
             rows.push((Card::Wallpaper, row.id(wallpaper::LABEL)));
         }
@@ -322,13 +302,13 @@ impl SettingsView {
             );
         }
         let show_density = matches(card, DENSITY_LABEL);
-        if show_density {
-            push(
-                DENSITY_LABEL,
-                SettingRow::new(DENSITY_LABEL, self.density_controls(palette, cx)).render(cx),
-            );
-        }
-        if (self.custom_density && show_density) || (!show_density && matches(card, WIDTH_LABEL)) {
+        let density = show_density.then(|| self.density_controls(palette, cx));
+        let show_width = if show_density {
+            self.custom_density
+        } else {
+            matches(card, WIDTH_LABEL)
+        };
+        let width = show_width.then(|| {
             let range = CardDensity::WIDTH_RANGE;
             let limits = (*range.start(), *range.end(), 1);
             let browse = Self::stepper(
@@ -354,12 +334,10 @@ impl SettingsView {
                     div().flex().items_center().gap_2().text_sm().child(name).child(stepper)
                 }),
             );
-            push(
-                WIDTH_LABEL,
-                inset(palette)
-                    .mt_2()
-                    .child(SettingRow::new(WIDTH_LABEL, controls).render(cx)),
-            );
+            SettingRow::new(WIDTH_LABEL, controls).render(cx)
+        });
+        if let Some(row) = disclosure_row(DENSITY_LABEL, density, width, palette, cx) {
+            push(if show_density { DENSITY_LABEL } else { WIDTH_LABEL }, row);
         }
         rows
     }
@@ -382,11 +360,13 @@ impl SettingsView {
             cx,
         );
         let expanded = self.custom_density;
-        let custom = disclosure_button("custom-card-density", "自定义", expanded)
-            .tooltip(format!(
-                "浏览 {} px · 搜索 {} px",
-                self.settings.home_card_width, self.settings.list_card_width
-            ))
+        let custom = edit_toggle("custom-card-density", CUSTOM_DENSITY, expanded)
+            .when(!expanded, |button| {
+                button.tooltip(format!(
+                    "{CUSTOM_DENSITY} · 浏览 {} px · 搜索 {} px",
+                    self.settings.home_card_width, self.settings.list_card_width
+                ))
+            })
             .when(density.is_none(), |button| button.text_color(rgb(palette.panel_accent())))
             .on_click(cx.listener(|view, _, _, cx| {
                 view.custom_density = !view.custom_density;
@@ -438,7 +418,7 @@ impl SettingsView {
             ));
         let row = div().child(SettingRow::new(SOURCE_LABEL, controls).render(cx));
         if let Some(generator) = generator {
-            return row.child(inset(palette).child(generator));
+            return row.child(inset_panel(palette).child(generator));
         }
 
         let options = action_flow().min_w_0().max_w_full().gap_1();
@@ -466,17 +446,11 @@ impl SettingsView {
                     options
                         .gap_2()
                         .child(swatch(palette, format!("主色 #{r:02X}{g:02X}{b:02X}")))
-                        .child(
-                            Button::new("edit-seed")
-                                .small()
-                                .secondary()
-                                .outline()
-                                .h(CONTROL_HEIGHT)
-                                .label("更改主色…")
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.generate_theme(mode, Some([r, g, b]), window, cx);
-                                })),
-                        )
+                        .child(edit_button("edit-seed", "更改主色").on_click(cx.listener(
+                            move |view, _, window, cx| {
+                                view.generate_theme(mode, Some([r, g, b]), window, cx);
+                            },
+                        )))
                 }),
                 Source::Wallpaper => options.child(self.wallpaper.color_summary(palette, cx)),
             };
@@ -491,7 +465,7 @@ impl SettingsView {
             .when(editable, |row| {
                 let changed = self.color_target(mode).colors(&self.settings) != ThemeColors::default();
                 row.child(
-                    disclosure_button("custom-theme", "微调配色", expanded)
+                    edit_toggle("custom-theme", "微调配色", expanded)
                         .ml_auto()
                         .when(changed, |b| b.text_color(rgb(palette.panel_accent())))
                         .on_click(cx.listener(move |view, _, window, cx| {
@@ -503,7 +477,7 @@ impl SettingsView {
                         })),
                 )
             });
-        let mut panel = inset(palette).child(summary);
+        let mut panel = inset_panel(palette).child(summary);
         if editable && let Some(ThemeEditor::Custom(editor)) = &self.theme_editor {
             panel = panel.child(editor.render(palette, cx));
         }

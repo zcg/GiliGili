@@ -4,7 +4,7 @@ use ui_model::shortcuts::Shortcut;
 impl Browser {
     pub(super) fn listen_for_shortcuts(self) {
         on_host_event("giligili.shortcut", move |e| {
-            if self.detail.current.get_untracked().is_some()
+            if self.detail.is_open_untracked()
                 || self.gallery.visible()
                 || self.search.get_untracked()
                 || self.history.editing.get_untracked()
@@ -13,7 +13,10 @@ impl Browser {
                 return;
             }
             self.confirm.cancel();
-            if e.as_str() == Some("alt-right")
+            let Some(key) = e.as_str() else {
+                return;
+            };
+            if key == "alt-right"
                 && self.shell.family == UiFamily::LargeScreen
                 && self.sheet.get_untracked().is_none()
             {
@@ -21,16 +24,22 @@ impl Browser {
                 self.travel(true);
                 return;
             }
-            let Some(action) = e.as_str().and_then(|key| {
-                self.shell
-                    .preferences
-                    .with_untracked(|p| p.shortcuts.resolve_app(key))
-            }) else {
+            let Some(action) = self
+                .shell
+                .preferences
+                .with_untracked(|p| p.shortcuts.resolve_app(key))
+            else {
                 return;
             };
             if let Some(sheet) = self.sheet.get_untracked() {
                 if sheet == Sheet::Shortcuts && action == Shortcut::Help {
                     self.sheet.set(None);
+                }
+                return;
+            }
+            if action == Shortcut::ToggleSidebar {
+                if self.shell.policy_untracked().is_tablet() {
+                    self.shell.sidebars.toggle_navigation(self.shell);
                 }
                 return;
             }

@@ -44,6 +44,7 @@ pub struct ControlsOverlay {
     visibility: Visibility,
     wake: Option<Task<()>>,
     pan: super::input::TouchPan,
+    suppress_stage_press: bool,
     pub brightness: super::frame::Brightness,
     pub cursor: PlayerCursor,
     pub strip_hovered: bool,
@@ -64,10 +65,27 @@ impl ControlsOverlay {
         self.pan = Default::default();
     }
 
+    pub fn capture_stage_press(&mut self, suppress: bool) {
+        self.suppress_stage_press = suppress;
+    }
+
+    pub fn stage_press_suppressed(&self) -> bool {
+        self.suppress_stage_press
+    }
+
+    pub fn take_suppressed_stage_press(&mut self) -> bool {
+        std::mem::take(&mut self.suppress_stage_press)
+    }
+
+    pub fn clear_stage_press(&mut self) {
+        self.suppress_stage_press = false;
+    }
+
     pub fn suspend(&mut self, cx: &App) {
         self.cursor.restore(cx);
         self.wake.take();
         self.cancel_pan();
+        self.clear_stage_press();
         self.visibility = Visibility::Held;
     }
 
@@ -88,7 +106,7 @@ impl ControlsOverlay {
         let now = cx.background_executor().now();
         let previous = self.visibility;
         self.visibility = previous.update(held, reveal, now);
-        self.cursor.sync(previous, self.visibility, hide_cursor, window, cx);
+        self.cursor.sync(self.visibility, hide_cursor, window, cx);
         if let Visibility::Grace(deadline) = self.visibility {
             if self.wake.is_none() {
                 let remaining = deadline.saturating_duration_since(now);
@@ -116,11 +134,21 @@ pub trait PlayerControls: Sized + 'static {
     fn controls_overlay(&mut self) -> &mut ControlsOverlay;
     fn control_policy(&self, window: &Window, cx: &App) -> Option<ControlPolicy>;
     fn toggle_playback(&mut self, window: &mut Window, cx: &mut Context<Self>);
-    fn step_volume(&mut self, delta: f32, window: &mut Window, cx: &mut Context<Self>) -> u16;
+    fn step_volume(
+        &mut self,
+        delta: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> super::VolumeHint;
     fn hint(&mut self) -> &mut super::Hint;
 
     fn show_hint(&mut self, text: impl Into<String>, window: &Window, cx: &mut Context<Self>) {
         *self.hint() = super::Hint::show(Self::hint, text, window, cx);
+        cx.notify();
+    }
+
+    fn show_volume_hint(&mut self, volume: super::VolumeHint, window: &Window, cx: &mut Context<Self>) {
+        *self.hint() = super::Hint::show_volume(Self::hint, volume, window, cx);
         cx.notify();
     }
 
@@ -177,13 +205,18 @@ pub trait PlayerControls: Sized + 'static {
     ) -> Option<super::input::TouchSeek> {
         use super::input::TouchAction;
         window.prevent_default();
-        let hint = match self.controls_overlay().pan.update(event, size, position)? {
+        match self.controls_overlay().pan.update(event, size, position)? {
             TouchAction::Seek(seek) => return Some(seek),
             TouchAction::Brightness(_) if audio_only => return None,
-            TouchAction::Brightness(delta) => self.controls_overlay().brightness.adjust(delta),
-            TouchAction::Volume(delta) => format!("音量 {}%", self.step_volume(delta, window, cx)),
-        };
-        self.show_hint(hint, window, cx);
+            TouchAction::Brightness(delta) => {
+                let hint = self.controls_overlay().brightness.adjust(delta);
+                self.show_hint(hint, window, cx);
+            }
+            TouchAction::Volume(delta) => {
+                let volume = self.step_volume(delta, window, cx);
+                self.show_volume_hint(volume, window, cx);
+            }
+        }
         None
     }
 }
@@ -195,14 +228,7 @@ pub struct PlayerCursor {
 }
 
 impl PlayerCursor {
-    pub fn sync(
-        &mut self,
-        previous: Visibility,
-        current: Visibility,
-        hide_cursor: bool,
-        window: &Window,
-        cx: &App,
-    ) {
+    pub fn sync(&mut self, current: Visibility, hide_cursor: bool, window: &Window, cx: &App) {
         if current.shown()
             || !hide_cursor
             || !self.hovered
@@ -211,7 +237,7 @@ impl PlayerCursor {
             || window.last_input_was_touch()
         {
             self.restore(cx);
-        } else if matches!(previous, Visibility::Grace(_)) && cx.is_cursor_visible() {
+        } else if cx.is_cursor_visible() {
             cx.set_cursor_visibility(CursorVisibility::HiddenUntilMouseMoves);
             self.hidden = !cx.is_cursor_visible();
         }
@@ -280,31 +306,58 @@ mod tests {
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
         let mut cursor = PlayerCursor::default();
-        let grace = Visibility::Grace(Instant::now());
         cx.update(|window, cx| {
             assert!(window.is_window_active());
-            cursor.sync(grace, Visibility::Hidden, true, window, cx);
+            cursor.sync(Visibility::Hidden, true, window, cx);
             assert!(cx.is_cursor_visible());
             cursor.hovered = true;
-            cursor.sync(grace, Visibility::Hidden, false, window, cx);
+            cursor.sync(Visibility::Hidden, false, window, cx);
             assert!(cx.is_cursor_visible());
-            cursor.sync(grace, Visibility::Hidden, true, window, cx);
+            cursor.sync(Visibility::Hidden, true, window, cx);
             assert_eq!(cx.is_cursor_visible(), !window.is_window_hovered());
-            cursor.sync(Visibility::Hidden, Visibility::Held, true, window, cx);
+            cursor.sync(Visibility::Held, true, window, cx);
             assert!(cx.is_cursor_visible());
         });
         cx.simulate_event(TouchEvent { phase: TouchPhase::Started, ..Default::default() });
         cx.update(|window, cx| {
             assert!(window.last_input_was_touch());
-            cursor.sync(grace, Visibility::Hidden, true, window, cx);
+            cursor.sync(Visibility::Hidden, true, window, cx);
             assert!(cx.is_cursor_visible());
         });
         cx.simulate_mouse_move(Default::default(), None, Default::default());
-        cx.update(|window, cx| cursor.sync(grace, Visibility::Hidden, true, window, cx));
+        cx.update(|window, cx| cursor.sync(Visibility::Hidden, true, window, cx));
         cx.deactivate_window();
         cx.update(|window, cx| {
-            cursor.sync(Visibility::Hidden, Visibility::Hidden, true, window, cx);
+            cursor.sync(Visibility::Hidden, true, window, cx);
             assert!(cx.is_cursor_visible());
+        });
+    }
+
+    #[test]
+    fn hidden_cursor_reasserts_after_unexpected_reveal_and_reactivation() {
+        let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+        let cx = app.add_empty_window();
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let mut cursor = PlayerCursor { hovered: true, hidden: false };
+        cx.update(|window, cx| {
+            cursor.sync(Visibility::Hidden, true, window, cx);
+            assert_eq!(cx.is_cursor_visible(), !window.is_window_hovered());
+            cx.set_cursor_visibility(CursorVisibility::Visible);
+            assert!(cx.is_cursor_visible());
+            cursor.sync(Visibility::Hidden, true, window, cx);
+            assert_eq!(cx.is_cursor_visible(), !window.is_window_hovered());
+        });
+        cx.deactivate_window();
+        cx.update(|window, cx| {
+            cursor.sync(Visibility::Hidden, true, window, cx);
+            assert!(cx.is_cursor_visible());
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            cursor.sync(Visibility::Hidden, true, window, cx);
+            assert_eq!(cx.is_cursor_visible(), !window.is_window_hovered());
         });
     }
 
@@ -316,5 +369,296 @@ mod tests {
             PlayerCursor::default().restore(cx);
             assert!(!cx.is_cursor_visible());
         });
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum TestPanel {
+        Speed,
+        Quality,
+    }
+
+    impl super::super::menu::MenuPanel for TestPanel {
+        fn trigger(self) -> Self {
+            self
+        }
+    }
+
+    struct StagePopoverHarness {
+        overlay: ControlsOverlay,
+        menu: super::super::menu::ControlMenu<TestPanel>,
+        select: gpui_kit::Entity<gpui_kit::component::select::SelectState<Vec<gpui_kit::SharedString>>>,
+        stage_clicks: usize,
+        speed_holds: usize,
+        speed_actions: usize,
+    }
+
+    impl StagePopoverHarness {
+        fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+            let select = cx.new(|cx| {
+                gpui_kit::component::select::SelectState::new(
+                    vec!["1080P".into(), "720P".into()],
+                    Some(gpui_kit::component::IndexPath::default()),
+                    window,
+                    cx,
+                )
+            });
+            Self {
+                overlay: ControlsOverlay::default(),
+                menu: Default::default(),
+                select,
+                stage_clicks: 0,
+                speed_holds: 0,
+                speed_actions: 0,
+            }
+        }
+
+        fn panel_popover(
+            &self,
+            id: &'static str,
+            panel: TestPanel,
+            trigger_id: &'static str,
+            label: &'static str,
+            content: Option<Div>,
+            cx: &Context<Self>,
+        ) -> gpui_kit::Stateful<Div> {
+            let trigger = gpui_kit::component::button::Button::new(trigger_id)
+                .label(label)
+                .h(px(32.))
+                .w(px(72.));
+            let popover = self.menu.popover(id, panel, trigger).on_open_change(cx.listener(
+                move |view, opening: &bool, _, cx| {
+                    if *opening {
+                        view.menu.open(panel);
+                    } else if view.menu.is_open_for(panel) {
+                        view.menu.close();
+                    }
+                    cx.notify();
+                },
+            ));
+            super::super::menu::render_popover(
+                id,
+                popover,
+                content,
+                super::super::menu::MenuActivation::Click::<
+                    fn(&mut Self, &super::super::menu::MenuEvent, &mut Window, &mut Context<Self>),
+                >,
+                cx,
+            )
+        }
+    }
+
+    impl Render for StagePopoverHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            use gpui_kit::{
+                ClickEvent, MouseButton, MouseDownEvent,
+                component::{
+                    button::Button,
+                    menu::{ContextMenuExt, PopupMenuItem},
+                    select::Select,
+                },
+            };
+
+            let stage = div()
+                .id("player-stage")
+                .debug_selector(|| "player-stage".into())
+                .relative()
+                .size_full()
+                .capture_any_mouse_down(cx.listener(|view, event: &MouseDownEvent, _, cx| {
+                    if event.button == MouseButton::Left {
+                        let suppress = view.menu.active().is_some()
+                            || gpui_kit::base::GlobalState::is_in_deferred_context(cx);
+                        view.overlay.capture_stage_press(suppress);
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|view, _, _, _| {
+                        if !view.overlay.stage_press_suppressed() {
+                            view.speed_holds += 1;
+                        }
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|view, _, _, _| view.overlay.clear_stage_press()),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|view, _, _, _| view.overlay.clear_stage_press()),
+                )
+                .child(div().id("video-stage").absolute().inset_0().on_click(cx.listener(
+                    |view, event: &ClickEvent, _, _| {
+                        if matches!(event, ClickEvent::Mouse(_))
+                            && view.overlay.take_suppressed_stage_press()
+                        {
+                            return;
+                        }
+                        view.stage_clicks += 1;
+                    },
+                )));
+
+            let stage_menu = div()
+                .id("player-stage-context")
+                .size_full()
+                .child(stage)
+                .context_menu(|menu, _, _| menu.item(PopupMenuItem::new("单集循环")))
+                .occlude(true);
+
+            let speed = self.panel_popover(
+                "speed-popover",
+                TestPanel::Speed,
+                "speed-trigger",
+                "倍速",
+                (self.menu.active() == Some(TestPanel::Speed)).then(|| {
+                    div().w(px(140.)).child(
+                        Button::new("speed-action")
+                            .debug_selector(|| "speed-action".into())
+                            .label("2.0x")
+                            .on_click(cx.listener(|view, _, _, _| {
+                                view.speed_actions += 1;
+                            })),
+                    )
+                }),
+                cx,
+            );
+            let quality = self.panel_popover(
+                "quality-popover",
+                TestPanel::Quality,
+                "quality-trigger",
+                "画质",
+                (self.menu.active() == Some(TestPanel::Quality)).then(|| {
+                    div()
+                        .w(px(160.))
+                        .debug_selector(|| "quality-select-wrap".into())
+                        .child(Select::new(&self.select).id("quality-select"))
+                }),
+                cx,
+            );
+
+            div().relative().size_full().child(stage_menu).child(
+                div()
+                    .id("controls-strip")
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(48.))
+                    .block_mouse_except_scroll()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(div().debug_selector(|| "speed-trigger".into()).child(speed))
+                    .child(div().debug_selector(|| "quality-trigger".into()).child(quality)),
+            )
+        }
+    }
+
+    #[test]
+    fn dismissing_player_overlays_on_stage_does_not_trigger_stage_click_or_hold() {
+        use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, component::Root, point};
+
+        let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+        app.update(gpui_kit::init);
+        let (harness, cx) = app.add_window_view(|window, cx| {
+            let view = cx.new(|cx| StagePopoverHarness::new(window, cx));
+            Root::new(view, window, cx)
+        });
+        let view = harness
+            .read_with(cx, |root, _| root.view().clone().downcast::<StagePopoverHarness>().unwrap());
+        let redraw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+        };
+        redraw(cx);
+        redraw(cx);
+
+        let blank_stage = point(px(40.), px(40.));
+        let speed_trigger = cx.debug_bounds("speed-trigger").unwrap().center();
+        let quality_trigger = cx.debug_bounds("quality-trigger").unwrap().center();
+
+        cx.simulate_click(speed_trigger, Modifiers::default());
+        redraw(cx);
+        assert_eq!(view.read_with(cx, |v, _| v.menu.active()), Some(TestPanel::Speed));
+
+        let speed_action = cx.debug_bounds("speed-action").unwrap().center();
+        cx.simulate_click(speed_action, Modifiers::default());
+        redraw(cx);
+        assert_eq!(
+            view.read_with(cx, |v, _| (v.menu.active(), v.speed_actions, v.stage_clicks, v.speed_holds)),
+            (Some(TestPanel::Speed), 1, 0, 0)
+        );
+
+        cx.simulate_click(blank_stage, Modifiers::default());
+        redraw(cx);
+        assert_eq!(
+            view.read_with(cx, |v, _| (v.menu.active(), v.stage_clicks, v.speed_holds)),
+            (None, 0, 0)
+        );
+
+        cx.simulate_click(blank_stage, Modifiers::default());
+        redraw(cx);
+        assert_eq!(view.read_with(cx, |v, _| (v.stage_clicks, v.speed_holds)), (1, 1));
+
+        cx.simulate_click(speed_trigger, Modifiers::default());
+        redraw(cx);
+        assert_eq!(view.read_with(cx, |v, _| v.menu.active()), Some(TestPanel::Speed));
+        cx.simulate_click(quality_trigger, Modifiers::default());
+        redraw(cx);
+        assert_eq!(
+            view.read_with(cx, |v, _| (v.menu.active(), v.stage_clicks)),
+            (Some(TestPanel::Quality), 1)
+        );
+
+        let select_trigger = cx.debug_bounds("quality-select-wrap").unwrap().center();
+        cx.simulate_click(select_trigger, Modifiers::default());
+        redraw(cx);
+        cx.simulate_click(blank_stage, Modifiers::default());
+        redraw(cx);
+        assert_eq!(
+            view.read_with(cx, |v, _| (v.menu.active(), v.stage_clicks, v.speed_holds)),
+            (None, 1, 1)
+        );
+        assert!(!cx.update(|_, cx| gpui_kit::base::GlobalState::is_in_deferred_context(cx)));
+
+        cx.simulate_click(speed_trigger, Modifiers::default());
+        redraw(cx);
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: blank_stage,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: point(px(-10.), px(-10.)),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        });
+        redraw(cx);
+        assert_eq!(view.read_with(cx, |v, _| (v.menu.active(), v.stage_clicks)), (None, 1));
+        cx.simulate_click(blank_stage, Modifiers::default());
+        redraw(cx);
+        assert_eq!(view.read_with(cx, |v, _| v.stage_clicks), 2);
+
+        let outside_menu = point(px(300.), px(40.));
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Right,
+            position: blank_stage,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        redraw(cx);
+        cx.simulate_click(outside_menu, Modifiers::default());
+        redraw(cx);
+        assert_eq!(view.read_with(cx, |v, _| v.stage_clicks), 2);
+        cx.simulate_click(outside_menu, Modifiers::default());
+        redraw(cx);
+        assert_eq!(view.read_with(cx, |v, _| v.stage_clicks), 3);
     }
 }

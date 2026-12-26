@@ -1,8 +1,80 @@
-use std::{fs::File, io::Write, path::Path};
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use cosmic_text::{Attrs, Buffer, Color, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap};
 use image::{ExtendedColorType, ImageEncoder, Pixel, Rgba, RgbaImage, codecs::png::PngEncoder};
 use tempfile::NamedTempFile;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportKind {
+    Screenshot,
+    Cover,
+    Card,
+    Gallery,
+    Subtitle,
+}
+
+pub fn default_directory(kind: ExportKind) -> Result<PathBuf, String> {
+    let base = match kind {
+        ExportKind::Subtitle => dirs::download_dir()
+            .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
+            .ok_or("找不到下载目录。")?,
+        _ => dirs::picture_dir()
+            .or_else(|| dirs::home_dir().map(|home| home.join("Pictures")))
+            .ok_or("找不到图片目录。")?,
+    };
+    Ok(base.join("GiliGili"))
+}
+
+pub fn screenshot_directory(custom: Option<&Path>) -> Result<PathBuf, String> {
+    match custom {
+        Some(path) if !path.as_os_str().is_empty() => Ok(path.to_path_buf()),
+        _ => default_directory(ExportKind::Screenshot),
+    }
+}
+
+pub fn prepare_directory(path: &Path) -> Result<PathBuf, String> {
+    if path.exists() && !path.is_dir() {
+        return Err("所选路径不是文件夹。".into());
+    }
+    fs::create_dir_all(path).map_err(|error| error.to_string())?;
+    Ok(path.to_path_buf())
+}
+
+pub fn display_path(path: &Path) -> String {
+    abbreviate_home(path, dirs::home_dir().as_deref())
+}
+
+fn abbreviate_home(path: &Path, home: Option<&Path>) -> String {
+    let Some(home) = home else {
+        return path.display().to_string();
+    };
+    if path == home {
+        return "~".to_owned();
+    }
+    match path.strip_prefix(home) {
+        Ok(relative) => format!("~{}{}", std::path::MAIN_SEPARATOR, relative.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+pub fn prompt_directory(kind: ExportKind) -> PathBuf {
+    if let Ok(root) = default_directory(kind) {
+        let directory = root.join(ui_core::export::format_month_folder(ui_core::export::now()));
+        if fs::create_dir_all(&directory).is_ok() {
+            return directory;
+        }
+    }
+    match kind {
+        ExportKind::Subtitle => dirs::download_dir(),
+        _ => dirs::picture_dir(),
+    }
+    .or_else(dirs::home_dir)
+    .unwrap_or_else(std::env::temp_dir)
+}
 
 pub struct ExportRow {
     pub author: String,
@@ -211,4 +283,28 @@ fn persist_png(path: &Path, write: impl FnOnce(&mut File) -> Result<(), String>)
         .persist(path)
         .map_err(|error| format!("无法保存 PNG 图片：{}", error.error))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abbreviate_home_shortens_paths_inside_home_and_keeps_external_paths() {
+        let home = Path::new("/Users/tester");
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(abbreviate_home(home, Some(home)), "~");
+        assert_eq!(
+            abbreviate_home(Path::new("/Users/tester/Pictures/GiliGili/2026-12/a.png"), Some(home)),
+            format!("~{sep}Pictures/GiliGili/2026-12/a.png")
+        );
+        assert_eq!(
+            abbreviate_home(Path::new("/Volumes/Drive/Shots/a.png"), Some(home)),
+            "/Volumes/Drive/Shots/a.png"
+        );
+        assert_eq!(
+            abbreviate_home(Path::new("/Users/tester/Pictures/a.png"), None),
+            "/Users/tester/Pictures/a.png"
+        );
+    }
 }

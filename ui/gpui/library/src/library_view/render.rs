@@ -16,7 +16,6 @@ use gpui_kit::{
     px, rgb,
 };
 
-use ui_core::snapshot::Read;
 use ui_core::services::CurrentSettings;
 use ui_core::watch_sync::{self, Status};
 
@@ -136,7 +135,8 @@ impl LibraryView {
             .iter()
             .position(|category| *category == self.history_category)
             .unwrap_or(0);
-        let available = self.width / cx.global::<CurrentSettings>().0.scale();
+        let available =
+            self.content_width.unwrap_or(self.width) / cx.global::<CurrentSettings>().0.scale();
         let filter_width: f32 = labels
             .iter()
             .map(|label| 24. + 14. * label.chars().count() as f32)
@@ -373,7 +373,10 @@ impl LibraryView {
         let entries = self.entries();
         let items = entries.map_or(&[][..], |entries| &entries.items[..]);
         let settings = &cx.global::<CurrentSettings>().0;
-        let loading = matches!(self.contents, Read::Idle | Read::Loading { .. });
+        let loading = matches!(
+            self.contents,
+            super::ContentsState::Idle | super::ContentsState::Loading { .. }
+        );
         let rail = MediaRail::preview(self.width, settings, &self.scroll, items.len());
         let actions = div().when(!history && (loading || !items.is_empty()), |actions| {
             actions.child(list_playback_button(
@@ -385,7 +388,7 @@ impl LibraryView {
                 Self::play_list,
             ))
         });
-        let can_load = self.revalidation.is_none() && !self.actions.working();
+        let can_load = !self.contents.is_revalidating() && !self.actions.working();
         let prefetch = entries.is_some_and(|entries| entries.prefetch());
         let next = entries.map(|entries| &entries.next);
         let load_label = match next {
@@ -414,7 +417,7 @@ impl LibraryView {
             .when(can_load && prefetch, |section| rail.on_near_end(section, cx, Self::append))
             .child(rail.heading(
                 title,
-                actions.when(self.preview_failed, |row| {
+                actions.when(self.contents.preview_failed(), |row| {
                     row.child(ui::caption(self.palette).child("刷新失败，显示上次结果"))
                 }),
                 more,
@@ -424,19 +427,23 @@ impl LibraryView {
                 return section.child(rail.placeholder(cx));
             }
             let message = match &self.contents {
-                Read::Idle | Read::Loading { .. } => return section.child(rail.placeholder(cx)),
-                Read::Failed(error) if error.needs_sign_in() => "登录后查看",
-                Read::Failed(_) => "暂时无法加载",
-                Read::Ready(Contents::Guest) => "登录后查看",
-                Read::Ready(_) if matches!(next, Some(Append::Failed { .. })) => "暂时无法加载更多内容",
-                Read::Ready(_) if matches!(next, Some(Append::Ready(_))) => {
+                super::ContentsState::Idle | super::ContentsState::Loading { .. } => {
+                    return section.child(rail.placeholder(cx));
+                }
+                super::ContentsState::Failed(error) if error.needs_sign_in() => "登录后查看",
+                super::ContentsState::Failed(_) => "暂时无法加载",
+                super::ContentsState::Ready { contents: Contents::Guest, .. } => "登录后查看",
+                super::ContentsState::Ready { .. } if matches!(next, Some(Append::Failed { .. })) => {
+                    "暂时无法加载更多内容"
+                }
+                super::ContentsState::Ready { .. } if matches!(next, Some(Append::Ready(_))) => {
                     "最近的记录中没有符合条件的视频"
                 }
-                Read::Ready(_) if history => "暂无未看完的视频",
-                Read::Ready(_) => "暂无稍后再看",
+                super::ContentsState::Ready { .. } if history => "暂无未看完的视频",
+                super::ContentsState::Ready { .. } => "暂无稍后再看",
             };
             return section.child(ui::caption(self.palette).text_sm().py_2().child(message).when(
-                matches!(self.contents, Read::Failed(_)),
+                matches!(self.contents, super::ContentsState::Failed(_)),
                 |row| {
                     row.child(
                         Button::new("retry")
@@ -488,15 +495,15 @@ impl LibraryView {
             LibraryList::WatchLater => IconName::Clock,
         };
         match &self.contents {
-            Read::Idle | Read::Loading { .. } => ui::append_loading(cx),
-            Read::Failed(error) if error.needs_sign_in() => {
+            super::ContentsState::Idle | super::ContentsState::Loading { .. } => ui::append_loading(cx),
+            super::ContentsState::Failed(error) if error.needs_sign_in() => {
                 ui::status(self.palette, ui::Notice::SignIn, "需要登录", Some(&error.to_string())).child(
                     ui_account::login_button("login-library", self.list.purpose(), cx, |view, _, cx| {
                         view.refresh_account(cx)
                     }),
                 )
             }
-            Read::Failed(error) => {
+            super::ContentsState::Failed(error) => {
                 ui::status(self.palette, ui::Notice::Error, "无法加载列表", Some(&error.to_string()))
                     .child(
                         Button::new("retry-library")
@@ -505,23 +512,27 @@ impl LibraryView {
                             .on_click(cx.listener(|view, _, _, cx| view.first_page(&[], cx))),
                     )
             }
-            Read::Ready(Contents::Guest) => {
+            super::ContentsState::Ready { contents: Contents::Guest, .. } => {
                 AuthGateEmptyState::WatchLater.render(self.palette, cx, ui_account::open_guest_login)
             }
-            Read::Ready(Contents::Entries(entries)) if entries.items.is_empty() => empty_state(
-                icon,
-                if self.keyword.is_empty() {
-                    match self.list {
-                        LibraryList::History => "暂无观看记录",
-                        LibraryList::WatchLater => "暂无稍后再看",
-                    }
-                } else {
-                    "没有匹配的内容"
-                },
-                (!self.keyword.is_empty()).then_some("试试其他关键词。"),
-                self.palette,
-            ),
-            Read::Ready(Contents::Entries(entries)) => {
+            super::ContentsState::Ready { contents: Contents::Entries(entries), .. }
+                if entries.items.is_empty() =>
+            {
+                empty_state(
+                    icon,
+                    if self.keyword.is_empty() {
+                        match self.list {
+                            LibraryList::History => "暂无观看记录",
+                            LibraryList::WatchLater => "暂无稍后再看",
+                        }
+                    } else {
+                        "没有匹配的内容"
+                    },
+                    (!self.keyword.is_empty()).then_some("试试其他关键词。"),
+                    self.palette,
+                )
+            }
+            super::ContentsState::Ready { contents: Contents::Entries(entries), .. } => {
                 let settings = &cx.global::<CurrentSettings>().0;
                 let scale = settings.scale();
                 let metrics = ui::MediaRow::new(width / scale, scale);
@@ -803,14 +814,20 @@ impl Render for LibraryView {
         }
         let busy = self.actions.working();
         if matches!(self.list, LibraryList::History)
-            && let Read::Ready(Contents::Entries(entries)) = &mut self.contents
+            && let super::ContentsState::Ready { contents: Contents::Entries(entries), .. } =
+                &mut self.contents
         {
             entries.history.update(&entries.items, Local::now().date_naive());
         }
         let has_items = self.entries().is_some_and(|entries| !entries.items.is_empty());
-        let body = self.body(library_body_width(self.width, window), cx);
+        let body_width = self
+            .content_width
+            .unwrap_or_else(|| library_body_width(self.width, window));
+        let body = self.body(body_width, cx);
         let history = matches!(self.list, LibraryList::History);
-        if !history && matches!(self.contents, Read::Ready(Contents::Guest)) {
+        if !history
+            && matches!(self.contents, super::ContentsState::Ready { contents: Contents::Guest, .. })
+        {
             return body;
         }
         let mut toolbar = LibraryToolbar {
@@ -908,7 +925,6 @@ impl Render for LibraryView {
                     .into_any_element(),
             );
         } else if history {
-            toolbar.primary.extend(toolbar.view.take());
             toolbar.primary.push(self.watch_sync_control(cx).into_any_element());
         }
         let header = toolbar.without_title(self.palette, self.selection_bar(cx));
@@ -935,7 +951,9 @@ impl Render for LibraryView {
             .id("library-items")
             .child(body)
             .children(self.append_status(cx));
-        PageLayout::library(&self.scroll, header, list).render()
+        PageLayout::library(&self.scroll, header, list)
+            .content_width(self.content_width.map(px))
+            .render()
     }
 }
 

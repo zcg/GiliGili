@@ -21,14 +21,18 @@ fn ListeningQueue() -> impl IntoElement {
         shell.load(
             Task::new(),
             Priority::Interactive,
-            move |app| entries.start(app, Start::Audio, false),
+            move |app| entries.start(app, Start::Audio, false, false),
             move |result| nav.start_queue(result.expect("valid queue")),
         );
-        view().size_full().child(dynamic(move || {
-            nav.current
-                .get()
-                .map(|target| untracked(|| detail::page(shell, target, nav, |_, _| {}, None)))
-        }))
+        view()
+            .size_full()
+            .child(dynamic(move || match nav.route.get() {
+                detail::DetailRoute::Closed => None,
+                route @ (detail::DetailRoute::Open { .. }
+                | detail::DetailRoute::Restoring { .. }) => Some(untracked(|| {
+                    detail::page(shell, route, nav, |_, _| {}, None)
+                })),
+            }))
     })
 }
 

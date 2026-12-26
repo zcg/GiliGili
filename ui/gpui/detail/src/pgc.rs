@@ -16,7 +16,7 @@ use gpui_kit::{
     assets::IconName,
     component::{
         Disableable, Icon,
-        button::{Button, ButtonVariants},
+        button::Button,
         menu::{DropdownMenu, PopupMenuItem},
     },
     div,
@@ -27,7 +27,7 @@ use gpui_kit::{
 use ui_core::snapshot::Load;
 use ui_core::accounts::AccountChanges;
 use ui_core::snapshot::publish_follow_change;
-use ui_kit::ui;
+use ui_kit::ui::{self, Palette};
 
 use super::{
     DetailView, PlaybackMode, PlaybackTitlePlacement, ReadyVideo, VideoIdentity, VideoTools,
@@ -37,6 +37,7 @@ use super::{
 
 pub enum SeasonEvent {
     Open(SeasonLink),
+    Advance(NonZeroU64),
     Reviews {
         media: NonZeroU64,
         rating: Option<app_core::pgc::Rating>,
@@ -306,6 +307,19 @@ impl DetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let start = self.mode.season().and_then(|season| {
+            let offset: usize = season
+                .work
+                .sections
+                .iter()
+                .take(section)
+                .map(|group| group.episodes.len())
+                .sum();
+            self.episode_queue
+                .season_history()
+                .status(offset + index)
+                .map(app_core::list::Progress::start)
+        });
         let Some(season) = self.mode.season_mut() else {
             return;
         };
@@ -316,7 +330,7 @@ impl DetailView {
             && let Some(position) = season.queue.entries().iter().position(|&entry| entry == index)
         {
             season.queue.select(position);
-            self.play_selected_season_episode(None, window, cx);
+            self.play_selected_season_episode(start, window, cx);
             return;
         }
         let Some(queue) = SeasonPlayback::queue(&season.work, section, index, season.queue.order())
@@ -325,7 +339,7 @@ impl DetailView {
         };
         season.section = section;
         season.queue = queue;
-        self.play_selected_season_episode(None, window, cx);
+        self.play_selected_season_episode(start, window, cx);
     }
 
     fn play_selected_season_episode(
@@ -338,8 +352,7 @@ impl DetailView {
             return;
         };
         self.episode_queue.reveal_current.set(true);
-        self.history_pending = false;
-        self.return_playback = None;
+        self.playback.clear_deferred_start();
         link.start = start;
         self.timer.update(cx, |timer, cx| timer.cancel_waiting(cx));
         self.stop_for_episode_switch(false, window, cx);
@@ -377,6 +390,13 @@ impl DetailView {
         };
         let current = season.queue.current_index();
         if season.queue.on_finished(behavior).is_none() {
+            if behavior == EndBehavior::Advance
+                && season.queue.order() == Order::Forward
+                && let Some(next) = season.work.next_season(season.episode().id)
+            {
+                cx.emit(SeasonEvent::Advance(next.id));
+                return true;
+            }
             return false;
         }
         if current == season.queue.current_index() {
@@ -489,14 +509,18 @@ impl DetailView {
     }
 
     pub(super) fn season_byline(&self, cx: &Context<Self>) -> Option<Div> {
+        self.season_byline_for(self.palette, cx)
+    }
+
+    pub(super) fn season_byline_for(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
         let season = self.mode.season()?;
         if season.is_course() {
             return self
-                .video_owner_button("讲师", cx)
+                .video_owner_button_for(palette, cx)
                 .map(|owner| div().flex().min_w_0().items_center().child(owner));
         }
         let rating = season.work.rating.as_ref().and_then(|rating| {
-            self.season_reviews_button("season-score", format!("{:.1} 评价", rating.score), cx)
+            self.season_reviews_button("season-score", format!("{:.1} 评价", rating.score), palette, cx)
                 .map(|button| {
                     button
                         .accessibility_label(format!("评分 {:.1}，查看作品评价", rating.score))
@@ -510,7 +534,7 @@ impl DetailView {
                 .min_w_0()
                 .items_center()
                 .gap_1()
-                .child(self.season_follow(season, cx))
+                .child(self.season_follow(season, palette, cx))
                 .children(rating),
         )
     }
@@ -525,6 +549,14 @@ impl DetailView {
     }
 
     pub(super) fn course_description(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        self.course_description_for(self.palette, cx)
+    }
+
+    pub(super) fn course_description_for(
+        &self,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement> {
         let season = self.mode.season().filter(|season| season.is_course())?;
         let description = season.work.description.trim();
         (!description.is_empty()).then(|| {
@@ -534,28 +566,49 @@ impl DetailView {
                 .flex_col()
                 .gap_2()
                 .border_t_1()
-                .border_color(self.palette.panel_border())
+                .border_color(palette.panel_border())
                 .pt_3()
                 .child(div().text_base().font_weight(FontWeight::MEDIUM).child("课程简介"))
-                .child(self.description(description, cx))
+                .child(self.description(description, palette, palette != self.palette, cx))
         })
     }
 
-    fn season_follow(&self, season: &SeasonPlayback, cx: &Context<Self>) -> AnyElement {
+    fn season_follow(
+        &self,
+        season: &SeasonPlayback,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let (follow, followed, cancel) = if season.work.kind == SeasonKind::Anime {
             ("追番", "已追番", "取消追番")
         } else {
             ("追剧", "已追剧", "取消追剧")
         };
-        let button = |label, following| {
-            ui::chip("season-follow", label, following, self.palette)
+        let accent = rgb(palette.accent);
+        let button = |label, following: bool| {
+            ui::chip("season-follow", label, !following, palette)
                 .flex_none()
-                .rounded(px(12.))
+                .h(px(24.))
+                .px_2()
+                .rounded(px(5.))
+                .text_xs()
+                .border_1()
+                .when(!following, |button| {
+                    button
+                        .bg(accent.opacity(0.14))
+                        .border_color(accent.opacity(0.32))
+                        .text_color(rgb(palette.selection_ink()))
+                })
+                .when(following, |button| {
+                    button
+                        .bg(palette.subtle_fill())
+                        .border_color(palette.panel_border().opacity(0.45))
+                        .text_color(rgb(palette.muted))
+                })
                 .icon(IconName::Heart)
         };
         match &season.follow.status {
             None => button(follow.to_owned(), false)
-                .primary()
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(SeasonEvent::SignIn)))
                 .into_any_element(),
             Some(Load::Loading) => button(follow.to_owned(), false)
@@ -567,7 +620,6 @@ impl DetailView {
                 .on_click(cx.listener(|view, _, _, cx| view.refresh_season_follow(true, cx)))
                 .into_any_element(),
             Some(Load::Ready(FollowStatus::Unfollowed)) => button(follow.to_owned(), false)
-                .primary()
                 .disabled(season.follow.busy())
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.set_season_follow(FollowStatus::Watching, cx);
@@ -608,18 +660,19 @@ impl DetailView {
         &self,
         id: &'static str,
         label: impl Into<gpui_kit::SharedString>,
+        palette: Palette,
         cx: &Context<Self>,
     ) -> Option<Button> {
         let season = self.mode.season().filter(|season| !season.is_course())?;
         let media = season.work.media_id?;
         let title = season.work.title.clone();
         let rating = season.work.rating;
-        Some(ui::chip(id, label, false, self.palette).on_click(cx.listener(
-            move |view, _, window, cx| {
+        Some(
+            ui::chip(id, label, false, palette).on_click(cx.listener(move |view, _, window, cx| {
                 view.dismiss_video_panel(window, cx);
                 cx.emit(SeasonEvent::Reviews { media, rating, title: title.clone() });
-            },
-        )))
+            })),
+        )
     }
 
     pub(super) fn season_share_card(&self) -> Option<ShareCard> {
@@ -641,10 +694,10 @@ impl DetailView {
             .is_some_and(|season| season.work.kind == SeasonKind::Anime)
     }
 
-    pub(super) fn season_metadata(&self, cx: &Context<Self>) -> Option<Div> {
+    pub(super) fn season_metadata(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
         let season = self.mode.season()?;
         let work = &season.work;
-        let caption = |value: String| div().text_sm().text_color(rgb(self.palette.muted)).child(value);
+        let caption = |value: String| div().text_sm().text_color(rgb(palette.muted)).child(value);
         if work.kind == SeasonKind::Anime {
             return anime_detail_metadata(work).map(caption);
         }
@@ -681,7 +734,7 @@ impl DetailView {
                         .gap_x_3()
                         .gap_y_1()
                         .children(metadata.into_iter().flatten().map(caption))
-                        .children(self.season_reviews_button("season-reviews", "作品评价", cx)),
+                        .children(self.season_reviews_button("season-reviews", "作品评价", palette, cx)),
                 ),
         )
     }
@@ -847,16 +900,20 @@ impl DetailView {
                     for choice in &choices.seasons {
                         let id = choice.id;
                         let summary = if id == current {
-                            latest.map(|position| season_watch_label(&choices, position))
+                            latest
+                                .map(|position| season_watch_label(&choices, position))
+                                .or_else(|| choice.progress_label())
                         } else {
-                            remote.as_ref().and_then(|history| {
-                                history
-                                    .seasons
-                                    .iter()
-                                    .filter(|watch| watch.season == id)
-                                    .max_by_key(|watch| watch.viewed_at)
-                                    .and_then(|watch| watch.number)
-                                    .map(|number| format!("看到第 {number} 集"))
+                            choice.progress_label().or_else(|| {
+                                remote.as_ref().and_then(|history| {
+                                    history
+                                        .seasons
+                                        .iter()
+                                        .filter(|watch| watch.season == id)
+                                        .max_by_key(|watch| watch.viewed_at)
+                                        .and_then(|watch| watch.number)
+                                        .map(|number| format!("看到第 {number} 集"))
+                                })
                             })
                         };
                         let title = match summary {
@@ -1004,6 +1061,7 @@ mod tests {
                 }],
             }],
             selected,
+            viewing: Default::default(),
             resume: None,
             owner: None,
         }
@@ -1037,6 +1095,26 @@ mod tests {
             anime_detail_metadata(&work).as_deref(),
             Some("日本 · 2013年1月2日 · 日常 / 泡面 / 萌系 · 70.9万系列追番 · 3181人评分")
         );
+    }
+
+    #[test]
+    fn next_season_requires_the_end_of_a_numbered_main_season() {
+        let mut work = season(Some((0, 0)));
+        work.sections[0].title = "正片".into();
+        let id = work.sections[0].episodes[0].id;
+        let choice = |id, title: &str| app_core::pgc::SeasonChoice {
+            id: NonZeroU64::new(id).unwrap(),
+            title: title.into(),
+            progress: None,
+        };
+        work.seasons = vec![choice(1, "动画 第一季"), choice(2, "动画 第二季")];
+        assert_eq!(work.next_season(id).unwrap().id.get(), 2);
+        assert!(work.next_season(NonZeroU64::new(9).unwrap()).is_none());
+        for title in ["剧场版", "动画 第二季 特别篇", "其他 第二季", "动画 第三季"]
+        {
+            work.seasons[1] = choice(2, title);
+            assert!(work.next_season(id).is_none());
+        }
     }
 
     #[test]

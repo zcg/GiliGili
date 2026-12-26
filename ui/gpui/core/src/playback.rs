@@ -34,6 +34,14 @@ impl PlaybackWindow {
         }
     }
 
+    pub fn is_detached(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(owner) = &self.owner {
+            return owner.is_detached();
+        }
+        false
+    }
+
     pub async fn reattach(&mut self, _cx: &mut AsyncWindowContext) {
         #[cfg(target_os = "linux")]
         if let Some(owner) = &mut self.owner {
@@ -137,6 +145,7 @@ pub struct ListPlayback {
     pub audio_only: bool,
     playlist: Playlist<Episode>,
     from_beginning: bool,
+    continuation: Option<app_core::list::Continuation>,
 }
 
 impl ListPlayback {
@@ -144,8 +153,19 @@ impl ListPlayback {
         &self.playlist
     }
 
-    pub fn from_beginning(&self) -> bool {
-        self.from_beginning
+    pub fn link(&self) -> app_core::links::VideoLink {
+        let entry = self.playlist.current();
+        self.continuation
+            .map_or_else(|| entry.playback_link(self.from_beginning), |target| target.link(entry))
+    }
+
+    pub fn continuing(entries: Vec<Episode>, target: app_core::list::Continuation) -> Option<Self> {
+        Some(Self {
+            audio_only: false,
+            playlist: Playlist::new(entries, target.index(), media_core::playlist::Order::Forward)?,
+            from_beginning: false,
+            continuation: Some(target),
+        })
     }
 
     pub fn new(entries: Vec<Episode>, action: ListAction, cx: &gpui_kit::App) -> Option<Self> {
@@ -154,6 +174,7 @@ impl ListPlayback {
             audio_only: action == ListAction::Audio,
             playlist: Playlist::new(entries, start.index, start.order)?,
             from_beginning: start.from_beginning,
+            continuation: None,
         })
     }
 }

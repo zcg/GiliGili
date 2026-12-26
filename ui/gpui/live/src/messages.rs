@@ -309,10 +309,8 @@ impl LiveView {
         if self.messages.export.is_some() {
             return;
         }
-        let name = format!("SuperChat-{}.png", chat.id);
-        let directory = dirs::picture_dir()
-            .or_else(dirs::home_dir)
-            .unwrap_or_else(std::env::temp_dir);
+        let name = ui_core::export::super_chat_filename(&chat.author, self.room.get());
+        let directory = ui_kit::ui::export::prompt_directory(ui_kit::ui::export::ExportKind::Card);
         let prompt = cx.prompt_for_new_path(&directory, Some(&name));
         let title = self.title();
         let url = self.url();
@@ -352,7 +350,10 @@ impl LiveView {
                 view.messages.export.take();
                 match result {
                     Some(Ok(path)) => {
-                        window.push_notification(format!("SuperChat 已保存到 {}", path.display()), cx);
+                        window.push_notification(
+                            format!("SuperChat 已保存到 {}", ui_kit::ui::export::display_path(&path)),
+                            cx,
+                        );
                     }
                     Some(Err(error)) => window.push_notification(error, cx),
                     None => {}

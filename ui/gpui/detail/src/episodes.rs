@@ -49,7 +49,7 @@ use ui_kit::ui::{
 use media_core::playback::Phase;
 
 use super::{
-    DetailView, MediaCommand, OpenRelated, Playback, PlaybackKind, PlaybackMode, RelatedAction,
+    DetailView, MediaCommand, OpenRelated, PlaybackKind, PlaybackMode, PlaybackSession, RelatedAction,
     SeasonEvent, detail_preview,
     startup::{NextEpisode, EpisodeMedia},
 };
@@ -536,7 +536,7 @@ impl EpisodeQueue {
     }
 
     pub(super) fn new(playlist: Option<Playlist<Episode>>, play_now: bool) -> Self {
-        let source = (play_now && playlist.is_some()).then_some(EpisodeList::Playlist);
+        let source = playlist.is_some().then_some(EpisodeList::Playlist);
         Self {
             history: QueueHistory::default(),
             parts: None,
@@ -545,7 +545,7 @@ impl EpisodeQueue {
             playlist_has_covers: playlist.as_ref().is_some_and(has_independent_covers),
             playlist,
             source,
-            autoplay: source.is_some(),
+            autoplay: play_now && source.is_some(),
             restored_order: None,
             related_seen: HashSet::new(),
             related_request: None,
@@ -640,6 +640,35 @@ impl EpisodeQueue {
 }
 
 impl DetailView {
+    pub(super) fn resume_target(&self) -> bool {
+        self.episode_queue.source.is_some()
+            || self
+                .mode
+                .season()
+                .is_some_and(|season| season.work.viewing.start.is_some())
+    }
+
+    pub(super) fn reviewing(&self) -> bool {
+        let queue = &self.episode_queue;
+        if let Some(season) = self.mode.season() {
+            let history = queue.season_history();
+            let latest = history.latest().or_else(|| season.work.viewing.history.latest());
+            return season.work.viewing.earlier_season
+                || season.section == 0
+                    && latest.is_some_and(|index| {
+                        index < season.work.sections[0].episodes.len() && *season.queue.current() < index
+                    });
+        }
+        [EpisodeList::Parts, EpisodeList::Collection, EpisodeList::Playlist]
+            .into_iter()
+            .any(|source| {
+                queue.list(source).is_some_and(|list| {
+                    self.is_current_episode(&list.current().link)
+                        && queue.history(source).reviewing(list.current_index())
+                })
+            })
+    }
+
     pub(super) fn selected_part(&self) -> Option<NonZeroU32> {
         if let Load::Ready(video) = &self.detail
             && let Ok(start) = video.start
@@ -718,10 +747,8 @@ impl DetailView {
         {
             return None;
         }
-        let Playback::Active { checkpoint, .. } = &self.playback else {
-            return None;
-        };
-        checkpoint.latest.map(Progress::from)
+        let active = self.playback.active()?;
+        active.checkpoint.latest.map(Progress::from)
     }
 
     pub(super) fn request_episode_history(&self, cx: &mut Context<Self>) {
@@ -845,8 +872,7 @@ impl DetailView {
             return;
         }
         self.episode_queue.reveal_current.set(true);
-        self.history_pending = false;
-        self.return_playback = None;
+        self.playback.clear_deferred_start();
         let same_video = self.same_video(&link);
         let changing_episode = !self.is_current_episode(&link);
         let start = match &self.detail {
@@ -890,7 +916,7 @@ impl DetailView {
                 .as_ref()
                 .and_then(|card| ui::decoded_poster(card.cover.as_deref()?, cx));
             self.player_related_scroll.set_offset(Default::default());
-            self.play_on_load = true;
+            self.playback = PlaybackSession::PendingAutoplay;
             self.fetch_detail_with_hint(hint, window, cx);
         }
     }
@@ -906,7 +932,12 @@ impl DetailView {
         else {
             return;
         };
-        let link = episode.link.clone();
+        let mut link = episode.link.clone();
+        if link.start.is_none()
+            && let Some(Progress::Elapsed(position)) = self.episode_queue.history(source).status(index)
+        {
+            link.start = Some(position);
+        }
         let queue = &mut self.episode_queue;
         queue.autoplay &= queue.source == Some(source);
         queue.source = Some(source);
@@ -928,10 +959,21 @@ impl DetailView {
         let Some(list) = self.episode_queue.list(source) else {
             return;
         };
-        let Some(PlaylistStart { index, order, from_beginning }) =
-            action.start(list.entries(), LocalHistory::recent_playback(cx))
-        else {
-            return;
+        let resume =
+            (action == ListAction::Continue).then(|| self.episode_queue.history(source).continuation());
+        let (index, order, from_beginning) = if let Some(target) = resume {
+            (
+                target.index(),
+                Order::Forward,
+                target.position().is_none_or(|position| position.is_zero()),
+            )
+        } else {
+            let Some(PlaylistStart { index, order, from_beginning }) =
+                action.start(list.entries(), |_| None)
+            else {
+                return;
+            };
+            (index, order, from_beginning)
         };
         let queue = &mut self.episode_queue;
         let Some(list) = queue.list_mut(source) else {
@@ -941,7 +983,8 @@ impl DetailView {
         let Some(episode) = list.select(index) else {
             return;
         };
-        let link = episode.playback_link(from_beginning);
+        let link =
+            resume.map_or_else(|| episode.playback_link(from_beginning), |target| target.link(episode));
         queue.source = Some(source);
         queue.autoplay = true;
         queue.related_seen.clear();
@@ -949,13 +992,18 @@ impl DetailView {
         if !from_beginning && self.is_current_episode(&link) {
             self.sync_media_episode_neighbors();
             match &self.playback {
-                Playback::Resolving(_) => {}
-                Playback::Active { status, .. } => {
-                    if matches!(status.phase, Phase::Paused | Phase::Ended) {
+                PlaybackSession::Resolving { .. } => {}
+                PlaybackSession::Active { active, .. } => {
+                    if matches!(active.status.phase, Phase::Paused | Phase::Ended) {
                         self.toggle(window, cx);
                     }
                 }
-                _ => self.open_episode(link, window, cx),
+                PlaybackSession::Idle
+                | PlaybackSession::PendingAutoplay
+                | PlaybackSession::PendingRestart(_)
+                | PlaybackSession::HistoryDeferred { .. }
+                | PlaybackSession::SuspendedHot { .. }
+                | PlaybackSession::Failed { .. } => self.open_episode(link, window, cx),
             }
         } else {
             self.open_episode(link, window, cx);
@@ -1099,10 +1147,14 @@ impl DetailView {
     }
 
     pub(super) fn prepare_next_episode(&mut self, cx: &mut Context<Self>) {
-        let Playback::Active { status, progress: super::Progress::Following, .. } = &self.playback
+        let Some(active) = self
+            .playback
+            .active()
+            .filter(|active| matches!(active.progress, super::Progress::Following))
         else {
             return;
         };
+        let status = &active.status;
         if status.phase != Phase::Playing || status.confirmed_position.is_none() {
             return;
         }
@@ -1135,10 +1187,19 @@ impl DetailView {
 
     pub(super) fn finish_episode(
         &mut self,
-        behavior: Option<EndBehavior>,
-        window: &mut Window,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
+        let behavior = self.end_behavior();
+        if behavior == Some(EndBehavior::RepeatCurrent) {
+            if self.playback_kind().is_offline() && self.cached_entry(cx).is_none() {
+                return false;
+            }
+            return self.replay(window, cx);
+        }
+        let Some(window) = window else {
+            return false;
+        };
         if self.playback_kind().is_offline() {
             return self.finish_cached_episode(behavior, window, cx);
         }
@@ -1146,18 +1207,13 @@ impl DetailView {
         if matches!(self.playback_kind(), PlaybackKind::Season(_)) {
             return self.finish_season_episode(behavior, window, cx);
         }
-        match behavior {
-            EndBehavior::Stop => return false,
-            EndBehavior::RepeatCurrent => {
-                self.toggle(window, cx);
-                return true;
-            }
-            EndBehavior::Related => {
-                if let Load::Ready(video) = &self.detail {
-                    self.episode_queue.related_seen.insert(video.detail.bvid.clone());
-                }
-            }
-            _ => {}
+        if behavior == EndBehavior::Stop {
+            return false;
+        }
+        if behavior == EndBehavior::Related
+            && let Load::Ready(video) = &self.detail
+        {
+            self.episode_queue.related_seen.insert(video.detail.bvid.clone());
         }
         if let Some(source) = self.current_episode_list()
             && let Some(list) = self.episode_queue.list_mut(source)
@@ -1414,8 +1470,8 @@ impl DetailView {
     }
 
     pub(super) fn sync_media_episode_neighbors(&self) {
-        if let Playback::Active { media_track, .. } = &self.playback {
-            media_track.update_neighbors(self.media_episode_neighbors());
+        if let Some(active) = self.playback.active() {
+            active.media_track.update_neighbors(self.media_episode_neighbors());
         }
     }
 
@@ -1681,6 +1737,11 @@ impl DetailView {
         }
         rail.key_context("RightSidebar PlayerLists")
             .track_focus(&self.episodes_focus)
+            .when(!self.player_window.in_pip(), |rail| {
+                rail.on_any_mouse_down(ui_kit::ui::player::input::keep_player_focus_on_pointer(
+                    self.focus.clone(),
+                ))
+            })
             .anchor_scroll(Some(self.rail_scroll(cx).1.clone()))
             .on_action(cx.listener(|view, command: &SidebarCommand, window, cx| {
                 view.keyboard_sidebar_action(*command, window, cx);
@@ -1788,11 +1849,15 @@ impl DetailView {
             }
         }
         match self.playback {
-            Playback::Idle | Playback::Failed { .. } => self.toggle(window, cx),
-            Playback::Active { .. } => {
+            PlaybackSession::Idle
+            | PlaybackSession::PendingAutoplay
+            | PlaybackSession::PendingRestart(_)
+            | PlaybackSession::HistoryDeferred { .. }
+            | PlaybackSession::Failed { .. } => self.toggle(window, cx),
+            PlaybackSession::Active { .. } => {
                 self.media_command(super::TrackCommand::System(MediaCommand::Play), window, cx)
             }
-            Playback::Resolving(_) => {}
+            PlaybackSession::Resolving { .. } | PlaybackSession::SuspendedHot { .. } => {}
         }
     }
 
@@ -2212,12 +2277,21 @@ impl DetailView {
                 ScrollStrategy::Nearest,
             );
         }
-        let last_watched = self.episode_queue.history(source).latest().map(|index| {
+        let history = self.episode_queue.history(source);
+        let last_watched = history.latest().map(|index| {
+            let label = match history.status(index) {
+                Some(Progress::Elapsed(time)) => format!(
+                    "定位到上次观看 · 第 {} 集 {}",
+                    index + 1,
+                    super::timestamp(time.as_secs_f64())
+                ),
+                _ => format!("定位到上次观看 · 第 {} 集", index + 1),
+            };
             let handle = match layout {
                 EpisodeListLayout::Popover(handle) => handle,
                 _ => &self.episode_scroll,
             };
-            (handle.clone(), playback_position(index, len, list.order()))
+            (handle.clone(), playback_position(index, len, list.order()), label)
         });
         let count = if current {
             format!("{}/{len}", playback_position(list.current_index(), len, list.order()) + 1)
@@ -2323,13 +2397,13 @@ impl DetailView {
                             },
                         ),
                     )
-                    .children(last_watched.map(|(scroll, position)| {
-                        sidebar_tool_button("last-watched", "clock", "定位到上次观看").on_click(
-                            cx.listener(move |_, _, _, cx| {
+                    .children(last_watched.map(|(scroll, position, label)| {
+                        sidebar_tool_button("last-watched", "clock", "定位到上次观看")
+                            .tooltip(label)
+                            .on_click(cx.listener(move |_, _, _, cx| {
                                 scroll.scroll_to_item(position, ScrollStrategy::Nearest);
                                 cx.notify();
-                            }),
-                        )
+                            }))
                     }))
                     .children(collection_link.map(|(id, owner, title)| {
                         sidebar_tool_button("open-collection", "external-link", "查看合集").on_click(

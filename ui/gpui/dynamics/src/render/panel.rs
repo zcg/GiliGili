@@ -11,7 +11,7 @@ use gpui_kit::{
     rgb,
 };
 
-use ui_core::snapshot::Load;
+use ui_core::snapshot::Read;
 use crate::{
     DynamicsEvent, DynamicsView, Pages, Screen,
     actions::{Panel, ReactionKind, vote_ended},
@@ -87,35 +87,23 @@ impl DynamicsView {
         let busy = self.work.is_some();
         match panel {
             Panel::Folded(items) => match items {
-                Load::Loading => ui::notice(self.palette, "正在加载折叠动态…", None),
-                Load::Failed(error) => {
+                Read::Idle | Read::Loading { .. } => ui::notice(self.palette, "正在加载折叠动态…", None),
+                Read::Failed(error) => {
                     ui::notice(self.palette, "无法加载折叠动态", Some(&error.to_string()))
                 }
-                Load::Ready(items) => {
-                    let mut visible = items.iter().filter(|post| self.allows_post(post)).peekable();
-                    if visible.peek().is_none() {
+                Read::Ready(items) => {
+                    let visible: Vec<_> = items.iter().filter(|post| self.allows_post(post)).collect();
+                    if visible.is_empty() {
                         return ui::notice(self.palette, "暂无动态", None);
                     }
-                    div().flex().flex_col().gap_3().children(visible.map(|post| {
-                        let id = post.id;
-                        self.section()
-                            .child(heading(
-                                post.author
-                                    .as_ref()
-                                    .map_or_else(|| "动态".into(), |author| author.name.clone()),
-                            ))
-                            .child(self.post_content(post.content(), false, self.reading_width(), cx))
-                            .child(
-                                Button::new(format!("dynamic-folded-detail-{}", id.0))
-                                    .ghost()
-                                    .label("详情")
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(DynamicsEvent::Open(Screen::Post(
-                                            DetailTarget::Dynamic(id),
-                                        )))
-                                    })),
-                            )
-                    }))
+                    let last = visible.len() - 1;
+                    div().flex().flex_col().children(visible.into_iter().enumerate().map(
+                        |(index, post)| {
+                            self.post_card(post, false, cx).when(index < last, |card| {
+                                card.border_b_1().border_color(self.palette.panel_border())
+                            })
+                        },
+                    ))
                 }
             },
             Panel::Report { reason, details, .. } => self
@@ -157,8 +145,8 @@ impl DynamicsView {
                         ),
                 ),
             Panel::Vote { details, selected, .. } => match details {
-                Load::Loading => ui::notice(self.palette, "正在加载投票…", None),
-                Load::Failed(error) => ui::request_notice(
+                Read::Idle | Read::Loading { .. } => ui::notice(self.palette, "正在加载投票…", None),
+                Read::Failed(error) => ui::request_notice(
                     self.palette,
                     "无法加载投票",
                     error,
@@ -166,7 +154,7 @@ impl DynamicsView {
                         .label("重试")
                         .on_click(cx.listener(|view, _, _, cx| view.load_vote(cx))),
                 ),
-                Load::Ready(vote) => {
+                Read::Ready(vote) => {
                     let voted = !vote.selected.is_empty();
                     let ended = vote_ended(vote);
                     let closed = voted || ended;

@@ -1,11 +1,15 @@
 use ui_kit::ui::player::overlay::PlayerControls;
-use gpui_kit::{App, Context, ScrollEvent, Window, component::WindowExt};
+use gpui_kit::{Context, ScrollEvent, Window, component::WindowExt};
 
-use ui_core::shortcuts::Shortcut;
+use ui_core::{
+    export::ScreenshotKind,
+    services::CurrentSettings,
+    shortcuts::{Shortcut, ShortcutBindings},
+};
 use ui_kit::ui::player::{
     danmaku_hint,
-    frame::save_png,
-    input::{FullscreenMode, ScrollAction, scroll_action},
+    frame::{ScreenshotCapture, notify_screenshot_saved, save_screenshot},
+    input::{FullscreenMode, ScrollAction, editing_input, playback_character, scroll_action},
     volume::{STEP, VolumeAction},
 };
 
@@ -124,12 +128,22 @@ impl LiveView {
         false
     }
 
-    pub(super) fn shortcut_region(&self, shortcut: Shortcut, window: &Window, cx: &App) -> bool {
-        self.focus.is_focused(window)
-            || self.controls_focus.contains_focused(window, cx)
-            || matches!(shortcut, Shortcut::Theater | Shortcut::PlayerSidebar)
-                && self.expanded(window)
-                && self.chat_region().contains_focused(window, cx)
+    pub fn on_key_down(
+        &mut self,
+        event: &gpui_kit::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.player_window.in_pip() || editing_input(window) {
+            return;
+        }
+        let Some(shortcut) = ShortcutBindings::resolve(&event.keystroke, cx) else {
+            return;
+        };
+        if self.handle_playback_key(shortcut, event, window, cx) || playback_character(&event.keystroke)
+        {
+            cx.stop_propagation();
+        }
     }
 
     pub fn handle_playback_key(
@@ -180,17 +194,8 @@ impl LiveView {
             Shortcut::ComposeDanmaku => self.open_keyboard_chat(window, cx),
             _ => return false,
         }
-        if self.expanded(window) {
-            let message = match shortcut {
-                Shortcut::VolumeUp | Shortcut::VolumeDown | Shortcut::Mute => {
-                    Some(format!("音量 {}%", self.player_volume().level))
-                }
-                Shortcut::Danmaku => Some(danmaku_hint(self.prefs.live_display.danmaku).into()),
-                _ => None,
-            };
-            if let Some(message) = message {
-                self.player_hint(message, window, cx);
-            }
+        if self.expanded(window) && shortcut == Shortcut::Danmaku {
+            self.player_hint(danmaku_hint(self.prefs.live_display.danmaku), window, cx);
         }
         if shortcut == Shortcut::PlayPause {
             self.show_controls(window, cx);
@@ -251,10 +256,7 @@ impl LiveView {
     }
 
     pub fn shortcut_available(&self, shortcut: Shortcut, window: &Window, cx: &gpui_kit::App) -> bool {
-        if ui_kit::ui::player::input::editing_input(window)
-            || (shortcut != Shortcut::PlayPause && !self.shortcut_region(shortcut, window, cx))
-            || self.player_window.in_pip()
-        {
+        if editing_input(window) || self.player_window.in_pip() {
             return false;
         }
         if self.controls_locked && !shortcut.allowed_while_locked() {
@@ -302,28 +304,37 @@ impl LiveView {
         false
     }
 
-    fn take_screenshot(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.screenshot.is_some() {
-            return;
-        }
+    pub(super) fn take_screenshot(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(frame) = self.frame.read(cx).current.clone() else {
             self.player_hint("截图失败，当前画面尚未就绪。", window, cx);
             return;
         };
         let player = self.active().map(|active| active.player.as_ref());
-        let saving = save_png(frame, player, cx.background_executor());
-        self.screenshot = Some(cx.spawn_in(window, async move |view, cx| {
-            let result = saving.await;
-            let _ = view.update_in(cx, |view, window, cx| {
-                view.screenshot = None;
-                match result {
-                    Ok(path) => {
-                        window.push_notification(format!("截图已保存到 {}", path.display()), cx);
+        let prefs = cx.global::<CurrentSettings>().0.media.screenshot.clone();
+        let author = self
+            .anchor
+            .as_ref()
+            .and_then(|anchor| anchor.profile.as_ref())
+            .map(|profile| profile.name.clone())
+            .filter(|name| !name.trim().is_empty());
+        let capture = ScreenshotCapture {
+            title: Some(self.title()),
+            author,
+            id: Some(format!("直播{}", self.room)),
+            position: None,
+            kind: ScreenshotKind::Live,
+        };
+        let saving = save_screenshot(frame, player, prefs, capture, cx.background_executor());
+        window
+            .spawn(cx, async move |cx| {
+                let result = saving.await;
+                let _ = cx.update(|window, cx| match result {
+                    Ok(path) => notify_screenshot_saved(path, window, cx),
+                    Err(error) => {
+                        window.push_notification(format!("保存截图失败。{error}"), cx);
                     }
-                    Err(error) => window.push_notification(format!("截图失败。{error}"), cx),
-                }
-                cx.notify();
-            });
-        }));
+                });
+            })
+            .detach();
     }
 }

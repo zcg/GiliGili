@@ -806,7 +806,9 @@ name = "bench"
 version = "0.1.24"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "block2 0.6.2",
+ "chrono",
  "clap",
  "libc",
  "mach2 0.6.0",
@@ -820,10 +822,17 @@ dependencies = [
  "objc2-vision",
  "regex",
  "reqwest 0.13.5",
+ "roxmltree 0.21.2",
+ "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "shlex",
  "tempfile",
  "url",
+ "uuid",
+ "windows-sys 0.61.2",
+ "winreg",
 ]
 
 [[package]]
@@ -2709,6 +2718,7 @@ dependencies = [
 [[package]]
 name = "gpui"
 version = "0.3.0"
+source = "git+https://github.com/mengdehong/gpui.git?rev=69a442a9b5128f1e4752d228bd635916e6977ea3#69a442a9b5128f1e4752d228bd635916e6977ea3"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -3288,6 +3298,7 @@ dependencies = [
 [[package]]
 name = "gpui-macros"
 version = "0.3.0"
+source = "git+https://github.com/mengdehong/gpui.git?rev=69a442a9b5128f1e4752d228bd635916e6977ea3#69a442a9b5128f1e4752d228bd635916e6977ea3"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -3311,6 +3322,7 @@ dependencies = [
 [[package]]
 name = "gpui_bench_metrics"
 version = "0.3.0"
+source = "git+https://github.com/mengdehong/gpui.git?rev=69a442a9b5128f1e4752d228bd635916e6977ea3#69a442a9b5128f1e4752d228bd635916e6977ea3"
 dependencies = [
  "anyhow",
  "criterion",
@@ -3322,6 +3334,7 @@ dependencies = [
 [[package]]
 name = "gpui_derive_refineable"
 version = "0.3.0"
+source = "git+https://github.com/mengdehong/gpui.git?rev=69a442a9b5128f1e4752d228bd635916e6977ea3#69a442a9b5128f1e4752d228bd635916e6977ea3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3331,6 +3344,7 @@ dependencies = [
 [[package]]
 name = "gpui_http_client"
 version = "0.3.0"
+source = "git+https://github.com/mengdehong/gpui.git?rev=69a442a9b5128f1e4752d228bd635916e6977ea3#69a442a9b5128f1e4752d228bd635916e6977ea3"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3348,6 +3362,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform"
 version = "0.3.0"
+source = "git+https://github.com/mengdehong/gpui.git?rev=69a442a9b5128f1e4752d228bd635916e6977ea3#69a442a9b5128f1e4752d228bd635916e6977ea3"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",
@@ -3363,6 +3378,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_apple"
 version = "0.3.0"
+source = "git+https://github.com/mengdehong/gpui.git?rev=69a442a9b5128f1e4752d228bd635916e6977ea3#69a442a9b5128f1e4752d228bd635916e6977ea3"
 dependencies = [
  "anyhow",
  "async-task",
@@ -3402,6 +3418,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_ios"
 version = "0.3.0"
+source = "git+https://github.com/mengdehong/gpui.git?rev=69a442a9b5128f1e4752d228bd635916e6977ea3#69a442a9b5128f1e4752d228bd635916e6977ea3"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -3422,6 +3439,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_linux"
 version = "0.3.0"
+source = "git+https://github.com/mengdehong/gpui.git?rev=69a442a9b5128f1e4752d228bd635916e6977ea3#69a442a9b5128f1e4752d228bd635916e6977ea3"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -3463,6 +3481,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_macos"
 version = "0.3.0"
+source = "git+https://github.com/mengdehong/gpui.git?rev=69a442a9b5128f1e4752d228bd635916e6977ea3#69a442a9b5128f1e4752d228bd635916e6977ea3"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -3501,6 +3520,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_web"
 version = "0.3.0"
+source = "git+https://github.com/mengdehong/gpui.git?rev=69a442a9b5128f1e4752d228bd635916e6977ea3#69a442a9b5128f1e4752d228bd635916e6977ea3"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -3530,6 +3550,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_windows"
 version = "0.3.0"
+source = "git+https://github.com/mengdehong/gpui.git?rev=69a442a9b5128f1e4752d228bd635916e6977ea3#69a442a9b5128f1e4752d228bd635916e6977ea3"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -3557,6 +3578,7 @@ dependencies = [
 [[package]]
 name = "gpui_refineable"
 version = "0.3.0"
+source = "git+https://github.com/mengdehong/gpui.git?rev=69a442a9b5128f1e4752d228bd635916e6977ea3#69a442a9b5128f1e4752d228bd635916e6977ea3"
 dependencies = [
  "gpui_derive_refineable",
 ]
@@ -3564,6 +3586,7 @@ dependencies = [
 [[package]]
 name = "gpui_renderer_d3d11"
 version = "0.3.0"
+source = "git+https://github.com/mengdehong/gpui.git?rev=69a442a9b5128f1e4752d228bd635916e6977ea3#69a442a9b5128f1e4752d228bd635916e6977ea3"
 dependencies = [
  "anyhow",
  "etagere",
@@ -3581,6 +3604,7 @@ dependencies = [
 [[package]]
 name = "gpui_renderer_wgpu"
 version = "0.3.0"
+source = "git+https://github.com/mengdehong/gpui.git?rev=69a442a9b5128f1e4752d228bd635916e6977ea3#69a442a9b5128f1e4752d228bd635916e6977ea3"
 dependencies = [
  "anyhow",
  "ash",
@@ -3613,6 +3637,7 @@ dependencies = [
 [[package]]
 name = "gpui_scheduler"
 version = "0.3.0"
+source = "git+https://github.com/mengdehong/gpui.git?rev=69a442a9b5128f1e4752d228bd635916e6977ea3#69a442a9b5128f1e4752d228bd635916e6977ea3"
 dependencies = [
  "async-task",
  "backtrace",
@@ -3627,6 +3652,7 @@ dependencies = [
 [[package]]
 name = "gpui_shared_string"
 version = "0.3.0"
+source = "git+https://github.com/mengdehong/gpui.git?rev=69a442a9b5128f1e4752d228bd635916e6977ea3#69a442a9b5128f1e4752d228bd635916e6977ea3"
 dependencies = [
  "schemars",
  "serde",
@@ -3636,6 +3662,7 @@ dependencies = [
 [[package]]
 name = "gpui_sum_tree"
 version = "0.3.0"
+source = "git+https://github.com/mengdehong/gpui.git?rev=69a442a9b5128f1e4752d228bd635916e6977ea3#69a442a9b5128f1e4752d228bd635916e6977ea3"
 dependencies = [
  "heapless",
  "rayon",
@@ -3644,6 +3671,7 @@ dependencies = [
 [[package]]
 name = "gpui_util"
 version = "0.3.0"
+source = "git+https://github.com/mengdehong/gpui.git?rev=69a442a9b5128f1e4752d228bd635916e6977ea3#69a442a9b5128f1e4752d228bd635916e6977ea3"
 dependencies = [
  "anyhow",
  "log",
@@ -3654,6 +3682,7 @@ dependencies = [
 [[package]]
 name = "gpui_video_frame"
 version = "0.3.0"
+source = "git+https://github.com/mengdehong/gpui.git?rev=69a442a9b5128f1e4752d228bd635916e6977ea3#69a442a9b5128f1e4752d228bd635916e6977ea3"
 dependencies = [
  "drm-fourcc",
  "image",
@@ -9061,6 +9090,7 @@ dependencies = [
  "qrcode",
  "regex",
  "serde",
+ "serde_json",
  "url",
 ]
 

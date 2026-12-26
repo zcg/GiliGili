@@ -20,7 +20,7 @@ use video_frame::{
     yuv::{Hdr10, HdrToSdr},
 };
 
-use super::{RenderContext, end_param, param, render_image};
+use super::{RenderContext, end_param, param};
 use decoded::SurfaceCache;
 
 const SLOTS: usize = 4;
@@ -114,6 +114,14 @@ impl Slot {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RedrawState {
+    #[default]
+    Clean,
+    Dirty,
+    Backpressure,
+}
+
 pub(super) struct NativeRenderer<'mpv> {
     context: RenderContext<'mpv>,
     config: Config,
@@ -125,7 +133,7 @@ pub(super) struct NativeRenderer<'mpv> {
     feedback: Arc<ImportFeedback>,
     raw: Option<Arc<ImportFeedback>>,
     hdr: bool,
-    redraw: bool,
+    redraw: RedrawState,
     layout: Option<([u32; 2], i64, bool, bool)>,
     pub(super) max_size: u32,
     pub(super) compute: bool,
@@ -187,7 +195,7 @@ impl<'mpv> NativeRenderer<'mpv> {
             feedback: Default::default(),
             raw: direct_yuv.then(Arc::default),
             hdr: target.is_some_and(|t| t.hdr),
-            redraw: false,
+            redraw: RedrawState::Clean,
             layout: None,
             max_size: config.max_size,
             compute: config.compute,
@@ -218,11 +226,14 @@ impl<'mpv> NativeRenderer<'mpv> {
     }
 
     pub(super) fn needs_retry(&self) -> bool {
-        self.redraw
+        self.redraw == RedrawState::Backpressure
     }
 
     pub(super) fn redraw(&mut self) {
-        self.redraw = true;
+        self.redraw = match self.redraw {
+            RedrawState::Clean | RedrawState::Dirty => RedrawState::Dirty,
+            RedrawState::Backpressure => RedrawState::Backpressure,
+        };
     }
 
     pub(super) fn context_mut(&mut self) -> &mut RenderContext<'mpv> {
@@ -419,13 +430,12 @@ impl<'mpv> NativeRenderer<'mpv> {
         let layout = (size, rotation, mirrored, direct);
         let has_frame = self.context.has_frame();
         if !has_frame
-            && !self.redraw
+            && self.redraw == RedrawState::Clean
             && !self.import_failed()
             && self.layout.is_none_or(|last| last == layout)
         {
             return Ok(None);
         }
-        self.redraw = false;
         self.layout = Some(layout);
         if let Some(reason) = self.raw.as_ref().and_then(|raw| raw.failure()) {
             eprintln!("原始帧导入失败（{reason}），切换到 Vulkan 处理后共享");
@@ -437,12 +447,15 @@ impl<'mpv> NativeRenderer<'mpv> {
                 reason.to_owned()
             } else {
                 match self.shared(size, presentation.range, direct, pq, mirrored) {
-                    Ok(Some(frame)) => return Ok(Some(frame)),
+                    Ok(Some(frame)) => {
+                        self.redraw = RedrawState::Clean;
+                        return Ok(Some(frame));
+                    }
                     Ok(None) => {
                         if has_frame {
                             self.context.skip_frame()?;
                         }
-                        self.redraw = true;
+                        self.redraw = RedrawState::Backpressure;
                         return Ok(None);
                     }
                     Err(e) => e,
@@ -452,9 +465,10 @@ impl<'mpv> NativeRenderer<'mpv> {
             self.shared_enabled = false;
             self.trim();
             if pq || presentation.range == VideoRange::Pq {
-                self.redraw = true;
+                self.redraw = RedrawState::Backpressure;
                 return Ok(None);
             }
+            self.redraw = RedrawState::Dirty;
         }
         let mut pixels = vec![0; size[0] as usize * size[1] as usize * 4];
         let mut out = Output {
@@ -469,7 +483,9 @@ impl<'mpv> NativeRenderer<'mpv> {
         if !out.pixels.is_null() {
             return Err("Vulkan 读取视频像素失败".into());
         }
-        Ok(Some(Frame::Pixels(image(size, pixels, BufferFormat::Rgba8Unorm, None)?)))
+        let frame = image(size, pixels, BufferFormat::Rgba8Unorm, None)?;
+        self.redraw = RedrawState::Clean;
+        Ok(Some(Frame::Pixels(frame)))
     }
 
     pub(super) fn capture(&self, frame: &Shared) -> Result<BgraImage, String> {
@@ -523,12 +539,12 @@ fn image(
     format: BufferFormat,
     pq: Option<HdrToSdr>,
 ) -> Result<BgraImage, String> {
-    match format {
+    let pixels = match format {
         BufferFormat::Rgba8Unorm => {
             for pixel in pixels.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
+                *pixel = (u32::from_be_bytes(*pixel) >> 8 | 0xff00_0000).to_le_bytes();
             }
-            render_image(size, pixels, 0)
+            pixels
         }
         BufferFormat::Rgb10a2Unorm => {
             let tone = pq.unwrap_or_default();
@@ -537,7 +553,7 @@ fn image(
                 *pixel =
                     tone.bgra([0, 10, 20].map(|shift| ((packed >> shift) & 1023u32) as f32 / 1023.));
             }
-            render_image(size, pixels, 0)
+            pixels
         }
         BufferFormat::Rgba16Float => {
             let tone = pq.unwrap_or_default();
@@ -546,9 +562,12 @@ fn image(
                 let rgb = [0, 2, 4].map(|off| f16::from_le_bytes([pixel[off], pixel[off + 1]]).to_f32());
                 out.extend_from_slice(&tone.bgra(rgb));
             }
-            render_image(size, out, 0)
+            out
         }
-    }
+    };
+    image::RgbaImage::from_raw(size[0], size[1], pixels)
+        .map(BgraImage::from_bgra)
+        .ok_or_else(|| "视频画面尺寸无效".to_owned())
 }
 
 #[cfg(test)]
@@ -577,5 +596,18 @@ mod tests {
             data.into_bgra().into_raw(),
             video_frame::pq_to_bgra(values.map(|v| v as f32 / 1023.))
         );
+    }
+
+    #[test]
+    fn half_float_readback_converts_rgb_to_opaque_bgra() -> Result<(), String> {
+        let values = [0.25, 0.5, 0.75];
+        let pixels = values
+            .into_iter()
+            .chain([0.])
+            .flat_map(|v| f16::from_f32(v).to_le_bytes())
+            .collect();
+        let data = image([1, 1], pixels, BufferFormat::Rgba16Float, None)?;
+        assert_eq!(data.into_bgra().into_raw(), video_frame::pq_to_bgra(values));
+        Ok(())
     }
 }

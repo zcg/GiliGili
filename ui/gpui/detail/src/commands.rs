@@ -2,7 +2,7 @@ use gpui_kit::{Context, Window};
 
 use ui_core::{actions::OpenSettings, navigation::SettingsSection as Section};
 
-use super::{DetailView, Load, Playback};
+use super::{DetailView, Load};
 
 #[derive(Clone, Copy)]
 pub enum VideoCommand {
@@ -68,7 +68,7 @@ impl VideoCommand {
 
 impl DetailView {
     pub(super) fn playback_available(&self) -> bool {
-        matches!(self.playback, Playback::Active { .. })
+        self.playback.is_active()
             || self.playback_kind().is_local_file()
             || matches!(&self.detail, Load::Ready(video) if video.start.is_ok())
     }
@@ -92,9 +92,14 @@ impl DetailView {
         match command {
             VideoCommand::Download => {
                 if let Some(source) = self.download_source() {
+                    if self.expanded_player_mode(window).is_some() {
+                        self.open_player_sidebar_intro(window, cx);
+                    }
                     self.open_download_panel(source, window, cx);
                     window.focus(&self.download_focus, cx);
-                    self.interaction_anchor.scroll_to(window, cx);
+                    if self.expanded_player_mode(window).is_none() {
+                        self.interaction_anchor.scroll_to(window, cx);
+                    }
                 }
             }
             VideoCommand::Quality => self.open_keyboard_quality(window, cx),
@@ -103,7 +108,9 @@ impl DetailView {
                 window.focus(&self.focus, cx);
                 let origin = self.shortcut_panel_origin(window);
                 self.open_video_share(origin, window, cx);
-                self.interaction_anchor.scroll_to(window, cx);
+                if self.expanded_player_mode(window).is_none() {
+                    self.interaction_anchor.scroll_to(window, cx);
+                }
             }
             VideoCommand::CopyTimeLink => {
                 self.copy_time_link(window, cx);

@@ -16,6 +16,11 @@ on:
         type: choice
         options: [all, mobile, desktop]
         default: all
+      runner:
+        description: Runner preference for macOS and Linux checks on main
+        type: choice
+        options: [auto, local, hosted]
+        default: auto
 
 permissions:
   contents: read
@@ -27,70 +32,79 @@ concurrency:
 jobs:
   scope:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
-      desktop: ${{ steps.select.outputs.desktop }}
+      mobile: ${{ steps.select.outputs.mobile }}
+      linux: ${{ steps.select.outputs.linux }}
+      macos: ${{ steps.select.outputs.macos }}
+      windows: ${{ steps.select.outputs.windows }}
+      apple: ${{ steps.select.outputs.apple }}
+      macos_runner: ${{ steps.route.outputs.macos || 'macos-26' }}
+      linux_runner: ${{ steps.route.outputs.linux || 'ubuntu-24.04' }}
+      mobile_runner: ${{ steps.route.outputs.mobile || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        if: github.event_name == 'push' || github.event_name == 'pull_request'
         with:
           persist-credentials: false
           fetch-depth: 0
       - id: select
         env:
+          RUSTUP_TOOLCHAIN: stable
           SCOPE: ${{ inputs.scope }}
           BEFORE: ${{ github.event.before }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: scripts/ci scope >> "$GITHUB_OUTPUT"
+      - name: Select local runners
+        id: route
+        shell: bash
+        if: >-
+          github.repository == 'mengdehong/GiliGili' && github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+          inputs.runner != 'hosted'
+        env:
+          MODE: ${{ inputs.runner || 'auto' }}
+          LINUX: ${{ steps.select.outputs.linux }}
+          GH_TOKEN: ${{ inputs.runner != 'local' && secrets.CI_RUNNERS_READ_TOKEN || '' }}
         run: |
-          desktop=true
-          if [[ "$SCOPE" == mobile ]]; then
-            desktop=false
-          elif [[ "$SCOPE" == desktop ]]; then
-            desktop=true
-          elif [[ "$GITHUB_EVENT_NAME" == push && "$BEFORE" != 0000000000000000000000000000000000000000 ]] &&
-               git diff --quiet "$BEFORE" "$GITHUB_SHA" -- . \
-                 ':(exclude)apps/android' ':(exclude)apps/mobile' ':(exclude)apps/tvos' \
-                 ':(exclude)ui/nsh' \
-                 ':(exclude)scripts/mobile' ':(exclude)patches/nsh' ':(exclude)assets/brand/mobile'; then
-            desktop=false
-          elif [[ "$GITHUB_EVENT_NAME" == pull_request && -n "$BASE_SHA" ]] &&
-               git diff --quiet "$BASE_SHA" "$GITHUB_SHA" -- . \
-                 ':(exclude)apps/android' ':(exclude)apps/mobile' ':(exclude)apps/tvos' \
-                 ':(exclude)ui/nsh' \
-                 ':(exclude)scripts/mobile' ':(exclude)patches/nsh' ':(exclude)assets/brand/mobile'; then
-            desktop=false
+          macos=giligili-mba
+          linux=giligili-debian13
+          if [[ "$MODE" == auto ]]; then
+            if [[ -z "$GH_TOKEN" ]] || ! idle=$(timeout 10s gh api "repos/$GITHUB_REPOSITORY/actions/runners?per_page=100" |
+              jq -r '.runners[] | select(.status == "online" and .busy == false) | .labels[].name'); then
+              echo "::notice::Runner availability unknown. Using GitHub-hosted runners."
+              exit 0
+            fi
           fi
-          echo "desktop=$desktop" >> "$GITHUB_OUTPUT"
+          available() {
+            [[ "$MODE" == local ]] || grep -Fxq "$1" <<< "$idle"
+          }
+          if available "$macos"; then
+            echo "macos=$macos" >> "$GITHUB_OUTPUT"
+          fi
+          if available "$linux"; then
+            echo "linux=$linux" >> "$GITHUB_OUTPUT"
+            if [[ "$MODE" == local || "$LINUX" != true ]]; then
+              echo "mobile=$linux" >> "$GITHUB_OUTPUT"
+            fi
+          fi
 
-  check:
+  mobile:
     needs: scope
-    if: &desktop needs.scope.outputs.desktop == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    if: needs.scope.outputs.mobile == 'true'
+    runs-on: ${{ needs.scope.outputs.mobile_runner }}
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: '4'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_STRIP: symbols
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-
-      - &install-rust
-        name: Install Rust toolchain
-        shell: bash
-        run: |
-          rustup toolchain install --profile minimal --no-self-update
-          echo "CARGO_BUILD_JOBS=${NUMBER_OF_PROCESSORS:-$(getconf _NPROCESSORS_ONLN)}" >> "$GITHUB_ENV"
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - &cache-rust
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          key: ${{ github.job }}
-          cache-bin: 'false'
-          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-
       - &linux-deps
         name: Install Linux dependencies
+        if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
@@ -98,35 +112,20 @@ jobs:
             libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev libxpresent-dev \
             libxrandr-dev libxss-dev
 
-      - name: Clippy
-        run: cargo clippy --profile ci --locked --workspace --all-targets -- -D warnings
-
-  mobile:
-    needs: scope
-    if: &mobile inputs.scope != 'desktop'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      CARGO_BUILD_JOBS: '4'
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_TEST_STRIP: symbols
-    steps:
-      - *checkout
-      - *linux-deps
-
       - name: Install libmpv for playback tests
+        if: runner.environment == 'github-hosted'
         run: sudo apt-get install -y --no-install-recommends libmpv2
 
       - name: Prepare mobile Rust toolchain and NSH
         run: scripts/mobile/dev host-setup
 
-      - name: Check mobile formatting, tests and Clippy
-        run: scripts/mobile/dev host-test
+      - name: Run mobile tests
+        run: scripts/mobile/dev host-ci
 
   apple-media:
     needs: scope
-    if: *mobile
-    runs-on: macos-26
+    if: needs.scope.outputs.apple == 'true' && needs.scope.outputs.macos != 'true'
+    runs-on: ${{ needs.scope.outputs.macos_runner }}
     timeout-minutes: 10
     steps:
       - *checkout
@@ -135,22 +134,34 @@ jobs:
 
   libmpv:
     needs: scope
-    if: *desktop
+    if: needs.scope.outputs.linux == 'true'
     uses: ./.github/workflows/linux-libmpv.yml
     with:
       runner: ubuntu-24.04
 
   linux:
-    needs: libmpv
-    runs-on: ubuntu-24.04
+    needs: [scope, libmpv]
+    runs-on: ${{ needs.scope.outputs.linux_runner }}
     timeout-minutes: 60
     steps:
       - *checkout
-      - *install-rust
-      - *cache-rust
+      - &install-rust
+        name: Install Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install --profile minimal --no-self-update
+          echo "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-${NUMBER_OF_PROCESSORS:-$(getconf _NPROCESSORS_ONLN)}}" >> "$GITHUB_ENV"
+      - &cache-rust
+        if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: ${{ github.job }}
+          cache-bin: 'false'
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       - *linux-deps
 
       - name: Install playback dependencies
+        if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get install -y --no-install-recommends \
             libegl1 libgl1-mesa-dri mesa-vulkan-drivers fonts-dejavu-core fonts-noto-cjk \
@@ -188,7 +199,7 @@ jobs:
 
   windows-arm64:
     needs: scope
-    if: *desktop
+    if: needs.scope.outputs.windows == 'true'
     runs-on: windows-11-arm
     timeout-minutes: 60
     steps:
@@ -204,15 +215,19 @@ jobs:
 
   macos-arm64:
     needs: scope
-    if: *desktop
-    runs-on: macos-26
+    if: needs.scope.outputs.macos == 'true'
+    runs-on: ${{ needs.scope.outputs.macos_runner }}
     timeout-minutes: 90
     steps:
       - *checkout
+      - name: Test tvOS media handling
+        if: needs.scope.outputs.apple == 'true'
+        run: scripts/mobile/tvos media-test
       - *install-rust
       - *cache-rust
 
       - name: Install macOS playback dependencies
+        if: runner.environment == 'github-hosted'
         run: |
           test "$(uname -m)" = arm64
           brew install ffmpeg autoconf automake libtool pkgconf uv
@@ -224,6 +239,9 @@ jobs:
 
       - name: Build desktop client and playback tests
         run: *build-playback
+
+      - name: Test macOS benchmark support
+        run: cargo test --profile ci --locked -p bench
 
       - name: Check playback network and TLS
         run: cargo test --profile ci --locked -p media-mpv-desktop --lib playback::tests::network

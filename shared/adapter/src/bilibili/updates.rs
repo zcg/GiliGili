@@ -7,7 +7,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use app_core::updates::{DownloadOutcome, DownloadProgress, Package, PackageKind, Release, Updates};
+use app_core::updates::{
+    DownloadOutcome, DownloadProgress, Package, PackageKind, Release, UpdateChannel, Updates,
+};
 use reqwest::{StatusCode, blocking::Response, header};
 use semver::Version;
 use serde::Deserialize;
@@ -29,10 +31,18 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 #[derive(Deserialize)]
 struct ReleaseResponse {
     tag_name: String,
+    draft: bool,
+    prerelease: bool,
     assets: Vec<Asset>,
 }
 
 impl ReleaseResponse {
+    fn channel(&self) -> Option<UpdateChannel> {
+        let version = Version::parse(self.tag_name.strip_prefix('v')?).ok()?;
+        let channel = UpdateChannel::for_version(&version)?;
+        (!self.draft && self.prerelease == (channel == UpdateChannel::Preview)).then_some(channel)
+    }
+
     fn into_release(self, package: Option<PackageKind>) -> Result<Release, String> {
         let tag = &self.tag_name;
         let version = Version::parse(tag.strip_prefix('v').unwrap_or(tag))
@@ -89,13 +99,10 @@ impl Asset {
 }
 
 impl Updates for Api {
-    fn download_component(&self, name: &str) -> Result<Box<dyn Read>, String> {
+    fn download_component(&self, tag: &str, name: &str) -> Result<Box<dyn Read>, String> {
         let requests = self.transport.update_requests()?;
-        let url = Url::parse(&format!(
-            "https://github.com/{REPOSITORY}/releases/download/v{}/{name}",
-            env!("CARGO_PKG_VERSION")
-        ))
-        .map_err(|_| "组件下载地址无效。")?;
+        let url = Url::parse(&format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{name}"))
+            .map_err(|_| "组件下载地址无效。")?;
         let response = Source::GitHub(url).request(&requests, None, Duration::from_secs(120))?;
         if response.status() != StatusCode::OK {
             return Err(HttpError::StatusCode(response.status().as_u16()).to_string());
@@ -103,26 +110,42 @@ impl Updates for Api {
         Ok(Box::new(response))
     }
 
-    fn latest_release(&self, package: Option<PackageKind>) -> Result<Option<Release>, String> {
+    fn releases(
+        &self,
+        channel: UpdateChannel,
+        package: Option<PackageKind>,
+    ) -> Result<Vec<Release>, String> {
         let requests = self.transport.update_requests()?;
-        let url = Url::parse(&format!("https://api.github.com/repos/{REPOSITORY}/releases/latest"))
-            .map_err(|_| "发布源地址无效。")?;
-        let response = requests
-            .get(url)?
-            .header("Accept", "application/vnd.github+json")
-            .call();
-        let mut response = match response {
-            Ok(response) if response.status().is_success() => response,
-            Err(HttpError::StatusCode(404)) => return Ok(None),
-            Ok(response) => {
-                return Err(HttpError::StatusCode(response.status().as_u16()).to_string());
-            }
-            Err(error) => return Err(error.to_string()),
+        let fetch = |suffix: &str| {
+            let url = Url::parse(&format!("https://api.github.com/repos/{REPOSITORY}/releases{suffix}"))
+                .map_err(|_| "发布源地址无效。".to_string())?;
+            requests
+                .get(url)
+                .map(|request| request.header("Accept", "application/vnd.github+json"))
         };
-        let release: ReleaseResponse = response
-            .read_json_limited(RELEASE_LIMIT)
-            .map_err(|error| error.to_string())?;
-        release.into_release(package).map(Some)
+        let mut releases = Vec::new();
+        let mut latest = fetch("/latest")?.call_allow_not_found().map_err(|e| e.to_string())?;
+        if latest.status() != StatusCode::NOT_FOUND {
+            let release: ReleaseResponse =
+                latest.read_json_limited(RELEASE_LIMIT).map_err(|e| e.to_string())?;
+            if release.channel() != Some(UpdateChannel::Stable) {
+                return Err("发布源返回了无效的正式版本。".into());
+            }
+            releases.push(release.into_release(package)?);
+        }
+        if channel == UpdateChannel::Preview {
+            let recent: Vec<ReleaseResponse> = fetch("?per_page=10")?
+                .call()
+                .map_err(|e| e.to_string())?
+                .read_json_limited(RELEASE_LIMIT)
+                .map_err(|e| e.to_string())?;
+            for release in recent {
+                if release.channel() == Some(UpdateChannel::Preview) {
+                    releases.push(release.into_release(package)?);
+                }
+            }
+        }
+        Ok(releases)
     }
 
     fn download_update(
@@ -272,15 +295,23 @@ impl Source {
     }
 }
 
-fn package_sources(url: &Url) -> Result<[Source; 3], String> {
+fn package_sources(url: &Url) -> Result<Vec<Source>, String> {
     let path = url
         .path()
         .strip_prefix(&format!("/{REPOSITORY}/releases/download/"))
         .ok_or("安装包下载地址无效。")?;
+    let version = path
+        .strip_prefix('v')
+        .and_then(|path| path.split_once('/'))
+        .and_then(|(version, _)| Version::parse(version).ok())
+        .ok_or("安装包版本号无效。")?;
+    if !version.pre.is_empty() {
+        return Ok(vec![Source::GitHub(url.clone())]);
+    }
     let mirror = |origin: &str| {
         Url::parse(&format!("{origin}/releases/{path}")).map_err(|_| "镜像下载地址无效。".to_string())
     };
-    Ok([
+    Ok(vec![
         Source::GitHub(url.clone()),
         Source::Cloudflare(mirror(MIRROR_ORIGIN)?),
         Source::Orange(mirror(ORANGE_ORIGIN)?),
@@ -387,8 +418,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn release_channel_requires_consistent_public_metadata() {
+        let mut release = ReleaseResponse {
+            tag_name: "v1.2.3-preview.42".into(),
+            draft: false,
+            prerelease: true,
+            assets: vec![],
+        };
+        assert_eq!(release.channel(), Some(UpdateChannel::Preview));
+        release.draft = true;
+        assert_eq!(release.channel(), None);
+        release.draft = false;
+        release.prerelease = false;
+        assert_eq!(release.channel(), None);
+        release.tag_name = "v1.2.3".into();
+        assert_eq!(release.channel(), Some(UpdateChannel::Stable));
+        release.prerelease = true;
+        assert_eq!(release.channel(), None);
+    }
+
+    #[test]
     fn release_notes_keep_the_exact_tag_without_a_package() {
         let release = ReleaseResponse {
+            draft: false,
+            prerelease: false,
             tag_name: "v1.2.3+build.4".into(),
             assets: Vec::new(),
         }
@@ -400,6 +453,16 @@ mod tests {
             "https://github.com/mengdehong/GiliGili/releases/tag/v1.2.3+build.4"
         );
         assert!(release.package.is_none());
+    }
+
+    #[test]
+    fn preview_packages_only_use_github() {
+        let url = Url::parse(&format!(
+            "https://github.com/{REPOSITORY}/releases/download/v1.2.3-preview.42/giligili-windows-x64.exe"
+        ))
+        .unwrap();
+        let sources = package_sources(&url).unwrap();
+        assert!(matches!(sources.as_slice(), [Source::GitHub(source)] if source == &url));
     }
 
     #[test]
@@ -415,6 +478,8 @@ mod tests {
         ];
         for (kind, expected) in packages {
             let release = ReleaseResponse {
+                draft: false,
+                prerelease: false,
                 tag_name: tag.into(),
                 assets: packages
                     .map(|(_, name)| Asset {
@@ -431,11 +496,12 @@ mod tests {
             .into_release(Some(kind))
             .unwrap();
             let package = release.package.unwrap();
+            let sources = package_sources(&package.url).unwrap();
             let [
                 Source::GitHub(_),
                 Source::Cloudflare(cloudflare),
                 Source::Orange(orange),
-            ] = package_sources(&package.url).unwrap()
+            ] = sources.as_slice()
             else {
                 panic!()
             };

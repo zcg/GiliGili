@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ ${0##*/} == pre-push ]]; then
+    set -- pre-push
+else
+    cd "$(dirname "$0")/.."
+fi
+exec cargo run --quiet --locked --manifest-path tools/ci/Cargo.toml -- "$@"

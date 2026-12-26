@@ -15,8 +15,11 @@ impl Details {
                 frame.player_w.min(frame.player_h * 16. / 9.),
                 frame.player_h - 100.,
             ];
-            let row =
-                RecommendationRow::fit(size, self.player.full.get(), self.related.with(Vec::len));
+            let row = RecommendationRow::fit(
+                size,
+                self.player.is_fullscreen(),
+                self.related.with(Vec::len),
+            );
             let panel = FinishedPanel::Mobile {
                 card_width: row.as_ref().map_or(0., |row| row.card_width),
                 gap: CARD_GAP,
@@ -68,12 +71,8 @@ impl Details {
     }
 
     pub(super) fn toggle_theater(self) {
-        if self.player.full.get_untracked() {
-            self.player.set_full(false);
-            self.player.theater.set(true);
-        } else {
-            self.player.theater.update(|v| *v = !*v);
-        }
+        self.player
+            .toggle_theater(self.inline.get_untracked().two_pane);
         self.focus.set(Focus::Player);
     }
 
@@ -86,7 +85,9 @@ impl Details {
             .test_id("large-detail")
             .child(when(
                 move || {
-                    self.player.theater.get() && !self.player.full.get() && !self.shell.in_pip.get()
+                    self.player.is_theater()
+                        && !self.player.is_fullscreen()
+                        && !self.shell.in_pip.get()
                 },
                 move || self.titlebar(),
             ))
@@ -124,7 +125,10 @@ impl Details {
                                         "关闭笔记",
                                         move || matches!(self.focus.get(), Focus::Tab(_)),
                                         || false,
-                                        move || self.toggle_notes(),
+                                        move || {
+                                            self.shell.note_touch_input();
+                                            self.toggle_notes();
+                                        },
                                     ))
                                     .child(label(
                                         "视频笔记",
@@ -464,7 +468,7 @@ impl Details {
         use kit::navigation as chrome;
         chrome::toolbar_at(
             ctx,
-            move || !self.player.theater.get(),
+            move || !self.player.is_theater(),
             chrome::actions()
                 .child(
                     chrome::history_button(
@@ -472,7 +476,10 @@ impl Details {
                         false,
                         || true,
                         move || self.focus.get() == Focus::Back,
-                        move || self.back(),
+                        move || {
+                            self.shell.note_touch_input();
+                            self.back();
+                        },
                     )
                     .test_id("detail-back"),
                 )
@@ -483,6 +490,7 @@ impl Details {
                         move || b.detail_can_forward(),
                         move || self.focus.get() == Focus::Forward,
                         move || {
+                            self.shell.note_touch_input();
                             b.detail_forward();
                         },
                     )
@@ -498,7 +506,7 @@ impl Details {
             ),
             chrome::actions()
                 .child(when(
-                    move || self.split_available() && self.player.theater.get(),
+                    move || self.split_available() && self.player.is_theater(),
                     move || {
                         chrome::toolbar_button(
                             ctx,
@@ -506,14 +514,17 @@ impl Details {
                             "视频侧栏",
                             || false,
                             move || self.inspector_open.get(),
-                            move || self.inspector_open.update(|v| *v = !*v),
+                            move || {
+                                self.shell.note_touch_input();
+                                self.toggle_theater_sidebar();
+                            },
                         )
                         .test_id("detail-sidebar-toggle")
                     },
                 ))
                 .child(self.shell.policy_untracked().is_tablet().then(|| {
                     dynamic(move || {
-                        let active = self.player.theater.get();
+                        let active = self.player.is_theater();
                         chrome::toolbar_button(
                             ctx,
                             if active { SMALL } else { FRAME },
@@ -524,7 +535,10 @@ impl Details {
                             },
                             || false,
                             move || active,
-                            move || self.toggle_theater(),
+                            move || {
+                                self.shell.note_touch_input();
+                                self.toggle_theater();
+                            },
                         )
                         .test_id("detail-theater")
                     })
@@ -536,7 +550,10 @@ impl Details {
                         "搜索",
                         move || self.focus.get() == Focus::Search,
                         || false,
-                        move || b.detail_search(),
+                        move || {
+                            self.shell.note_touch_input();
+                            b.detail_search();
+                        },
                     )
                     .test_id("detail-search")
                 }))
@@ -547,7 +564,10 @@ impl Details {
                         "刷新",
                         move || self.focus.get() == Focus::Refresh,
                         || false,
-                        move || self.refresh_workspace(),
+                        move || {
+                            self.shell.note_touch_input();
+                            self.refresh_workspace();
+                        },
                     )
                     .test_id("detail-refresh"),
                 ),

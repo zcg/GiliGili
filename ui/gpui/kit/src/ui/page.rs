@@ -42,11 +42,6 @@ use super::{
 pub fn titlebar_search_input(state: &Entity<InputState>, scale: f32, palette: Palette) -> Input {
     Styled::h(Input::new(state).small(), px(28. * scale))
         .when(palette.has_wallpaper(), |input| input.bg(palette.control_fill()))
-        .border_color(if palette.has_wallpaper() {
-            palette.panel_border()
-        } else {
-            rgb(palette.input).opacity(0.55)
-        })
         .text_size(px(14. * scale))
         .line_height(px(20. * scale))
         .cleanable(true)
@@ -284,14 +279,24 @@ impl PageLayout {
         Self { library: true, ..Self::new(scroll, header, body) }
     }
 
-    pub fn library_list(header: impl IntoElement, list: Div) -> Div {
+    pub fn library_list(header: impl IntoElement, list: Div, content_width: Option<Pixels>) -> Div {
+        let header = match content_width {
+            Some(width) => div()
+                .flex_none()
+                .w_full()
+                .max_w(width)
+                .mx_auto()
+                .child(header)
+                .into_any_element(),
+            None => header.into_any_element(),
+        };
         div()
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .px(PAGE_PADDING)
+            .when(content_width.is_none(), |page| page.px(PAGE_PADDING))
             .pt_4()
             .gap_3()
             .child(header)
@@ -299,7 +304,14 @@ impl PageLayout {
     }
 
     pub fn library_row() -> Div {
-        div().w_full().pr(LIBRARY_SCROLL_GUTTER)
+        Self::library_row_width(None)
+    }
+
+    pub fn library_row_width(content_width: Option<Pixels>) -> Div {
+        match content_width {
+            Some(width) => div().w_full().max_w(width).mx_auto(),
+            None => div().w_full().pr(LIBRARY_SCROLL_GUTTER),
+        }
     }
 
     pub fn footer(mut self, footer: Option<impl IntoElement>) -> Self {
@@ -313,12 +325,16 @@ impl PageLayout {
     }
 
     pub fn render(self) -> Div {
+        let gutter = self.library && self.content_width.is_none();
         let (header, body) = match self.content_width {
             Some(width) => {
                 let column = |content: AnyElement| div().w_full().max_w(width).mx_auto().child(content);
                 (
                     column(self.header).flex_none().into_any_element(),
-                    div().id("page-grid-scroll").child(column(self.body.into_any_element())),
+                    div()
+                        .id("page-grid-scroll")
+                        .w_full()
+                        .child(column(self.body.into_any_element())),
                 )
             }
             None => (self.header, self.body),
@@ -335,7 +351,7 @@ impl PageLayout {
             .child(header)
             .child(scroll_area(
                 &self.scroll,
-                body.pb_4().when(self.library, |body| body.pr(LIBRARY_SCROLL_GUTTER)),
+                body.pb_4().when(gutter, |body| body.pr(LIBRARY_SCROLL_GUTTER)),
             ))
             .children(self.footer)
     }
@@ -406,7 +422,6 @@ pub fn search_input(input: &Entity<InputState>, cx: &App) -> Input {
         .w(rems(16.))
         .max_w_full()
         .bg(super::settings::control_surface(cx))
-        .border_color(super::settings::control_border(cx))
         .rounded(rems(0.45))
         .prefix(
             Icon::new(IconName::Search)
@@ -613,6 +628,14 @@ pub struct ListPlaybackButton {
     tooltip: &'static str,
     palette: Palette,
     play: Rc<ListPlaybackHandler>,
+    continuation: Option<app_core::list::Continuation>,
+}
+
+impl ListPlaybackButton {
+    pub fn continuation(mut self, target: Option<app_core::list::Continuation>) -> Self {
+        self.continuation = target;
+        self
+    }
 }
 
 impl RenderOnce for ListPlaybackButton {
@@ -627,16 +650,29 @@ impl RenderOnce for ListPlaybackButton {
             soft_accent_variant(rgb(palette.selection_ink()), FILL * palette.interface_alpha(), cx);
         let button =
             |id: &'static str| Button::new(id).small().h(CONTROL_HEIGHT).rounded_md().custom(colors);
+        let continuing = self
+            .continuation
+            .is_some_and(|target| !matches!(target, app_core::list::Continuation::First));
+        let action = if continuing {
+            ListAction::Continue
+        } else {
+            ListAction::All
+        };
+        let label = self.continuation.unwrap_or_default().label();
         let play_all = self.play.clone();
         let primary = button("play-all")
             .min_w(PLAY_WIDTH)
             .rounded_tr(px(0.))
             .rounded_br(px(0.))
             .icon(Icon::empty().path("iconoir/play-outline.svg"))
-            .label("播放全部")
-            .tooltip(self.tooltip)
+            .label(label.clone())
+            .tooltip(if continuing {
+                label
+            } else {
+                self.tooltip.to_owned()
+            })
             .disabled(!self.enabled)
-            .on_click(move |_, window, cx| play_all(ListAction::All, window, cx));
+            .on_click(move |_, window, cx| play_all(action, window, cx));
         let focus =
             window.use_keyed_state((self.id.clone(), "options-focus"), cx, |_, cx| cx.focus_handle());
         let options = button("popup")
@@ -658,7 +694,11 @@ impl RenderOnce for ListPlaybackButton {
                         + CONTROL_HEIGHT.to_pixels(window.rem_size());
                     [
                         (ListAction::Audio, "仅听音频", "iconoir/sound-high.svg"),
-                        (ListAction::Continue, "继续播放", "iconoir/list-video.svg"),
+                        if continuing {
+                            (ListAction::All, "播放全部", "iconoir/play-outline.svg")
+                        } else {
+                            (ListAction::Continue, "继续播放", "iconoir/list-video.svg")
+                        },
                         (ListAction::Reverse, "倒序播放", "iconoir/sort-descending.svg"),
                     ]
                     .into_iter()
@@ -727,6 +767,7 @@ pub fn list_playback_button<V: 'static>(
         enabled,
         tooltip,
         palette,
+        continuation: None,
         play: Rc::new(move |action, window, cx| {
             let _ = view.update(cx, |view, cx| play(view, action, window, cx));
         }),
@@ -1313,5 +1354,36 @@ mod tests {
             });
             assert_eq!(called.get(), expected, "last_height={last_height}");
         }
+    }
+
+    #[test]
+    fn centered_library_layout_keeps_scroll_area_full_width_and_aligns_header_with_body() {
+        struct Page {
+            scroll: ScrollHandle,
+        }
+
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let header = div().h(px(40.)).debug_selector(|| "header".into());
+                let body = div().id("body").h(px(200.)).debug_selector(|| "body".into());
+                div().w(px(1400.)).h(px(600.)).flex().flex_col().child(
+                    PageLayout::library(&self.scroll, header, body)
+                        .content_width(Some(px(1000.)))
+                        .render(),
+                )
+            }
+        }
+
+        let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+        let scroll = ScrollHandle::new();
+        let (_, cx) = app.add_window_view(|_, _| Page { scroll: scroll.clone() });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let header = cx.debug_bounds("header").unwrap();
+        let body = cx.debug_bounds("body").unwrap();
+        assert_eq!(header.size.width, px(1000.));
+        assert_eq!(body.size.width, px(1000.));
+        assert_eq!(header.origin.x, px(200.));
+        assert_eq!(body.origin.x, px(200.));
+        assert_eq!(scroll.bounds().size.width, px(1400.));
     }
 }

@@ -26,7 +26,7 @@ use ui_kit::{
     ui,
 };
 
-use super::{AUTHOR_GAP, AVATAR_SIZE, INLINE_COMMENTS_PADDING, flow, heading, photos::Photos};
+use super::{AUTHOR_GAP, INLINE_COMMENTS_PADDING, flow, heading, photos::Photos};
 use crate::{DynamicsEvent, DynamicsView, PostSnapshot, Screen, compose::ComposeMode, snapshot::CardContent};
 
 const QUOTED_CARD_PADDING: f32 = 12.;
@@ -38,7 +38,6 @@ const POST_DRAG_THRESHOLD: f64 = 2.;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Layout {
     Detail,
-    Standard,
     Feed,
     Grid,
     Quote,
@@ -95,6 +94,24 @@ fn video_inset(scale: f32) -> f32 {
     14. * scale + 2.
 }
 
+fn video_cover_width(
+    layout: Layout,
+    quoted: bool,
+    content_width: f32,
+    scale: f32,
+    content_scale: f32,
+) -> f32 {
+    let base_width = ui::page::ATTACHMENT_WIDTH * scale;
+    match layout {
+        Layout::Quote => base_width,
+        Layout::Grid => (content_width * 0.38).clamp(base_width, 256. * content_scale),
+        Layout::Feed | Layout::Detail if quoted => {
+            (content_width * 0.36).clamp(base_width, 220. * scale)
+        }
+        Layout::Feed | Layout::Detail => content_width.min(600. * scale),
+    }
+}
+
 fn fitted_cover_width(base: f32, height: f32, width: f32, scale: f32) -> f32 {
     let available = (height - video_inset(scale) - 1.).max(0.);
     (available * ui::page::ATTACHMENT_ASPECT).min(width * 0.54).max(base)
@@ -122,35 +139,16 @@ impl DynamicsView {
             .min_w_0()
             .gap_2()
             .when(grid, |body| body.flex_auto())
-            .when(!detail && !grid, |body| body.pl(ui::rem(AVATAR_SIZE + AUTHOR_GAP)))
             .child(menu.clone().bind(self.post_content(post.content(), detail, width, cx)));
         if let Some(original) = post.quoted_content() {
             body = body.child(self.quoted_card(original, detail, width, cx));
         }
-        if !post.folded_ids.is_empty() {
-            let snapshot = post.handle();
-            let label = post
-                .folded
-                .clone()
-                .unwrap_or_else(|| format!("展开 {} 条折叠动态", post.folded_ids.len()));
-            body = body.child(
-                Button::new("dynamic-expand-folded")
-                    .self_start()
-                    .ghost()
-                    .label(label)
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.open_folded(snapshot.folded_ids.clone(), cx)
-                    })),
-            );
-        } else if let Some(reason) = &post.folded {
+        if post.folded_ids.is_empty()
+            && let Some(reason) = &post.folded
+        {
             body = body.child(self.muted(reason.clone()));
         }
-        body = body.child(
-            self.post_actions(post, detail, cx)
-                .when(grid, |row| row.mt_auto())
-                .when(detail, |row| row.child(div().flex_1()))
-                .child(menu.more()),
-        );
+        body = body.child(self.post_actions(post, detail, cx).when(grid, |row| row.mt_auto()));
         if !detail && let Some(comments) = self.comments.as_ref().filter(|comments| comments.post == id)
         {
             body = body.child(
@@ -167,8 +165,27 @@ impl DynamicsView {
         }
         self.section()
             .id(format!("dynamic-{}", id.0))
-            .child(self.author_row(post, detail, cx))
+            .child(self.author_row(post, detail, menu.more(), cx))
             .child(body)
+    }
+
+    fn topic_chip(&self, id: DynamicId, topic: app_core::dynamics::Topic, cx: &Context<Self>) -> Button {
+        Button::new(format!("dynamic-post-topic-{}-{}", id.0, topic.id))
+            .self_start()
+            .ghost()
+            .small()
+            .h(ui::rem(20.))
+            .px_1p5()
+            .rounded_full()
+            .text_xs()
+            .text_color(rgb(self.palette.accent))
+            .bg(self.palette.accent_fill(0.08))
+            .icon(IconName::Hash)
+            .label(topic.name.clone())
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.stop_propagation();
+                cx.emit(DynamicsEvent::Open(Screen::Topic(topic.clone())));
+            }))
     }
 
     fn quoted_card(
@@ -188,6 +205,7 @@ impl DynamicsView {
         } else {
             self.content_layout(detail)
         };
+        let show_topic = detail;
         div()
             .id("dynamic-original")
             .when(layout == Layout::Quote, |card| card.flex_auto())
@@ -209,18 +227,19 @@ impl DynamicsView {
             .hover(move |card| card.border_color(hover_border))
             .focus_visible(move |card| card.border_color(rgb(palette.accent)))
             .on_click(open_post(target, cx))
-            .child(self.quoted_header(original.post))
+            .child(self.quoted_header(original.post, show_topic, cx))
             .child(
-                self.card_content(original, layout, (width - 2. * inset).max(1.), cx)
+                self.card_content(original, layout, true, (width - 2. * inset).max(1.), cx)
                     .when(layout == Layout::Quote, |content| content.flex_auto()),
             )
     }
 
-    fn quoted_header(&self, post: &Post) -> Div {
+    fn quoted_header(&self, post: &Post, show_topic: bool, cx: &Context<Self>) -> Div {
         let palette = self.palette;
         let muted = rgb(palette.muted);
         let ink = rgb(palette.ink);
         let author = post.author.as_ref();
+        let topic = show_topic.then(|| post.topic.clone()).flatten();
         div()
             .flex()
             .items_center()
@@ -228,10 +247,12 @@ impl DynamicsView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .flex_1()
                     .min_w_0()
                     .items_center()
-                    .gap_1()
+                    .gap_x_1p5()
+                    .gap_y_1()
                     .text_sm()
                     .child(
                         div()
@@ -275,7 +296,8 @@ impl DynamicsView {
                                 .text_xs()
                                 .child(format!("· {}", post.published)),
                         )
-                    }),
+                    })
+                    .children(topic.map(|topic| self.topic_chip(post.id, topic, cx))),
             )
             .child(
                 div()
@@ -291,50 +313,95 @@ impl DynamicsView {
             )
     }
 
-    fn author_row(&self, post: &PostSnapshot, detail: bool, cx: &Context<Self>) -> Div {
+    fn author_row(
+        &self,
+        post: &PostSnapshot,
+        detail: bool,
+        more: Stateful<Div>,
+        cx: &Context<Self>,
+    ) -> Div {
         let id = post.id;
+        let palette = self.palette;
         let author = post.author.as_ref();
-        flow()
+        let meta = [
+            (!post.published.is_empty()).then_some(post.published.as_str()),
+            post.published_action.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+        div()
+            .flex()
+            .when_else(meta.is_empty(), |row| row.items_center(), |row| row.items_start())
+            .gap(ui::rem(AUTHOR_GAP))
             .child(
                 div()
-                    .id("dynamic-author")
-                    .flex()
-                    .items_center()
-                    .gap(ui::rem(AUTHOR_GAP))
+                    .id("dynamic-author-avatar")
+                    .flex_none()
                     .when_some(author.map(|author| author.id), |row, uid| {
                         row.cursor_pointer().on_click(cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
                             cx.emit(DynamicsEvent::User(uid));
                         }))
                     })
-                    .child(self.avatar(author))
+                    .child(self.avatar(author)),
+            )
+            .child(
+                div()
+                    .id("dynamic-header-space")
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2. * self.scale))
+                    .when(!detail, |spacer| {
+                        spacer.cursor_pointer().on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(DynamicsEvent::Open(Screen::Post(DetailTarget::Dynamic(id))))
+                        }))
+                    })
                     .child(
                         flow()
-                            .gap_x_1()
-                            .child(heading(
-                                author.map_or_else(|| "动态".into(), |author| author.name.clone()),
-                            ))
-                            .children((!post.published.is_empty()).then(|| {
-                                ui::caption(self.palette)
-                                    .text_xs()
-                                    .child(format!("· {}", post.published))
-                            }))
-                            .children(post.published_action.as_ref().map(|action| {
-                                ui::caption(self.palette).text_xs().child(format!("· {action}"))
-                            })),
-                    ),
+                            .gap_x_1p5()
+                            .gap_y_1()
+                            .child(
+                                div()
+                                    .id("dynamic-author")
+                                    .min_w_0()
+                                    .truncate()
+                                    .when_some(author.map(|author| author.id), |row, uid| {
+                                        row.cursor_pointer()
+                                            .hover(move |row| row.text_color(rgb(palette.accent)))
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                cx.stop_propagation();
+                                                cx.emit(DynamicsEvent::User(uid));
+                                            }))
+                                    })
+                                    .child(heading(
+                                        author
+                                            .map_or_else(|| "动态".into(), |author| author.name.clone()),
+                                    )),
+                            )
+                            .when(post.pinned, |row| {
+                                row.child(ui::badge(
+                                    self.palette,
+                                    "置顶",
+                                    Some(self.palette.info),
+                                    false,
+                                ))
+                            })
+                            .when(post.private, |row| row.child(self.muted("仅自己可见")))
+                            .when(detail, |row| {
+                                row.children(
+                                    post.topic.clone().map(|topic| self.topic_chip(id, topic, cx)),
+                                )
+                            }),
+                    )
+                    .when(!meta.is_empty(), |col| {
+                        col.child(ui::caption(self.palette).text_xs().truncate().child(meta))
+                    }),
             )
-            .when(post.pinned, |row| {
-                row.child(ui::badge(self.palette, "置顶", Some(self.palette.info), false))
-            })
-            .when(post.private, |row| row.child(self.muted("仅自己可见")))
-            .child(div().id("dynamic-header-space").flex_1().h(ui::rem(AVATAR_SIZE)).when(
-                !detail,
-                |spacer| {
-                    spacer.cursor_pointer().on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(DynamicsEvent::Open(Screen::Post(DetailTarget::Dynamic(id))))
-                    }))
-                },
-            ))
+            .child(more)
     }
 
     fn content_layout(&self, detail: bool) -> Layout {
@@ -342,10 +409,8 @@ impl DynamicsView {
             Layout::Detail
         } else if self.feed_grid().is_some() {
             Layout::Grid
-        } else if self.panel.is_none() && matches!(self.body, crate::Body::Feed(_)) {
-            Layout::Feed
         } else {
-            Layout::Standard
+            Layout::Feed
         }
     }
 
@@ -358,7 +423,7 @@ impl DynamicsView {
     ) -> Stateful<Div> {
         let id = card.post.id;
         let grow = self.feed_grid().is_some() && card.post.original.is_none();
-        self.card_content(card, self.content_layout(detail), content_width, cx)
+        self.card_content(card, self.content_layout(detail), false, content_width, cx)
             .when(grow, |body| body.flex_auto())
             .id(("dynamic-content", id.0.get()))
             .when(!detail, |body| body.cursor_pointer().on_click(open_post(id, cx)))
@@ -368,6 +433,7 @@ impl DynamicsView {
         &self,
         card: CardContent<'_>,
         layout: Layout,
+        quoted: bool,
         content_width: f32,
         cx: &Context<Self>,
     ) -> Div {
@@ -383,7 +449,6 @@ impl DynamicsView {
         } else {
             scale
         };
-        let topic = post.topic.clone();
         let body_plan = (!post.body.is_empty()).then(|| card.body());
         let long = body_plan.is_some_and(|plan| plan.long);
         let id = post.id;
@@ -403,12 +468,7 @@ impl DynamicsView {
             && media.is_some_and(|m| m.cover.is_some() && matches!(m.kind, MediaKind::Video { .. }));
         let side_video = video_cover && preview.pairs_media(has_text, content_width, content_scale);
         let fit_video = matches!(preview, Layout::Grid | Layout::Quote) && !has_text && video_cover;
-        let base_width = ui::page::ATTACHMENT_WIDTH * scale;
-        let video_width = if quote {
-            base_width
-        } else {
-            (content_width * 0.38).clamp(base_width, 256. * content_scale)
-        };
+        let video_width = video_cover_width(preview, quoted, content_width, scale, content_scale);
         let text_width = if side_video {
             preview_text_width(content_width, video_width, scale)
         } else {
@@ -451,37 +511,16 @@ impl DynamicsView {
                         .text_lg()
                         .when(quote, |title| title.text_sm().truncate())
                         .when(detail, |title| title.text_size(px(16. * content_scale)))
-                        .when(self.space.is_some(), |text| {
-                            text.hover(move |text| text.text_color(rgb(palette.accent)))
-                        })
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(post.title.clone()),
                 )
             })
-            .children(topic.filter(|_| !quote || body_plan.is_none()).map(|topic| {
-                Button::new(format!("dynamic-post-topic-{}-{}", id.0, topic.id))
-                    .self_start()
-                    .ghost()
-                    .small()
-                    .rounded_full()
-                    .text_color(rgb(self.palette.accent))
-                    .bg(self.palette.accent_fill(0.08))
-                    .icon(IconName::Hash)
-                    .label(topic.name.clone())
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.stop_propagation();
-                        cx.emit(DynamicsEvent::Open(Screen::Topic(topic.clone())));
-                    }))
-            }))
             .children(body_plan.map(|plan| {
                 div()
                     .when(fit_text, |text| text.flex().flex_col().flex_auto().min_w_0())
                     .text_base()
                     .when(feed || detail, |text| {
                         text.text_size(px(super::body::FONT_SIZE * content_scale))
-                    })
-                    .when(self.space.is_some(), |text| {
-                        text.hover(move |text| text.text_color(rgb(palette.accent)))
                     })
                     .line_height(px(super::body::LINE_HEIGHT * content_scale))
                     .when(quote, |text| text.line_clamp(3).text_ellipsis().overflow_hidden())
@@ -523,44 +562,56 @@ impl DynamicsView {
                 }
                 video => (video, None),
             };
-            let (duration, details) = match &media.kind {
+            let (duration, video_stats, details) = match &media.kind {
                 MediaKind::Video { duration, views, danmaku } => {
+                    let views = views.as_deref().map(media_count);
+                    let danmaku = danmaku.as_deref().map(media_count);
                     let details = [
-                        views.as_deref().map(|count| format!("播放 {}", media_count(count))),
-                        danmaku.as_deref().map(|count| format!("弹幕 {}", media_count(count))),
+                        views.as_ref().map(|count| format!("播放 {count}")),
+                        danmaku.as_ref().map(|count| format!("弹幕 {count}")),
                     ]
                     .into_iter()
                     .flatten()
                     .collect::<Vec<_>>()
                     .join(" · ");
-                    (*duration, (!details.is_empty()).then_some(details))
+                    (*duration, Some((views, danmaku)), (!details.is_empty()).then_some(details))
                 }
                 MediaKind::GameShare | MediaKind::Attachment(AttachmentKind::Game) => {
-                    (None, Some("游戏".into()))
+                    (None, None, Some("游戏".into()))
                 }
-                MediaKind::Attachment(AttachmentKind::Product) => (None, Some("商品".into())),
-                MediaKind::Attachment(_) | MediaKind::Other => (None, None),
+                MediaKind::Attachment(AttachmentKind::Product) => (None, None, Some("商品".into())),
+                MediaKind::Attachment(_) | MediaKind::Other => (None, None, None),
             };
             let linked = target.is_some();
             let feed_video = (feed || detail) && matches!(media.kind, MediaKind::Video { .. });
+            let stacked_video = !quoted
+                && media.cover.is_some()
+                && matches!(media.kind, MediaKind::Video { .. })
+                && matches!(preview, Layout::Feed | Layout::Detail);
+            let vertical_video = side_video || stacked_video;
             let palette = self.palette;
             let menu = CardMenu::managed(video, link.as_ref(), None);
             let opener = menu.as_ref().and_then(CardMenu::window_opener);
             let media_card = div()
                 .id(format!("dynamic-media-{}", id.0))
-                .when(later.is_some(), |card| card.group(CardOverlay::GROUP))
+                .when(later.is_some() || menu.is_some(), |card| card.group(CardOverlay::GROUP))
                 .flex()
                 .when_else(
-                    side_video,
+                    vertical_video,
                     |card| {
-                        card.flex_col()
-                            .self_start()
-                            .flex_none()
-                            .w(px(video_width))
-                            .gap_1()
-                            .p_1()
+                        card.flex_col().self_start().w(px(video_width)).max_w_full().when_else(
+                            stacked_video,
+                            |card| card.gap(ui::rem(8.)).p(ui::rem(8.)),
+                            |card| card.flex_none().gap_1().p_1(),
+                        )
                     },
-                    |card| card.flex_wrap().items_center().gap_3().min_h(ui::rem(70.)).p_2(),
+                    |card| {
+                        card.flex_wrap().items_center().min_h(ui::rem(70.)).p_2().when_else(
+                            fit_video || feed_video,
+                            |card| card.gap_x(ui::rem(14.)).gap_y(ui::rem(8.)),
+                            |card| card.gap_3(),
+                        )
+                    },
                 )
                 .rounded_md()
                 .border_1()
@@ -584,55 +635,102 @@ impl DynamicsView {
                 ui::page::attachment_cover(url, duration.map(ui::page::AttachmentBadge::Duration))
             });
             let has_cover = cover.is_some();
-            let info = div()
-                .flex()
-                .when_else(
-                    side_video,
-                    |row| row.px_1().pr(ui::rem(26.)),
-                    |row| row.flex_1().flex_basis(ui::rem(120.)),
-                )
-                .min_w_0()
-                .items_center()
-                .gap_3()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
+            let info = if stacked_video {
+                let metrics = video_stats.and_then(|(views, danmaku)| {
+                    if views.is_none() && danmaku.is_none() {
+                        return None;
+                    }
+                    let row = div()
                         .flex()
-                        .flex_col()
+                        .flex_none()
+                        .items_center()
                         .gap_1()
-                        .child(
+                        .text_xs()
+                        .text_color(rgb(palette.muted))
+                        .font_features(ui::tabular_numbers())
+                        .children(views.as_ref().map(|count| {
                             div()
-                                .line_clamp(2)
-                                .text_sm()
-                                .when(feed_video, |text| {
-                                    text.text_size(px(14. * content_scale))
-                                        .line_height(px(20. * content_scale))
-                                })
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(media.label.clone()),
-                        )
-                        .children(details.map(|details| {
-                            div()
-                                .text_xs()
-                                .text_color(rgb(palette.muted))
-                                .when(side_video, |text| text.truncate())
-                                .child(details)
-                        })),
-                )
-                .when(linked && !matches!(media.kind, MediaKind::Video { .. }), |row| {
-                    row.child(
-                        Icon::new(IconName::ChevronRight)
-                            .size(ui::rem(14.))
-                            .text_color(rgb(palette.muted)),
-                    )
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(Icon::new(IconName::Eye).size(ui::rem(13.)))
+                                .child(count.clone())
+                        }))
+                        .when(views.is_some() && danmaku.is_some(), |row| row.child("·"))
+                        .children(danmaku.map(|count| format!("弹幕 {count}")));
+                    Some(row)
                 });
+                div()
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .gap_3()
+                    .px_1()
+                    .pr(ui::rem(24.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(14. * content_scale))
+                            .line_height(px(20. * content_scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(media.label.clone()),
+                    )
+                    .children(metrics)
+            } else {
+                div()
+                    .flex()
+                    .when_else(
+                        vertical_video,
+                        |row| row.px_1().pr(ui::rem(26.)),
+                        |row| row.flex_1().flex_basis(ui::rem(120.)),
+                    )
+                    .min_w_0()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .line_clamp(2)
+                                    .text_sm()
+                                    .when(feed_video, |text| {
+                                        text.text_size(px(14. * content_scale))
+                                            .line_height(px(20. * content_scale))
+                                    })
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(media.label.clone()),
+                            )
+                            .children(details.map(|details| {
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(palette.muted))
+                                    .when(side_video, |text| text.truncate())
+                                    .child(details)
+                            })),
+                    )
+                    .when(linked && !matches!(media.kind, MediaKind::Video { .. }), |row| {
+                        row.child(
+                            Icon::new(IconName::ChevronRight)
+                                .size(ui::rem(14.))
+                                .text_color(rgb(palette.muted)),
+                        )
+                    })
+            };
             let attachment = move |width: f32| {
                 let media_card = match cover {
                     Some(cover) => media_card.child(
                         cover
-                            .when(side_video, |cover| cover.w_full())
-                            .when((feed_video || fit_video) && !side_video, |cover| cover.w(px(width)))
+                            .when(vertical_video, |cover| cover.w_full())
+                            .when((feed_video || fit_video) && !vertical_video, |cover| {
+                                cover.w(px(width))
+                            })
                             .children(later),
                     ),
                     None => media_card
@@ -640,11 +738,12 @@ impl DynamicsView {
                 }
                 .child(info);
                 match menu {
-                    Some(menu) => {
-                        menu.attach(media_card.when(!side_video, |card| {
+                    Some(menu) => menu.attach_on_hover(
+                        media_card.when(!vertical_video, |card| {
                             card.pr(ui::rem(if has_cover { 26. } else { 48. }))
-                        }))
-                    }
+                        }),
+                        CardOverlay::GROUP,
+                    ),
                     None => media_card.into_any_element(),
                 }
             };
@@ -783,7 +882,7 @@ impl DynamicsView {
             .child(
                 ui::chip("dynamic-like", likes.clone(), liked, self.palette)
                     .icon(Icon::new(IconName::ThumbsUp).size(ui::rem(15.)))
-                    .when(!liked, |button| button.text_color(muted))
+                    .when(!liked, |button| button.pl_0().pr_1p5().text_color(muted))
                     .toggled(liked)
                     .disabled(busy)
                     .tooltip(like_label)
@@ -825,6 +924,26 @@ impl DynamicsView {
                         }
                     })),
             )
+            .when(!post.folded_ids.is_empty(), |row| {
+                let snapshot = post.handle();
+                let label = post
+                    .folded
+                    .clone()
+                    .unwrap_or_else(|| format!("展开 {} 条折叠动态", post.folded_ids.len()));
+                row.child(
+                    Button::new("dynamic-expand-folded")
+                        .ghost()
+                        .small()
+                        .px_1()
+                        .text_xs()
+                        .text_color(muted)
+                        .label(label)
+                        .child(Icon::new(IconName::ChevronRight).size(ui::rem(12.)))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.open_folded(snapshot.folded_ids.clone(), cx)
+                        })),
+                )
+            })
             .when(!detail, |row| {
                 row.child(
                     div()
@@ -840,6 +959,7 @@ impl DynamicsView {
                     Button::new("dynamic-open-detail")
                         .ghost()
                         .small()
+                        .pr_0()
                         .text_xs()
                         .text_color(muted)
                         .label("详情")
@@ -960,6 +1080,20 @@ fn media_count(count: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_cover_scales_larger_in_single_column_feeds_and_stays_compact_in_quotes() {
+        assert_eq!(
+            video_cover_width(Layout::Quote, true, 682., 1., 1.),
+            ui::page::ATTACHMENT_WIDTH
+        );
+        assert_eq!(video_cover_width(Layout::Feed, true, 682., 1., 1.), 220.);
+        assert_eq!(video_cover_width(Layout::Feed, false, 420., 1., 1.), 420.);
+        assert_eq!(video_cover_width(Layout::Feed, false, 610., 1., 1.), 600.);
+        assert_eq!(video_cover_width(Layout::Feed, false, 960., 1., 1.25), 600.);
+        assert_eq!(video_cover_width(Layout::Detail, false, 688., 1., 1.), 600.);
+        assert_eq!(video_cover_width(Layout::Grid, false, 800., 1., 1.), 256.);
+    }
 
     #[test]
     fn video_cover_uses_only_the_extra_space_and_leaves_room_for_the_title() {

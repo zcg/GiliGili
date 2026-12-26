@@ -8,19 +8,16 @@ use video_frame::{
     windows::{self as video, Slot, Target},
 };
 use windows::{
-    Win32::{
-        Graphics::{
-            Direct3D::{
-                D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_9_3,
-                D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_11_0,
-                D3D_FL9_1_REQ_TEXTURE2D_U_OR_V_DIMENSION, D3D_FL9_3_REQ_TEXTURE2D_U_OR_V_DIMENSION,
-            },
-            Direct3D11::{
-                D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
-                D3D11_MAPPED_SUBRESOURCE, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION, D3D11_SDK_VERSION,
-                D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-                ID3D11Texture2D,
-            },
+    Win32::Graphics::{
+        Direct3D::{
+            D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_9_3,
+            D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_11_0, D3D_FL9_1_REQ_TEXTURE2D_U_OR_V_DIMENSION,
+            D3D_FL9_3_REQ_TEXTURE2D_U_OR_V_DIMENSION,
+        },
+        Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+            D3D11_MAPPED_SUBRESOURCE, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION, D3D11_SDK_VERSION,
+            D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
         },
     },
     core::Interface,
@@ -30,8 +27,7 @@ use super::{RenderContext, end_param, param, render_image};
 
 const D3D11_INIT_PARAMS: sys::mpv_render_param_type = 21;
 const D3D11_FBO: sys::mpv_render_param_type = 22;
-const MAX_SLOTS: usize = 3;
-const MAX_SHARED_FAILURES: u32 = 5;
+const MAX_SLOTS: usize = 4;
 
 #[repr(C)]
 struct D3d11InitParams {
@@ -43,6 +39,14 @@ struct D3d11Fbo {
     texture: *mut c_void,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RedrawState {
+    #[default]
+    Clean,
+    Dirty,
+    Backpressure,
+}
+
 pub(super) struct D3d11Renderer<'mpv> {
     render: RenderContext<'mpv>,
     device: ID3D11Device,
@@ -50,8 +54,7 @@ pub(super) struct D3d11Renderer<'mpv> {
     output: Output,
     layout: Option<([u32; 2], i64, bool)>,
     pub(super) max_size: u32,
-    redraw: bool,
-    shared_failures: u32,
+    redraw: RedrawState,
 }
 
 enum Output {
@@ -114,8 +117,7 @@ impl<'mpv> D3d11Renderer<'mpv> {
             output,
             layout: None,
             max_size,
-            redraw: false,
-            shared_failures: 0,
+            redraw: RedrawState::Clean,
         })
     }
 
@@ -132,7 +134,7 @@ impl<'mpv> D3d11Renderer<'mpv> {
     }
 
     pub(super) fn needs_retry(&self) -> bool {
-        self.redraw
+        self.redraw == RedrawState::Backpressure
     }
 
     pub(super) fn import_failed(&self) -> bool {
@@ -140,7 +142,10 @@ impl<'mpv> D3d11Renderer<'mpv> {
     }
 
     pub(super) fn redraw(&mut self) {
-        self.redraw = true;
+        self.redraw = match self.redraw {
+            RedrawState::Clean | RedrawState::Dirty => RedrawState::Dirty,
+            RedrawState::Backpressure => RedrawState::Backpressure,
+        };
     }
 
     pub(super) fn context_mut(&mut self) -> &mut RenderContext<'mpv> {
@@ -168,10 +173,13 @@ impl<'mpv> D3d11Renderer<'mpv> {
         {
             eprintln!("视频共享失败（{reason}），已切换到 D3D11 像素输出");
             self.output = Output::Pixels(None);
-            self.redraw = true;
+            self.redraw = RedrawState::Dirty;
         }
         let has_frame = self.render.has_frame();
-        if !has_frame && !self.redraw && self.layout.is_none_or(|previous| previous == layout) {
+        if !has_frame
+            && self.redraw == RedrawState::Clean
+            && self.layout.is_none_or(|previous| previous == layout)
+        {
             return Ok(None);
         }
 
@@ -179,45 +187,47 @@ impl<'mpv> D3d11Renderer<'mpv> {
             let feedback = shared.feedback.clone();
             let frame = match shared.acquire(&self.device, size, pq) {
                 Ok(Some(slot)) => {
-                    let slot = slot.clone();
-                    if let Err(error) = slot.acquire_for_write(&self.context) {
-                        Err(error)
-                    } else if let Err(error) = draw(&self.render, Some(slot.shared_target())) {
-                        let _ = slot.publish_with_presentation(&self.context, feedback, presentation);
-                        return Err(error);
-                    } else {
-                        slot.publish_with_presentation(&self.context, feedback, presentation)
-                            .map(|frame| Frame::Shared(SharedFrame::D3d11(Arc::new(frame))))
+                    if std::env::var_os("GILIGILI_TRACE_VIDEO").is_some() {
+                        static TRACE: std::sync::Once = std::sync::Once::new();
+                        let fence = slot.uses_fence();
+                        TRACE.call_once(|| {
+                            eprintln!(
+                                "D3D11 shared zero-copy sync={}",
+                                if fence { "fence" } else { "keyed-mutex" }
+                            );
+                        });
+                    }
+                    match slot.render_into(&self.context, feedback, presentation, mirrored, |texture| {
+                        draw(&self.render, Some(texture))
+                    }) {
+                        Ok(Ok(frame)) => Ok(Frame::Shared(SharedFrame::D3d11(Arc::new(frame)))),
+                        Ok(Err(error)) => return Err(error),
+                        Err(error) => Err(error),
                     }
                 }
                 Ok(None) => {
                     if has_frame {
                         draw(&self.render, None)?;
                     }
-                    self.redraw = true;
+                    self.redraw = RedrawState::Backpressure;
                     return Ok(None);
                 }
                 Err(error) => Err(error),
             };
             match frame {
                 Ok(frame) => {
-                    self.shared_failures = 0;
                     self.layout = Some(layout);
-                    self.redraw = false;
+                    self.redraw = RedrawState::Clean;
                     return Ok(Some(frame));
                 }
                 Err(error) => {
-                    self.shared_failures = self.shared_failures.saturating_add(1);
-                    if self.shared_failures < MAX_SHARED_FAILURES {
-                        self.redraw = true;
-                        return Ok(None);
-                    }
                     eprintln!("视频共享失败（{error}），已切换到 D3D11 像素输出");
                     self.output = Output::Pixels(None);
                     if pq {
-                        self.redraw = true;
+                        self.redraw = RedrawState::Backpressure;
                         return Ok(None);
                     }
+                    self.redraw = RedrawState::Dirty;
                 }
             }
         }
@@ -237,7 +247,7 @@ impl<'mpv> D3d11Renderer<'mpv> {
         draw(&self.render, Some(&pixels.texture))?;
         let image = read_pixels(&self.context, &pixels.texture, &pixels.staging, size, false)?;
         self.layout = Some(layout);
-        self.redraw = false;
+        self.redraw = RedrawState::Clean;
         Ok(Some(Frame::Pixels(image)))
     }
 
@@ -245,10 +255,17 @@ impl<'mpv> D3d11Renderer<'mpv> {
         let size = frame.size();
         let pq = frame.presentation.range == video_frame::VideoRange::Pq;
         let staging = staging_texture(&self.device, size, pq)?;
-        frame
-            .copy_shared_to(&self.device, &self.context, &staging)
-            .map_err(|error| error.to_string())?;
-        read_staging(&self.context, &staging, size, pq)
+        let image = frame
+            .with_producer_texture(&self.device, &self.context, |texture| {
+                read_pixels(&self.context, texture, &staging, size, pq)
+            })
+            .map_err(|error| error.to_string())??;
+        if !frame.mirrored {
+            return Ok(image);
+        }
+        let mut data = image.into_bgra();
+        image::imageops::flip_horizontal_in_place(&mut data);
+        Ok(BgraImage::from_bgra(data))
     }
 }
 
@@ -258,21 +275,21 @@ impl SharedOutput {
         device: &ID3D11Device,
         size: [u32; 2],
         ten_bit: bool,
-    ) -> windows::core::Result<Option<&mut Arc<Slot>>> {
+    ) -> windows::core::Result<Option<&Arc<Slot>>> {
         self.slots.retain(|slot| {
             (slot.size() == size && slot.ten_bit == ten_bit) || Arc::strong_count(slot) > 1
         });
         if let Some(index) = self.slots.iter().position(|slot| {
             slot.size() == size && slot.ten_bit == ten_bit && Arc::strong_count(slot) == 1
         }) {
-            return Ok(Some(&mut self.slots[index]));
+            return Ok(Some(&self.slots[index]));
         }
         if self.slots.len() == MAX_SLOTS {
             return Ok(None);
         }
         self.slots
             .push(Arc::new(Slot::with_bit_depth(device, &self.target, size, ten_bit)?));
-        Ok(self.slots.last_mut())
+        Ok(self.slots.last())
     }
 }
 
@@ -348,22 +365,11 @@ fn read_pixels(
     size: [u32; 2],
     pq: bool,
 ) -> Result<BgraImage, String> {
-    unsafe {
-        context.CopyResource(staging, source);
-    }
-    read_staging(context, staging, size, pq)
-}
-
-fn read_staging(
-    context: &ID3D11DeviceContext,
-    staging: &ID3D11Texture2D,
-    size: [u32; 2],
-    pq: bool,
-) -> Result<BgraImage, String> {
     let row_bytes = size[0] as usize * 4;
     let mut pixels = Vec::with_capacity(row_bytes * size[1] as usize);
     let mut map = D3D11_MAPPED_SUBRESOURCE::default();
     unsafe {
+        context.CopyResource(staging, source);
         context
             .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map))
             .map_err(|error| error.to_string())?;

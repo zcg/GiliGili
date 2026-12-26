@@ -42,6 +42,7 @@ use nsh_core::element::ImageSrc;
 use super::*;
 use crate::{
     kit::media::TileMetrics,
+    kit::paging::TailState,
     kit::tabs::{ScrollableTabs, Swipe, swipe_from},
     layouts::feed::Geometry,
     policy::UiContext,
@@ -110,15 +111,15 @@ enum Focus {
 struct Rows {
     bios: mobile_client::search::Bios,
     favorite_ids: mobile_client::library::ResourceIds,
+    favorite_overlap_until: Option<std::num::NonZeroU32>,
     issue: Option<app_core::feed::WeeklyIssue>,
     order: Option<mobile_client::social::Order>,
-    paused: bool,
     documents: mobile_client::article::PostCache,
     items: Vec<Rc<Card>>,
     related: Option<Rc<Card>>,
     header_focus: Option<Focus>,
     keys: HashSet<String>,
-    next: Option<Cursor>,
+    tail: TailState<Cursor>,
 }
 
 impl Rows {
@@ -147,9 +148,24 @@ impl Rows {
             }
         }
         let added = self.items.len() > before;
+        let overlapping = match (&page.next, self.favorite_overlap_until) {
+            (Some(Cursor::Library(cursor)), Some(until))
+                if cursor.favorite_page().is_some_and(|next| next <= until) =>
+            {
+                if cursor.favorite_page() == Some(until) {
+                    self.favorite_overlap_until = None;
+                }
+                true
+            }
+            _ => {
+                self.favorite_overlap_until = None;
+                false
+            }
+        };
         // A page can be entirely filtered. Keep its cursor, but never let
         // layout repeatedly issue reads in search of a visible entry.
-        self.paused = !added
+        let paused = !added
+            && !overlapping
             && self.items.len() < MAX_CARDS
             && (matches!(page.next, Some(Cursor::Social(_) | Cursor::Uploads(_)))
                 || (empty
@@ -157,10 +173,11 @@ impl Rows {
                         page.next,
                         Some(Cursor::Recommendation(_) | Cursor::Page(_) | Cursor::Library(_))
                     )))
-            && page.next != self.next;
-        self.next = page
+            && page.next.as_ref() != self.tail.cursor();
+        let next = page
             .next
-            .filter(|_| (added || self.paused) && self.items.len() < MAX_CARDS);
+            .filter(|_| (added || paused || overlapping) && self.items.len() < MAX_CARDS);
+        self.tail.finish_append(next, paused);
     }
 
     fn prepend_recommendations(&mut self, page: catalog::Page) {
@@ -348,6 +365,93 @@ enum Load {
     More,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum FeedLoad {
+    Idle,
+    Loading {
+        mode: Load,
+        refreshing: bool,
+    },
+    Failed {
+        mode: Load,
+        message: String,
+        needs_sign_in: bool,
+    },
+}
+
+impl FeedLoad {
+    fn is_loading(&self) -> bool {
+        matches!(self, Self::Loading { .. })
+    }
+
+    fn is_refreshing(&self) -> bool {
+        matches!(
+            self,
+            Self::Loading {
+                refreshing: true,
+                ..
+            }
+        )
+    }
+
+    fn is_loading_more(&self) -> bool {
+        matches!(
+            self,
+            Self::Loading {
+                mode: Load::More,
+                ..
+            }
+        )
+    }
+
+    fn error(&self) -> Option<&str> {
+        match self {
+            Self::Failed { message, .. } => Some(message.as_str()),
+            Self::Idle | Self::Loading { .. } => None,
+        }
+    }
+
+    fn more_error(&self) -> Option<&str> {
+        match self {
+            Self::Failed {
+                mode: Load::More,
+                message,
+                ..
+            } => Some(message.as_str()),
+            Self::Idle
+            | Self::Loading { .. }
+            | Self::Failed {
+                mode: Load::Open | Load::Refresh,
+                ..
+            } => None,
+        }
+    }
+
+    fn is_refresh_failed(&self) -> bool {
+        matches!(
+            self,
+            Self::Failed {
+                mode: Load::Open | Load::Refresh,
+                ..
+            }
+        )
+    }
+
+    fn needs_sign_in(&self) -> bool {
+        match self {
+            Self::Failed { needs_sign_in, .. } => *needs_sign_in,
+            Self::Idle | Self::Loading { .. } => false,
+        }
+    }
+
+    fn retry_mode(&self) -> Option<Load> {
+        match self {
+            Self::Failed { mode, .. } => Some(*mode),
+            Self::Idle | Self::Loading { .. } => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::features) struct Browser {
     shell: Shell,
@@ -369,7 +473,6 @@ pub(in crate::features) struct Browser {
     offset: Stored<f32>,
     away: Signal<bool>,
     restore: Task,
-    retry: Stored<Load>,
     history: history::Manager,
     confirm: confirm::Confirm,
     count: Signal<usize>,
@@ -384,11 +487,9 @@ pub(in crate::features) struct Browser {
     mine_state: mine::State,
     favorites: library::favorites::Directory,
     mine_focus: Stored<Option<Focus>>,
-    error: Signal<Option<String>>,
-    locked: Signal<bool>,
-    loading: Signal<bool>,
-    refreshing: Signal<bool>,
+    load: Signal<FeedLoad>,
     request: Task,
+    collection_request: Task,
     search: Signal<bool>,
     detail: detail::Navigation,
     departed: Stored<Option<detail::ReturnPath>>,
@@ -454,7 +555,6 @@ fn browser(shell: Shell) -> Browser {
         offset: stored(0.),
         away: signal(false),
         restore: Task::new(),
-        retry: stored(Load::Refresh),
         history,
         confirm: confirm::Confirm::new(),
         count: signal(0),
@@ -571,11 +671,9 @@ fn browser(shell: Shell) -> Browser {
         rail_origin: stored(Focus::Card(0)),
         mine_state: mine::State::new(),
         mine_focus: stored(None),
-        error: signal(None),
-        locked: signal(false),
-        loading: signal(false),
-        refreshing: signal(false),
+        load: signal(FeedLoad::Idle),
         request: Task::new(),
+        collection_request: Task::new(),
         search: signal(false),
         detail: detail::Navigation::new(),
         gallery: gallery::Gallery::new(shell),
@@ -689,20 +787,22 @@ pub(crate) fn page(shell: Shell) -> View {
         incoming::listen(b);
     }
     effect(move || {
-        if b.detail.current.get().is_none() {
-            b.detail_focus.set(None);
-            if !b.search.get() && b.sheet.get().is_none() {
-                untracked(|| {
-                    if let Some(path) = b.departed.replace(None) {
-                        b.detail.restore(path);
-                    }
-                });
-            }
+        if b.detail.is_open() {
+            b.departed.replace(None);
+            return;
+        }
+        b.detail_focus.set(None);
+        if !b.search.get() && b.sheet.get().is_none() {
+            untracked(|| {
+                if let Some(path) = b.departed.replace(None) {
+                    b.detail.restore(path);
+                }
+            });
         }
     });
     if shell.system_menu {
         let can_back = computed(move || {
-            b.detail.current.get().is_some()
+            b.detail.is_open()
                 || b.gallery.visible()
                 || b.sheet.get().is_some()
                 || b.search.get()
@@ -748,7 +848,7 @@ pub(crate) fn page(shell: Shell) -> View {
         }
     });
     on_host_event("giligili.key", move |event| {
-        if b.detail.current.get_untracked().is_some()
+        if b.detail.is_open_untracked()
             || b.sheet.get_untracked().is_some()
             || b.search.get_untracked()
         {
@@ -764,8 +864,7 @@ pub(crate) fn page(shell: Shell) -> View {
     // when covered by opaque fullscreen overlays so scroll/focus state is
     // preserved while preventing uiautomator node bleed-through. Keep Browse
     // visible behind translucent sheets and dialogs.
-    let opaque_covered =
-        move || b.detail.current.get().is_some() || b.gallery.visible() || b.page_open();
+    let opaque_covered = move || b.detail.is_open() || b.gallery.visible() || b.page_open();
     let ctx = shell.ui_ctx;
 
     view()
@@ -845,14 +944,10 @@ pub(crate) fn page(shell: Shell) -> View {
                         Sheet::Card(index) => actions::page(b, index).into_element(),
                         Sheet::Playlist(index) => playlist::page(b, index).into_element(),
                         Sheet::Filters(group) => filters::page(b, group).into_element(),
-                        Sheet::Downloads => downloads::page(
-                            shell,
-                            b,
-                            move || b.detail.current.get().is_some(),
-                            b.detail,
-                            close,
-                        )
-                        .into_element(),
+                        Sheet::Downloads => {
+                            downloads::page(shell, b, move || b.detail.is_open(), b.detail, close)
+                                .into_element()
+                        }
                         Sheet::Recording => settings::recording(shell, close).into_element(),
                         Sheet::Feed => settings::feed::page(shell, close).into_element(),
                         Sheet::Notifications => notifications::page(b, None, close).into_element(),
@@ -876,27 +971,33 @@ pub(crate) fn page(shell: Shell) -> View {
                 })
             })
         }))
-        .child(dynamic(move || {
-            b.detail.current.get().map(|link| {
-                untracked(|| match link {
-                    Target::Live(room) => live::page(
+        .child(dynamic(move || match b.detail.route.get() {
+            detail::DetailRoute::Closed => None,
+            detail::DetailRoute::Open {
+                target: Target::Live(room),
+                ..
+            } => Some(untracked(|| {
+                live::page(
+                    shell,
+                    move || b.detail.pop(),
+                    |leave| b.detail.on_leave(move || leave()),
+                    room,
+                    b.adjacent(room, false).is_some(),
+                    b.adjacent(room, true).is_some(),
+                    move |forward| b.change_room(room, forward),
+                )
+            })),
+            route @ (detail::DetailRoute::Open { .. } | detail::DetailRoute::Restoring { .. }) => {
+                Some(untracked(|| {
+                    detail::page(
                         shell,
-                        move || b.detail.pop(),
-                        |leave| b.detail.on_leave(move || leave()),
-                        room,
-                        b.adjacent(room, false).is_some(),
-                        b.adjacent(room, true).is_some(),
-                        move |forward| b.change_room(room, forward),
-                    ),
-                    link => detail::page(
-                        shell,
-                        link,
+                        route,
                         b.detail,
                         move |route, path| b.open_grid(route, Some(path)),
                         Some(b),
-                    ),
-                })
-            })
+                    )
+                }))
+            }
         }))
         .child(b.gallery.view())
 }
@@ -942,6 +1043,7 @@ impl Browser {
     }
 
     fn reset_grid(self) {
+        self.collection_request.cancel();
         self.favorites.finish_batch();
         self.confirm.cancel();
         self.history.reset();
@@ -953,10 +1055,7 @@ impl Browser {
         self.visible.replace(None);
         self.anchor.replace(0);
         self.scrolled(0.);
-        self.error.set(None);
-        self.locked.set(false);
-        self.loading.set(false);
-        self.refreshing.set(false);
+        self.load.set(FeedLoad::Idle);
         self.focus.set(Focus::Card(0));
         self.list.scroll_to_offset(px(0.), false);
     }
@@ -1022,10 +1121,12 @@ impl Browser {
         }
         let append = mode == Load::More;
         let cursor = if append {
-            if self.loading.get_untracked() || self.count.get_untracked() >= MAX_CARDS {
+            if self.load.with_untracked(FeedLoad::is_loading)
+                || self.count.get_untracked() >= MAX_CARDS
+            {
                 return;
             }
-            let Some(next) = self.rows.with(|rows| rows.next.clone()) else {
+            let Some(next) = self.rows.with(|rows| rows.tail.cursor().cloned()) else {
                 return;
             };
             Some(next)
@@ -1057,16 +1158,14 @@ impl Browser {
                 return;
             }
         }
-        self.error.set(None);
-        self.locked.set(false);
-        self.retry
-            .replace(if append { Load::More } else { Load::Refresh });
-        self.loading.set(true);
-        self.refreshing.set(
-            !append
-                && (self.count.get_untracked() > 0
-                    || (mode == Load::Refresh && self.shell.policy_untracked().is_tablet())),
-        );
+        let retry_mode = if append { Load::More } else { Load::Refresh };
+        let refreshing = !append
+            && (self.count.get_untracked() > 0
+                || (mode == Load::Refresh && self.shell.policy_untracked().is_tablet()));
+        self.load.set(FeedLoad::Loading {
+            mode: retry_mode,
+            refreshing,
+        });
         let client = self.shell.client.get();
         let prefs = self
             .shell
@@ -1120,33 +1219,36 @@ impl Browser {
             match result {
                 Err(error) => {
                     log::warn!("browse: {}", error.diagnostic());
-                    if error.needs_sign_in()
+                    let needs_sign_in = error.needs_sign_in()
                         && matches!(
                             self.route.get_untracked(),
                             Browse::Library(..)
                                 | Browse::Social(_)
                                 | Browse::Live(mobile_client::live::Browse::Following, _)
                                 | Browse::Channel(Channel::Following(_))
-                        )
-                    {
+                        );
+                    if needs_sign_in {
                         self.rows.replace(Rows::default());
                         self.count.set(0);
                         self.focus.set(Focus::Card(0));
                         if self.route.with_untracked(social::timeline) {
                             self.following.clear();
                         }
-                        self.locked.set(true);
                     }
-                    self.error.set(Some(describe(&error)));
+                    self.load.set(FeedLoad::Failed {
+                        mode: retry_mode,
+                        message: describe(&error),
+                        needs_sign_in,
+                    });
                 }
-                Ok(Some(page)) => self.display(page, mode),
-                Ok(None) => {}
+                Ok(Some(page)) => {
+                    self.display(page, mode);
+                    self.load.set(FeedLoad::Idle);
+                }
+                Ok(None) => {
+                    self.load.set(FeedLoad::Idle);
+                }
             }
-            // Rows and retry are stored values. Publish the loading transition
-            // last so empty views and footers see the newly committed cursor
-            // even when the visible item count did not change.
-            self.refreshing.set(false);
-            self.loading.set(false);
         });
     }
 
@@ -1158,8 +1260,8 @@ impl Browser {
         prefs: FeedPrefs,
     ) -> Result<Option<catalog::Loaded>, RequestError> {
         let refresh = (mode == Load::Refresh).then(|| {
-            self.rows.with(|rows| match rows.next {
-                Some(Cursor::Recommendation(index)) => index,
+            self.rows.with(|rows| match rows.tail.cursor() {
+                Some(Cursor::Recommendation(index)) => *index,
                 _ => 1,
             })
         });
@@ -1207,7 +1309,7 @@ impl Browser {
         }
         // A background refresh can prime the next open without moving the
         // card under the viewer or replacing a grid behind the player.
-        let engaged = self.detail.current.get_untracked().is_some()
+        let engaged = self.detail.is_open_untracked()
             || self.away.get_untracked()
             || !matches!(self.focus.get_untracked(), Focus::Card(0));
         Ok((!opening.stale || !engaged).then_some(page))
@@ -1344,7 +1446,7 @@ impl Browser {
     }
 
     fn covered(self) -> bool {
-        self.detail.current.get().is_some()
+        self.detail.is_open()
             || self.gallery.visible()
             || self.search.get()
             || self.sheet.get().is_some()
@@ -1550,6 +1652,40 @@ impl Browser {
     }
 
     fn open(self, target: Target) {
+        self.collection_request.cancel();
+        if let Target::Creator(place) = &target
+            && matches!(
+                place.shelf,
+                mobile_client::creator::Shelf::List(
+                    app_core::space::content::CollectionId::Season(_)
+                        | app_core::space::content::CollectionId::Series(_)
+                        | app_core::space::content::CollectionId::SubscribedSeason(_)
+                )
+            )
+            && let Some(guard) = mobile_client::history::recording(
+                self.shell.preferences.with_untracked(|p| p.remember()),
+            )
+        {
+            let place = *place;
+            let sync = self.shell.preferences.with_untracked(|p| p.watch_sync);
+            let route = self.route.get_untracked();
+            self.shell.load(
+                self.collection_request,
+                Priority::Playback,
+                move |app| mobile_client::playlist::Queue::open_collection(app, place, sync, guard),
+                move |result| {
+                    if self.route.get_untracked() != route || !guard.is_current() {
+                        return;
+                    }
+                    if let Ok(Some(queue)) = result {
+                        self.detail.start_queue(queue);
+                    } else {
+                        self.open_grid(Browse::Creator(place.into()), None);
+                    }
+                },
+            );
+            return;
+        }
         if let Target::Course(id) = target {
             spawn(async move {
                 if !open_url(format!("https://www.bilibili.com/cheese/play/ss{id}")).await {
@@ -1588,14 +1724,15 @@ impl Browser {
             } else {
                 self.open(target);
             }
-        } else if self.count.get_untracked() == 0 && !self.loading.get_untracked() {
+        } else if self.count.get_untracked() == 0 && !self.load.with_untracked(FeedLoad::is_loading)
+        {
             self.empty_action();
         }
     }
 
     fn empty_action(self) {
         let route = self.route.get_untracked();
-        if self.locked.get_untracked() && self.shell.secure_storage {
+        if self.load.with_untracked(FeedLoad::needs_sign_in) && self.shell.secure_storage {
             self.sheet
                 .set(Some(if self.shell.policy_untracked().is_tablet() {
                     Sheet::AccountFor(match &route {
@@ -1605,9 +1742,9 @@ impl Browser {
                 } else {
                     Sheet::Account
                 }));
-        } else if self.error.get_untracked().is_some() {
-            self.fetch(self.retry.get());
-        } else if self.rows.with(|rows| rows.paused) {
+        } else if let Some(retry) = self.load.with_untracked(FeedLoad::retry_mode) {
+            self.fetch(retry);
+        } else if self.rows.with(|rows| rows.tail.is_paused()) {
             self.fetch(Load::More);
         } else if self.shell.family == UiFamily::Phone
             && social::timeline(&route)
@@ -1657,7 +1794,7 @@ impl Browser {
         if self.gallery.key("back") {
             return true;
         }
-        if self.detail.current.get_untracked().is_some() {
+        if self.detail.is_open_untracked() {
             self.detail.pop();
         } else if self.sheet.get_untracked().is_some() {
             self.sheet.set(None);
@@ -1895,12 +2032,13 @@ impl Browser {
         };
         let timeline = self.shell.family == UiFamily::Phone && social::timeline(&route);
         let timeline_tab = social::phone_index(&route).filter(|_| timeline);
-        let authors = if social::timeline(&route) && !self.locked.get_untracked() {
-            self.following.last(self.shell.family)
-        } else {
-            None
-        };
-        let guest = timeline && self.locked.get_untracked();
+        let authors =
+            if social::timeline(&route) && !self.load.with_untracked(FeedLoad::needs_sign_in) {
+                self.following.last(self.shell.family)
+            } else {
+                None
+            };
+        let guest = timeline && self.load.with_untracked(FeedLoad::needs_sign_in);
         let mut tools: Vec<usize> = if timeline_tab.is_some() {
             vec![SEARCH_TOOL]
         } else if matches!(route, Browse::History(_)) && !self.history.editing.get_untracked() {
@@ -2083,8 +2221,8 @@ impl Browser {
             }
             (_, "menu") => return self.fetch(Load::Refresh),
             (Focus::Card(i), "down" | "pageDown")
-                if ((self.retry.get() == Load::More && self.error.get_untracked().is_some())
-                    || self.rows.with(|rows| rows.paused))
+                if (self.load.with_untracked(|l| l.more_error().is_some())
+                    || self.rows.with(|rows| rows.tail.is_paused()))
                     && i / columns == n.saturating_sub(1) / columns =>
             {
                 return self.fetch(Load::More);
@@ -2256,7 +2394,7 @@ impl Browser {
                 if geo.bottom
                     && (n == 0
                         || (i / columns == (n - 1) / columns
-                            && self.rows.with(|r| r.next.is_none()))) =>
+                            && self.rows.with(|r| !r.tail.has_more()))) =>
             {
                 rail_focus
             }
@@ -2286,7 +2424,7 @@ impl Browser {
                     false,
                 );
             }
-            if index + columns * 2 >= n && self.error.get_untracked().is_none() {
+            if index + columns * 2 >= n && self.load.with_untracked(|l| l.error().is_none()) {
                 self.fetch(Load::More);
             }
         }
@@ -2467,7 +2605,7 @@ impl Browser {
         let b = self;
         let ctx = self.shell.ui_ctx;
         when(
-            move || b.error.get().is_some() && b.count.get() > 0 && b.retry.get() != Load::More,
+            move || b.load.with(FeedLoad::is_refresh_failed) && b.count.get() > 0,
             move || {
                 view()
                     .test_id("refresh-failed")
@@ -2577,13 +2715,13 @@ impl Browser {
             self.restore.cancel();
             self.shell.note_touch_input();
         })
-        .refreshing(self.refreshing)
+        .refreshing(move || self.load.with(FeedLoad::is_refreshing))
         .on_refresh(move || self.fetch(Load::Refresh))
         .load_more_threshold(0.75)
         .on_load_more(move || {
-            if self.error.get_untracked().is_none()
-                && !self.rows.with(|r| r.paused)
-                && self.detail.current.get_untracked().is_none()
+            if self.load.with_untracked(|l| l.error().is_none())
+                && !self.rows.with(|r| r.tail.is_paused())
+                && !self.detail.is_open_untracked()
                 && self.sheet.get_untracked().is_none()
             {
                 self.fetch(Load::More);
@@ -2610,16 +2748,16 @@ impl Browser {
             if self.count.get() == 0 {
                 return None;
             }
-            let error = self.error.get().filter(|_| self.retry.get() == Load::More);
-            let loading = self.loading.get() && self.retry.get() == Load::More;
-            let paused = self.rows.with(|r| r.paused) && !loading;
+            let error = self.load.with(|l| l.more_error().map(str::to_owned));
+            let loading = self.load.with(FeedLoad::is_loading_more);
+            let paused = self.rows.with(|r| r.tail.is_paused()) && !loading;
             (loading || error.is_some() || paused).then(move || {
                 view()
                     .h(px(54.))
                     .items_center()
                     .justify_center()
                     .on_press(move || {
-                        if !self.loading.get_untracked() {
+                        if !self.load.with_untracked(FeedLoad::is_loading) {
                             self.fetch(Load::More);
                         }
                     })
@@ -2659,10 +2797,10 @@ impl Browser {
                         },
                     ))
                     .child(dynamic(move || {
-                        if self.loading.get() {
+                        if self.load.with(FeedLoad::is_loading) {
                             return Notice::Loading.panel(ctx, "正在加载…", None).into_element();
                         }
-                        if self.locked.get() && self.shell.secure_storage {
+                        if self.load.with(FeedLoad::needs_sign_in) && self.shell.secure_storage {
                             if self.shell.family == UiFamily::Phone
                                 && posts
                                 && self.route.with(social::timeline)
@@ -2711,7 +2849,8 @@ impl Browser {
                                 .test_id("library-sign-in")
                                 .into_element();
                         }
-                        if self.rows.with(|rows| rows.paused) && self.error.get().is_none() {
+                        let error = self.load.with(|l| l.error().map(str::to_owned));
+                        if self.rows.with(|rows| rows.tail.is_paused()) && error.is_none() {
                             let social = self.route.with(|r| matches!(r, Browse::Social(_)));
                             return Notice::Empty
                                 .action(
@@ -2732,7 +2871,8 @@ impl Browser {
                                 })
                                 .into_element();
                         }
-                        let message = self.error.get().unwrap_or_else(|| {
+                        let has_error = error.is_some();
+                        let message = error.unwrap_or_else(|| {
                             self.route.with(|r| match r {
                                 _ if library::keyword(r).is_some_and(|s| !s.is_empty()) => {
                                     "没有符合条件的条目".into()
@@ -2770,7 +2910,7 @@ impl Browser {
                                 _ => "暂无内容".into(),
                             })
                         });
-                        let caption = if self.error.get().is_some() {
+                        let caption = if has_error {
                             "重试"
                         } else {
                             self.route.with(|r| match r {
@@ -2786,7 +2926,7 @@ impl Browser {
                                 _ => "重新加载",
                             })
                         };
-                        let status = if self.error.get().is_some() {
+                        let status = if has_error {
                             Notice::Error
                         } else {
                             Notice::Empty
@@ -3031,9 +3171,9 @@ mod tests {
             next: Some(Cursor::Recommendation(13)),
         };
         rows.append(page.clone());
-        assert!(rows.paused && rows.next.is_some());
+        assert!(rows.tail.is_paused() && rows.tail.has_more());
         rows.append(page);
-        assert!(!rows.paused && rows.next.is_none());
+        assert!(!rows.tail.is_paused() && !rows.tail.has_more());
     }
 
     #[test]
@@ -3047,11 +3187,11 @@ mod tests {
             next: Some(next.clone()),
         };
         rows.append(page.clone());
-        assert!(rows.paused);
-        assert_eq!(rows.next, Some(next));
+        assert!(rows.tail.is_paused());
+        assert_eq!(rows.tail.cursor(), Some(&next));
         rows.append(page);
-        assert!(!rows.paused);
-        assert!(rows.next.is_none());
+        assert!(!rows.tail.is_paused());
+        assert!(!rows.tail.has_more());
     }
 
     #[test]
@@ -3062,7 +3202,7 @@ mod tests {
         rows.append(sample_page(7));
         rows.append(sample_page(8));
         assert_eq!(rows.items.len(), 2);
-        assert!(rows.next.is_some());
+        assert!(rows.tail.has_more());
         tabs.stash(SavedTab {
             identity: None,
             route: Browse::Home(Home::Popular),
@@ -3084,7 +3224,7 @@ mod tests {
         assert_eq!(saved.offset, 75.);
         saved.rows.append(sample_page(8));
         assert_eq!(saved.rows.items.len(), 2);
-        assert_eq!(saved.rows.next, None);
+        assert_eq!(saved.rows.tail.cursor(), None);
     }
 
     #[test]

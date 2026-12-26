@@ -23,11 +23,21 @@ impl MainView {
         view: Entity<FavoritesView>,
         width: f32,
         palette: Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.cancel_browse_resize();
-        view.update(cx, |view, cx| view.set_layout(width, palette, cx));
-        view.into_any_element()
+        let inset_left = view.read(cx).directory_width(width, cx);
+        let scroll = view.read(cx).content_scroll().clone();
+        let pane = self.grid_pane(
+            (width - inset_left).max(1.),
+            crate::preferences::GridKind::Shared,
+            &scroll,
+            window,
+            cx,
+        );
+        let grid = view.update(cx, |view, cx| view.set_layout(width, Some(pane.width()), palette, cx));
+        self.grid_surface(pane.with_inset_left(inset_left), grid, view, palette, window, cx)
+            .into_any_element()
     }
 
     pub(crate) fn open_favorites(
@@ -41,7 +51,7 @@ impl MainView {
         self.history.push(Route::Favorites {
             view,
             _events: Rc::new(events),
-            mine: self.history.current().mine_tab(),
+            owner: self.history.current().favorites_owner(),
         });
         self.show_current(window, cx);
     }

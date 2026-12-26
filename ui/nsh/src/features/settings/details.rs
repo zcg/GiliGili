@@ -157,8 +157,10 @@ impl Detail {
                     "屏蔽与门槛",
                     &[
                         Filter(TextField::Titles),
-                        Filter(TextField::Categories),
                         Filter(TextField::Rule(FilterField::Pattern)),
+                        Filter(TextField::Owners),
+                        Filter(TextField::Rule(FilterField::OwnerPattern)),
+                        Filter(TextField::Categories),
                         Filter(TextField::Rule(FilterField::Duration)),
                         Filter(TextField::Rule(FilterField::Views)),
                         Filter(TextField::Rule(FilterField::Likes)),
@@ -260,8 +262,11 @@ impl Detail {
             ),
             Self::Video => {
                 let f = &p.feed.filters;
-                let count =
-                    f.titles.len() + f.categories.len() + usize::from(f.title_pattern.is_some());
+                let count = f.titles.len()
+                    + f.owners.len()
+                    + f.categories.len()
+                    + usize::from(f.title_pattern.is_some())
+                    + usize::from(f.owner_pattern.is_some());
                 let limits = [f.min_views > 0, f.min_seconds > 0, f.min_like_percent > 0]
                     .into_iter()
                     .filter(|v| *v)
@@ -288,7 +293,6 @@ fn summary(words: usize, n: usize) -> String {
 
 #[derive(Clone, Copy)]
 pub(super) struct TextEdit {
-    pub(super) setting: Signal<Option<Setting>>,
     input: ElementRef,
     draft: Signal<String>,
     pub(super) error: Signal<String>,
@@ -297,11 +301,17 @@ pub(super) struct TextEdit {
 impl TextEdit {
     pub(super) fn new() -> Self {
         Self {
-            setting: signal(None),
             input: element_ref(),
             draft: signal(String::new()),
             error: signal(String::new()),
         }
+    }
+
+    pub(super) fn reset(self) {
+        self.input.blur();
+        dismiss_keyboard();
+        self.draft.set(String::new());
+        self.error.set(String::new());
     }
 }
 
@@ -408,20 +418,17 @@ impl Editor {
                 Setting::Filter(field) => field.saved(&prefs.feed),
                 _ => String::new(),
             });
+        self.close_overlay();
         self.text.draft.set(draft);
         self.text.error.set(String::new());
-        self.text.setting.set(Some(setting));
+        self.open_overlay(Overlay::Text(setting));
     }
 
     pub(super) fn close_text(self) {
         if self.busy.get_untracked() {
             return;
         }
-        self.text.input.blur();
-        dismiss_keyboard();
-        self.text.setting.set(None);
-        self.text.draft.set(String::new());
-        self.text.error.set(String::new());
+        self.close_overlay();
     }
 
     fn submit(self, setting: Setting, value: &str) {

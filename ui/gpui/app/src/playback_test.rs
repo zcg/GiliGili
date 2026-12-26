@@ -16,6 +16,7 @@ use super::{MainView, Route, Settings, VideoId, VideoLink, VideoOpen};
 pub enum Input {
     File(PathBuf),
     Controls(PathBuf),
+    Tray(PathBuf),
     Journey(PathBuf, PathBuf),
     Online(Bvid),
 }
@@ -28,6 +29,10 @@ async fn measure(
 ) -> gpui_kit::Result<()> {
     match input {
         Input::Journey(first, second) => return journey::run(main, first, second, cx).await,
+        #[cfg(target_os = "linux")]
+        Input::Tray(path) => return check_tray(&main, path, cx).await,
+        #[cfg(not(target_os = "linux"))]
+        Input::Tray(_) => return Err(io::Error::other("托盘播放测试需要 Wayland").into()),
         Input::Controls(path) => {
             let touch = std::env::var_os("GILIGILI_PLAYBACK_TOUCH").is_some();
             if cfg!(target_os = "macos") || touch {
@@ -88,6 +93,7 @@ pub fn run(
 ) {
     let backend = move |_: app_core::Application| backend;
     let background = match &input {
+        Input::Tray(_) => false,
         Input::Journey(..) => !cfg!(target_os = "macos"),
         Input::Controls(_) => std::env::var_os("GILIGILI_PLAYBACK_TOUCH").is_none(),
         _ => true,
@@ -362,8 +368,10 @@ async fn wait_for_audio(
             return Ok(());
         }
         if start.elapsed() > Duration::from_secs(2) {
-            let status = detail
-                .read_with(cx, |view, _| view.sample_status().map(|s| (s.position, s.seek_revision)))?;
+            let status = detail.read_with(cx, |view, _| {
+                view.sample_status()
+                    .map(|s| (s.position, s.seek_revision, s.confirmed_position))
+            })?;
             return Err(io::Error::other(format!("{step}超时，播放状态 {status:?}")).into());
         }
     }
@@ -453,10 +461,12 @@ async fn check_volume(
         return Err(io::Error::other("音量面板内滚轮未恢复音量").into());
     }
     move_to(trigger - point(px(260.), px(120.)), cx)?;
-    draw_frame(cx).await?;
-    cx.background_executor().timer(Duration::from_millis(320)).await;
-    if open(cx)? {
-        return Err(io::Error::other("移出音量面板后菜单未关闭").into());
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while open(cx)? {
+        if Instant::now() >= deadline {
+            return Err(io::Error::other("移出音量面板后菜单未关闭").into());
+        }
+        draw_frame(cx).await?;
     }
     println!(
         "已验证{}音量悬停、跨面板移动、滚轮调节和移出关闭",
@@ -478,7 +488,14 @@ async fn check_audio_shortcuts(
     };
     let initial = sample(cx)?.revision;
     key("a", cx)?;
-    draw_frame(cx).await?;
+    wait_for_audio(detail, cx, "切换听视频", |s| {
+        s.phase == Phase::Playing
+            && s.confirmed_position.is_some()
+            && s.info
+                .as_ref()
+                .is_some_and(|info| info.audio.is_some() && info.video.is_none())
+    })
+    .await?;
     main.update_in(cx, |main, window, cx| main.navigate(Destination::Home, window, cx))?;
     let start = Instant::now();
     loop {
@@ -688,13 +705,11 @@ async fn check_playlist_fling(
     };
     let start = scroll.offset().y;
     send(Started, 30., cx)?;
-    for y in [15., 0., -15., -30.] {
-        cx.background_executor().timer(Duration::from_millis(10)).await;
-        send(Moved, y, cx)?;
-    }
+    send(Moved, -30., cx)?;
     send(Ended, -30., cx)?;
     let released = scroll.offset().y;
-    for _ in 0..4 {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while scroll.offset().y == released && Instant::now() < deadline {
         playlist_frame(cx).await?;
     }
     let stopped = scroll.offset().y;
@@ -788,6 +803,69 @@ async fn check_episode_shortcuts(
         }
     }
     println!("已验证听视频切集、列表边界与页面历史");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn check_tray(
+    main: &WeakEntity<MainView>,
+    path: PathBuf,
+    cx: &mut AsyncWindowContext,
+) -> gpui_kit::Result<()> {
+    use crate::desktop::Desktop;
+    use platform::desktop::{MinimizeTarget, WaylandOwner, WindowPrefs};
+
+    let mut owner = cx
+        .update(|window, cx| {
+            Desktop::set_window_behavior(
+                WindowPrefs {
+                    minimize: MinimizeTarget::Tray,
+                    ..Default::default()
+                },
+                cx,
+            );
+            WaylandOwner::for_window(window, cx)
+        })?
+        .ok_or_else(|| io::Error::other("托盘播放测试需要 Wayland 主窗口"))?;
+    let detail = open_file(main, path, cx)?;
+    wait_for_audio(&detail, cx, "最小化前播放", |s| {
+        s.phase == Phase::Playing && s.position > 0.3
+    })
+    .await?;
+    detail.update(cx, |view, cx| view.toggle_repeat(cx))?;
+    cx.update(Desktop::minimize_window)?;
+    let start = Instant::now();
+    loop {
+        cx.background_executor().timer(Duration::from_millis(50)).await;
+        if start.elapsed() > Duration::from_secs(9) {
+            return Err(io::Error::other("托盘中未连续重播两次").into());
+        }
+        if detail.read_with(cx, |view, _| {
+            view.sample_status()
+                .is_some_and(|s| s.phase == Phase::Playing && s.seek_revision >= 2 && s.position > 0.2)
+        })? {
+            break;
+        }
+    }
+    if !owner.is_detached() {
+        return Err(io::Error::other("主窗口未移除，请确认托盘可用").into());
+    }
+    let frames = detail.read_with(cx, |view, _| view.sampled_frames())?;
+    gpui::AsyncApp::update(cx, Desktop::show);
+    owner.reattach(cx).await;
+    detail.update_in(cx, |view, _, cx| view.toggle_repeat(cx))?;
+    wait_for_audio(&detail, cx, "恢复窗口后继续播放", |s| {
+        s.phase == Phase::Playing && s.seek_revision == 2 && s.position > 1.5
+    })
+    .await?;
+    if detail.read_with(cx, |view, _| view.sampled_frames() <= frames)? {
+        return Err(io::Error::other("恢复窗口后没有收到视频帧").into());
+    }
+    wait_for_audio(&detail, cx, "关闭循环后播完", |s| {
+        s.phase == Phase::Ended && s.seek_revision == 2
+    })
+    .await?;
+    println!("已验证托盘连续重播、恢复画面和关闭循环后停止");
     Ok(())
 }
 
@@ -889,7 +967,7 @@ async fn check_detach(
         .is_some();
         if restored
             && main.read_with(cx, |view, _| {
-                !view.history.current().is_playback() && view.background_playback.is_none()
+                !view.history.current().is_playback() && view.background_playback().is_none()
             })?
         {
             println!(

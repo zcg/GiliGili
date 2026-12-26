@@ -13,7 +13,7 @@ use gpui_kit::{
     AppContext, Context, Entity, SharedString, Window, base::input::InputState, component::WindowExt,
 };
 
-use ui_core::snapshot::Load;
+use ui_core::snapshot::Read;
 use ui_comments::{CommentCountChanged, CommentsView};
 use ui_core::services::LocalHistory;
 use ui_kit::ui::{
@@ -21,7 +21,7 @@ use ui_kit::ui::{
     export::{ExportRow, save_png},
 };
 
-use super::{Body, DiscussionTab, DynamicsEvent, DynamicsView, InlineComments, PostSnapshot, Writer};
+use super::{Body, DiscussionTab, DynamicsEvent, DynamicsView, InlineComments, PostSnapshot, Screen, Writer};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReactionKind {
@@ -39,7 +39,7 @@ impl ReactionKind {
 }
 
 pub(super) enum Panel {
-    Folded(Load<Vec<PostSnapshot>>),
+    Folded(Read<Vec<PostSnapshot>>),
     Report {
         id: DynamicId,
         author: Person,
@@ -49,7 +49,7 @@ pub(super) enum Panel {
     Vote {
         post: DynamicId,
         vote: NonZeroU64,
-        details: Load<Vote>,
+        details: Read<Vote>,
         selected: BTreeSet<NonZeroU64>,
     },
 }
@@ -112,7 +112,7 @@ impl DynamicsView {
     }
 
     pub(super) fn ensure_detail_comments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Body::Post(_, Load::Ready(post), _) = &self.body else {
+        let Body::Post(_, Read::Ready(post), _) = &self.body else {
             return;
         };
         if post.comments_closed || post.comment_subject.is_none() {
@@ -144,9 +144,12 @@ impl DynamicsView {
             episodes: Vec::new(),
             emotes: Default::default(),
         };
-        let detail_owner = matches!(self.body, Body::Post(..)).then(|| cx.entity().downgrade());
+        let detail_owner = (self.panel.is_none() && matches!(self.body, Body::Post(..)))
+            .then(|| cx.entity().downgrade());
         let view = cx.new(|cx| {
-            let mut comments = if let Some(listing) = self.body.listing() {
+            let mut comments = if self.panel.is_some() {
+                CommentsView::inline(content, id.url(), None, self.panel_scroll.clone(), window, cx)
+            } else if let Some(listing) = self.body.listing() {
                 CommentsView::inline_in_list(
                     content,
                     id.url(),
@@ -175,7 +178,7 @@ impl DynamicsView {
         });
         let count = cx.subscribe(&view, move |owner, _, event: &CommentCountChanged, cx| {
             if event.subject == subject {
-                owner.body.update_post(id, |post| {
+                owner.update_post(id, |post| {
                     let stats = post.stats_mut();
                     stats.comments = event.change.apply(stats.comments);
                 });
@@ -187,7 +190,7 @@ impl DynamicsView {
     }
 
     pub(super) fn select_discussion(&mut self, tab: DiscussionTab, cx: &mut Context<Self>) {
-        let Body::Post(_, Load::Ready(_), discussion) = &mut self.body else {
+        let Body::Post(_, Read::Ready(_), discussion) = &mut self.body else {
             return;
         };
         if discussion.active != tab {
@@ -216,7 +219,7 @@ impl DynamicsView {
             .signed_in()
             .and_then(|writer| writer.session.access_key())
             .map(str::to_owned);
-        let Body::Post(_, Load::Ready(post), discussion) = &mut self.body else {
+        let Body::Post(_, Read::Ready(post), discussion) = &mut self.body else {
             return;
         };
         let id = post.id;
@@ -266,10 +269,13 @@ impl DynamicsView {
     }
 
     pub(super) fn open_folded(&mut self, ids: Vec<DynamicId>, cx: &mut Context<Self>) {
-        self.show_panel(Panel::Folded(Load::Loading), cx);
+        if let [id] = ids.as_slice() {
+            cx.emit(DynamicsEvent::Open(Screen::Post(DetailTarget::Dynamic(*id))));
+            return;
+        }
         let api = self.api.clone();
         let cookie = self.cookie();
-        self.panel_request = Some(cx.spawn(async move |view, cx| {
+        let task = cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -282,15 +288,17 @@ impl DynamicsView {
                 })
                 .await;
             let _ = view.update(cx, |view, cx| {
-                view.panel_request.take();
-                view.panel = Some(Panel::Folded(
-                    result
-                        .map(|posts| posts.into_iter().map(PostSnapshot::from).collect())
-                        .into(),
-                ));
-                cx.notify();
+                if matches!(view.panel, Some(Panel::Folded(_))) {
+                    view.panel = Some(Panel::Folded(
+                        result
+                            .map(|posts| posts.into_iter().map(PostSnapshot::from).collect())
+                            .into(),
+                    ));
+                    cx.notify();
+                }
             });
-        }));
+        });
+        self.show_panel(Panel::Folded(Read::Loading { _task: task }), cx);
     }
 
     pub(super) fn share_post(&mut self, post: &Post, cx: &mut Context<Self>) {
@@ -404,18 +412,17 @@ impl DynamicsView {
         }
         self.mark_changed(cx);
         if let PostUpdate::Delete = update {
-            self.body.retain_posts(|post| post.id != id);
+            self.retain_posts(|post| post.id != id);
             if let Body::Post(target, post, discussion) = &mut self.body
                 && (*target == DetailTarget::Dynamic(id)
-                    || matches!(post, Load::Ready(post) if post.id == id))
+                    || matches!(post, Read::Ready(post) if post.id == id))
             {
-                self.request.take();
                 *discussion = Default::default();
-                *post = Load::Failed(RequestError::Unavailable("动态已删除。".into()));
+                *post = Read::Failed(RequestError::Unavailable("动态已删除。".into()));
             }
             return;
         }
-        self.body.update_post(id, |post| match update {
+        self.update_post(id, |post| match update {
             PostUpdate::Like(liked) if post.stats.liked != liked => {
                 let stats = post.stats_mut();
                 stats.liked = liked;
@@ -430,7 +437,7 @@ impl DynamicsView {
             _ => {}
         });
         if matches!(update, PostUpdate::Like(_))
-            && let Body::Post(_, Load::Ready(post), discussion) = &mut self.body
+            && let Body::Post(_, Read::Ready(post), discussion) = &mut self.body
             && post.id == id
         {
             *discussion.reactions_mut(ReactionKind::Likes) = Default::default();
@@ -475,7 +482,7 @@ impl DynamicsView {
                         api.feed_actions().block_creator(&writer.cookie, writer.csrf()?, author)
                     },
                     move |view, (), window, cx| {
-                        view.body.retain_posts(|post| {
+                        view.retain_posts(|post| {
                             post.author.as_ref().is_none_or(|person| person.id != author)
                         });
                         view.mark_changed(cx);
@@ -509,7 +516,7 @@ impl DynamicsView {
                 )
             },
             move |view, (), _, cx| {
-                if let Body::Topic { details: Load::Ready(details), .. } = &mut view.body {
+                if let Body::Topic { details: Read::Ready(details), .. } = &mut view.body {
                     if let Some(liked) = liked
                         && details.liked != liked
                     {
@@ -536,7 +543,7 @@ impl DynamicsView {
             Panel::Vote {
                 post,
                 vote,
-                details: Load::Loading,
+                details: Read::Idle,
                 selected: BTreeSet::new(),
             },
             cx,
@@ -545,32 +552,33 @@ impl DynamicsView {
     }
 
     pub(super) fn load_vote(&mut self, cx: &mut Context<Self>) {
-        let Some(Panel::Vote { vote, details, .. }) = &mut self.panel else {
+        let Some(Panel::Vote { vote, .. }) = &self.panel else {
             return;
         };
         let vote = *vote;
-        *details = Load::Loading;
         let api = self.api.clone();
         let cookie = self.cookie();
-        self.panel_request = Some(cx.spawn(async move |view, cx| {
+        let task = cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { api.dynamic_feed().dynamic_vote(vote, cookie.as_ref()) })
                 .await;
             let _ = view.update(cx, |view, cx| {
-                view.panel_request.take();
                 if let Some(Panel::Vote { details, selected, .. }) = &mut view.panel {
                     selected.clear();
                     *details = result.into();
                 }
                 cx.notify();
             });
-        }));
+        });
+        if let Some(Panel::Vote { details, .. }) = &mut self.panel {
+            *details = Read::Loading { _task: task };
+        }
         cx.notify();
     }
 
     pub(super) fn toggle_choice(&mut self, id: NonZeroU64, cx: &mut Context<Self>) {
-        if let Some(Panel::Vote { details: Load::Ready(vote), selected, .. }) = &mut self.panel {
+        if let Some(Panel::Vote { details: Read::Ready(vote), selected, .. }) = &mut self.panel {
             if selected.remove(&id) {
                 cx.notify();
                 return;
@@ -590,7 +598,7 @@ impl DynamicsView {
             post,
             vote,
             selected,
-            details: Load::Ready(details),
+            details: Read::Ready(details),
         }) = &self.panel
         else {
             return;
@@ -623,10 +631,9 @@ impl DynamicsView {
         if self.work.is_some() {
             return;
         }
-        let directory = dirs::picture_dir()
-            .or_else(dirs::home_dir)
-            .unwrap_or_else(std::env::temp_dir);
-        let name = format!("动态-{}.png", post.id.0);
+        let directory = ui_kit::ui::export::prompt_directory(ui_kit::ui::export::ExportKind::Card);
+        let author = post.author.as_ref().map_or("", |author| author.name.as_str());
+        let name = ui_core::export::dynamic_filename(author, &post.id.0.to_string());
         let prompt = cx.prompt_for_new_path(&directory, Some(&name));
         let api = self.api.clone();
         let cookie = self.cookie();
@@ -673,7 +680,10 @@ impl DynamicsView {
                 view.work.take();
                 match result {
                     Ok(Some(path)) => {
-                        window.push_notification(format!("动态已保存到 {}", path.display()), cx);
+                        window.push_notification(
+                            format!("动态已保存到 {}", ui_kit::ui::export::display_path(&path)),
+                            cx,
+                        );
                         cx.notify();
                     }
                     Err(error) => view.status(format!("无法保存 PNG。{error}"), cx),

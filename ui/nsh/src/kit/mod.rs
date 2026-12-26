@@ -19,12 +19,19 @@ impl InputContext {
             self.keys.set(false);
         }
     }
+
+    pub fn note_key_event(self, key: &str) {
+        if crate::key_activates_focus_mode(key) {
+            self.keys.set(true);
+        }
+    }
 }
 
 pub mod controls;
 pub mod focus;
 pub mod media;
 pub mod navigation;
+pub mod paging;
 pub(crate) mod picker;
 pub mod player_chrome;
 pub mod search;

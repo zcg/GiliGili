@@ -75,13 +75,13 @@ impl Save {
         window
             .spawn(cx, async move |cx| {
                 let cover = matches!(save, Save::Cover { .. });
-                let directory = if cover {
-                    dirs::download_dir().or_else(dirs::picture_dir)
+                let kind = if cover {
+                    crate::ui::export::ExportKind::Cover
                 } else {
-                    dirs::picture_dir().or_else(dirs::download_dir)
+                    crate::ui::export::ExportKind::Gallery
                 };
+                let directory = crate::ui::export::prompt_directory(kind);
                 let path = if let Save::Cover { name, prompt: false, .. } = &save
-                    && let Some(directory) = &directory
                     && directory.is_dir()
                 {
                     Ok(Ok(Some(directory.join(name))))
@@ -100,11 +100,10 @@ impl Save {
                         result.map(|paths| paths.and_then(|paths| paths.into_iter().next()))
                     })
                 } else {
-                    let directory = directory.unwrap_or_else(std::env::temp_dir);
                     let name = match &save {
                         Save::Cover { name, .. } | Save::Original { name, .. } => name.clone(),
-                        Save::Remote(url) => filename(url, "bilibili-image.jpg"),
-                        Save::Video(url) => filename(url.as_str(), "live-photo.mp4"),
+                        Save::Remote(url) => filename(url, "图集.jpg"),
+                        Save::Video(url) => filename(url.as_str(), "实况.mp4"),
                         Save::All(_) => unreachable!(),
                     };
                     if let Save::Cover { prompt, .. } = &mut save {
@@ -182,7 +181,10 @@ impl Save {
                     .write_live_photo(&url, &mut temp)
                     .map_err(|error| error.to_string())?;
                 temp.persist(path).map_err(|error| error.to_string())?;
-                Ok(SaveOutcome::Complete(format!("Live Photo 视频已保存到 {}", path.display())))
+                Ok(SaveOutcome::Complete(format!(
+                    "Live Photo 视频已保存到 {}",
+                    crate::ui::export::display_path(path)
+                )))
             }
             Self::All(urls) => {
                 let total = urls.len();
@@ -214,7 +216,10 @@ pub(super) fn temporary_file(path: &Path) -> Result<NamedTempFile, String> {
 
 fn persist_original(temp: NamedTempFile, path: &Path) -> Result<SaveOutcome, String> {
     temp.persist(path).map_err(|error| error.to_string())?;
-    Ok(SaveOutcome::Complete(format!("原图已保存到 {}", path.display())))
+    Ok(SaveOutcome::Complete(format!(
+        "原图已保存到 {}",
+        crate::ui::export::display_path(path)
+    )))
 }
 
 fn write_image(api: &Application, url: &str, file: &mut NamedTempFile) -> Result<(), String> {

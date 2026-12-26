@@ -223,11 +223,11 @@ struct MainView {
     opening_external_target: bool,
     page_fade: navigation::chrome::PageFade,
     theater_view: Option<TheaterView>,
-    playback_return: navigation::PlaybackReturn,
+    playback: navigation::PlaybackCoordinator,
+    poster_capture: navigation::PosterCapture,
     history_swipe: HistorySwipe,
     refresh_observer: Option<(gpui_kit::EntityId, Subscription)>,
     scale_feedback: Entity<ui::feedback::Feedback>,
-    background_playback: Option<BackgroundPlayback>,
     audio_focus: FocusHandle,
     audio_menu: ui::player::menu::ControlMenu<background_playback::AudioPanel>,
     last_home_tab: HomeTab,
@@ -345,7 +345,7 @@ impl MainView {
         });
         let timer = shutdown::init(window, cx);
         cx.observe(&timer, |view, _, cx| {
-            if view.background_playback.is_some() {
+            if view.background_playback().is_some() {
                 cx.notify();
             }
         })
@@ -451,12 +451,9 @@ impl MainView {
                     .unwrap_or(DynamicsScreen::Feed);
                 Self::dynamics_route(screen, window, cx)
             }
-            (
-                StartupRoute::Page(
-                    page @ Page::Mine(MineTab::Library(Library::Favorites | Library::Subscriptions)),
-                ),
-                Some(folder),
-            ) => {
+            (StartupRoute::Page(page), Some(folder))
+                if matches!(page.library(), Some(Library::Favorites | Library::Subscriptions)) =>
+            {
                 let favorites = cx.new(|cx| FavoritesView::resume_folder(folder, window, cx));
                 let (view, events) = Self::subscribe_favorites(favorites, window, cx);
                 PageState::list(
@@ -487,11 +484,11 @@ impl MainView {
             opening_external_target: false,
             page_fade: Default::default(),
             theater_view: None,
-            playback_return: navigation::PlaybackReturn::default(),
+            playback: navigation::PlaybackCoordinator::default(),
+            poster_capture: navigation::PosterCapture::default(),
             history_swipe: HistorySwipe::default(),
             refresh_observer: None,
             scale_feedback: cx.new(|_| ui::feedback::Feedback::default()),
-            background_playback: None,
             audio_focus: cx.focus_handle().tab_stop(true),
             audio_menu: Default::default(),
             last_home_tab: startup.home_tab,
@@ -706,15 +703,37 @@ impl MainView {
                 return;
             }
             Destination::Me if self.history.current().mine_tab().is_some() => return,
+            Destination::Favorites
+                if matches!(
+                    self.history.current(),
+                    Route::List(Page::Section(Destination::Favorites), _)
+                        | Route::Favorites {
+                            owner: Some(navigation::FavoritesOwner::Section),
+                            ..
+                        }
+                ) =>
+            {
+                return;
+            }
             Destination::Messages if self.current_messages().is_some() => return,
             Destination::Settings
                 if matches!(self.history.current(), Route::List(Page::Settings(_), _)) =>
             {
                 return;
             }
+            _ if matches!(self.history.current(), Route::List(Page::Section(current), _) if *current == destination) =>
+            {
+                return;
+            }
             _ => {}
         }
         self.open_page(Self::root_page(destination, self.last_home_tab, &self.settings), window, cx);
+    }
+
+    pub(crate) fn library_page(&self, library: Library) -> Page {
+        Destination::from_library(library)
+            .filter(|&destination| self.settings.navigation.is_destination_visible(destination))
+            .map_or(Page::Mine(MineTab::Library(library)), Page::Section)
     }
 
     fn root_page(destination: Destination, home_tab: HomeTab, settings: &Settings) -> Page {
@@ -778,6 +797,9 @@ impl MainView {
             Page::Mine(MineTab::Media) => Some(Subpage::Space(space_view::SpaceSubpage::Home)),
             Page::Mine(MineTab::Profile) => Some(Subpage::Space(space_view::SpaceSubpage::dynamics())),
             Page::Mine(tab) => mine::MineSubpage::default_for(tab).map(Subpage::Mine),
+            page if page.library() == Some(Library::Offline) => {
+                mine::MineSubpage::default_for(MineTab::Library(Library::Offline)).map(Subpage::Mine)
+            }
             _ => None,
         });
         let departure = Departure::to_page(page, self.settings.media.home_mini_player);
@@ -891,7 +913,9 @@ impl MainView {
                 PageContent::Settings(SettingsVisit::new(section, scroll.clone(), window, cx))
             }
             Page::Mine(tab) => Self::mine_content(tab, window, cx),
-            _ => PageContent::Plain,
+            _ => page.library().map_or(PageContent::Plain, |library| {
+                Self::mine_content(MineTab::Library(library), window, cx)
+            }),
         };
         PageState::list(page, scroll, content)
     }
@@ -1096,6 +1120,9 @@ impl MainView {
                 SpaceEvent::Profile(uid) => view.open_space(SpaceLink::home(*uid), window, cx),
                 SpaceEvent::Content(target) => view.open_link_target(target, window, cx),
                 SpaceEvent::Playlist(playback) => view.open_list_playback(playback, window, cx),
+                SpaceEvent::Collection(uid, id, title) => {
+                    view.open_space_collection(*uid, *id, Some(title.clone()), window, cx)
+                }
                 SpaceEvent::Favorites(location) => view.open_favorites(location.clone(), window, cx),
                 SpaceEvent::Relations(tab) => view.open_mine_connections(*tab, window, cx),
                 SpaceEvent::SelectSubpage(tab)
@@ -1123,7 +1150,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         self.open_detail(
-            playback.playlist().current().playback_link(playback.from_beginning()),
+            playback.link(),
             VideoOpen {
                 playlist: Some(playback.playlist().clone()),
                 audio_only: playback.audio_only,
@@ -1348,6 +1375,8 @@ impl MainView {
                     MediaChange::PreferredCdn(..)
                         | MediaChange::AnimeRepair(..)
                         | MediaChange::PlayerSidebarWidth(_)
+                        | MediaChange::TheaterSidebarOpen(_)
+                        | MediaChange::TheaterSidebarTab(_)
                         | MediaChange::PlaylistCovers(_)
                 ) {
                     let error = view.settings_panel.error(cx).map(str::to_owned);
@@ -1446,6 +1475,7 @@ impl MainView {
                 return;
             }
             match event {
+                SeasonEvent::Advance(id) => view.load_season(app_core::pgc::SeasonLink::Season(*id), None, ui_core::content_links::SeasonOpen::Advance, window, cx),
                 SeasonEvent::Open(link) => view.open_playback_link(PlaybackLink::Season(*link, None), None, window, cx),
                 SeasonEvent::Reviews { media, title, rating } => {
                     view.push_route(Departure::Other, window, cx, |_, window, cx| {
@@ -1481,7 +1511,7 @@ impl MainView {
                     cx.notify();
                 }
             }
-            if let Some(background) = &owner.background_playback
+            if let Some(background) = owner.background_playback()
                 && background.is_external()
                 && matches!(&background.route, Route::Detail { view, .. } if *view == detail)
                 && !detail.read(cx).has_external_presentation()
@@ -1594,7 +1624,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         self.set_theater_view(None, window, cx);
-        self.playback_return.cancel();
+        self.playback.cancel_settling();
         self.remember_current_subpage(cx);
         if let Some(view) = self.settings_panel.view() {
             view.update(cx, |settings, _| settings.deactivate());
@@ -1673,23 +1703,36 @@ impl MainView {
         };
         if let Some(presentation) = background {
             self.stop_background_playback(Some(window), cx);
-            self.background_playback =
-                Some(BackgroundPlayback::new(visit_id, route.clone(), presentation, window, cx));
+            self.playback.set_background(BackgroundPlayback::new(
+                visit_id,
+                route.clone(),
+                presentation,
+                window,
+                cx,
+            ));
         }
         if exit_fullscreen {
             window.toggle_fullscreen();
         }
     }
 
+    pub(crate) fn background_playback(&self) -> Option<&BackgroundPlayback> {
+        self.playback.background()
+    }
+
+    pub(crate) fn background_playback_mut(&mut self) -> Option<&mut BackgroundPlayback> {
+        self.playback.background_mut()
+    }
+
     fn playback_route(&self) -> Option<&Route> {
         match self.history.current() {
             route @ (Route::Detail { .. } | Route::Live { .. }) => Some(route),
-            _ => self.background_playback.as_ref().map(|playback| &playback.route),
+            _ => self.background_playback().map(|playback| &playback.route),
         }
     }
 
     fn stop_background_playback(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
-        if let Some(playback) = self.background_playback.take() {
+        if let Some(playback) = self.playback.take_background() {
             match playback.route {
                 Route::Detail { view, .. } => {
                     if let Some(window) = window.as_deref_mut() {
@@ -1832,13 +1875,16 @@ impl MainView {
                     view.update(cx, |feed, cx| feed.activate(cx));
                 }
                 match view.playback_route() {
-                    Some(Route::Detail { view, .. }) => {
-                        view.update(cx, |player, cx| player.focus_player(window, cx));
+                    Some(Route::Detail { view: detail, .. }) => {
+                        detail.update(cx, |player, cx| player.focus_player(window, cx));
                     }
-                    Some(Route::Live { view, .. }) => {
-                        view.update(cx, |player, cx| player.focus_player(window, cx));
+                    Some(Route::Live { view: live, .. }) => {
+                        live.update(cx, |player, cx| player.focus_player(window, cx));
                     }
                     _ => {}
+                }
+                if window.focused(cx).is_none() || view.focus.is_focused(window) {
+                    view.focus_playback_page_on_pointer(window, cx);
                 }
             }),
         ]);
@@ -1861,6 +1907,7 @@ impl MainView {
 
     fn dismiss_route_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         match self.history.current() {
+            Route::Comments { view, .. } => view.update(cx, |view, cx| view.dismiss_panel(window, cx)),
             Route::Article { view, .. } => view.update(cx, |article, cx| article.dismiss(window, cx)),
             Route::Dynamics { view, .. } => view.update(cx, |dynamics, cx| dynamics.dismiss(window, cx)),
             _ => false,
@@ -1870,7 +1917,9 @@ impl MainView {
     fn travel(&mut self, direction: isize, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_history_swipe(cx);
         let dismissed = self.close_gallery(Some(window), cx)
-            || (direction < 0 && self.dismiss_route_panel(window, cx));
+            || (direction < 0
+                && self.history.current().has_overlay(cx)
+                && self.dismiss_route_panel(window, cx));
         let transition = if dismissed {
             None
         } else {
@@ -1916,7 +1965,6 @@ impl MainView {
         let dismissed = match self.history.current() {
             Route::Detail { view, .. } => view.update(cx, |view, cx| view.dismiss_player(window, cx)),
             Route::Live { view, .. } => view.update(cx, |view, cx| view.dismiss_player(window, cx)),
-            Route::Comments { view, .. } => view.update(cx, |view, cx| view.dismiss_panel(window, cx)),
             _ => self
                 .current_favorites()
                 .is_some_and(|view| view.update(cx, FavoritesView::dismiss_panel)),
@@ -1953,7 +2001,7 @@ impl MainView {
         let mut delayed = false;
         if self.history.current().is_playback() {
             self.enter_playback_history(window, cx);
-            if let Some(playback) = self.background_playback.take_if(|playback| {
+            if let Some(playback) = self.playback.take_background_if(|playback| {
                 playback.visit_id == key.id || playback.route.same_player(self.history.current())
             }) {
                 self.history.replace_current(playback.route);
@@ -2050,7 +2098,7 @@ impl MainView {
                 }
                 match page {
                     Page::Home(tab) => self.enter_home_tab(tab, window, cx),
-                    Page::Mine(MineTab::Library(Library::Offline)) => {
+                    page if page.library() == Some(Library::Offline) => {
                         downloads::global(cx).update(cx, |queue, cx| queue.check_media(cx));
                     }
                     Page::Mine(MineTab::Blacklist) => self.refresh_local_blocks(cx),
@@ -2369,7 +2417,7 @@ impl Render for MainView {
                 view.update(cx, |space, cx| space.set_layout(width, palette, &self.settings, cx));
                 view.into_any_element()
             }
-            Route::Favorites { view, .. } => self.favorites_surface(view, width, palette, cx),
+            Route::Favorites { view, .. } => self.favorites_surface(view, width, palette, window, cx),
             Route::Archived(_) => unreachable!(),
         };
         self.observe_page_refresh(cx);
@@ -2469,6 +2517,11 @@ impl Render for MainView {
                 .line_height(px(22. * self.settings.scale()))
                 .key_context(self.shortcut_context(audio.as_ref().is_some_and(|a| a.episodes.is_some())))
                 .track_focus(&self.focus)
+                .on_any_mouse_down(cx.listener(|view, _, window, cx| {
+                    if !window.default_prevented() && view.focus_playback_page_on_pointer(window, cx) {
+                        window.prevent_default();
+                    }
+                }))
                 .on_drop(cx.listener(|view, paths: &ExternalPaths, window, cx| {
                     if let [path] = paths.paths() {
                         view.open_local_video(path.clone(), window, cx);
@@ -2503,6 +2556,8 @@ impl Render for MainView {
                 .when(audio.is_some(), |workspace| {
                     workspace.capture_key_up(cx.listener(Self::background_audio_key_up))
                 })
+                .on_key_down(cx.listener(Self::playback_fallback_key_down))
+                .on_key_up(cx.listener(Self::playback_fallback_key_up))
                 .on_modifiers_changed(cx.listener(|view, event: &ModifiersChangedEvent, window, cx| {
                     view.guide_modifiers(event.modifiers, window, cx);
                     if event.modifiers.modified() {
@@ -2682,8 +2737,17 @@ fn run_with<B: Backend + 'static>(
     background: bool,
     started: impl FnOnce(&mut Window, &mut Context<MainView>) + 'static,
 ) {
+    let trace_startup = (std::env::var_os("GILIGILI_TRACE_STARTUP").as_deref()
+        == Some(std::ffi::OsStr::new("1")))
+    .then(std::time::Instant::now);
+    let perf_worker = std::env::var_os("GILIGILI_PERF_WORKER");
+    let passive = !background && perf_worker.as_deref() == Some(std::ffi::OsStr::new("1"));
     #[cfg(any(target_os = "linux", windows))]
-    let (activations, restore_session) = if background {
+    let (activations, restore_session) = if background
+        || matches!(
+            perf_worker.as_deref().and_then(std::ffi::OsStr::to_str),
+            Some("1" | "foreground")
+        ) {
         (async_channel::unbounded().1, false)
     } else {
         match platform::desktop::links::start() {
@@ -2705,10 +2769,7 @@ fn run_with<B: Backend + 'static>(
     let restore_session = true;
     let (app, startup) = startup::begin(local.clone(), connect, restore_session);
     let app = app.with_assets(ui::icons::Icons).with_quit_mode(QuitMode::Explicit);
-    #[cfg(target_os = "macos")]
-    let passive = !background
-        && std::env::var_os("GILIGILI_PERF_WORKER").as_deref() == Some(std::ffi::OsStr::new("1"));
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     let background = background || passive;
     #[cfg(target_os = "macos")]
     let app = if background {
@@ -2776,7 +2837,7 @@ fn run_with<B: Backend + 'static>(
         }
         #[cfg(any(target_os = "linux", windows))]
         cx.global::<InterfaceFonts>().prewarm(&settings, cx);
-        if background {
+        if background || passive {
             if !cfg!(all(target_os = "macos", feature = "playback-test"))
                 || std::env::var_os("GILIGILI_PLAYBACK_OUTPUT").is_none()
             {
@@ -2840,11 +2901,23 @@ fn run_with<B: Backend + 'static>(
             placement,
             background,
             move |window, cx| {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", windows))]
                 if passive {
                     platform::desktop::present_in_background(window, cx);
                 }
                 ui::after_next_draw(window, move |_, _cx| {
+                    if let Some(started_at) = trace_startup {
+                        use std::io::Write as _;
+
+                        let elapsed_us =
+                            u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+                        let mut stderr = std::io::stderr().lock();
+                        let _ = writeln!(
+                            stderr,
+                            "giligili.startup stage=WindowPresented elapsed_us={elapsed_us}"
+                        );
+                        let _ = stderr.flush();
+                    }
                     #[cfg(target_os = "macos")]
                     if !background {
                         desktop::app_menu::install(_cx);
@@ -2872,7 +2945,7 @@ fn run_with<B: Backend + 'static>(
                 eprintln!("Could not open the {APP_NAME} window: {error:#}");
                 std::process::exit(1);
             }
-            if background {
+            if background || passive {
                 return;
             }
             cx.update(|cx| {

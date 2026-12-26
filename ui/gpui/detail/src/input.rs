@@ -18,7 +18,7 @@ use ui_kit::ui::player::{
 };
 
 use super::{
-    DanmakuPreferences, DetailView, FullscreenMode, Playback, Screenshot, chrome::ControlPanel,
+    DanmakuPreferences, DetailView, FullscreenMode, PlaybackSession, chrome::ControlPanel,
     fullscreen::HoldTrigger, overlay::ExpandedPlayerMode, timestamp,
 };
 
@@ -260,7 +260,7 @@ impl DetailView {
             .capture_playback_space_up(event, self.player_window.in_pip(), window, cx);
     }
 
-    pub(super) fn on_key_down(
+    pub fn on_key_down(
         &mut self,
         event: &gpui_kit::KeyDownEvent,
         window: &mut Window,
@@ -336,9 +336,7 @@ impl DetailView {
             Shortcut::VolumeUp => self.on_volume_action(VolumeAction::Step(STEP), window, cx),
             Shortcut::VolumeDown => self.on_volume_action(VolumeAction::Step(-STEP), window, cx),
             Shortcut::SeekBackward => self.seek(-self.settings.seek_seconds, cx),
-            Shortcut::SeekForward
-                if event.is_held || matches!(self.playback, Playback::Active { .. }) =>
-            {
+            Shortcut::SeekForward if event.is_held || self.playback.is_active() => {
                 match &mut self.held_key {
                     HeldKey::Released if !event.is_held => {
                         self.held_key = HeldKey::Forward {
@@ -367,7 +365,7 @@ impl DetailView {
             Shortcut::Rotate if !self.media.audio_only => self.rotate_counterclockwise(cx),
             Shortcut::AudioOnly => self.toggle_audio_only(window, cx),
             Shortcut::Repeat => self.toggle_repeat(cx),
-            Shortcut::Stats if matches!(self.playback, Playback::Active { .. }) => {
+            Shortcut::Stats if self.playback.is_active() => {
                 self.toggle_stats(window, cx);
             }
             Shortcut::CopyTimeLink => {
@@ -398,10 +396,25 @@ impl DetailView {
                 self.toggle_owner_follow(window, cx);
             }
             Shortcut::OwnerProfile if self.open_owner_profile(window, cx) => {}
-            Shortcut::VideoDetails if !fullscreen && self.video_details_available() => {
-                let origin = self.shortcut_panel_origin(window);
-                if self.toggle_video_details(origin, window, cx) {
-                    self.interaction_anchor.scroll_to(window, cx);
+            Shortcut::VideoDetails if self.video_details_available() => {
+                if self.expanded_player_mode(window).is_some() {
+                    let closing = self.player_sidebar_intro_visible()
+                        && self.video_details_open_at(super::video::ActionSite::Sidebar);
+                    if closing {
+                        self.dismiss_video_panel(window, cx);
+                    } else {
+                        self.open_player_sidebar_intro(window, cx);
+                        self.toggle_video_details(
+                            super::video::PanelOrigin::new(super::video::ActionSite::Sidebar),
+                            window,
+                            cx,
+                        );
+                    }
+                } else {
+                    let origin = self.shortcut_panel_origin(window);
+                    if self.toggle_video_details(origin, window, cx) {
+                        self.interaction_anchor.scroll_to(window, cx);
+                    }
                 }
             }
             Shortcut::WatchLater => self.toggle_watch_later(window, cx),
@@ -414,9 +427,6 @@ impl DetailView {
         }
         if fullscreen && self.is_player_fullscreen(window) {
             let hint = match shortcut {
-                Shortcut::VolumeUp | Shortcut::VolumeDown | Shortcut::Mute => {
-                    Some(format!("音量 {}%", self.player_volume().level))
-                }
                 Shortcut::RateDown | Shortcut::RateUp | Shortcut::RateNormal => {
                     Some(format!("倍速 {}", super::options::rate_label(self.video_options().rate)))
                 }
@@ -478,9 +488,10 @@ impl DetailView {
         let Some(fraction) = ui_core::shortcuts::seek_fraction(&event.keystroke.key) else {
             return false;
         };
-        let Playback::Active { status, .. } = &self.playback else {
+        let Some(active) = self.playback.active() else {
             return false;
         };
+        let status = &active.status;
         if !self.percent_seek_available() {
             return false;
         }
@@ -493,7 +504,9 @@ impl DetailView {
     }
 
     fn percent_seek_available(&self) -> bool {
-        matches!(&self.playback, Playback::Active { status, .. } if super::seek::can_seek(status))
+        self.playback
+            .active()
+            .is_some_and(|active| super::seek::can_seek(&active.status))
             && !self.interaction_waiting()
     }
 
@@ -527,7 +540,7 @@ impl DetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.controls_locked(window) || !matches!(self.playback, Playback::Active { .. }) {
+        if self.controls_locked(window) || !self.playback.is_active() {
             return false;
         }
         if event.source == ScrollSource::Touch {
@@ -535,9 +548,10 @@ impl DetailView {
                 self.overlay.cancel_pan();
                 return false;
             }
-            let Playback::Active { status, progress, .. } = &self.playback else {
+            let Some(active) = self.playback.active() else {
                 return false;
             };
+            let (status, progress) = (&active.status, &active.progress);
             let duration = status.duration;
             let position = super::seek::can_seek(status).then_some(match *progress {
                 super::Progress::Seeking { position, .. } => position,
@@ -560,9 +574,6 @@ impl DetailView {
             ScrollDispatch::Action(ScrollAction::Volume(delta)) => {
                 self.playback_scroll.seek_origin = None;
                 self.on_volume_action(VolumeAction::Step(delta), window, cx);
-                if !self.player_window.in_pip() {
-                    self.player_hint(format!("音量 {}%", self.player_volume().level), window, cx);
-                }
             }
             ScrollDispatch::Action(ScrollAction::Seek(seconds)) if !self.interaction_waiting() => {
                 let previous = self.playback_scroll.seek_origin.take();
@@ -769,7 +780,7 @@ impl DetailView {
     ) -> Option<&gpui_kit::Entity<ui_comments::CommentsView>> {
         self.comments.as_ref().filter(|_| {
             self.video_comment_target().is_some()
-                && !self.is_player_fullscreen(window)
+                && self.expanded_player_mode(window).is_none()
                 && !self.player_sidebar_comments_visible()
                 && self.narrow_content_tab.visible(
                     self.narrow_page(window, cx),
@@ -796,9 +807,16 @@ impl DetailView {
             comments.update(cx, |comments, cx| comments.refresh(cx));
         }
         match &self.playback {
-            Playback::Active { .. } | Playback::Resolving(_) => self.reload_video(window, cx),
-            Playback::Failed { error, .. } if error.can_retry() => self.play(window, cx),
-            Playback::Idle | Playback::Failed { .. } => {}
+            PlaybackSession::Active { .. } | PlaybackSession::Resolving { .. } => {
+                self.reload_video(window, cx)
+            }
+            PlaybackSession::Failed { error, .. } if error.can_retry() => self.play(window, cx),
+            PlaybackSession::Idle
+            | PlaybackSession::PendingAutoplay
+            | PlaybackSession::PendingRestart(_)
+            | PlaybackSession::HistoryDeferred { .. }
+            | PlaybackSession::SuspendedHot { .. }
+            | PlaybackSession::Failed { .. } => {}
         }
     }
 
@@ -808,7 +826,7 @@ impl DetailView {
         window: &Window,
         cx: &gpui_kit::App,
     ) -> Option<PlayerPane> {
-        let pane = self.keyboard_pane(window, cx)?;
+        let pane = self.keyboard_pane(window, cx).unwrap_or(PlayerPane::Player);
         let contexts = window.context_stack();
         if !accepts_shortcut_focus(self.control_menu.active(), shortcut, &contexts) {
             return None;
@@ -832,7 +850,7 @@ impl DetailView {
 
     pub fn shortcut_available(&self, shortcut: Shortcut, window: &Window, cx: &gpui_kit::App) -> bool {
         let fullscreen = self.is_player_fullscreen(window);
-        let active = matches!(self.playback, Playback::Active { .. });
+        let active = self.playback.is_active();
         if self.player_window.in_pip() || self.shortcut_pane(Some(shortcut), window, cx).is_none() {
             return false;
         }
@@ -850,7 +868,9 @@ impl DetailView {
             Shortcut::Quality => self.keyboard_quality_available(window),
             Shortcut::Theater => self.theater_available(window),
             Shortcut::SeekBackward | Shortcut::SeekForward => {
-                matches!(&self.playback, Playback::Active { status, .. } if super::seek::can_seek(status))
+                self.playback
+                    .active()
+                    .is_some_and(|active| super::seek::can_seek(&active.status))
                     && !self.interaction_waiting()
             }
             Shortcut::Stats => active,
@@ -864,7 +884,7 @@ impl DetailView {
             }
             Shortcut::ToggleOwnerFollow => self.owner_follow_shortcut_available(),
             Shortcut::OwnerProfile => self.owner_profile_available(),
-            Shortcut::VideoDetails => !fullscreen && self.video_details_available(),
+            Shortcut::VideoDetails => self.video_details_available(),
             Shortcut::PreviousEpisode | Shortcut::NextEpisode => self.episode_step_available(),
             Shortcut::CopyTimeLink => self.share_position().is_some(),
             Shortcut::VolumeUp
@@ -885,9 +905,7 @@ impl DetailView {
             cx.notify();
             return true;
         }
-        if matches!(self.screenshot, Screenshot::Preview(_)) {
-            self.clear_screenshot(cx);
-        } else if self.control_menu.active() == Some(super::chrome::ControlPanel::DanmakuStyle) {
+        if self.control_menu.active() == Some(super::chrome::ControlPanel::DanmakuStyle) {
             self.focus_danmaku_input(window, cx);
             return true;
         } else if self.control_menu.active().is_some() {
@@ -1081,6 +1099,35 @@ mod tests {
         assert!(pane.permits_playback_shortcut(Shortcut::Theater, true));
         assert!(!pane.permits_playback_shortcut(Shortcut::Theater, false));
         assert!(!pane.permits_playback_shortcut(Shortcut::SeekForward, true));
+    }
+
+    #[test]
+    fn window_chrome_focus_allows_player_shortcuts_until_overlay_or_input_opens() {
+        let mut stack = vec![KeyContext::parse("Global PlayerPage").unwrap()];
+        for shortcut in [
+            Shortcut::VolumeUp,
+            Shortcut::VolumeDown,
+            Shortcut::SeekBackward,
+            Shortcut::SeekForward,
+            Shortcut::PlayPause,
+            Shortcut::Mute,
+        ] {
+            assert!(accepts_shortcut_focus(None, Some(shortcut), &stack));
+        }
+        for overlay in [
+            "Input",
+            "Modal",
+            "Dialog",
+            "PopupMenu",
+            "PopoverContent",
+            "Sheet",
+            "AppMenuBar",
+        ] {
+            stack.push(KeyContext::parse(overlay).unwrap());
+            assert!(!accepts_shortcut_focus(None, Some(Shortcut::VolumeUp), &stack));
+            assert!(!accepts_shortcut_focus(None, Some(Shortcut::SeekForward), &stack));
+            stack.pop();
+        }
     }
 
     fn precise_scroll(source: ScrollSource, touch_phase: TouchPhase, x: f32, y: f32) -> ScrollEvent {

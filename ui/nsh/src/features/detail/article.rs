@@ -263,7 +263,7 @@ impl Reader {
         });
         on_host_event("giligili.key", move |key| {
             if let Some(key) = key.as_str() {
-                this.shell.keys.set(true);
+                this.shell.note_key_event(key);
                 this.key(key);
             }
         });
@@ -521,7 +521,7 @@ impl Reader {
             }
             (Focus::Discussion(0), "up" | "shiftTab") => self.focus.set(Focus::Toolbar(last)),
             (Focus::Discussion(i), "ok") => {
-                if self.discussion.failed.get_untracked() {
+                if self.discussion.has_failed_untracked() {
                     self.discussion.retry();
                 } else {
                     self.discussion.open(i);

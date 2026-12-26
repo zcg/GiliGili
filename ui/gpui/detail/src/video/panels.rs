@@ -38,7 +38,7 @@ use media_core::playback::{Phase, Status};
 use ui_core::{notes::Page as NotesPage, qr};
 
 use ui_kit::ui::player::vod;
-use ui_core::snapshot::Load;
+use ui_core::snapshot::{Load, Read};
 use ui_core::accounts::AccountChanges;
 use ui_core::services::LocalHistory;
 use ui_core::actions::OpenContentLink;
@@ -47,11 +47,11 @@ use ui_kit::gallery::{VideoCardMenu, VideoCreator};
 use ui_kit::ui::{self, theme::Palette};
 
 use super::{
-    ActionSite, Change, DetailView, OpenRelated, VideoIdentity, actions::Reaction, button_row, fade_in,
-    finished::MAX_FINISHED_RECOMMENDATIONS, video_icon,
+    ActionSite, ActiveLoad, Change, DetailView, OpenPanel, OpenRelated, VideoIdentity,
+    actions::Reaction, button_row, fade_in, finished::MAX_FINISHED_RECOMMENDATIONS, video_icon,
 };
 use crate::{
-    Playback, Progress, RelatedAction, SeasonEvent, episodes::SidebarRow, join_metadata,
+    Progress, RelatedAction, SeasonEvent, episodes::SidebarRow, join_metadata,
     pgc::SeasonRecommendations, timestamp,
 };
 
@@ -61,12 +61,12 @@ pub(super) enum Panel {
     Coins(CoinPicker),
     Folders(FolderPicker),
     Share(Share),
-    Notes(Load<NotesPage>),
+    Notes(ActiveLoad<NotesPage>),
 }
 
 pub(super) struct CoinPicker {
     also_like: bool,
-    balance: Load<Option<CoinBalance>>,
+    balance: ActiveLoad<Option<CoinBalance>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -87,7 +87,7 @@ impl CoinPicker {
                 remaining: CoinAmount::LIMIT.saturating_sub(submitted),
             };
         }
-        if matches!(self.balance, Load::Ready(Some(balance)) if !balance.covers(amount)) {
+        if matches!(self.balance, ActiveLoad::Ready(Some(balance)) if !balance.covers(amount)) {
             return CoinChoice::Insufficient;
         }
         CoinChoice::Available
@@ -248,7 +248,7 @@ impl Share {
 }
 
 pub(super) struct FolderPicker {
-    selection: Load<FolderSelection>,
+    selection: ActiveLoad<FolderSelection>,
     query: Entity<InputState>,
     _events: Subscription,
     editor: Option<FolderEditor>,
@@ -288,11 +288,11 @@ impl FolderSelection {
 }
 
 pub(crate) struct PanelOrigin {
-    pub(super) site: ActionSite,
+    pub(crate) site: ActionSite,
 }
 
 impl PanelOrigin {
-    pub(super) fn new(site: ActionSite) -> Self {
+    pub(crate) fn new(site: ActionSite) -> Self {
         Self { site }
     }
 }
@@ -312,16 +312,18 @@ impl DetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(origin) = origin.or_else(|| self.tools.panel_origin.take()) else {
+        let Some(origin) = origin.or_else(|| self.tools.panel.take().map(|open| open.origin)) else {
             return;
         };
+        if origin.site == ActionSite::Sidebar && !self.player_sidebar_intro_visible() {
+            self.open_player_sidebar_intro(window, cx);
+        }
         self.tools.close_panel();
-        if matches!(panel, Panel::Details) && self.tools.tags.is_none() {
+        if matches!(panel, Panel::Details) && matches!(self.tools.tags, Read::Idle) {
             self.load_video_tags(cx);
         }
         let has_close_button = !matches!(panel, Panel::Details | Panel::Coins(_) | Panel::Folders(_));
-        self.tools.panel = Some(panel);
-        self.tools.panel_origin = Some(origin);
+        self.tools.panel = Some(OpenPanel { panel, origin });
         self.tools.error = None;
         let focus = if has_close_button {
             &self.tools.panel_close
@@ -341,8 +343,8 @@ impl DetailView {
     }
 
     pub(super) fn video_panel_at(&self, site: ActionSite) -> Option<&Panel> {
-        let origin = self.tools.panel_origin.as_ref()?;
-        self.tools.panel.as_ref().filter(|_| origin.site == site)
+        let open = self.tools.panel.as_ref()?;
+        (open.origin.site == site).then_some(&open.panel)
     }
 
     pub(super) fn video_panel_has_focus(&self, window: &Window, cx: &Context<Self>) -> bool {
@@ -355,6 +357,13 @@ impl DetailView {
 
     pub(crate) fn reaction_popover_open(&self, site: ActionSite) -> bool {
         matches!(self.video_panel_at(site), Some(Panel::Coins(_) | Panel::Folders(_)))
+    }
+
+    pub(crate) fn has_action_popover_open(&self) -> bool {
+        matches!(
+            self.tools.panel(),
+            Some(Panel::Coins(_) | Panel::Folders(_) | Panel::Share(_))
+        )
     }
 
     pub(crate) fn video_panel_region(
@@ -406,40 +415,64 @@ impl DetailView {
             .id("video-actions")
     }
 
-    fn request_panel<T: Send + Unpin + 'static>(
-        &mut self,
+    fn spawn_panel_load<T: Send + Unpin + 'static>(
+        &self,
         cx: &mut Context<Self>,
         request: impl FnOnce(Application) -> Result<T, RequestError> + Send + 'static,
-        finish: impl FnOnce(&mut Panel, Load<T>) + 'static,
-    ) {
+        finish: impl FnOnce(&mut Panel, ActiveLoad<T>) + 'static,
+    ) -> ActiveLoad<T> {
         let api = self.api.clone();
-        self.tools.panel_request = Some(cx.spawn(async move |view, cx| {
+        let task = cx.spawn(async move |view, cx| {
             let data = cx
                 .background_executor()
                 .spawn_read(Priority::Interactive, async move { request(api) })
                 .await;
             let _ = view.update(cx, |view, cx| {
-                view.tools.panel_request = None;
-                if let Some(panel) = &mut view.tools.panel {
+                if let Some(panel) = view.tools.panel_mut() {
                     finish(panel, data.into());
                 }
                 cx.notify();
             });
-        }));
-        cx.notify();
+        });
+        ActiveLoad::Loading { _task: task }
     }
 
     pub(crate) fn video_panel(&self, site: ActionSite, cx: &Context<Self>) -> Option<AnyElement> {
+        self.video_panel_matching(site, |_| true, cx)
+    }
+
+    fn video_panel_matching(
+        &self,
+        site: ActionSite,
+        predicate: impl FnOnce(&Panel) -> bool,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
         let video = self.video()?;
-        let panel = self.video_panel_at(site)?;
+        let panel = self.video_panel_at(site).filter(|panel| predicate(panel))?;
+        let palette = site.palette(self.palette);
         let (title, body) = match panel {
-            Panel::Details => (None, self.video_details(video, cx)),
+            Panel::Details => {
+                (None, self.video_details(video, site == ActionSite::Sidebar, palette, cx))
+            }
             Panel::Report => (Some("举报视频"), self.video_report(video, cx)),
             Panel::Coins(_) | Panel::Folders(_) | Panel::Share(_) => return None,
-            Panel::Notes(notes) => (Some("视频笔记"), self.video_notes(notes, cx)),
+            Panel::Notes(notes) => (Some("视频笔记"), self.video_notes(notes, palette, cx)),
         };
-        let panel = self
-            .panel_box()
+        let panel_surface = if site == ActionSite::Sidebar && matches!(panel, Panel::Details) {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .px_2p5()
+                .py_2()
+                .rounded_md()
+                .border_1()
+                .border_color(palette.panel_border().opacity(0.45))
+                .bg(palette.surface_fill())
+        } else {
+            self.panel_box(palette)
+        };
+        let panel = panel_surface
             .children(title.map(|title| {
                 button_row()
                     .child(div().font_weight(FontWeight::BOLD).child(title))
@@ -468,22 +501,35 @@ impl DetailView {
         ))
     }
 
-    fn panel_load<T>(&self, data: &Load<T>, loading: &str, ready: impl FnOnce(&T) -> Div) -> Div {
+    fn panel_load<T>(
+        &self,
+        data: &ActiveLoad<T>,
+        loading: &str,
+        palette: Palette,
+        ready: impl FnOnce(&T) -> Div,
+    ) -> Div {
         match data {
-            Load::Loading => self.video_caption(loading),
-            Load::Failed(error) => self
-                .video_caption(&error.to_string())
-                .text_color(rgb(self.palette.accent)),
-            Load::Ready(data) => ready(data),
+            ActiveLoad::Loading { .. } => self.video_caption_for(loading, palette),
+            ActiveLoad::Failed(error) => self
+                .video_caption_for(&error.to_string(), palette)
+                .text_color(rgb(palette.accent)),
+            ActiveLoad::Ready(data) => ready(data),
         }
     }
 
-    pub(super) fn video_more_button(&self, cx: &Context<Self>) -> impl IntoElement {
-        let focus = &self.action_buttons(ActionSite::Video, cx).more;
+    pub(super) fn video_more_button(&self, site: ActionSite, cx: &Context<Self>) -> impl IntoElement {
+        let focus = &self.action_buttons(site, cx).more;
+        let palette = site.palette(self.palette);
+        let anchor = if site == ActionSite::Sidebar {
+            Anchor::TopRight
+        } else {
+            Anchor::BottomCenter
+        };
         let owner = cx.weak_entity();
-        self.tool_button("video-more", "ellipsis", "更多操作", false)
+        self.tool_button_for("video-more", "ellipsis", "更多操作", false, palette)
+            .when(site == ActionSite::Sidebar, |button| button.size(px(24.)).rounded(px(5.)))
             .track_focus(focus)
-            .dropdown_menu_with_anchor(Anchor::BottomCenter, move |mut menu, _, cx| {
+            .dropdown_menu_with_anchor(anchor, move |mut menu, _, cx| {
                 let Some(entity) = owner.upgrade() else {
                     return menu;
                 };
@@ -517,20 +563,48 @@ impl DetailView {
                             }),
                     );
                 }
+                if site == ActionSite::Sidebar
+                    && view.playback_kind() == crate::PlaybackKind::Vod
+                    && view.video_target().is_some()
+                {
+                    let disliked = view.is_disliked();
+                    let label = if disliked { "取消点踩" } else { "点踩" };
+                    let owner = owner.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .icon(video_icon("thumbs-down", 14.))
+                            .disabled(view.video_busy())
+                            .on_click(move |_, window, cx| {
+                                let _ = owner.update(cx, |view, cx| {
+                                    view.run_video_change(Change::ToggleDislike, window, cx);
+                                });
+                            }),
+                    );
+                }
                 if view.video_target().is_some() {
+                    let notes_owner = owner.clone();
+                    let report_owner = owner.clone();
                     menu = menu
                         .item(
                             item("加入稍后再看", IconName::Clock, Self::add_to_watch_later)
                                 .disabled(view.video_busy()),
                         )
-                        .item(item("查看笔记", IconName::StickyNote, |view, window, cx| {
-                            let origin = PanelOrigin::new(ActionSite::Video);
-                            view.open_video_notes(NonZeroU32::MIN, Some(origin), window, cx);
-                        }))
-                        .item(item("举报视频", IconName::Flag, |view, window, cx| {
-                            let origin = PanelOrigin::new(ActionSite::Video);
-                            view.show_video_panel(Panel::Report, Some(origin), window, cx);
-                        }));
+                        .item(PopupMenuItem::new("查看笔记").icon(IconName::StickyNote).on_click(
+                            move |_, window, cx| {
+                                let _ = notes_owner.update(cx, |view, cx| {
+                                    let origin = PanelOrigin::new(site);
+                                    view.open_video_notes(NonZeroU32::MIN, Some(origin), window, cx);
+                                });
+                            },
+                        ))
+                        .item(PopupMenuItem::new("举报视频").icon(IconName::Flag).on_click(
+                            move |_, window, cx| {
+                                let _ = report_owner.update(cx, |view, cx| {
+                                    let origin = PanelOrigin::new(site);
+                                    view.show_video_panel(Panel::Report, Some(origin), window, cx);
+                                });
+                            },
+                        ));
                 }
                 if video.cover.is_some() {
                     let saving = view.tools.cover_request.is_some();
@@ -582,7 +656,8 @@ impl DetailView {
     }
 
     pub(crate) fn ensure_related_videos(&mut self, cx: &mut Context<Self>) {
-        if self.tools.related.is_some() || self.playback_kind() != crate::PlaybackKind::Vod {
+        if !matches!(self.tools.related, Read::Idle) || self.playback_kind() != crate::PlaybackKind::Vod
+        {
             return;
         }
         self.load_related_videos(cx);
@@ -596,8 +671,7 @@ impl DetailView {
         let identity = ui_core::feed::BrowseIdentity::recommendations(cx);
         let filters = self.related_filters.clone();
         let local = ui_core::feed::local_blocks(cx);
-        self.tools.related = Some(Load::Loading);
-        self.tools.related_request = Some(cx.spawn(async move |view, cx| {
+        let task = cx.spawn(async move |view, cx| {
             let data = cx
                 .background_executor()
                 .spawn_read(Priority::Interactive, async move {
@@ -605,17 +679,16 @@ impl DetailView {
                 })
                 .await;
             let _ = view.update(cx, |view, cx| {
-                view.tools.related_request.take();
-                view.tools.related = Some(data.into());
+                view.tools.related = data.into();
                 view.warm_finished_recommendations(cx);
                 cx.notify();
             });
-        }));
+        });
+        self.tools.related = Read::Loading { _task: task };
     }
 
     pub(crate) fn reset_related_videos(&mut self) {
-        self.tools.related_request = None;
-        self.tools.related = None;
+        self.tools.related = Read::Idle;
         self.tools.finished_recommendations_warmed = false;
     }
 
@@ -624,16 +697,17 @@ impl DetailView {
         {
             return;
         }
-        let Playback::Active { status, progress, .. } = &self.playback else {
+        let Some(active) = self.playback.active() else {
             return;
         };
+        let (status, progress) = (&active.status, &active.progress);
         if status.phase != Phase::Ended && !near_playback_end(status, progress) {
             return;
         }
-        if self.tools.related.is_none() && self.tools.load_secondary_content {
+        if matches!(self.tools.related, Read::Idle) && self.tools.load_secondary_content {
             self.ensure_related_videos(cx);
         }
-        let Some(Load::Ready(cards)) = &self.tools.related else {
+        let Read::Ready(cards) = &self.tools.related else {
             return;
         };
         for url in cards
@@ -648,8 +722,8 @@ impl DetailView {
 
     pub(crate) fn related_cards(&self) -> &[VideoCard] {
         match &self.tools.related {
-            Some(Load::Ready(cards)) if self.playback_kind() == crate::PlaybackKind::Vod => cards,
-            _ => &[],
+            Read::Ready(cards) if self.playback_kind() == crate::PlaybackKind::Vod => cards,
+            Read::Idle | Read::Loading { .. } | Read::Ready(_) | Read::Failed(_) => &[],
         }
     }
 
@@ -712,7 +786,7 @@ impl DetailView {
     }
 
     pub fn hide_blocked_related_creator(&mut self, creator: NonZeroU64, cx: &mut Context<Self>) {
-        if let Some(Load::Ready(cards)) = &mut self.tools.related {
+        if let Read::Ready(cards) = &mut self.tools.related {
             cards.retain(|card| card.owner_id != Some(creator));
             self.tools.finished_recommendations_warmed = false;
             self.warm_finished_recommendations(cx);
@@ -720,18 +794,298 @@ impl DetailView {
         }
     }
 
-    pub(crate) fn player_sidebar_related(&self, window: &Window, cx: &Context<Self>) -> Div {
-        let site = RelatedCardSite::PlayerSidebar;
-        let body = self.related_content(site, window, cx).unwrap_or_else(|| {
-            if matches!(self.detail, Load::Loading) {
-                related_loading(site, || ui::related_cover(None, window), cx)
-            } else {
-                ui::notice(self.palette.player(), "暂无相关推荐", None)
+    pub(crate) fn player_sidebar_intro(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let palette = self.palette.player();
+        let mut content = div()
+            .id("player-sidebar-intro-scroll")
+            .pr_1()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .min_w_0();
+
+        if let Some(path) = self.mode.file_path() {
+            content = content
+                .child(self.sidebar_intro_title(self.playback_title(), palette))
+                .children(self.file_information_for(path, palette, true, cx));
+        } else if self.playback_kind().is_offline() {
+            content = content
+                .child(self.sidebar_intro_title(self.playback_title(), palette))
+                .children(self.cached_information_for(palette, true, cx));
+        } else {
+            content = content.children(self.sidebar_online_intro(palette, cx));
+        }
+
+        if self.playback_kind().supports_related_videos() {
+            let site = RelatedCardSite::PlayerSidebar;
+            let related = self.related_content(site, window, cx).unwrap_or_else(|| {
+                if matches!(self.detail, Load::Loading) {
+                    related_loading(site, || ui::related_cover(None, window), cx)
+                } else {
+                    ui::notice(palette, "暂无相关推荐", None)
+                }
+            });
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .min_w_0()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(palette.panel_border())
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.muted))
+                            .child(Self::RELATED_TITLE),
+                    )
+                    .child(related),
+            );
+        }
+
+        ui::scroll_area(&self.player_related_scroll, content)
+    }
+
+    fn sidebar_intro_title(&self, title: String, palette: Palette) -> Div {
+        div()
+            .min_w_0()
+            .text_size(ui::rem(15.))
+            .line_height(ui::rem(22.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(palette.ink))
+            .child(title)
+    }
+
+    fn sidebar_online_intro(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        let Some(video) = self.video() else {
+            if !matches!(self.detail, Load::Loading) {
+                return None;
             }
+            let fill = cx.theme().skeleton;
+            let owner = self.card.as_ref().filter(|card| !card.owner.is_empty()).map_or_else(
+                || div().w_24().h_3().rounded_sm().bg(fill),
+                |card| {
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(card.owner.clone())
+                },
+            );
+            return Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().size(px(28.)).flex_none().rounded_full().bg(fill))
+                            .child(owner),
+                    )
+                    .child(self.sidebar_intro_title(self.playback_title(), palette))
+                    .child(div().w_32().h_3().rounded_sm().bg(fill)),
+            );
+        };
+
+        let site = ActionSite::Sidebar;
+        let (leading, follow) = match self.mode.season() {
+            Some(_) => (self.season_byline_for(palette, cx), None),
+            None => (
+                self.video_owner_button_for(palette, cx)
+                    .map(|owner| div().flex().min_w_0().items_center().child(owner)),
+                self.video_follow_button_for(video, palette, cx),
+            ),
+        };
+        let title = self
+            .mode
+            .season()
+            .map(|season| season.work.title.trim())
+            .filter(|title| !title.is_empty())
+            .map_or_else(|| self.playback_title(), str::to_owned);
+        let details_open = matches!(self.video_panel_at(site), Some(Panel::Details));
+        let hover = palette.hover_fill();
+        let pressed = palette.pressed_fill();
+        let ink = rgb(palette.ink);
+        let details_button = SurfaceButton::new("sidebar-video-info")
+            .h(px(22.))
+            .px_1p5()
+            .rounded(px(5.))
+            .flex()
+            .items_center()
+            .gap_0p5()
+            .flex_none()
+            .text_xs()
+            .text_color(rgb(palette.muted))
+            .hover(move |style| style.bg(hover).text_color(ink))
+            .active(move |style| style.bg(pressed).text_color(ink))
+            .focus_visible(move |style| style.bg(pressed).text_color(ink))
+            .accessibility_label(if details_open {
+                "收起详情"
+            } else {
+                "展开详情"
+            })
+            .aria_expanded(details_open)
+            .child(if details_open { "收起" } else { "展开" })
+            .child(
+                self.shortcut_hints.icon(
+                    ui_core::shortcuts::Shortcut::VideoDetails,
+                    Icon::new(if details_open {
+                        IconName::ChevronUp
+                    } else {
+                        IconName::ChevronDown
+                    })
+                    .size(px(12.)),
+                    12.,
+                    cx,
+                ),
+            )
+            .track_focus(&self.action_buttons(site, cx).details)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.toggle_video_details(PanelOrigin::new(site), window, cx);
+            }));
+
+        let reactions = self.sidebar_reaction_tiles(cx);
+        let animate = reactions.as_ref().is_some_and(|(_, animate)| *animate);
+        let reaction_tiles = reactions.map(|(tiles, _)| tiles);
+        let download_tile = self.download_source().map(|source| {
+            let selected = self.download_panel.is_some();
+            let tooltip = if selected {
+                "收起缓存面板"
+            } else if matches!(source, app_core::download::Source::Episode(_)) {
+                "缓存番剧"
+            } else {
+                "缓存视频"
+            };
+            div().flex_1().min_w_0().child(
+                Button::new("sidebar-cache-video")
+                    .small()
+                    .ghost()
+                    .w_full()
+                    .h(px(48.))
+                    .px_1()
+                    .rounded(px(6.))
+                    .tooltip(tooltip)
+                    .accessibility_label(tooltip)
+                    .when(selected, |button| {
+                        button
+                            .bg(palette.selection_fill())
+                            .text_color(rgb(palette.selection_ink()))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap_0p5()
+                            .child(video_icon("download", 18.))
+                            .child(div().text_xs().text_color(rgb(palette.muted)).child("缓存")),
+                    )
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.toggle_download_panel(window, cx);
+                    })),
+            )
         });
-        ui::scroll_area(
-            &self.player_related_scroll,
-            div().id("player-sidebar-related-scroll").pr_1().child(body),
+        let share_tile = self.video_share_trigger(site, true, video, cx);
+        let action_row = div()
+            .id("sidebar-video-actions")
+            .relative()
+            .flex()
+            .items_center()
+            .gap_1()
+            .pt_2()
+            .border_t_1()
+            .border_color(palette.panel_border())
+            .children(reaction_tiles.into_iter().flatten())
+            .children(download_tile)
+            .child(share_tile)
+            .when(animate, |row| {
+                row.child(
+                    canvas(
+                        |_, _, _| {},
+                        |_, _, window, _| {
+                            window.request_animation_frame();
+                        },
+                    )
+                    .absolute()
+                    .size_0(),
+                )
+            });
+
+        let saved_notice = match &self.detail {
+            Load::Ready(video) => video.saved.as_ref().err().cloned(),
+            _ => None,
+        };
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .min_w_0()
+                        .children(leading.map(|lead| lead.flex_1()))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .flex_none()
+                                .children(follow)
+                                .child(self.video_more_button(site, cx)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .min_w_0()
+                        .child(self.sidebar_intro_title(title, palette))
+                        .child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .justify_between()
+                                .gap_2()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .pt_0p5()
+                                        .children(self.video_metadata(video, palette, true)),
+                                )
+                                .child(details_button),
+                        ),
+                )
+                .children(self.video_panel_matching(site, |panel| matches!(panel, Panel::Details), cx))
+                .child(action_row)
+                .children(self.video_feedback_for(palette))
+                .children(self.reaction_load_feedback_for(palette, cx))
+                .children(self.video_panel_matching(site, |panel| !matches!(panel, Panel::Details), cx))
+                .children(self.download_panel.clone().map(|panel| {
+                    div()
+                        .id("video-download-options")
+                        .w_full()
+                        .min_w_0()
+                        .track_focus(&self.download_focus)
+                        .child(panel)
+                }))
+                .children(saved_notice.map(|notice| self.video_caption_for(&notice, palette)))
+                .children(self.course_description_for(palette, cx)),
         )
     }
 
@@ -744,10 +1098,11 @@ impl DetailView {
         if self.mode.season().is_some() {
             return self.season_related(site, window, cx);
         }
-        Some(match self.tools.related.as_ref()? {
-            Load::Loading => related_loading(site, || ui::related_cover(None, window), cx),
-            Load::Ready(cards) => self.related_video_cards(cards, site, window, cx),
-            Load::Failed(error) => ui::request_notice(
+        Some(match &self.tools.related {
+            Read::Idle => return None,
+            Read::Loading { .. } => related_loading(site, || ui::related_cover(None, window), cx),
+            Read::Ready(cards) => self.related_video_cards(cards, site, window, cx),
+            Read::Failed(error) => ui::request_notice(
                 site.palette(self.palette),
                 "相关推荐加载失败",
                 error,
@@ -975,13 +1330,7 @@ impl DetailView {
         if self.relation().is_none() {
             self.refresh_coin_relation(identity, cx);
         }
-        self.show_video_panel(
-            Panel::Coins(CoinPicker { also_like: true, balance: Load::Loading }),
-            Some(origin),
-            window,
-            cx,
-        );
-        self.request_panel(
+        let balance = self.spawn_panel_load(
             cx,
             move |api| Ok(api.own_space_client(mid)?.summary()?.coin_balance),
             |panel, balance| {
@@ -989,6 +1338,12 @@ impl DetailView {
                     picker.balance = balance;
                 }
             },
+        );
+        self.show_video_panel(
+            Panel::Coins(CoinPicker { also_like: true, balance }),
+            Some(origin),
+            window,
+            cx,
         );
     }
 
@@ -1030,15 +1385,16 @@ impl DetailView {
                     view.dismiss_video_panel(window, cx);
                 }
             }))
-            .children(picker.map(|picker| self.coin_options(picker, cx)))
+            .children(picker.map(|picker| self.coin_options(picker, site, cx)))
             .into_any_element()
     }
 
-    fn coin_options(&self, picker: &CoinPicker, cx: &Context<Self>) -> Stateful<Div> {
+    fn coin_options(&self, picker: &CoinPicker, site: ActionSite, cx: &Context<Self>) -> Stateful<Div> {
+        let palette = site.palette(self.palette);
         let relation = self.relation();
         let submitted = relation.map(|relation| relation.coins);
         let liked = relation.is_some_and(|relation| relation.vote == Vote::Like);
-        let accent: gpui_kit::Hsla = rgb(self.palette.accent).into();
+        let accent: gpui_kit::Hsla = rgb(palette.accent).into();
         let options = [CoinAmount::One, CoinAmount::Two].map(|amount| {
             let count = amount.count();
             let choice = picker.choice(submitted, amount);
@@ -1062,8 +1418,8 @@ impl DetailView {
                 .h(ui::rem(76.))
                 .rounded_md()
                 .border_1()
-                .border_color(self.palette.panel_border())
-                .bg(self.palette.surface_fill())
+                .border_color(palette.panel_border())
+                .bg(palette.surface_fill())
                 .hover(move |style| {
                     style.border_color(accent).bg(accent.opacity(0.1)).text_color(accent)
                 })
@@ -1077,13 +1433,13 @@ impl DetailView {
                         .child(video_icon("coins", 18.))
                         .child(format!("{count} 枚")),
                 )
-                .child(div().text_xs().text_color(rgb(self.palette.muted)).child(subtitle))
+                .child(div().text_xs().text_color(rgb(palette.muted)).child(subtitle))
                 .on_click(cx.listener(move |view, _, window, cx| view.submit_coins(amount, window, cx)))
         });
         let balance_text = match &picker.balance {
-            Load::Ready(Some(balance)) => format!("余额 {balance}"),
-            Load::Loading => "余额查询中…".to_owned(),
-            _ => "余额暂不可用".to_owned(),
+            ActiveLoad::Ready(Some(balance)) => format!("余额 {balance}"),
+            ActiveLoad::Loading { .. } => "余额查询中…".to_owned(),
+            ActiveLoad::Ready(None) | ActiveLoad::Failed(_) => "余额暂不可用".to_owned(),
         };
         div()
             .id("video-coin-options")
@@ -1100,26 +1456,22 @@ impl DetailView {
                     .justify_between()
                     .gap_2()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("投币支持 UP 主"))
-                    .child(self.video_caption(&balance_text)),
+                    .child(self.video_caption_for(&balance_text, palette)),
             )
             .child(div().flex().gap_2().children(options))
             .when(!liked, |panel| {
                 panel.child(
-                    div()
-                        .border_t_1()
-                        .border_color(self.palette.panel_border())
-                        .pt_2()
-                        .child(
-                            Checkbox::new("coin-also-like")
-                                .label("同时点赞视频")
-                                .checked(picker.also_like)
-                                .on_change(cx.listener(|view, checked: &bool, _, cx| {
-                                    if let Some(Panel::Coins(picker)) = &mut view.tools.panel {
-                                        picker.also_like = *checked;
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
+                    div().border_t_1().border_color(palette.panel_border()).pt_2().child(
+                        Checkbox::new("coin-also-like")
+                            .label("同时点赞视频")
+                            .checked(picker.also_like)
+                            .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                                if let Some(Panel::Coins(picker)) = view.tools.panel_mut() {
+                                    picker.also_like = *checked;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
                 )
             })
             .on_key_down(cx.listener(|view, event: &gpui_kit::KeyDownEvent, window, cx| {
@@ -1137,7 +1489,7 @@ impl DetailView {
     }
 
     fn submit_coins(&mut self, amount: CoinAmount, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(Panel::Coins(picker)), Some(relation)) = (&self.tools.panel, self.relation()) else {
+        let (Some(Panel::Coins(picker)), Some(relation)) = (self.tools.panel(), self.relation()) else {
             return;
         };
         if self.video_busy() {
@@ -1189,19 +1541,7 @@ impl DetailView {
             InputEvent::PressEnter { .. } => view.apply_video_folders(true, window, cx),
             _ => {}
         });
-        self.show_video_panel(
-            Panel::Folders(FolderPicker {
-                selection: Load::Loading,
-                query,
-                _events: events,
-                editor: None,
-                error: None,
-            }),
-            Some(origin),
-            window,
-            cx,
-        );
-        self.request_panel(
+        let selection = self.spawn_panel_load(
             cx,
             move |api| {
                 let folders = api.video_actions().video_folders(&target, &identity.account())?;
@@ -1218,6 +1558,18 @@ impl DetailView {
                 }
             },
         );
+        self.show_video_panel(
+            Panel::Folders(FolderPicker {
+                selection,
+                query,
+                _events: events,
+                editor: None,
+                error: None,
+            }),
+            Some(origin),
+            window,
+            cx,
+        );
     }
 
     pub(super) fn folders_popover(
@@ -1228,12 +1580,13 @@ impl DetailView {
         let Some(Panel::Folders(picker)) = self.video_panel_at(site) else {
             return None;
         };
-        Some(self.action_popover(self.folder_options(picker, cx), site, cx))
+        Some(self.action_popover(self.folder_options(picker, site, cx), px(12.), site, cx))
     }
 
     fn action_popover(
         &self,
         content: Stateful<Div>,
+        padding: Pixels,
         site: ActionSite,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -1242,7 +1595,7 @@ impl DetailView {
             move |trigger, window, cx| {
                 let surface = content
                     .popover_style(cx)
-                    .p_3()
+                    .p(padding)
                     .role(gpui_kit::Role::Dialog)
                     .tab_group()
                     .key_context("PopoverContent")
@@ -1267,11 +1620,15 @@ impl DetailView {
                 } else {
                     positioner.placement(Placement::Bottom)
                 };
-                let mut popup = positioner
+                let popup = positioner
                     .margin(px(8.))
                     .occlude()
-                    .child(div().py(ACTION_POPOVER_GAP).child(surface))
-                    .into_any_element();
+                    .child(div().py(ACTION_POPOVER_GAP).child(surface));
+                let mut popup = if site == ActionSite::Video {
+                    popup.into_any_element()
+                } else {
+                    ui::theme::PlayerTheme::sidebar_scope(popup, cx)
+                };
                 popup.layout_as_root(AvailableSpace::min_size(), window, cx);
                 window.defer_draw(popup, point(px(0.), px(0.)), POPUP_PRIORITY, None);
             },
@@ -1282,18 +1639,25 @@ impl DetailView {
         .size_full()
     }
 
-    fn folder_options(&self, picker: &FolderPicker, cx: &Context<Self>) -> Stateful<Div> {
+    fn folder_options(
+        &self,
+        picker: &FolderPicker,
+        site: ActionSite,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let palette = site.palette(self.palette);
         let busy = self.video_busy();
-        let searchable = matches!(&picker.selection, Load::Ready(selection) if selection.searchable());
+        let searchable =
+            matches!(&picker.selection, ActiveLoad::Ready(selection) if selection.searchable());
         let query = if searchable {
             picker.query.read(cx).value()
         } else {
             Default::default()
         };
         let (rows, changes, ready) = match &picker.selection {
-            Load::Loading => (self.video_caption("正在加载收藏夹…"), 0, false),
-            Load::Failed(error) => (self.video_caption(&error.to_string()), 0, false),
-            Load::Ready(selection) => {
+            ActiveLoad::Loading { .. } => (self.video_caption_for("正在加载收藏夹…", palette), 0, false),
+            ActiveLoad::Failed(error) => (self.video_caption_for(&error.to_string(), palette), 0, false),
+            ActiveLoad::Ready(selection) => {
                 (self.folder_rows(selection, &query, cx), selection.changed_count(), true)
             }
         };
@@ -1316,15 +1680,13 @@ impl DetailView {
                 div()
                     .id("video-folder-list")
                     .max_h(ui::rem(238.))
-                    .when(searchable, |list| list.border_t_1().border_color(self.palette.panel_border()))
+                    .when(searchable, |list| list.border_t_1().border_color(palette.panel_border()))
                     .child(rows),
             ))
-            .children(
-                picker
-                    .error
-                    .as_ref()
-                    .map(|error| self.video_caption(error).text_color(rgb(self.palette.danger.ink))),
-            )
+            .children(picker.error.as_ref().map(|error| {
+                self.video_caption_for(error, palette)
+                    .text_color(rgb(palette.danger.ink))
+            }))
             .child(
                 div()
                     .flex()
@@ -1333,7 +1695,7 @@ impl DetailView {
                     .gap_1()
                     .pt_2()
                     .border_t_1()
-                    .border_color(self.palette.panel_border())
+                    .border_color(palette.panel_border())
                     .map(|footer| match &picker.editor {
                         Some(editor) => footer
                             .child(Input::new(&editor.title).small().flex_1().min_w_0().disabled(busy))
@@ -1356,7 +1718,7 @@ impl DetailView {
                                 .disabled(busy)
                                 .on_click(cx.listener(
                                     |view, _, _, cx| {
-                                        if let Some(Panel::Folders(picker)) = &mut view.tools.panel
+                                        if let Some(Panel::Folders(picker)) = view.tools.panel_mut()
                                             && let Some(editor) = &mut picker.editor
                                         {
                                             editor.public = !editor.public;
@@ -1486,8 +1848,8 @@ impl DetailView {
                 )
                 .on_change(cx.listener(move |view, checked: &bool, _, cx| {
                     if !view.video_busy()
-                        && let Some(Panel::Folders(picker)) = &mut view.tools.panel
-                        && let Load::Ready(selection) = &mut picker.selection
+                        && let Some(Panel::Folders(picker)) = view.tools.panel_mut()
+                        && let ActiveLoad::Ready(selection) = &mut picker.selection
                     {
                         if *checked {
                             selection.selected.insert(id);
@@ -1501,7 +1863,7 @@ impl DetailView {
     }
 
     fn edit_video_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Panel::Folders(picker)) = &mut self.tools.panel else {
+        let Some(Panel::Folders(picker)) = self.tools.panel_mut() else {
             return;
         };
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("新建收藏夹名称…"));
@@ -1524,10 +1886,10 @@ impl DetailView {
         if self.video_busy() {
             return;
         }
-        let Some(Panel::Folders(picker)) = &mut self.tools.panel else {
+        let Some(Panel::Folders(picker)) = self.tools.panel_mut() else {
             return;
         };
-        let (Load::Ready(selection), Some(editor)) = (&picker.selection, &picker.editor) else {
+        let (ActiveLoad::Ready(selection), Some(editor)) = (&picker.selection, &picker.editor) else {
             return;
         };
         let title = editor.title.read(cx).value().trim().to_owned();
@@ -1561,8 +1923,8 @@ impl DetailView {
                 view.tools.folder_create_request = None;
                 if account == AccountChanges::revision(cx, app_core::accounts::Purpose::Main) {
                     if view.tools.panel_revision == revision
-                        && let Some(Panel::Folders(picker)) = &mut view.tools.panel
-                        && let Load::Ready(selection) = &mut picker.selection
+                        && let Some(Panel::Folders(picker)) = view.tools.panel_mut()
+                        && let ActiveLoad::Ready(selection) = &mut picker.selection
                     {
                         match result {
                             Ok(folder) => {
@@ -1603,10 +1965,10 @@ impl DetailView {
         if self.video_busy() {
             return;
         }
-        let Some(Panel::Folders(picker)) = &mut self.tools.panel else {
+        let Some(Panel::Folders(picker)) = self.tools.panel_mut() else {
             return;
         };
-        let Load::Ready(selection) = &mut picker.selection else {
+        let ActiveLoad::Ready(selection) = &mut picker.selection else {
             return;
         };
         if picker.editor.is_some() {
@@ -1663,26 +2025,69 @@ impl DetailView {
     }
 
     pub(super) fn video_share_button(&self, video: &VideoDetail, cx: &Context<Self>) -> Div {
-        let site = ActionSite::Video;
+        self.video_share_trigger(ActionSite::Video, false, video, cx)
+    }
+
+    pub(super) fn video_share_trigger(
+        &self,
+        site: ActionSite,
+        stacked: bool,
+        video: &VideoDetail,
+        cx: &Context<Self>,
+    ) -> Div {
+        let palette = site.palette(self.palette);
         let share = match self.video_panel_at(site) {
             Some(Panel::Share(share)) => Some(share),
             _ => None,
         };
-        let trigger = self
-            .tool_button("share-video", "share-ios", "分享", share.is_some())
-            .track_focus(&self.action_buttons(site, cx).share)
-            .aria_expanded(share.is_some())
-            .on_click(cx.listener(move |view, _, window, cx| {
-                if matches!(view.video_panel_at(site), Some(Panel::Share(_))) {
-                    view.dismiss_video_panel(window, cx);
-                } else {
-                    let origin = PanelOrigin::new(site);
-                    view.open_video_share(origin, window, cx);
-                }
-            }));
-        div().relative().flex().flex_none().child(trigger).children(
-            share.map(|share| self.action_popover(self.video_share(share, video, cx), site, cx)),
-        )
+        let selected = share.is_some();
+        let trigger = if stacked {
+            Button::new("sidebar-share-video")
+                .small()
+                .ghost()
+                .w_full()
+                .h(px(48.))
+                .px_1()
+                .rounded(px(6.))
+                .tooltip("分享")
+                .accessibility_label("分享")
+                .when(selected, |button| {
+                    button
+                        .bg(palette.selection_fill())
+                        .text_color(rgb(palette.selection_ink()))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_0p5()
+                        .child(video_icon("share-ios", 18.))
+                        .child(div().text_xs().text_color(rgb(palette.muted)).child("分享")),
+                )
+        } else {
+            self.tool_button_for("share-video", "share-ios", "分享", selected, palette)
+        }
+        .track_focus(&self.action_buttons(site, cx).share)
+        .aria_expanded(selected)
+        .on_click(cx.listener(move |view, _, window, cx| {
+            if matches!(view.video_panel_at(site), Some(Panel::Share(_))) {
+                view.dismiss_video_panel(window, cx);
+            } else {
+                let origin = PanelOrigin::new(site);
+                view.open_video_share(origin, window, cx);
+            }
+        }));
+        div()
+            .relative()
+            .flex()
+            .when(stacked, |wrap| wrap.flex_1().min_w_0())
+            .when(!stacked, |wrap| wrap.flex_none())
+            .child(trigger)
+            .children(share.map(|share| {
+                self.action_popover(self.video_share(share, video, site, cx), px(6.), site, cx)
+            }))
     }
 
     pub(crate) fn open_video_share(
@@ -1700,9 +2105,11 @@ impl DetailView {
             self.share_link(part, None).map(ShareLink::Video)
         };
         if let Some(link) = link {
+            if origin.site == ActionSite::Sidebar && !self.player_sidebar_intro_visible() {
+                self.open_player_sidebar_intro(window, cx);
+            }
             self.tools.close_panel();
-            self.tools.panel = Some(Panel::Share(Share::new(link)));
-            self.tools.panel_origin = Some(origin);
+            self.tools.panel = Some(OpenPanel { panel: Panel::Share(Share::new(link)), origin });
             window.focus(self.tools.panel_focus.get_or_init(|| cx.focus_handle()), cx);
             cx.notify();
         }
@@ -1715,7 +2122,7 @@ impl DetailView {
         cx: &mut Context<Self>,
     ) {
         if let Some(link) = self.share_link(part, position)
-            && let Some(Panel::Share(share)) = &mut self.tools.panel
+            && let Some(Panel::Share(share)) = self.tools.panel_mut()
         {
             let show_code = share.code.is_some();
             *share = Share::new(ShareLink::Video(link));
@@ -1726,7 +2133,14 @@ impl DetailView {
         }
     }
 
-    fn video_share(&self, share: &Share, video: &VideoDetail, cx: &Context<Self>) -> Stateful<Div> {
+    fn video_share(
+        &self,
+        share: &Share,
+        video: &VideoDetail,
+        site: ActionSite,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let palette = site.palette(self.palette);
         let parts = video.parts();
         let address = share.link.address();
         let (selected, current, position, message, show_parts) = match &share.link {
@@ -1756,13 +2170,24 @@ impl DetailView {
             "复制链接"
         };
         let external = address.clone();
-        let row = |id, label: &str, icon| {
-            Button::new(id)
-                .ghost()
-                .label(label.to_owned())
-                .icon(icon)
+        let hover = palette.hover_fill();
+        let pressed = palette.pressed_fill();
+        let row = |id: &'static str, label: &str, icon: IconName| {
+            SurfaceButton::new(id)
                 .w_full()
-                .justify_start()
+                .h(px(30.))
+                .px_2()
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_sm()
+                .text_color(rgb(palette.ink))
+                .hover(move |style| style.bg(hover))
+                .active(move |style| style.bg(pressed))
+                .focus_visible(move |style| style.bg(pressed))
+                .child(Icon::new(icon).size(px(14.)).text_color(rgb(palette.muted)).flex_none())
+                .child(div().flex_1().min_w_0().truncate().child(label.to_owned()))
         };
         let options = std::iter::once((None, "整个视频".to_owned()))
             .chain(parts.iter().map(|part| {
@@ -1780,21 +2205,21 @@ impl DetailView {
             });
         let content =
             div()
-                .w(ui::rem(188.))
+                .w(ui::rem(156.))
                 .max_w_full()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap_0p5()
                 .child(row("copy-link", copy_label, IconName::Link2).on_click(cx.listener(
                     move |view, event, window, cx| {
-                        let Some(Panel::Share(share)) = &mut view.tools.panel else {
+                        let Some(Panel::Share(share)) = view.tools.panel_mut() else {
                             return;
                         };
                         cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
                         share.copy_feedback = Some(cx.spawn(async move |view, cx| {
                             cx.background_executor().timer(Duration::from_millis(950)).await;
                             let _ = view.update(cx, |view, cx| {
-                                if let Some(Panel::Share(share)) = &mut view.tools.panel {
+                                if let Some(Panel::Share(share)) = view.tools.panel_mut() {
                                     share.copy_feedback = None;
                                     cx.notify();
                                 }
@@ -1821,16 +2246,15 @@ impl DetailView {
                     ))
                 }))
                 .children(position.map(|time| {
-                    let hover = self.palette.hover_fill();
                     Checkbox::new("share-position")
                         .label("包含当前时间")
                         .tooltip(timestamp(time.as_secs_f64()))
                         .checked(current.is_some())
-                        .h(ui::rem(34.))
-                        .pl(gpui_kit::relative(0.19))
+                        .h(px(30.))
+                        .px_2()
                         .w_full()
                         .items_center()
-                        .rounded_sm()
+                        .rounded(px(5.))
                         .hover(move |row| row.bg(hover))
                         .on_change(cx.listener(move |view, checked: &bool, _, cx| {
                             view.select_share(selected, checked.then_some(time), cx);
@@ -1847,12 +2271,17 @@ impl DetailView {
                             .children(options),
                     ))
                 })
-                .child(div().border_t_1().border_color(self.palette.panel_border()))
+                .child(
+                    div()
+                        .my_0p5()
+                        .border_t_1()
+                        .border_color(palette.panel_border().opacity(0.65)),
+                )
                 .child(
                     row("share-qr-code", "二维码分享", IconName::QrCode)
                         .aria_expanded(share.code.is_some())
                         .on_click(cx.listener(move |view, _, _, cx| {
-                            if let Some(Panel::Share(share)) = &mut view.tools.panel {
+                            if let Some(Panel::Share(share)) = view.tools.panel_mut() {
                                 share.toggle_code();
                                 cx.notify();
                             }
@@ -1864,8 +2293,9 @@ impl DetailView {
                         .flex_col()
                         .items_center()
                         .gap_1()
+                        .py_1p5()
                         .child(img(code).size(px(114.)).rounded_sm())
-                        .child(self.video_caption("手机扫码观看"))
+                        .child(self.video_caption_for("手机扫码观看", palette).text_xs())
                 }));
         div()
             .id("video-share")
@@ -1883,8 +2313,7 @@ impl DetailView {
         let Some(video) = self.video() else { return };
         let Some(target) = video.target() else { return };
         let owner = video.owner_id;
-        self.show_video_panel(Panel::Notes(Load::Loading), origin, window, cx);
-        self.request_panel(
+        let notes = self.spawn_panel_load(
             cx,
             move |api| {
                 api.video_notes(&target, owner, page)
@@ -1892,15 +2321,16 @@ impl DetailView {
             },
             move |panel, data| *panel = Panel::Notes(data),
         );
+        self.show_video_panel(Panel::Notes(notes), origin, window, cx);
     }
 
-    fn video_notes(&self, notes: &Load<NotesPage>, cx: &Context<Self>) -> Div {
-        let hover = self.palette.hover_fill();
+    fn video_notes(&self, notes: &ActiveLoad<NotesPage>, palette: Palette, cx: &Context<Self>) -> Div {
+        let hover = palette.hover_fill();
         let editor = self
             .video()
             .filter(|_| self.tools.actions.signed_in())
             .and_then(VideoDetail::note_editor_url);
-        self.panel_load(notes, "正在加载笔记…", |data| {
+        self.panel_load(notes, "正在加载笔记…", palette, |data| {
             let rows = data.notes.iter().enumerate().map(|(index, note)| {
                 let source = note.source;
                 div()
@@ -1911,10 +2341,12 @@ impl DetailView {
                     .rounded_md()
                     .p_2()
                     .border_1()
-                    .border_color(self.palette.panel_border())
+                    .border_color(palette.panel_border())
                     .hover(move |row| row.bg(hover))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(note.title.clone()))
-                    .children((!note.byline.is_empty()).then(|| self.video_caption(&note.byline)))
+                    .children(
+                        (!note.byline.is_empty()).then(|| self.video_caption_for(&note.byline, palette)),
+                    )
                     .on_click(move |_, window, cx| {
                         let url = source.url();
                         window.dispatch_action(Box::new(OpenContentLink(url)), cx);
@@ -1924,7 +2356,9 @@ impl DetailView {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .when(data.notes.is_empty(), |list| list.child(self.video_caption("暂无笔记")))
+                .when(data.notes.is_empty(), |list| {
+                    list.child(self.video_caption_for("暂无笔记", palette))
+                })
                 .children(rows)
                 .child(button_row().children(data.page_choices().map(|(label, page)| {
                     self.video_button(label, label, false).on_click(cx.listener(
@@ -2000,7 +2434,7 @@ mod tests {
     fn coin_cards_distinguish_quota_from_fractional_balance() {
         let picker = CoinPicker {
             also_like: true,
-            balance: Load::Ready(CoinBalance::new(1.9)),
+            balance: ActiveLoad::Ready(CoinBalance::new(1.9)),
         };
         assert_eq!(picker.choice(None, CoinAmount::One), CoinChoice::Waiting);
         assert_eq!(picker.choice(Some(0), CoinAmount::One), CoinChoice::Available);
@@ -2011,7 +2445,7 @@ mod tests {
 
     #[test]
     fn an_unavailable_balance_does_not_override_the_video_quota() {
-        let picker = CoinPicker { also_like: false, balance: Load::Ready(None) };
+        let picker = CoinPicker { also_like: false, balance: ActiveLoad::Ready(None) };
         assert_eq!(picker.choice(Some(0), CoinAmount::Two), CoinChoice::Available);
         assert_eq!(picker.choice(Some(1), CoinAmount::Two), CoinChoice::Limit { remaining: 1 });
     }

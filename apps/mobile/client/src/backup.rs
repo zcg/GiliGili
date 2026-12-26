@@ -13,6 +13,9 @@ const PORTABLE: &[&str] = &[
     "card_widths",
     "sidebars",
     "grid_widths",
+    "playback_layouts",
+    "theater_sidebar_open",
+    "split_sidebar",
     "feed",
     "comments",
     "dynamics",
@@ -111,6 +114,7 @@ pub fn restore(bytes: &[u8], current: &Preferences) -> Result<Preferences, Reque
     let limit = crate::preferences::feed::MAX_INPUT as usize;
     for words in [
         &filters.titles,
+        &filters.owners,
         &filters.categories,
         &result.comments.keywords,
         &result.dynamics.keywords,
@@ -122,12 +126,13 @@ pub fn restore(bytes: &[u8], current: &Preferences) -> Result<Preferences, Reque
             return Err(invalid());
         }
     }
-    if filters
-        .title_pattern
-        .as_ref()
-        .is_some_and(|r| r.as_str().chars().count() > limit)
-    {
-        return Err(invalid());
+    for pattern in [&filters.title_pattern, &filters.owner_pattern] {
+        if pattern
+            .as_ref()
+            .is_some_and(|r| r.as_str().chars().count() > limit)
+        {
+            return Err(invalid());
+        }
     }
     result.search = current.search;
     result.history_mode = current.history_mode;
@@ -253,6 +258,15 @@ mod tests {
         source.volume_balance = false;
         source.vod_buffer.seconds = 30;
         source.live_buffer.mib = 16;
+        source.playback_layouts.video = crate::preferences::PlaybackLayout::Theater;
+        source.theater_sidebar_open = true;
+        let tabs = [
+            ui_model::split_sidebar::Tab::Related,
+            ui_model::split_sidebar::Tab::Comments,
+        ];
+        let mut split = ui_model::split_sidebar::SplitSidebar::new(tabs[0]);
+        split.dock(tabs[1], 0.6, &tabs);
+        source.split_sidebar.save(&tabs, split);
         let text = export(&source).unwrap();
         let doc: Document = serde_json::from_str(&text).unwrap();
         for key in [
@@ -277,6 +291,9 @@ mod tests {
         assert!(!copy.volume_balance);
         assert_eq!(copy.vod_buffer, source.vod_buffer);
         assert_eq!(copy.live_buffer, source.live_buffer);
+        assert_eq!(copy.playback_layouts, source.playback_layouts);
+        assert_eq!(copy.theater_sidebar_open, source.theater_sidebar_open);
+        assert_eq!(copy.split_sidebar, source.split_sidebar);
         assert_eq!(copy.dynamics, source.dynamics);
         assert_eq!(copy.video, current.video);
         assert_eq!(copy.network, current.network);
@@ -321,6 +338,12 @@ mod tests {
         }
         let mut doc: Value = serde_json::from_str(&text).unwrap();
         doc["settings"]["comments"]["keywords"] = serde_json::json!(["a".repeat(241)]);
+        assert!(restore(doc.to_string().as_bytes(), &p).is_err());
+        let mut doc: Value = serde_json::from_str(&text).unwrap();
+        doc["settings"]["feed"]["filters"]["owners"] = serde_json::json!(["a".repeat(241)]);
+        assert!(restore(doc.to_string().as_bytes(), &p).is_err());
+        let mut doc: Value = serde_json::from_str(&text).unwrap();
+        doc["settings"]["feed"]["filters"]["owner_pattern"] = serde_json::json!("a".repeat(241));
         assert!(restore(doc.to_string().as_bytes(), &p).is_err());
         doc["settings"]["comments"] = false.into();
         assert!(restore(doc.to_string().as_bytes(), &p).is_err());

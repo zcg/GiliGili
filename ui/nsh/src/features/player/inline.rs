@@ -90,6 +90,7 @@ impl Player {
                 },
                 || false,
                 move |v| {
+                    self.shell.note_touch_input();
                     self.edit_comment(|p| c.set_slider(p, if speed { hi - v } else { lo + v }))
                 },
             )
@@ -108,7 +109,10 @@ impl Player {
                 row.test_id(&format!("player-choice-{index}"))
             })
             .accessibility_state(move || kit::controls::switch_state(checked(), false, true))
-            .on_press(move || self.edit_comment(|p| c.apply(p, 1 - c.selected(p))))
+            .on_press(move || {
+                self.shell.note_touch_input();
+                self.edit_comment(|p| c.apply(p, 1 - c.selected(p)))
+            })
             .child(
                 text(name)
                     .flex_1()
@@ -157,7 +161,7 @@ impl Player {
         body = body
             .child(self.adjust(Opacity, "不透明度"))
             .child(self.adjust(
-                if self.full.get_untracked() {
+                if self.is_fullscreen_untracked() {
                     FullscreenSize
                 } else {
                     WindowSize
@@ -188,6 +192,7 @@ impl Player {
                                 .with(|p| c.selected(p) == if c == Area { i } else { 0 })
                         };
                         button(label, move || {
+                            self.shell.note_touch_input();
                             self.edit_comment(|p| {
                                 c.apply(p, if c == Area { i } else { 1 - c.selected(p) })
                             })
@@ -207,6 +212,7 @@ impl Player {
                 .child(line());
         }
         let step = move |up| {
+            self.shell.note_touch_input();
             self.edit_comment(|p| {
                 let n = Weight.selected(p);
                 Weight.apply(
@@ -247,6 +253,7 @@ impl Player {
                             .justify_center()
                             .h_full()
                             .on_press(move || {
+                                self.shell.note_touch_input();
                                 if changed() {
                                     self.save_comments()
                                 }
@@ -274,8 +281,8 @@ impl Player {
                             ),
                     )
                     .child(button("更多设置 ›", move || {
-                        self.menu.set(None);
-                        self.triggers.settings.set(true);
+                        self.shell.note_touch_input();
+                        self.set_surface(PlayerSurface::Settings);
                     })),
             )
     }
@@ -283,7 +290,7 @@ impl Player {
     pub(super) fn light_available(self) -> bool {
         !self.audio_only()
             && (self.levels.light.get_untracked().is_some()
-                || self.status.with_untracked(|s| s.system_light.is_some()))
+                || self.with_native_untracked(|s| s.and_then(|s| s.system_light).is_some()))
     }
 
     pub(super) fn inline_sound(self) -> View {
@@ -293,7 +300,7 @@ impl Player {
                 self.levels
                     .light
                     .get()
-                    .or_else(|| self.status.with_untracked(|s| s.system_light))
+                    .or_else(|| self.with_native_untracked(|s| s.and_then(|s| s.system_light)))
                     .unwrap_or(100),
             )
         };
@@ -308,7 +315,10 @@ impl Player {
                                 .size(px(32.))
                                 .items_center()
                                 .justify_center()
-                                .on_press(move || self.toggle_mute())
+                                .on_press(move || {
+                                    self.shell.note_touch_input();
+                                    self.toggle_mute();
+                                })
                                 .test_id("player-choice-0")
                                 .accessibility_state(move || {
                                     kit::controls::switch_state(self.silent(), false, true)
@@ -334,7 +344,10 @@ impl Player {
                                 level,
                                 move || format!("{}%", level()),
                                 || false,
-                                move |v| self.set_level(v),
+                                move |v| {
+                                    self.shell.note_touch_input();
+                                    self.set_level(v);
+                                },
                             )
                             .flex_1()
                             .px(px(0.))
@@ -346,8 +359,11 @@ impl Player {
                     view().child(line()).child(
                         row()
                             .child(
-                                button("☀", move || self.levels.light.set(None))
-                                    .label("亮度恢复跟随系统"),
+                                button("☀", move || {
+                                    self.shell.note_touch_input();
+                                    self.levels.light.set(None);
+                                })
+                                .label("亮度恢复跟随系统"),
                             )
                             .child(
                                 step_slider(
@@ -357,7 +373,10 @@ impl Player {
                                     light,
                                     move || format!("{}%", light()),
                                     || false,
-                                    move |v| self.levels.light.set(Some(v.max(5) as u8)),
+                                    move |v| {
+                                        self.shell.note_touch_input();
+                                        self.levels.light.set(Some(v.max(5) as u8));
+                                    },
                                 )
                                 .flex_1()
                                 .px(px(0.))
