@@ -92,7 +92,7 @@ pub fn settings_switch(
         .track_height(super::rem(16.))
         .accessibility_label(label)
         .small()
-        .when(!Palette::wallpaper(cx).is_some_and(|p| p.follows_wallpaper()), |toggle| {
+        .when(!Palette::wallpaper(cx).is_some(), |toggle| {
             toggle.color(theme.background.blend(theme.ring.alpha(0.62)))
         })
         .checked(checked)

@@ -24,8 +24,8 @@ use ui_kit::ui::settings::{SettingRow, action_flow, hint, row_inset};
 
 const MODE_LABEL: &str = "外观模式";
 const MATERIAL_LABEL: &str = "窗口材质";
-const MATERIAL_OPACITY_LABEL: &str = "界面不透明度";
-const MATERIAL_EFFECT_LABEL: &str = "材质效果";
+const MATERIAL_OPACITY_LABEL: &str = "面板不透明度";
+const MATERIAL_EFFECT_LABEL: &str = "背景材质浓度";
 const SOURCE_LABEL: &str = "配色来源";
 const DENSITY_LABEL: &str = "卡片密度";
 const CUSTOM_DENSITY: &str = "自定义卡片密度";
@@ -86,9 +86,6 @@ pub(super) fn matches_display(title: &str, query: &str) -> bool {
             "材质效果",
             "毛玻璃",
             "透明",
-            "薄亚克力",
-            "轻薄亚克力",
-            "薄型亚克力",
             "Acrylic Thin",
             "纯色",
             "云母",
@@ -101,6 +98,8 @@ pub(super) fn matches_display(title: &str, query: &str) -> bool {
         .into_iter()
         .any(matches),
         MATERIAL_OPACITY_LABEL | MATERIAL_EFFECT_LABEL => [
+            "面板不透明度",
+            "背景材质浓度",
             "界面不透明度",
             "材质效果",
             "材质不透明度",
@@ -260,13 +259,13 @@ impl SettingsView {
                     .min(100);
                 push_slider(
                     MATERIAL_OPACITY_LABEL,
-                    "0% 完全透明 · 100% 完全不透明",
+                    "0% 面板全透明 · 100% 面板不透明",
                     &self.material_opacity,
                     opacity,
                 );
                 push_slider(
                     MATERIAL_EFFECT_LABEL,
-                    "0% 纯色 · 100% 完全透出材质",
+                    "0% 纯色背景 · 100% 完全透出材质",
                     &self.material_effect,
                     effect,
                 );

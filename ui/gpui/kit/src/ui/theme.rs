@@ -278,8 +278,11 @@ fn apply_colors(theme: &mut Theme, palette: Palette) {
     colors.ring = rgb(palette.focus_ring()).into();
     colors.caret = accent;
     colors.primary = rgb(palette.primary_fill()).into();
-    if palette.follows_wallpaper() {
-        colors.switch_thumb = rgb(palette.on_accent()).into();
+    if palette.has_wallpaper() {
+        colors.switch = rgb(palette.ink)
+            .opacity(if palette.is_dark() { 0.26 } else { 0.38 })
+            .into();
+        colors.switch_thumb = rgb(palette.background).into();
     }
     colors.primary_hover = rgb(palette.primary_hover).into();
     colors.primary_active = rgb(palette.primary_active).into();

@@ -82,7 +82,7 @@ impl WindowMaterial {
         (Self::Mica, "Mica"),
         (Self::MicaAlt, "Mica Alt"),
         (Self::Acrylic, "Acrylic"),
-        (Self::AcrylicThin, "薄亚克力"),
+        (Self::AcrylicThin, "Acrylic Thin"),
     ];
 
     pub fn is_solid(&self) -> bool {
