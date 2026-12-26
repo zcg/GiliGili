@@ -590,7 +590,7 @@ impl Palette {
 
     pub fn popover_fill(self) -> Rgba {
         if self.has_wallpaper() {
-            rgb(self.popover).opacity(self.interface_alpha())
+            rgb(self.popover).opacity(0.94 + self.interface_alpha() * 0.06)
         } else {
             rgb(self.popover)
         }

@@ -363,7 +363,7 @@ mod tests {
                 assert_eq!(theme.input.a, palette.panel_border().a);
                 assert_eq!(theme.border.a, palette.panel_border().a);
                 assert_eq!(theme.colors.list.a, palette.interface_alpha());
-                assert_eq!(theme.popover.a, palette.interface_alpha());
+                assert_eq!(theme.popover.a, palette.popover_fill().a);
                 assert_eq!(theme.foreground.a, 1.);
                 assert_eq!(theme.ring.a, 1.);
             }

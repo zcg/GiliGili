@@ -188,7 +188,9 @@ impl WindowMaterial {
             Self::Solid => WindowBackgroundAppearance::Opaque,
             Self::Mica => WindowBackgroundAppearance::MicaBackdrop,
             Self::MicaAlt => WindowBackgroundAppearance::MicaAltBackdrop,
-            Self::Acrylic if Self::supports_mica() => WindowBackgroundAppearance::MicaBackdrop,
+            Self::Acrylic | Self::AcrylicThin if Self::supports_mica() => {
+                WindowBackgroundAppearance::MicaBackdrop
+            }
             Self::Acrylic | Self::AcrylicThin => WindowBackgroundAppearance::Blurred,
         }
     }
