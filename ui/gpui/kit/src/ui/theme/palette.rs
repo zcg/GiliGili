@@ -588,6 +588,14 @@ impl Palette {
         }
     }
 
+    pub fn popover_fill(self) -> Rgba {
+        if self.has_wallpaper() {
+            rgb(self.popover).opacity(self.interface_alpha())
+        } else {
+            rgb(self.popover)
+        }
+    }
+
     pub fn workspace_fill(self) -> Rgba {
         if self.material.is_solid() {
             rgb(self.background)

@@ -439,7 +439,14 @@ impl DetailView {
     }
 
     fn summary_column(&self) -> Div {
-        footer_section().gap_2()
+        footer_section().gap_2().when(self.palette.has_wallpaper(), |column| {
+            column
+                .p_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(self.palette.panel_border())
+                .bg(self.palette.background_fill())
+        })
     }
 
     fn page_summary(&self, layout: PageLayout, cx: &Context<Self>) -> Div {
@@ -559,11 +566,23 @@ impl DetailView {
     pub(super) fn page_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let frame = self.sidebar_scroll_latch.frame();
         let rail = self.page_episode_rail(true, self.has_page_related(), &frame, window, cx);
-        div().size_full().flex().flex_col().child(frame.scroll_area(
-            &self.sidebar_scroll,
-            div().id("video-sidebar-scroll").pr_2().children(rail),
-            true,
-        ))
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .when(self.palette.has_wallpaper(), |column| {
+                column
+                    .p_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(self.palette.panel_border())
+                    .bg(self.palette.background_fill())
+            })
+            .child(frame.scroll_area(
+                &self.sidebar_scroll,
+                div().id("video-sidebar-scroll").pr_2().children(rail),
+                true,
+            ))
     }
 
     fn page_side_column(

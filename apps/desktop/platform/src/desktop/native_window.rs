@@ -652,6 +652,13 @@ fn accent_color(r: u8, g: u8, b: u8, a: u8) -> u32 {
 }
 
 #[cfg(windows)]
+fn acrylic_thin_windows() -> &'static std::sync::Mutex<std::collections::HashMap<isize, bool>> {
+    static WINDOWS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<isize, bool>>> =
+        std::sync::OnceLock::new();
+    WINDOWS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(windows)]
 pub(super) fn apply_window_material(window: &Window, material: WindowMaterial, dark: bool) {
     use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 
@@ -660,6 +667,11 @@ pub(super) fn apply_window_material(window: &Window, material: WindowMaterial, d
     };
     let material = material.effective();
     let system_backdrop = WindowMaterial::supports_mica();
+    let previous_system_backdrop = acrylic_thin_windows()
+        .lock()
+        .ok()
+        .and_then(|windows| windows.get(&(hwnd as isize)).copied())
+        .unwrap_or(false);
     unsafe {
         let dark_mode: i32 = i32::from(dark);
         let _ = DwmSetWindowAttribute(
@@ -696,7 +708,7 @@ pub(super) fn apply_window_material(window: &Window, material: WindowMaterial, d
                 }
             }
             WindowMaterial::AcrylicThin => {
-                if system_backdrop {
+                if system_backdrop && previous_system_backdrop {
                     set_host_backdrop_brush(hwnd, false);
                     set_system_backdrop(hwnd, DWMSBT_NONE);
                 }
@@ -707,6 +719,16 @@ pub(super) fn apply_window_material(window: &Window, material: WindowMaterial, d
                 };
                 set_legacy_accent(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, tint);
             }
+        }
+        if let Ok(mut windows) = acrylic_thin_windows().lock() {
+            windows.insert(
+                hwnd as isize,
+                system_backdrop
+                    && matches!(
+                        material,
+                        WindowMaterial::Mica | WindowMaterial::MicaAlt | WindowMaterial::Acrylic
+                    ),
+            );
         }
     }
 }

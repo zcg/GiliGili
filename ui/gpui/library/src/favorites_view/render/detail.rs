@@ -19,7 +19,7 @@ use gpui_kit::{
     },
     div,
     prelude::*,
-    px, rgb,
+    px,
 };
 use ui_core::services::CurrentSettings;
 use ui_kit::{
@@ -468,7 +468,12 @@ impl FavoritesView {
                         view.palette,
                     )
                 } else {
-                    thumbnail(div().size_full().bg(rgb(view.palette.surface)), None, None, view.palette)
+                    thumbnail(
+                        div().size_full().bg(view.palette.surface_fill()),
+                        None,
+                        None,
+                        view.palette,
+                    )
                 };
                 let mut row =
                     VideoRow::new(("favorite-resource", index), view.layout, metrics, view.palette);

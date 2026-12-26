@@ -144,8 +144,20 @@ impl Render for CommentsView {
         let local_frame = self.scroll.page_frame.is_none().then(|| self.scroll.latch.frame());
         self.scroll.frame = self.scroll.page_frame.clone().or_else(|| local_frame.clone());
         if self.content.source().is_none() {
-            return self
-                .section(can_toggle_replies, window, cx)
+            let section = self.section(can_toggle_replies, window, cx);
+            let section = if self.scroll.presentation == super::CommentsPresentation::PlayerSidebar {
+                section
+            } else {
+                section.when_some(self.palette.reading_surface(), |section, fill| {
+                    section
+                        .p_3()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(self.palette.panel_border())
+                        .bg(fill)
+                })
+            };
+            return section
                 .when_some(local_frame, |section, frame| frame.observe(section))
                 .into_any_element();
         }

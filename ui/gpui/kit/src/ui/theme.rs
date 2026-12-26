@@ -217,7 +217,7 @@ fn apply_colors(theme: &mut Theme, palette: Palette) {
     let accent = rgb(palette.accent).into();
 
     colors.background = background;
-    colors.list = rgb(palette.background).opacity(palette.interface_alpha()).into();
+    colors.list = palette.background_fill().into();
     colors.list_even = colors.list;
     colors.tab_bar = colors.list;
     colors.tab = colors.list;
@@ -225,9 +225,7 @@ fn apply_colors(theme: &mut Theme, palette: Palette) {
     colors.tab_bar_segmented = palette.segmented_background();
     colors.title_bar = chrome;
     colors.sidebar = chrome;
-    colors.popover = rgb(palette.popover)
-        .opacity(if palette.has_wallpaper() { 0.96 } else { 1. })
-        .into();
+    colors.popover = palette.popover_fill().into();
     colors.muted = palette.surface_fill().into();
     colors.button = palette.control_fill().into();
     colors.border = border;
@@ -365,7 +363,7 @@ mod tests {
                 assert_eq!(theme.input.a, palette.panel_border().a);
                 assert_eq!(theme.border.a, palette.panel_border().a);
                 assert_eq!(theme.colors.list.a, palette.interface_alpha());
-                assert_eq!(theme.popover.a, 0.96);
+                assert_eq!(theme.popover.a, palette.interface_alpha());
                 assert_eq!(theme.foreground.a, 1.);
                 assert_eq!(theme.ring.a, 1.);
             }

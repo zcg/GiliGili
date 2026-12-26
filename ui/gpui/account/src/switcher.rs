@@ -82,7 +82,7 @@ pub fn switcher(
         .anchor(anchor)
         .offset(px(6. * scale))
         .mouse_button(mouse_button)
-        .bg(rgb(palette.popover))
+        .bg(palette.popover_fill())
         .trigger_style(StyleRefinement::default().w_full())
         .trigger(trigger)
         .p_1()
