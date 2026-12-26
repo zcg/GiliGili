@@ -1,0 +1,34 @@
+[package]
+name = "ui-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+app-core.workspace = true
+ui-model.workspace = true
+danmaku-core.workspace = true
+async-channel.workspace = true
+chrono = { workspace = true, features = ["serde"] }
+futures-util.workspace = true
+gpui.workspace = true
+gpui-kit.workspace = true
+http.workspace = true
+media-core.workspace = true
+media-output.workspace = true
+platform.workspace = true
+regex.workspace = true
+serde.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+serde_json.workspace = true

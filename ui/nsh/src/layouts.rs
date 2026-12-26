@@ -1,0 +1,47 @@
+pub(crate) mod detail;
+pub(crate) mod feed;
+mod large_screen;
+mod phone;
+
+use crate::policy::{UiContext, UiFamily, WindowClass};
+use ui_model::navigation::NavigationLayout;
+
+pub(crate) struct Metrics {
+    pub rail_width: f32,
+    pub bar_height: f32,
+    pub grid_margin: f32,
+    pub grid_spacing: f32,
+    pub compact_card_width: f32,
+    pub sheet_row_height: f32,
+    pub sheet_height_ratio: f32,
+    pub drawer_width: Option<f32>,
+}
+
+pub(crate) struct Grid {
+    pub card_width: f32,
+    pub min_columns: usize,
+    pub max_columns: usize,
+}
+
+impl UiContext {
+    pub(crate) const fn metrics(self) -> Metrics {
+        match self.family() {
+            UiFamily::Phone => phone::metrics(self.window),
+            UiFamily::LargeScreen => large_screen::metrics(self),
+        }
+    }
+
+    pub(crate) fn grid(self, portrait: bool, usable: f32) -> Grid {
+        match self.family() {
+            UiFamily::Phone => phone::grid(self.window, portrait, usable),
+            UiFamily::LargeScreen => large_screen::grid(portrait),
+        }
+    }
+
+    pub fn uses_side_rail(&self, _pref: NavigationLayout, _primary_count: usize) -> bool {
+        match self.family() {
+            crate::policy::UiFamily::LargeScreen => true,
+            crate::policy::UiFamily::Phone => self.window == WindowClass::ShortWide,
+        }
+    }
+}

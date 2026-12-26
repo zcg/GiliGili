@@ -1,0 +1,20 @@
+[package]
+name = "media-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+session = ["dep:async-channel", "dep:async-io", "dep:futures-util"]
+
+[dependencies]
+async-channel = { workspace = true, optional = true }
+async-io = { version = "2", optional = true }
+futures-util = { workspace = true, optional = true }
+fastrand = "2"
+regex.workspace = true
+serde.workspace = true

@@ -1,0 +1,38 @@
+[package]
+name = "ui-detail"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+memory-soak = []
+playback-test = []
+
+[dependencies]
+app-core.workspace = true
+serde.workspace = true
+chrono.workspace = true
+danmaku-core.workspace = true
+dirs.workspace = true
+gpui.workspace = true
+gpui-kit.workspace = true
+http.workspace = true
+image.workspace = true
+media-core.workspace = true
+media-output.workspace = true
+regex.workspace = true
+smallvec.workspace = true
+tempfile.workspace = true
+ui-account.workspace = true
+ui-comments.workspace = true
+ui-core.workspace = true
+ui-downloads.workspace = true
+ui-kit.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }

@@ -2,12 +2,80 @@ name: Release builds
 
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: Build target
+        type: choice
+        options: [desktop, mobile, android, ios, tvos, linux, windows, macos, all]
+        default: desktop
+      android_abi:
+        description: Android APK architecture
+        type: choice
+        options: [universal, arm64-v8a, x86_64]
+        default: universal
 
 permissions:
   contents: read
 
 jobs:
+  android:
+    name: Android / ${{ inputs.android_abi }}
+    if: inputs.target == 'android' || inputs.target == 'mobile' || inputs.target == 'all'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      ANDROID_ABI: ${{ inputs.android_abi }}
+      ARTIFACT_NAME: GiliGili-release-${{ inputs.android_abi }}.apk
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Prepare isolated Android SDK and JDK 21
+        run: |
+          mkdir -p .mobile/toolchains/sdk
+          cp -R "$ANDROID_HOME/licenses" .mobile/toolchains/sdk/
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$PWD/.mobile/toolchains/sdk" >> "$GITHUB_ENV"
+
+      - name: Install Android build tools and NSH
+        run: scripts/mobile/dev setup
+
+      - name: Build and verify APK
+        run: scripts/mobile/dev build release "$ANDROID_ABI"
+
+      - &upload-installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: dist/${{ env.ARTIFACT_NAME }}
+          archive: false
+          overwrite: true
+          if-no-files-found: error
+
+  apple:
+    name: ${{ matrix.platform }} / arm64 (unsigned)
+    if: inputs.target == 'ios' || inputs.target == 'tvos' || inputs.target == 'mobile' || inputs.target == 'all'
+    runs-on: macos-26
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.target == 'ios' && '["ios"]' || inputs.target == 'tvos' && '["tvos"]' || '["ios","tvos"]') }}
+    env:
+      GILIGILI_APPLE_PLATFORM: ${{ matrix.platform }}
+      ARTIFACT_NAME: GiliGili-${{ matrix.platform }}-release-device.app.zip
+    steps:
+      - *checkout
+      - name: Prepare Apple toolchain and NSH
+        run: scripts/mobile/tvos setup
+      - name: Build device app
+        run: scripts/mobile/tvos build release device
+      - *upload-installer
+
   linux_rife:
+    if: &linux inputs.target == 'linux' || inputs.target == 'desktop' || inputs.target == 'all'
     name: Linux RIFE
     runs-on: ubuntu-24.04
     container: ubuntu:22.04
@@ -34,10 +102,7 @@ jobs:
           curl --fail --silent --show-error https://sh.rustup.rs | sh -s -- -y --default-toolchain none --no-modify-path
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - &checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
+      - *checkout
 
       - &install-rust
         name: Install Rust toolchain
@@ -68,7 +133,7 @@ jobs:
         uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
         with:
           path: ${{ runner.temp }}/rife-sources
-          key: rife-sources-${{ env.RUST_TARGET }}-${{ hashFiles('scripts/build-rife') }}
+          key: rife-sources-${{ env.RUST_TARGET }}-${{ hashFiles('scripts/desktop/build-rife') }}
           restore-keys: rife-sources-${{ env.RUST_TARGET }}-
 
       - &cache-rife
@@ -76,7 +141,7 @@ jobs:
         if: runner.os != 'macOS' && runner.arch == 'X64'
         uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
         with:
-          key: rife-${{ env.BUILD_SYSTEM }}-${{ env.RUST_TARGET }}-${{ hashFiles('scripts/build-rife', 'tools/interpolation/**') }}
+          key: rife-${{ env.BUILD_SYSTEM }}-${{ env.RUST_TARGET }}-${{ hashFiles('scripts/desktop/build-rife', 'tools/interpolation/**') }}
           path: ${{ env.RIFE_ROOT }}
 
       - &sign-rife
@@ -86,7 +151,7 @@ jobs:
         shell: bash
         env:
           GILIGILI_SOURCE_CACHE: ${{ runner.temp }}/rife-sources
-        run: bash scripts/build-rife
+        run: bash scripts/desktop/build-rife
 
       - &upload-rife
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -99,11 +164,13 @@ jobs:
           if-no-files-found: error
 
   libmpv_x64:
+    if: *linux
     uses: ./.github/workflows/linux-libmpv.yml
     with:
       runner: ubuntu-24.04
 
   libmpv_arm64:
+    if: *linux
     uses: ./.github/workflows/linux-libmpv.yml
     with:
       runner: ubuntu-24.04-arm
@@ -132,7 +199,7 @@ jobs:
             libfontconfig-dev libgbm-dev libglib2.0-dev libssl-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev \
             libxpresent-dev libxrandr-dev libxss-dev \
             libasound2 libpulse0 libva-drm2 libva-x11-2 libvdpau1 libzimg2 liblcms2-2 \
-            libegl1 libgl1 libfribidi0 libharfbuzz0b libgnutls30
+            libegl1 libgl1 libvulkan1 libfribidi0 libharfbuzz0b libgnutls30
           python3 -m pip install --timeout 90 --no-deps meson==1.11.0
 
       - *install-rustup
@@ -189,7 +256,7 @@ jobs:
         shell: bash
         run: |
           image="$PWD/dist/$ARTIFACT_NAME"
-          tests=$(cargo test --profile ci --locked -p media-mpv --lib --no-run --message-format=json-render-diagnostics \
+          tests=$(cargo test --profile ci --locked -p media-mpv-desktop --lib --no-run --message-format=json-render-diagnostics \
             | jq -ers 'first(.[] | select(.reason == "compiler-artifact" and .executable) | .executable)')
           cd "$RUNNER_TEMP"
           "$image" --appimage-extract > /dev/null
@@ -212,14 +279,7 @@ jobs:
           custom=$(LD_PRELOAD="$lib/libva.so.2" "$probe/AppRun" LD_PRELOAD)
           test "$custom" = "$lib/libva.so.2"
 
-      - &upload-installer
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: ${{ env.ARTIFACT_NAME }}
-          path: dist/${{ env.ARTIFACT_NAME }}
-          archive: false
-          overwrite: true
-          if-no-files-found: error
+      - *upload-installer
 
   linux_arm64:
     needs: libmpv_arm64
@@ -255,26 +315,26 @@ jobs:
             ffmpeg imagemagick pulseaudio pulseaudio-utils xauth xvfb fonts-noto-cjk
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           flatpak-builder --user --install-deps-from=flathub --install-deps-only --assumeyes \
-            target/flatpak/build scripts/linux/top.wenmou.giligili.yml
+            target/flatpak/build scripts/desktop/linux/top.wenmou.giligili.yml
 
       - name: Cache Flatpak Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: . -> target/flatpak/cargo
-          key: flatpak-x64-${{ hashFiles('scripts/linux/*.yml') }}
+          key: flatpak-x64-${{ hashFiles('scripts/desktop/linux/*.yml') }}
           cache-bin: 'false'
 
       - name: Cache Flatpak playback libraries
         uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
         with:
           path: target/flatpak/state
-          key: flatpak-state-x64-${{ hashFiles('scripts/linux/*.yml', 'scripts/build-libmpv', 'scripts/fetch-source') }}
+          key: flatpak-state-x64-${{ hashFiles('scripts/desktop/linux/*.yml', 'scripts/desktop/linux/libmpv-vulkan.c', 'scripts/desktop/linux/libmpv-vulkan.patch', 'scripts/desktop/build-libmpv', 'scripts/desktop/fetch-source') }}
           restore-keys: flatpak-state-x64-
 
       - name: Build Flatpak
         run: |
           test -n "$GILIGILI_RIFE_PUBLIC_KEY"
-          bash scripts/linux/build-flatpak "dist/$ARTIFACT_NAME"
+          bash scripts/desktop/linux/build-flatpak "dist/$ARTIFACT_NAME"
 
       - name: Install Flatpak and test video and audio
         timeout-minutes: 5
@@ -288,11 +348,12 @@ jobs:
           pulseaudio --start --exit-idle-time=-1
           pactl load-module module-null-sink sink_name="$PULSE_SINK" rate=48000
           pactl set-default-sink "$PULSE_SINK"
-          dbus-run-session -- xvfb-run -a bash scripts/check-playback --flatpak top.wenmou.giligili
+          dbus-run-session -- xvfb-run -a bash scripts/desktop/check-playback --flatpak top.wenmou.giligili
 
       - *upload-installer
 
-  build:
+  windows:
+    if: inputs.target == 'windows' || inputs.target == 'desktop' || inputs.target == 'all'
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
@@ -300,9 +361,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
-            target: aarch64-apple-darwin
-            package: macos-arm64.dmg
           - runner: windows-2025
             target: x86_64-pc-windows-gnu
             package: windows-x64.exe
@@ -322,12 +380,7 @@ jobs:
     steps:
       - *checkout
 
-      - name: Install macOS build tools
-        if: runner.os == 'macOS'
-        run: brew install autoconf automake libtool pkgconf dylibbundler uv
-
       - name: Install MinGW and Vulkan loader
-        if: runner.os == 'Windows'
         id: msys2
         uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c
         with:
@@ -336,7 +389,6 @@ jobs:
           install: make diffutils tar xz curl
 
       - name: Install Windows playback dependencies
-        if: runner.os == 'Windows'
         shell: msys2 {0}
         run: |
           packages=(vulkan-loader vulkan-headers ninja pkgconf python-pip python-jinja libass lcms2 zimg libiconv zlib shaderc spirv-cross)
@@ -348,7 +400,6 @@ jobs:
           pacman -S --needed --noconfirm "${packages[@]/#/$MINGW_PACKAGE_PREFIX-}"
 
       - name: Configure MinGW
-        if: runner.os == 'Windows'
         shell: pwsh
         env:
           MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
@@ -369,17 +420,87 @@ jobs:
       - *upload-rife
       - *build-release
 
-      - &bundle-macos
-        name: Build macOS DMG
-        if: runner.os == 'macOS'
+      - name: Build Windows packages
+        shell: pwsh
+        env:
+          INNO_URL: https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe
+          INNO_SHA256: a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $inno = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          curl.exe --fail --location --retry 3 --output $inno $env:INNO_URL
+          if ((Get-FileHash $inno -Algorithm SHA256).Hash -ne $env:INNO_SHA256) {
+            throw 'Unexpected Inno Setup installer checksum'
+          }
+          $install = Start-Process $inno -ArgumentList '/VERYSILENT', '/NORESTART', '/SUPPRESSMSGBOXES', '/ALLUSERS' -Wait -PassThru
+          if ($install.ExitCode -ne 0) {
+            throw "Inno Setup installation exited with code $($install.ExitCode)."
+          }
+          $msix = @()
+          if ($env:WINDOWS_MSIX_NAME) { $msix += "dist/$env:WINDOWS_MSIX_NAME" }
+          cargo run --locked -p xtask -- bundle windows "$env:RELEASE_BINARY" "dist/$env:ARTIFACT_NAME" "$env:RELEASE_RESOURCES" "$env:MPV_DIR" "$env:MINGW_BIN" @msix
+
+      - *upload-installer
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: matrix.msix != ''
+        with:
+          name: ${{ env.WINDOWS_MSIX_NAME }}
+          path: dist/${{ env.WINDOWS_MSIX_NAME }}
+          archive: false
+          overwrite: true
+          if-no-files-found: error
+
+  macos:
+    if: inputs.target == 'macos' || inputs.target == 'desktop' || inputs.target == 'all'
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            package: macos-arm64.dmg
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            package: macos-x64.dmg
+    env:
+      BUILD_SYSTEM: ${{ matrix.runner }}
+      RUST_TARGET: ${{ matrix.target }}
+      ARTIFACT_NAME: giligili-${{ matrix.package }}
+      RELEASE_PROFILE: dist
+    steps:
+      - *checkout
+      - name: Install macOS build tools
+        if: runner.arch == 'ARM64'
+        run: brew install autoconf automake libtool pkgconf dylibbundler uv
+
+      - name: Install Intel macOS build tools
+        if: runner.arch == 'X64'
+        env:
+          MACPORTS_URL: https://github.com/macports/macports-base/releases/download/v2.12.7/MacPorts-2.12.7-15-Sequoia.pkg
+          MACPORTS_SHA256: 87b2e87ed7adc4aca947b42eb7ff991614cc0edfccb486237f2bbc75f28aae63
+        run: |
+          installer="$RUNNER_TEMP/macports.pkg"
+          curl --fail --location --retry 3 --output "$installer" "$MACPORTS_URL"
+          printf '%s  %s\n' "$MACPORTS_SHA256" "$installer" | shasum -a 256 --check
+          sudo installer -pkg "$installer" -target /
+          sudo /opt/local/bin/port -N sync
+          sudo /opt/local/bin/port -N install autoconf automake libtool pkgconfig nasm dylibbundler uv
+          echo /opt/local/bin >> "$GITHUB_PATH"
+      - *install-rust
+      - *cache-rust
+      - uses: ./.github/actions/build-libmpv
+      - *build-release
+      - name: Build macOS DMG
         shell: bash
         run: |
           mkdir -p dist
           cargo run --locked -p xtask -- bundle macos "$RELEASE_BINARY" "dist/$ARTIFACT_NAME" "$RELEASE_RESOURCES"
 
-      - &verify-macos
-        name: Verify macOS DMG and bundled playback library
-        if: runner.os == 'macOS'
+      - name: Verify macOS DMG and bundled playback library
         run: |
           image="dist/$ARTIFACT_NAME"
           mount="$RUNNER_TEMP/macos-dmg"
@@ -426,67 +547,6 @@ jobs:
           EOF
           "$RUNNER_TEMP/probe/MacOS/check"
 
-      - name: Build Windows packages
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          INNO_URL: https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe
-          INNO_SHA256: a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          $inno = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
-          curl.exe --fail --location --retry 3 --output $inno $env:INNO_URL
-          if ((Get-FileHash $inno -Algorithm SHA256).Hash -ne $env:INNO_SHA256) {
-            throw 'Unexpected Inno Setup installer checksum'
-          }
-          $install = Start-Process $inno -ArgumentList '/VERYSILENT', '/NORESTART', '/SUPPRESSMSGBOXES', '/ALLUSERS' -Wait -PassThru
-          if ($install.ExitCode -ne 0) {
-            throw "Inno Setup installation exited with code $($install.ExitCode)."
-          }
-          $msix = @()
-          if ($env:WINDOWS_MSIX_NAME) { $msix += "dist/$env:WINDOWS_MSIX_NAME" }
-          cargo run --locked -p xtask -- bundle windows "$env:RELEASE_BINARY" "dist/$env:ARTIFACT_NAME" "$env:RELEASE_RESOURCES" "$env:MPV_DIR" "$env:MINGW_BIN" @msix
-
-      - *upload-installer
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: matrix.msix != ''
-        with:
-          name: ${{ env.WINDOWS_MSIX_NAME }}
-          path: dist/${{ env.WINDOWS_MSIX_NAME }}
-          archive: false
-          overwrite: true
-          if-no-files-found: error
-
-  intel:
-    name: x86_64-apple-darwin
-    runs-on: macos-15-intel
-    timeout-minutes: 120
-    env:
-      BUILD_SYSTEM: macos-15-intel
-      RUST_TARGET: x86_64-apple-darwin
-      ARTIFACT_NAME: giligili-macos-x64.dmg
-      RELEASE_PROFILE: dist
-    steps:
-      - *checkout
-      - name: Install Intel macOS build tools
-        env:
-          MACPORTS_URL: https://github.com/macports/macports-base/releases/download/v2.12.7/MacPorts-2.12.7-15-Sequoia.pkg
-          MACPORTS_SHA256: 87b2e87ed7adc4aca947b42eb7ff991614cc0edfccb486237f2bbc75f28aae63
-        run: |
-          installer="$RUNNER_TEMP/macports.pkg"
-          curl --fail --location --retry 3 --output "$installer" "$MACPORTS_URL"
-          printf '%s  %s\n' "$MACPORTS_SHA256" "$installer" | shasum -a 256 --check
-          sudo installer -pkg "$installer" -target /
-          sudo /opt/local/bin/port -N sync
-          sudo /opt/local/bin/port -N install autoconf automake libtool pkgconfig nasm dylibbundler uv
-          echo /opt/local/bin >> "$GITHUB_PATH"
-      - *install-rust
-      - *cache-rust
-      - uses: ./.github/actions/build-libmpv
-      - *build-release
-      - *bundle-macos
-      - *verify-macos
       - *upload-installer
 
   verify_appimage:
@@ -510,7 +570,7 @@ jobs:
         shell: bash
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends libegl1 libgl1 libgbm1 libglib2.0-0 libfontconfig1 libx11-xcb1 libwayland-client0
+          apt-get install -y --no-install-recommends libegl1 libgl1 libgbm1 libvulkan1 libglib2.0-0 libfontconfig1 libx11-xcb1 libwayland-client0
           images=(package/*)
           test "${#images[@]}" -eq 1
           chmod +x "${images[0]}"
@@ -566,7 +626,7 @@ jobs:
           install -d -o packager "$BUILDDIR" "$CARGO_HOME" target dist
           runuser -u packager -- cargo build --locked -p xtask --target-dir "$BUILDDIR/xtask"
           runuser -u packager -- "$BUILDDIR/xtask/debug/xtask" aur deps "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$PWD/dist"
-          arch_build_env=$({ pacman -Q; sha256sum /etc/makepkg.conf /etc/makepkg.conf.d/*.conf scripts/aur/PKGBUILD; } | sha256sum)
+          arch_build_env=$({ pacman -Q; sha256sum /etc/makepkg.conf /etc/makepkg.conf.d/*.conf scripts/desktop/aur/PKGBUILD; } | sha256sum)
           printf 'ARCH_BUILD_ENV=%s\nCARGO_TARGET_DIR=%s/target\n' "${arch_build_env%% *}" "$PWD" >> "$GITHUB_ENV"
 
       - name: Cache Arch Rust dependencies
@@ -656,7 +716,7 @@ jobs:
 
       - name: Test application and playback libraries
         if: matrix.suite == 'core'
-        run: cargo test --profile ci --locked -p app-core -p media-core -p media-mpv --lib -- --test-threads=1
+        run: cargo test --profile ci --locked -p app-core -p media-core -p media-mpv -p media-mpv-desktop --lib -- --test-threads=1
 
       - name: Build desktop client and playback tests
         if: matrix.suite == 'desktop'
@@ -665,7 +725,7 @@ jobs:
       - name: Check playback controls, video and audio
         if: matrix.suite == 'desktop'
         timeout-minutes: 4
-        run: xvfb-run -a bash scripts/linux/test-playback
+        run: xvfb-run -a bash scripts/desktop/linux/test-playback
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: "!cancelled() && matrix.suite == 'desktop'"
