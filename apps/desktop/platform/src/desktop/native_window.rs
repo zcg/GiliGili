@@ -628,6 +628,30 @@ pub(super) fn is_frontmost(window: &Window) -> bool {
 }
 
 #[cfg(windows)]
+const DWMWA_USE_HOSTBACKDROPBRUSH: u32 = 17;
+#[cfg(windows)]
+const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+#[cfg(windows)]
+const DWMSBT_NONE: u32 = 1;
+#[cfg(windows)]
+const DWMSBT_MAINWINDOW: u32 = 2;
+#[cfg(windows)]
+const DWMSBT_TRANSIENTWINDOW: u32 = 3;
+#[cfg(windows)]
+const DWMSBT_TABBEDWINDOW: u32 = 4;
+#[cfg(windows)]
+const WCA_ACCENT_POLICY: u32 = 19;
+#[cfg(windows)]
+const ACCENT_DISABLED: u32 = 0;
+#[cfg(windows)]
+const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
+
+#[cfg(windows)]
+fn accent_color(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    ((a as u32) << 24) | ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
+}
+
+#[cfg(windows)]
 pub(super) fn apply_window_material(window: &Window, material: WindowMaterial, dark: bool) {
     use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 
@@ -637,10 +661,6 @@ pub(super) fn apply_window_material(window: &Window, material: WindowMaterial, d
     let material = material.effective();
     let system_backdrop = WindowMaterial::supports_mica();
     unsafe {
-        if system_backdrop {
-            clear_window_composition(hwnd);
-            set_system_backdrop(hwnd, 0);
-        }
         let dark_mode: i32 = i32::from(dark);
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -650,47 +670,82 @@ pub(super) fn apply_window_material(window: &Window, material: WindowMaterial, d
         );
         match material {
             WindowMaterial::Solid => {
-                clear_window_composition(hwnd);
+                set_legacy_accent(hwnd, ACCENT_DISABLED, 0);
                 if system_backdrop {
-                    set_system_backdrop(hwnd, 0);
+                    set_host_backdrop_brush(hwnd, false);
+                    set_system_backdrop(hwnd, DWMSBT_NONE);
                 }
             }
-            WindowMaterial::Mica => {
+            WindowMaterial::Mica | WindowMaterial::MicaAlt | WindowMaterial::Acrylic => {
                 if system_backdrop {
-                    set_system_backdrop(hwnd, 2);
+                    set_legacy_accent(hwnd, ACCENT_DISABLED, 0);
+                    set_host_backdrop_brush(hwnd, true);
+                    let backdrop = match material {
+                        WindowMaterial::Mica => DWMSBT_MAINWINDOW,
+                        WindowMaterial::MicaAlt => DWMSBT_TABBEDWINDOW,
+                        _ => DWMSBT_TRANSIENTWINDOW,
+                    };
+                    set_system_backdrop(hwnd, backdrop);
+                } else {
+                    let tint = if dark {
+                        accent_color(20, 20, 20, 0xCC)
+                    } else {
+                        accent_color(243, 243, 243, 0xCC)
+                    };
+                    set_legacy_accent(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, tint);
                 }
             }
-            WindowMaterial::MicaAlt => {
+            WindowMaterial::AcrylicThin => {
                 if system_backdrop {
-                    set_system_backdrop(hwnd, 4);
+                    set_host_backdrop_brush(hwnd, false);
+                    set_system_backdrop(hwnd, DWMSBT_NONE);
                 }
-            }
-            WindowMaterial::Acrylic => {
-                if system_backdrop {
-                    set_system_backdrop(hwnd, 3);
-                }
+                let tint = if dark {
+                    accent_color(20, 20, 20, 0x40)
+                } else {
+                    accent_color(243, 243, 243, 0xCC)
+                };
+                set_legacy_accent(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, tint);
             }
         }
     }
 }
 
 #[cfg(windows)]
-unsafe fn set_system_backdrop(hwnd: windows_sys::Win32::Foundation::HWND, backdrop: i32) {
+unsafe fn set_host_backdrop_brush(hwnd: windows_sys::Win32::Foundation::HWND, enabled: bool) {
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 
-    const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+    let value: i32 = i32::from(enabled);
     unsafe {
         let _ = DwmSetWindowAttribute(
             hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            &backdrop as *const _ as *const _,
+            DWMWA_USE_HOSTBACKDROPBRUSH,
+            &value as *const _ as *const _,
             std::mem::size_of::<i32>() as u32,
         );
     }
 }
 
 #[cfg(windows)]
-unsafe fn clear_window_composition(hwnd: windows_sys::Win32::Foundation::HWND) {
+unsafe fn set_system_backdrop(hwnd: windows_sys::Win32::Foundation::HWND, backdrop: u32) {
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &backdrop as *const _ as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+#[cfg(windows)]
+unsafe fn set_legacy_accent(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    state: u32,
+    gradient_color: u32,
+) {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 
     #[repr(C)]
@@ -724,13 +779,13 @@ unsafe fn clear_window_composition(hwnd: windows_sys::Win32::Foundation::HWND) {
     };
     let set_attribute: SetWindowCompositionAttribute = unsafe { std::mem::transmute(proc) };
     let accent = AccentPolicy {
-        accent_state: 0,
+        accent_state: state,
         accent_flags: 0,
-        gradient_color: 0,
+        gradient_color,
         animation_id: 0,
     };
     let mut data = WindowCompositionAttribData {
-        attrib: 19,
+        attrib: WCA_ACCENT_POLICY,
         pv_data: &accent as *const _ as *mut core::ffi::c_void,
         cb_data: std::mem::size_of::<AccentPolicy>(),
     };

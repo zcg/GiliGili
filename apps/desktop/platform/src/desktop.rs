@@ -73,31 +73,68 @@ pub enum WindowMaterial {
     Mica,
     MicaAlt,
     Acrylic,
+    AcrylicThin,
 }
 
 impl WindowMaterial {
-    pub const ALL: [(Self, &'static str); 4] = [
+    pub const ALL: [(Self, &'static str); 5] = [
         (Self::Solid, "纯色"),
         (Self::Mica, "Mica"),
         (Self::MicaAlt, "Mica Alt"),
         (Self::Acrylic, "Acrylic"),
+        (Self::AcrylicThin, "薄亚克力"),
     ];
 
     pub fn is_solid(&self) -> bool {
         *self == Self::Solid
     }
 
-    #[cfg(windows)]
     pub(super) fn supports_mica() -> bool {
-        use std::sync::OnceLock;
-        use windows::Wdk::System::SystemServices::RtlGetVersion;
+        #[cfg(windows)]
+        {
+            use std::sync::OnceLock;
+            use windows::Wdk::System::SystemServices::RtlGetVersion;
 
-        static SUPPORTED: OnceLock<bool> = OnceLock::new();
-        *SUPPORTED.get_or_init(|| {
-            let mut version = unsafe { std::mem::zeroed() };
-            let status = unsafe { RtlGetVersion(&mut version) };
-            status.is_ok() && version.dwBuildNumber >= 22621
-        })
+            static SUPPORTED: OnceLock<bool> = OnceLock::new();
+            *SUPPORTED.get_or_init(|| {
+                let mut version = unsafe { std::mem::zeroed() };
+                let status = unsafe { RtlGetVersion(&mut version) };
+                status.is_ok() && version.dwBuildNumber >= 22621
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    fn high_contrast() -> bool {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
+
+            #[repr(C)]
+            struct HighContrastW {
+                cb_size: u32,
+                dw_flags: u32,
+                lpsz_default_scheme: *mut u16,
+            }
+
+            const HCF_HIGHCONTRASTON: u32 = 0x0000_0001;
+            let mut data = HighContrastW {
+                cb_size: std::mem::size_of::<HighContrastW>() as u32,
+                dw_flags: 0,
+                lpsz_default_scheme: std::ptr::null_mut(),
+            };
+            unsafe {
+                SystemParametersInfoW(SPI_GETHIGHCONTRAST, data.cb_size, (&raw mut data).cast(), 0) != 0
+                    && data.dw_flags & HCF_HIGHCONTRASTON != 0
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
 
     pub fn default_effect(self, dark: bool) -> u8 {
@@ -109,6 +146,8 @@ impl WindowMaterial {
             (Self::MicaAlt, false) => 35,
             (Self::Acrylic, true) => 78,
             (Self::Acrylic, false) => 82,
+            (Self::AcrylicThin, true) => 86,
+            (Self::AcrylicThin, false) => 88,
         }
     }
 
@@ -121,6 +160,8 @@ impl WindowMaterial {
             (Self::MicaAlt, false) => 60,
             (Self::Acrylic, true) => 28,
             (Self::Acrylic, false) => 38,
+            (Self::AcrylicThin, true) => 32,
+            (Self::AcrylicThin, false) => 42,
         }
     }
 
@@ -131,10 +172,14 @@ impl WindowMaterial {
             Self::Solid
         }
         #[cfg(windows)]
-        if matches!(self, Self::Mica | Self::MicaAlt) && !Self::supports_mica() {
-            Self::Acrylic
-        } else {
-            self
+        {
+            if Self::high_contrast() {
+                Self::Solid
+            } else if matches!(self, Self::Mica | Self::MicaAlt) && !Self::supports_mica() {
+                Self::Acrylic
+            } else {
+                self
+            }
         }
     }
 
@@ -143,7 +188,8 @@ impl WindowMaterial {
             Self::Solid => WindowBackgroundAppearance::Opaque,
             Self::Mica => WindowBackgroundAppearance::MicaBackdrop,
             Self::MicaAlt => WindowBackgroundAppearance::MicaAltBackdrop,
-            Self::Acrylic => WindowBackgroundAppearance::Blurred,
+            Self::Acrylic if Self::supports_mica() => WindowBackgroundAppearance::MicaBackdrop,
+            Self::Acrylic | Self::AcrylicThin => WindowBackgroundAppearance::Blurred,
         }
     }
 }
