@@ -31,6 +31,7 @@ use super::{RenderContext, end_param, param, render_image};
 const D3D11_INIT_PARAMS: sys::mpv_render_param_type = 21;
 const D3D11_FBO: sys::mpv_render_param_type = 22;
 const MAX_SLOTS: usize = 3;
+const MAX_SHARED_FAILURES: u32 = 5;
 
 #[repr(C)]
 struct D3d11InitParams {
@@ -50,6 +51,7 @@ pub(super) struct D3d11Renderer<'mpv> {
     layout: Option<([u32; 2], i64, bool)>,
     pub(super) max_size: u32,
     redraw: bool,
+    shared_failures: u32,
 }
 
 enum Output {
@@ -113,6 +115,7 @@ impl<'mpv> D3d11Renderer<'mpv> {
             layout: None,
             max_size,
             redraw: false,
+            shared_failures: 0,
         })
     }
 
@@ -198,11 +201,17 @@ impl<'mpv> D3d11Renderer<'mpv> {
             };
             match frame {
                 Ok(frame) => {
+                    self.shared_failures = 0;
                     self.layout = Some(layout);
                     self.redraw = false;
                     return Ok(Some(frame));
                 }
                 Err(error) => {
+                    self.shared_failures = self.shared_failures.saturating_add(1);
+                    if self.shared_failures < MAX_SHARED_FAILURES {
+                        self.redraw = true;
+                        return Ok(None);
+                    }
                     eprintln!("视频共享失败（{error}），已切换到 D3D11 像素输出");
                     self.output = Output::Pixels(None);
                     if pq {
