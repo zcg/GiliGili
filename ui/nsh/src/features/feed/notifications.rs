@@ -236,7 +236,7 @@ pub(super) fn page(
             p.reset_page();
             if let Some(uid) = initial.replace(None) {
                 p.selected.set(Some(MessagePage::Chat(
-                    app_core::messages::ConversationId::direct(uid),
+                    app_core::messages::ConversationId::Direct(uid),
                     b.creator.title(uid),
                 )));
             }

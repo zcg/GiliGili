@@ -227,9 +227,8 @@ impl Timer {
                     .then(|| minutes.to_string())
             }),
             on_event: Box::new(cx.processor(|timer, event, _, cx| {
-                if let TickSliderEvent::Change(minutes) = event
-                    && matches!(timer.state, State::Idle)
-                {
+                let TickSliderEvent::Change(minutes) = event;
+                if matches!(timer.state, State::Idle) {
                     timer.duration = Duration::from_mins(minutes.into());
                     timer.editing = false;
                     timer.error = None;
@@ -432,7 +431,6 @@ fn countdown_locks_duration_until_cancelled_or_replaced_by_episode_end() {
         let slider = timer.update(cx, |timer, cx| timer.duration_slider(cx));
         let choose = |minutes, window: &mut Window, cx: &mut App| {
             (slider.on_event)(TickSliderEvent::Change(minutes), window, cx);
-            (slider.on_event)(TickSliderEvent::Release, window, cx);
         };
         choose(15, window, cx);
         let deadline = timer.update(cx, |timer, cx| {

@@ -20,7 +20,7 @@ pub struct NotePage {
 
 impl crate::VideoDetail {
     pub fn note_editor_url(&self) -> Option<Url> {
-        let oid = self.aid()?.to_string();
+        let oid = self.aid?.to_string();
         Url::parse_with_params(
             &format!("{SITE}h5/note-app"),
             [

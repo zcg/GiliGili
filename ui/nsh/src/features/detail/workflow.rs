@@ -367,19 +367,10 @@ impl Details {
             (Focus::MainComment(i), "menu" | "right") if self.workspace.actions().is_some() => {
                 Focus::CommentAction(i, Interaction::Like)
             }
-            (Focus::CommentAction(i, Interaction::Like), "right") => {
-                Focus::CommentAction(i, Interaction::Reply)
-            }
-            (Focus::CommentAction(i, Interaction::Reply), "left") => {
-                Focus::CommentAction(i, Interaction::Like)
-            }
-            (Focus::CommentAction(_, Interaction::Reply), "right") if related > 0 => {
-                Focus::Recommendation(0)
-            }
-            (Focus::CommentAction(_, Interaction::Reply), "right") => side,
-            (Focus::CommentAction(i, _), "left" | "menu") => Focus::MainComment(i),
-            (Focus::CommentAction(i, _), "up" | "down") => {
-                Focus::MainComment(step(i, comments, key))
+            (Focus::CommentAction(i, action), key)
+                if let Some(next) = comment_action_nav(i, action, key, comments, related, side) =>
+            {
+                next
             }
             (Focus::CommentAction(i, action), "ok") => {
                 self.discussion
@@ -441,9 +432,7 @@ impl Details {
             {
                 let offset = self.main_offset.get().max(0.);
                 let height = self.inline.get_untracked().summary_h;
-                let end = (self.byline_height.get()
-                    - height * if self.tablet_upload() { 1. } else { 0.7 })
-                .max(0.);
+                let end = (self.byline_height.get() - height * 0.7).max(0.);
                 let delta = height * if key.starts_with("page") { 0.8 } else { 0.4 };
                 let forward = matches!(key, "down" | "pageDown");
                 if forward && offset >= end - 1. {
@@ -531,11 +520,79 @@ impl Details {
     }
 }
 
+fn comment_action_nav(
+    i: usize,
+    action: Interaction,
+    key: &str,
+    comments: usize,
+    related: usize,
+    side: Focus,
+) -> Option<Focus> {
+    Some(match (action, key) {
+        (Interaction::Like, "right") => Focus::CommentAction(i, Interaction::Dislike),
+        (Interaction::Dislike, "right") => Focus::CommentAction(i, Interaction::Reply),
+        (Interaction::Dislike, "left") => Focus::CommentAction(i, Interaction::Like),
+        (Interaction::Reply, "left") => Focus::CommentAction(i, Interaction::Dislike),
+        (Interaction::Reply, "right") if related > 0 => Focus::Recommendation(0),
+        (Interaction::Reply, "right") => side,
+        (_, "left" | "menu") => Focus::MainComment(i),
+        (_, "up" | "down") => Focus::MainComment(step(i, comments, key)),
+        _ => return None,
+    })
+}
+
 fn step(i: usize, count: usize, key: &str) -> usize {
     let delta = if key.starts_with("page") { 5 } else { 1 };
     if matches!(key, "up" | "pageUp") {
         i.saturating_sub(delta)
     } else {
         (i + delta).min(count.saturating_sub(1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comment_action_keyboard_navigation_steps_through_like_dislike_and_reply() {
+        let side = Focus::Tab(0);
+        assert!(
+            comment_action_nav(0, Interaction::Like, "right", 3, 2, side)
+                == Some(Focus::CommentAction(0, Interaction::Dislike))
+        );
+        assert!(
+            comment_action_nav(0, Interaction::Dislike, "right", 3, 2, side)
+                == Some(Focus::CommentAction(0, Interaction::Reply))
+        );
+        assert!(
+            comment_action_nav(0, Interaction::Reply, "right", 3, 2, side)
+                == Some(Focus::Recommendation(0))
+        );
+        assert!(comment_action_nav(0, Interaction::Reply, "right", 3, 0, side) == Some(side));
+        assert!(
+            comment_action_nav(0, Interaction::Reply, "left", 3, 2, side)
+                == Some(Focus::CommentAction(0, Interaction::Dislike))
+        );
+        assert!(
+            comment_action_nav(0, Interaction::Dislike, "left", 3, 2, side)
+                == Some(Focus::CommentAction(0, Interaction::Like))
+        );
+        assert!(
+            comment_action_nav(0, Interaction::Like, "left", 3, 2, side)
+                == Some(Focus::MainComment(0))
+        );
+        assert!(
+            comment_action_nav(1, Interaction::Dislike, "menu", 3, 2, side)
+                == Some(Focus::MainComment(1))
+        );
+        assert!(
+            comment_action_nav(1, Interaction::Dislike, "down", 3, 2, side)
+                == Some(Focus::MainComment(2))
+        );
+        assert!(
+            comment_action_nav(1, Interaction::Dislike, "up", 3, 2, side)
+                == Some(Focus::MainComment(0))
+        );
     }
 }

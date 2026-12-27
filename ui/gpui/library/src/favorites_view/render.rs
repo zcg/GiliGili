@@ -107,7 +107,7 @@ impl FavoritesView {
     }
 
     fn favorite_menu(&self, cx: &Context<Self>) -> impl IntoElement {
-        let sortable = self.folders.iter().filter(|folder| !folder.is_default()).count() >= 2;
+        let sortable = self.folders.iter().filter(|folder| !folder.default_folder).count() >= 2;
         let view = cx.weak_entity();
         more_button("favorite-actions")
             .h(CONTROL_HEIGHT)
@@ -634,7 +634,7 @@ impl FavoritesView {
     }
 
     fn editor(&self, editor: &Editor, cx: &Context<Self>) -> Div {
-        let locked = editor.folder.as_ref().is_some_and(Folder::is_default);
+        let locked = editor.folder.as_ref().is_some_and(|folder| folder.default_folder);
         let busy = self.busy();
         let selected_cover = editor
             .local_cover
@@ -847,7 +847,7 @@ fn choice(id: impl Into<gpui_kit::ElementId>, label: &'static str, selected: boo
 }
 
 fn folder_summary(folder: &Folder) -> String {
-    let privacy = if folder.is_public() { "公开" } else { "私密" };
+    let privacy = if folder.public { "公开" } else { "私密" };
     format!("{privacy} · {} 个视频", folder.media_count)
 }
 

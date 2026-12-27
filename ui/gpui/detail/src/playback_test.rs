@@ -123,15 +123,13 @@ impl DetailView {
                 jump.to
             }
             Step::Refresh => {
+                if self.refreshing() {
+                    return Err(io::Error::other("正在播放时刷新按钮仍在加载"));
+                }
                 let Some(active) = self.playback.active() else {
                     return Err(io::Error::other("刷新时未在播放"));
                 };
-                let status = &active.status;
-                if self.playback_kind().is_local_file() {
-                    0.
-                } else {
-                    status.position
-                }
+                active.status.position
             }
         };
         self.probe = Some(Sample {
@@ -145,6 +143,9 @@ impl DetailView {
             av_offsets_ms: Vec::new(),
         });
         if matches!(step, Step::Refresh) {
+            if !self.is_theater(window) {
+                self.toggle_theater(window, cx);
+            }
             self.refresh_page(window, cx);
         }
         Ok(())

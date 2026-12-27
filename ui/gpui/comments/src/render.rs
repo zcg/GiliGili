@@ -71,7 +71,9 @@ const SIDEBAR_REPLY_INDENT: Rems = rem(SIDEBAR_AVATAR_SIZE + SIDEBAR_COMMENT_GAP
 const REPLY_TEXT_INDENT: Rems = rem(REPLY_AVATAR_SIZE + COMMENT_GAP);
 const TREE_INDENT: Rems = rem(60.);
 const TREE_PADDING: Rems = rem(12.);
+const REPLY_ICON: &str = "undo";
 const COMMENT_CARD: &str = "comment-card";
+const SCROLLBAR_GUTTER: Pixels = px(ui::theme::SCROLLBAR_TRACK_WIDTH);
 const THREAD_PADDING: Rems = rems(0.75);
 const PAGE_PADDING: Rems = rems(1.);
 const COMMENTS_MAX_WIDTH: Pixels = px(ui_core::preferences::DEFAULT_COMMENT_WIDTH);
@@ -94,7 +96,14 @@ fn sidebar_viewport(
     section: impl IntoElement,
 ) -> Div {
     frame
-        .scroll_area(scroll, div().id("player-sidebar-comments-scroll").child(section), true)
+        .scroll_area(
+            scroll,
+            div()
+                .id("player-sidebar-comments-scroll")
+                .pr(SCROLLBAR_GUTTER)
+                .child(section),
+            true,
+        )
         .size_full()
 }
 
@@ -339,7 +348,10 @@ impl Render for CommentsView {
 impl CommentsView {
     pub(super) fn content_width(&self, window: &Window) -> Pixels {
         let width = px(self.width);
-        if self.resizable_width && self.scroll.presentation == super::CommentsPresentation::Page {
+        if self.scroll.presentation == super::CommentsPresentation::PlayerSidebar {
+            return (width - SCROLLBAR_GUTTER).clamp(px(1.), COMMENTS_MAX_WIDTH);
+        }
+        if self.resizable_width {
             return width.max(px(1.));
         }
         let width = if self.content.source().is_none() {
@@ -931,7 +943,6 @@ impl CommentsView {
                 None => panel.child(header),
                 Some(thread) => {
                     let (height, measurement) = self.scroll.active().thread_viewport(window);
-                    let width = width - THREAD_PADDING.to_pixels(window.rem_size()) * 2.;
                     panel
                         .max_h(height)
                         .relative()
@@ -970,7 +981,13 @@ impl CommentsView {
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let body = div().min_w_0().min_h_0().flex().flex_col().px(THREAD_PADDING).pb_2();
+        let left = THREAD_PADDING.to_pixels(window.rem_size());
+        let right = match self.scroll.presentation {
+            super::CommentsPresentation::Page => left,
+            super::CommentsPresentation::PlayerSidebar => Pixels::ZERO,
+        };
+        let width = width - left - right;
+        let body = div().min_w_0().min_h_0().flex().flex_col().pl(left).pr(right).pb_2();
         let data = match &thread.data {
             Load::Loading => {
                 return body
@@ -1356,7 +1373,8 @@ impl CommentsView {
                 .into_any_element()
         };
         let busy = self.work.is_some() || self.request_in_flight() || self.thread_request.is_some();
-        let vote = |target, label, key, icon| {
+        let (likes, like_label) = comment_likes(row.likes, row.vote == Vote::Like);
+        let vote = |target, label: &str, key, icon| {
             let previous = row.vote;
             let active = previous == target;
             self.action_with_hint(
@@ -1370,58 +1388,47 @@ impl CommentsView {
                     None
                 },
             )
-            .when(target == Vote::Dislike, |button| button.w_6().px_0())
-            .when(target == Vote::Like, |button| {
-                button.pl_0().child(
-                    div()
-                        .font_features(ui::tabular_numbers())
-                        .child(ui::grouped_count(row.likes)),
-                )
-            })
             .disabled(busy)
             .on_click(
                 cx.listener(move |view, _, window, cx| view.vote(id, previous, target, window, cx)),
             )
         };
         let reply = row.clone();
-        let reply_hint = row_hint(CommentCommand::Reply);
-        let reply_button = if in_sidebar && reply_hint.is_none() {
-            self.row_button("reply-to-comment")
-                .px_1p5()
-                .text_xs()
-                .text_color(muted)
-                .accessibility_label("回复")
-                .child("回复")
-        } else {
-            self.action_with_hint("reply-to-comment", "chat-lines", "回复", false, reply_hint)
-                .child("回复")
-        }
-        .disabled(self.work.is_some())
-        .on_click(cx.listener(move |view, _, window, cx| view.reply_to(&reply, window, cx)));
+        let reply_button = self
+            .action_with_hint(
+                "reply-to-comment",
+                REPLY_ICON,
+                "回复",
+                false,
+                row_hint(CommentCommand::Reply),
+            )
+            .w_6()
+            .px_0()
+            .disabled(self.work.is_some())
+            .on_click(cx.listener(move |view, _, window, cx| view.reply_to(&reply, window, cx)));
         let mut operations =
             flow()
                 .w_full()
                 .gap_x_1()
-                .child(vote(
-                    Vote::Like,
-                    if row.vote == Vote::Like {
-                        "取消点赞"
-                    } else {
-                        "点赞"
-                    },
-                    "comment-like",
-                    "thumbs-up",
-                ))
-                .child(vote(
-                    Vote::Dislike,
-                    if row.vote == Vote::Dislike {
-                        "取消点踩"
-                    } else {
-                        "点踩"
-                    },
-                    "comment-dislike",
-                    "thumbs-down",
-                ))
+                .child(
+                    vote(Vote::Like, &like_label, "comment-like", "thumbs-up")
+                        .pl_0()
+                        .child(div().font_features(ui::tabular_numbers()).child(likes)),
+                )
+                .child(
+                    vote(
+                        Vote::Dislike,
+                        if row.vote == Vote::Dislike {
+                            "取消点踩"
+                        } else {
+                            "点踩"
+                        },
+                        "comment-dislike",
+                        "thumbs-down",
+                    )
+                    .w_6()
+                    .px_0(),
+                )
                 .child(reply_button)
                 .when(long || row.folded, |bar| {
                     let (icon, label) = expansion_action(expanded);
@@ -2209,6 +2216,18 @@ fn comment_input(
         })
 }
 
+fn comment_likes(count: u64, liked: bool) -> (String, String) {
+    let action = if liked { "取消点赞" } else { "点赞" };
+    let exact = ui::grouped_count(count);
+    let label = format!("{action} {exact}");
+    let visible = if count < 10_000 {
+        exact
+    } else {
+        ui::abbreviated_count(count)
+    };
+    (visible, label)
+}
+
 fn comment_meta_text(time: &str, location: Option<&str>) -> String {
     match location.map(str::trim).filter(|loc| !loc.is_empty()) {
         Some(location) => format!("{time} · {location}"),
@@ -2225,9 +2244,8 @@ fn reply_row<E: IntoElement>(
     travel: Pixels,
     card: impl FnOnce(Pixels) -> E,
 ) -> AnyElement {
-    let scrollbar = px(ui::theme::SCROLLBAR_TRACK_WIDTH);
-    let row = div().w_full().max_w(width).pr(scrollbar);
-    let card = card((width - scrollbar).max(px(1.)));
+    let row = div().w_full().max_w(width).pr(SCROLLBAR_GUTTER);
+    let card = card((width - SCROLLBAR_GUTTER).max(px(1.)));
     if travel == Pixels::ZERO {
         row.child(card)
     } else {
@@ -2437,6 +2455,14 @@ mod tests {
     }
 
     #[test]
+    fn comment_likes_compact_at_ten_thousand_and_keep_the_exact_action_label() {
+        assert_eq!(comment_likes(9_999, false), ("9,999".into(), "点赞 9,999".into()));
+        assert_eq!(comment_likes(10_000, false), ("1.0万".into(), "点赞 10,000".into()));
+        assert_eq!(comment_likes(245_411, false), ("24.5万".into(), "点赞 245,411".into()));
+        assert_eq!(comment_likes(313_099, true), ("31.3万".into(), "取消点赞 313,099".into()));
+    }
+
+    #[test]
     fn comment_meta_text_never_emits_a_leading_dot() {
         assert_eq!(comment_meta_text("2020-03-23 16:15", None), "2020-03-23 16:15");
         assert_eq!(comment_meta_text("2020-03-23 16:15", Some("  ")), "2020-03-23 16:15");
@@ -2444,10 +2470,16 @@ mod tests {
     }
 
     #[test]
-    fn comment_expansion_uses_registered_directional_icons() -> Result<(), &'static str> {
+    fn comment_actions_use_registered_icons() -> Result<(), &'static str> {
         use gpui_kit::AssetSource;
         use ui::icons::Icons;
 
+        assert!(
+            Icons
+                .load(&format!("iconoir/{REPLY_ICON}.svg"))
+                .map_err(|_| "loading reply icon failed")?
+                .is_some()
+        );
         for (expanded, arrow) in [(false, IconName::ChevronDown), (true, IconName::ChevronUp)] {
             let (icon, _) = expansion_action(expanded);
             let path = format!("iconoir/{icon}.svg");
@@ -2500,6 +2532,47 @@ mod tests {
                 )
             });
             assert_eq!(scroll.bounds().size, panel);
+        }
+    }
+
+    #[test]
+    fn sidebar_text_and_trailing_actions_share_one_scrollbar_gutter() {
+        use gpui_kit::{ScrollHandle, canvas, point, size};
+
+        struct Feed(ScrollHandle, Rc<Cell<Pixels>>);
+
+        impl Render for Feed {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let right = self.1.clone();
+                let time = canvas(|_, _, _| {}, move |bounds, _, _, _| right.set(bounds.right()))
+                    .w(px(80.))
+                    .h(px(16.))
+                    .ml_auto();
+                sidebar_viewport(
+                    &ui::scroll_latch::ScrollLatch::default().frame(),
+                    &self.0,
+                    div()
+                        .w_full()
+                        .child(flow().w_full().child(time))
+                        .child("很长的侧栏评论".repeat(32)),
+                )
+            }
+        }
+
+        let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+        app.update(gpui_kit::init);
+        let cx = app.add_empty_window();
+        for width in [px(270.), px(360.)] {
+            let scroll = ScrollHandle::new();
+            let edge = Rc::new(Cell::new(Pixels::ZERO));
+            let feed = cx.update(|_, cx| cx.new(|_| Feed(scroll.clone(), edge.clone())));
+            cx.draw(point(px(0.), px(0.)), size(width, px(160.)), |_, _| {
+                div().size_full().child(feed)
+            });
+            let limit = width - px(ui::theme::SCROLLBAR_TRACK_WIDTH);
+            assert_eq!(scroll.bounds().size.width, width);
+            assert_eq!(edge.get(), limit);
+            assert!(scroll.max_offset().y > Pixels::ZERO);
         }
     }
 

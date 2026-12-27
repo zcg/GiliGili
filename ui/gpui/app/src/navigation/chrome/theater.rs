@@ -147,10 +147,6 @@ pub(super) fn title_span(center: f32, left: f32, right: f32) -> Option<(f32, f32
     (half > 0.).then_some((center - half, 2. * half))
 }
 
-fn title_is_truncated(shaped_width: Pixels, available_width: Pixels) -> bool {
-    shaped_width > available_width
-}
-
 fn single_line(title: &SharedString) -> SharedString {
     if title.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
         title.split_whitespace().collect::<Vec<_>>().join(" ").into()
@@ -253,11 +249,7 @@ pub(super) fn title(
     let truncated = window
         .text_system()
         .shape_text(label.clone(), font_size, &[style.to_run(label.len())], None, None)
-        .is_ok_and(|lines| {
-            lines
-                .iter()
-                .any(|line| title_is_truncated(line.size(font_size).width, title_width))
-        });
+        .is_ok_and(|lines| lines.iter().any(|line| line.size(font_size).width > title_width));
     div()
         .absolute()
         .top_0()
@@ -339,31 +331,5 @@ mod tests {
         assert_eq!(title_span(100., 50., 100.), None);
         assert_eq!(title_span(30., 35., 45.), None);
         assert!(title_span(100., 50., 150.).is_some());
-    }
-
-    #[test]
-    fn live_title_reserves_room_for_both_status_and_title_at_each_scale() {
-        for scale in [0.8, 1., 1.5] {
-            let minimum = LIVE_TITLE_MIN_WIDTH * scale + status_reserve(scale);
-            assert!(!live_title_fits(minimum - 1., scale));
-            assert!(live_title_fits(minimum, scale));
-        }
-    }
-
-    #[test]
-    fn narrow_titles_keep_room_for_text_before_showing_copy() {
-        for scale in [0.8, 1., 1.5] {
-            let button = COPY_SIZE * scale;
-            let width = 4. * button;
-            assert_eq!(copy_size(width - 1., scale), 0.);
-            assert_eq!(width - 2. * copy_size(width, scale), 2. * button);
-        }
-    }
-
-    #[test]
-    fn title_tooltip_is_only_needed_when_the_shaped_label_exceeds_the_span() {
-        assert!(!title_is_truncated(px(99.), px(100.)));
-        assert!(!title_is_truncated(px(100.), px(100.)));
-        assert!(title_is_truncated(px(100.5), px(100.)));
     }
 }

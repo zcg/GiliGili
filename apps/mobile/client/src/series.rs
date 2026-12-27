@@ -181,14 +181,6 @@ pub fn direct(input: &str) -> Option<SeasonLink> {
     (!link.is_course()).then_some(link)
 }
 
-pub fn detail(app: &Application, link: SeasonLink) -> Result<Season, RequestError> {
-    if link.is_course() {
-        return Err(RequestError::Unavailable("此入口仅支持番剧和影视。".into()));
-    }
-    let account = app.playback_account()?;
-    app.seasons().season(link, account.cookie.as_ref())
-}
-
 pub fn selected(season: &Season) -> Option<&SeasonEpisode> {
     let (section, index) = season.selected?;
     season.sections.get(section)?.episodes.get(index)

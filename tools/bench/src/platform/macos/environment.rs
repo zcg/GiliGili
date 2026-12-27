@@ -5,9 +5,9 @@ use super::{
     windows::{primary_display, screen_capture_access},
 };
 use crate::{
-    adapters::presets::{INSTALLED_PRESETS, TargetAdapter},
+    adapters::presets::INSTALLED_PRESETS,
     metrics::{FootprintReading, ProcessIdentity},
-    platform::{Environment, EnvironmentProbe, Gpu, WindowObserver},
+    platform::{Environment, Gpu},
 };
 use anyhow::{Result, ensure};
 use objc2_application_services::AXIsProcessTrusted;
@@ -19,8 +19,8 @@ use std::{
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-impl EnvironmentProbe for Macos {
-    fn snapshot(&self) -> Environment {
+impl Macos {
+    pub fn snapshot(&self) -> Environment {
         let displays = display_profile();
         Environment {
             os: "macOS".into(),
@@ -40,7 +40,7 @@ impl EnvironmentProbe for Macos {
         }
     }
 
-    fn footprint(&self, processes: &[ProcessIdentity]) -> Result<FootprintReading> {
+    pub fn footprint(&self, processes: &[ProcessIdentity]) -> Result<FootprintReading> {
         footprint::capture(processes)
     }
 }

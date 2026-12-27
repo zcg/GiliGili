@@ -256,16 +256,6 @@ pub fn hud_chip(
         )
 }
 
-pub fn progress_bar(
-    progress: impl Fn() -> f32 + Copy + 'static,
-    buffered: impl Fn() -> f32 + Copy + 'static,
-    height: f32,
-) -> View {
-    timeline::Rail::playback(height)
-        .view(progress, buffered)
-        .overflow_hidden()
-}
-
 pub fn status_overlay(
     ctx: Memo<impl ControlContext>,
     message: impl IntoReactive<SharedString>,

@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [features]
+memory-soak = ["media-core/memory-soak"]
 playback-test = ["media-mpv/playback-test"]
 
 [dependencies]
@@ -38,8 +39,6 @@ objc2-io-surface = { version = "0.3.2", default-features = false, features = ["I
 video-frame.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-drm-fourcc = "2"
-half = { version = "2.7", default-features = false }
 video-frame.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]

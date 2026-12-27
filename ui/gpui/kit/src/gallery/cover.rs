@@ -563,7 +563,7 @@ impl Gallery {
             }
         };
         let id = link.id.clone();
-        let aid = self.panel.detail().and_then(VideoDetail::aid);
+        let aid = self.panel.detail().and_then(|detail| detail.aid);
         let add = !added;
         if !WatchLater::begin(&id, cx) {
             return;

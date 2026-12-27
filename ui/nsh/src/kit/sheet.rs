@@ -1,6 +1,3 @@
-//! Adaptive overlay container: opaque elevated Bottom Sheet on Portrait Phone / Medium Tablet,
-//! high-opacity obsidian Right Drawer on TV, Expanded Tablet, and Landscape Phone.
-
 mod popover;
 use nsh_core::prelude::*;
 pub(crate) use popover::step_slider;
@@ -92,8 +89,6 @@ fn sheet_layout(
 
 /// Render an adaptive sheet with scrim backdrop, tap-outside dismiss, and safe/overscan insets.
 ///
-/// - **BottomSheet** (Phone / Medium Tablet): opaque `POPOVER` (`0.98`) + drag handle pill +
-///   whisper top hairline + dimmed `0.62` backdrop.
 /// - **RightDrawer** (TV / Landscape): high-opacity obsidian (`0.95` when translucent, `CHROME`
 ///   when opaque) + whisper left hairline; omits the mouse `×` close button on TV.
 ///
@@ -258,7 +253,7 @@ mod tests {
             Some(412.),
         );
         assert_eq!(
-            SheetPresentation::from_context(phone_p),
+            SheetPresentation::from(phone_p),
             SheetPresentation::BottomSheet
         );
 
@@ -273,7 +268,7 @@ mod tests {
             Some(412.),
         );
         assert_eq!(
-            SheetPresentation::from_context(phone_l),
+            SheetPresentation::from(phone_l),
             SheetPresentation::RightDrawer
         );
 
@@ -288,7 +283,7 @@ mod tests {
             Some(800.),
         );
         assert_eq!(
-            SheetPresentation::from_context(tablet_p),
+            SheetPresentation::from(tablet_p),
             SheetPresentation::RightDrawer
         );
 
@@ -303,7 +298,7 @@ mod tests {
             Some(800.),
         );
         assert_eq!(
-            SheetPresentation::from_context(tablet_l),
+            SheetPresentation::from(tablet_l),
             SheetPresentation::RightDrawer
         );
 
@@ -317,9 +312,6 @@ mod tests {
             Inset::ZERO,
             Some(540.),
         );
-        assert_eq!(
-            SheetPresentation::from_context(tv),
-            SheetPresentation::RightDrawer
-        );
+        assert_eq!(SheetPresentation::from(tv), SheetPresentation::RightDrawer);
     }
 }

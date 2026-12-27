@@ -1,11 +1,5 @@
 use super::{Macos, Session, Targets, sample, wait_for_window_matching, perf};
-use crate::{
-    adapters::{TargetName, presets::TargetAdapter},
-    benchmark::Usage,
-    metrics::median,
-    online::Video,
-    platform::{WindowObserver, EnvironmentProbe, macos::observation::wait_until},
-};
+use crate::{adapters::TargetName, benchmark::Usage, metrics::median, online::Video, platform::wait_until};
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use serde::{Deserialize, Serialize};

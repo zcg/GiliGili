@@ -32,7 +32,7 @@ use super::{ChatPost, LIKE_CONFIRMATION_DURATION, LiveView, Load, Pane, Selectio
 
 impl LiveView {
     pub(crate) fn chat_panel(&mut self, cx: &Context<Self>) -> Div {
-        let palette = self.palette;
+        let palette = self.chat_palette();
         let ids = self.messages.chat(self.chat.shields()).map(|(id, _)| id).collect();
         self.chat.timeline.sync(ids);
         let state = &self.chat.session;
@@ -187,7 +187,7 @@ impl LiveView {
     }
 
     fn chat_composer(&self, cx: &Context<Self>) -> Div {
-        let palette = self.palette;
+        let palette = self.chat_palette();
         let state = &self.chat.session;
         let status = state
             .feedback
@@ -303,7 +303,7 @@ impl LiveView {
     }
 
     pub(crate) fn room_like_button(&self, cx: &Context<Self>) -> Div {
-        let palette = self.palette;
+        let palette = self.chat_palette();
         let state = &self.chat.session;
         let count = state.likes.pending_count();
         let like_label = if count > 0 {
@@ -360,7 +360,7 @@ impl LiveView {
                 ChatMedals::Hidden => false,
             });
         let sender = message.sender.as_ref();
-        let palette = self.palette;
+        let palette = self.chat_palette();
         ui::page::interactive_row(("live-chat-row", id), palette)
             .flex()
             .flex_none()
@@ -447,7 +447,7 @@ impl LiveView {
     }
 
     fn chat_selection(&self, selection: &Selection, cx: &Context<Self>) -> Stateful<Div> {
-        let palette = self.palette;
+        let palette = self.chat_palette();
         let body = match selection {
             Selection::Menu { row, message } => {
                 let captured = message.clone();
@@ -589,7 +589,7 @@ impl LiveView {
     }
 
     fn chat_pane(&self, pane: Pane, cx: &Context<Self>) -> Stateful<Div> {
-        let palette = self.palette;
+        let palette = self.chat_palette();
         let state = &self.chat.session;
         let retry = match pane {
             Pane::Emotes => matches!(state.emotes, Load::Failed(_)),
@@ -920,7 +920,7 @@ impl LiveView {
         match load {
             Load::Ready(data) => render(data),
             Load::Loading { .. } => self.chat_caption(format!("正在{action}…")),
-            Load::Failed(error) => self.chat_caption(error.clone()),
+            Load::Failed(error) => self.chat_caption(error.to_string()),
             Load::Idle => div(),
         }
     }
@@ -933,11 +933,11 @@ impl LiveView {
     }
 
     fn chat_caption(&self, label: impl Into<gpui_kit::SharedString>) -> Div {
-        ui::caption(self.palette).text_sm().child(label.into())
+        ui::caption(self.chat_palette()).text_sm().child(label.into())
     }
 
     fn medal_badge(&self, name: &str, level: u64, lit: bool) -> Div {
-        let palette = self.palette;
+        let palette = self.chat_palette();
         let (fill, ink, divider): (Hsla, Hsla, Hsla) = if lit {
             let accent = Hsla::from(rgb(palette.selection_ink()));
             (

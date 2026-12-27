@@ -4,22 +4,14 @@ use std::{ffi::OsString, io, path::PathBuf};
 
 #[cfg(any(target_os = "linux", windows))]
 mod ipc;
-#[cfg(windows)]
-mod protocol;
-#[cfg(target_os = "linux")]
-pub use ipc::register_protocol;
 #[cfg(target_os = "linux")]
 pub(super) use ipc::remove_appimage_entry;
 #[cfg(any(target_os = "linux", windows))]
 pub use ipc::{Startup, start};
-#[cfg(windows)]
-pub use protocol::{protocol_enabled, set_protocol_enabled};
 
 const MAX_URI_BYTES: usize = 32 * 1024;
 const ROOT_URI: &str = "bilibili://root";
 pub(super) const OPEN_FILE: &str = "--open-file";
-#[cfg(target_os = "macos")]
-pub const SCHEME: &str = "bilibili";
 
 pub enum Target {
     Link(LinkTarget),

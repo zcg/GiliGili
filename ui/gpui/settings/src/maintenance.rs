@@ -5,8 +5,8 @@ use gpui_kit::{
     Context, Div, Entity, Subscription, Window,
     base::input::{InputEvent, InputState},
     component::{
-        ActiveTheme, Disableable, Sizable, WindowExt,
-        button::{Button, ButtonVariant, ButtonVariants},
+        ActiveTheme, Disableable, Sizable,
+        button::{Button, ButtonVariants},
     },
     div,
     prelude::*,
@@ -312,36 +312,35 @@ impl SettingsView {
             .accessibility_label(CLEAR_WATCHED)
             .disabled(incognito || DataWork::busy(cx))
             .on_click(cx.listener(|_, _, window, cx| {
-                let view = cx.weak_entity();
-                window.open_alert_dialog(cx, move |dialog, _, _| {
-                    let view = view.clone();
-                    dialog
-                        .confirm()
-                        .centered()
-                        .title(CLEAR_WATCHED)
-                        .description("此操作清除所有账号在本机记录的已看区间，不会清除续播位置、离线文件或 B 站观看记录。")
-                        .ok_text("清除")
-                        .ok_variant(ButtonVariant::Danger)
-                        .cancel_text("取消")
-                        .cancel_variant(ButtonVariant::Ghost)
-                        .on_ok(move |_, _, cx| {
-                            if cx.global::<Incognito>().is_enabled() || DataWork::busy(cx) {
-                                return true;
+                let prompt = ui::confirm(
+                    window,
+                    cx,
+                    CLEAR_WATCHED,
+                    Some("此操作清除所有账号在本机记录的已看区间，不会清除续播位置、离线文件或 B 站观看记录。".into()),
+                    ui::ConfirmAction::Danger("清除"),
+                );
+                cx.spawn(async move |view, cx| {
+                    if prompt.recv().await != Ok(true) {
+                        return;
+                    }
+                    let _ = view.update(cx, |view, cx| {
+                        if cx.global::<Incognito>().is_enabled() || DataWork::busy(cx) {
+                            return;
+                        }
+                        let result = cx.global::<LocalHistory>().store().and_then(|store| {
+                            store.clear_watched_coverage().map_err(|error| error.to_string())
+                        });
+                        match &result {
+                            Ok(()) => WatchedCleared::publish(cx),
+                            Err(error) => {
+                                local_data(cx).record_error("无法清除本地已看区间", error)
                             }
-                            let result = cx.global::<LocalHistory>().store().and_then(|store| {
-                                store.clear_watched_coverage().map_err(|error| error.to_string())
-                            });
-                            match &result {
-                                Ok(()) => WatchedCleared::publish(cx),
-                                Err(error) => local_data(cx).record_error("无法清除本地已看区间", error),
-                            }
-                            let _ = view.update(cx, |view, cx| {
-                                view.maintenance.watched_result = Some(result.map_err(|_| ()));
-                                cx.notify();
-                            });
-                            true
-                        })
-                });
+                        }
+                        view.maintenance.watched_result = Some(result.map_err(|_| ()));
+                        cx.notify();
+                    });
+                })
+                .detach();
             }));
         SettingRow::new("本地已看区间", button)
             .help("清除所有账号的进度条已看标记，保留续播位置与 B 站观看记录")

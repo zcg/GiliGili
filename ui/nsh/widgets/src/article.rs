@@ -1,6 +1,6 @@
 use crate::{
     UserCard,
-    controls::{divider, selection},
+    controls::selection,
     dynamics::COMMENT,
     icons::*,
     rich_text::{self, Run},
@@ -146,9 +146,6 @@ pub fn paragraph<A: Clone + 'static>(
                 .p(px(12.))
         })
         .child(body)
-}
-pub fn rule() -> View {
-    divider()
 }
 
 #[derive(Clone, Copy, PartialEq)]

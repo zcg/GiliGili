@@ -2,6 +2,7 @@ use super::*;
 use crate::picker::{Choice, Picker};
 use app_core::VideoCard;
 use mobile_client::catalog::engagement;
+use nsh_core::element::{ClipboardWrite, set_clipboard_text};
 use std::num::NonZeroU64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -11,8 +12,11 @@ enum Action {
     Queue,
     WithoutProgress,
     Listen,
+    CopyLink,
+    CopyBvid,
     Retry,
     Later(NonZeroU64),
+    RemoveLater(NonZeroU64),
     Login,
     Cancel,
     Confirm,
@@ -51,6 +55,19 @@ impl Browser {
             self.focus.set(Focus::Card(i));
             self.sheet.set(Some(Sheet::Card(i)));
         }
+    }
+
+    pub(super) fn copy(self, value: String) {
+        let result = set_clipboard_text(value);
+        self.shell.owner.run(|| {
+            spawn(async move {
+                self.notify(match result.await {
+                    ClipboardWrite::Written => "已复制",
+                    ClipboardWrite::Requested => "已请求复制",
+                    ClipboardWrite::Failed => "无法复制",
+                });
+            });
+        });
     }
 
     pub(super) fn notify(self, message: impl Into<String>) {
@@ -108,19 +125,19 @@ impl Menu {
         self.picker.set(title, entries, Some(focus));
     }
 
+    fn in_watch_later(self) -> bool {
+        matches!(
+            self.browser.sheet.get_untracked(),
+            Some(Sheet::MineCard(mine::Rail::Later, _))
+        ) || self.browser.route.with_untracked(library::watch_later)
+    }
+
     fn load(self, focus: usize) {
         let shell = self.browser.shell;
-        let offer = shell.family == UiFamily::LargeScreen
-            && shell.secure_storage
-            && !self.browser.route.with_untracked(|r| {
-                matches!(
-                    r,
-                    Browse::Library(mobile_client::library::Query::WatchLater { .. }, _)
-                )
-            });
-        if !offer {
+        if !shell.secure_storage {
             return self.show(focus);
         }
+        let watch_later = self.in_watch_later();
         self.busy.replace(true);
         self.picker.set(
             "视频操作",
@@ -133,6 +150,7 @@ impl Menu {
             engagement::interaction_account,
             move |result| {
                 self.later.replace(Some(match result {
+                    Ok(uid) if watch_later => Action::RemoveLater(uid),
                     Ok(uid) => Action::Later(uid),
                     Err(RequestError::SignIn(_)) => Action::Login,
                     Err(_) => Action::Retry,
@@ -146,6 +164,23 @@ impl Menu {
     fn show(self, focus: usize) {
         let mut rows = Vec::new();
         let card = self.card.get();
+        let watch_later = self.in_watch_later();
+        let later_entry = self.later.get().map(|action| {
+            let detail = match action {
+                Action::Login => "请先登录主账号",
+                Action::Retry => "重试读取账号",
+                _ => "",
+            };
+            let title = if watch_later {
+                "移出稍后再看"
+            } else {
+                "加入稍后再看"
+            };
+            (action, Choice::new(title, detail, false))
+        });
+        if watch_later && let Some(entry) = later_entry.clone() {
+            rows.push(entry);
+        }
         if card.owner_id.is_some() {
             rows.push((
                 Action::Author,
@@ -175,13 +210,13 @@ impl Menu {
         if self.browser.shell.online_audio {
             rows.push((Action::Listen, Choice::new("仅听音频", "", false)));
         }
-        if let Some(action) = self.later.get() {
-            let detail = match action {
-                Action::Login => "请先登录主账号",
-                Action::Retry => "重试读取账号",
-                _ => "",
-            };
-            rows.push((action, Choice::new("加入稍后再看", detail, false)));
+        if !watch_later && let Some(entry) = later_entry {
+            rows.push(entry);
+        }
+        let shell = self.browser.shell;
+        if shell.clipboard && shell.policy_untracked().is_tablet() {
+            rows.push((Action::CopyLink, Choice::new("复制链接", "", false)));
+            rows.push((Action::CopyBvid, Choice::new("复制 BV 号", "", false)));
         }
         self.set(card.title, rows, focus);
     }
@@ -228,7 +263,18 @@ impl Menu {
                 );
             }
             Action::Login => b.sheet.set(Some(Sheet::Account)),
-            Action::Later(uid) => self.later(uid),
+            Action::Later(uid) => self.later(uid, false),
+            Action::RemoveLater(uid) => self.later(uid, true),
+            Action::CopyLink => {
+                if let Target::Online(link) = self.source.with(|c| c.target.clone()) {
+                    b.sheet.set(None);
+                    b.copy(link.to_url().into());
+                }
+            }
+            Action::CopyBvid => {
+                b.sheet.set(None);
+                b.copy(card.bvid.to_string());
+            }
             Action::Listen => {
                 let target = self.source.with(|c| c.target.clone());
                 b.sheet.set(None);
@@ -260,7 +306,7 @@ impl Menu {
         }
     }
 
-    fn later(self, uid: NonZeroU64) {
+    fn later(self, uid: NonZeroU64, remove: bool) {
         let shell = self.browser.shell;
         if shell.identity_epoch.get_untracked() != self.epoch {
             self.finish(Err(RequestError::Unavailable(
@@ -268,19 +314,41 @@ impl Menu {
             )));
             return;
         }
-        let Target::Online(link) = self.source.with(|card| card.target.clone()) else {
+        let (Target::Online(link), key) = self
+            .source
+            .with(|card| (card.target.clone(), card.target.key()))
+        else {
             return;
         };
         self.busy.replace(true);
         let client = shell.client.get();
         self.request.start(async move {
             let result = client
-                .write(move |app| engagement::add_watch_later(app, &link.id, uid))
+                .write(move |app| {
+                    if remove {
+                        engagement::remove_watch_later(app, &link.id, uid)
+                    } else {
+                        engagement::add_watch_later(app, &link.id, uid)
+                    }
+                })
                 .await;
             if shell.identity_epoch.get_untracked() != self.epoch {
                 return;
             }
-            self.finish(result.map(|()| "已加入稍后再看"));
+            if result.is_ok() {
+                if remove {
+                    self.browser.watch_later_removed(&key);
+                } else {
+                    self.browser.watch_later_changed();
+                }
+            }
+            self.finish(result.map(|()| {
+                if remove {
+                    "已移出稍后再看"
+                } else {
+                    "已加入稍后再看"
+                }
+            }));
         });
     }
     fn hide(self) {
@@ -310,5 +378,263 @@ impl Menu {
             Ok(message) => b.notify(message),
             Err(e) => b.notify(e.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::{EventKind, EventPayload, PayloadValue, ROOT_ID, platform::Os};
+    use nsh_engine::EngineConfig;
+    use nsh_testing::{Headless, windowed_root};
+    use serde_json::json;
+
+    const LINK: &str = "https://www.bilibili.com/video/av170001?p=2&t=30.25";
+
+    #[allow(clippy::unwrap_used)]
+    #[component]
+    fn Cards() -> impl IntoElement {
+        crate::with_shell(|shell| {
+            let b = browser(shell);
+            let mut rows = super::super::tests::sample_page(1);
+            rows.next = None;
+            rows.items[0].title = "多分集视频的长标题".repeat(20);
+            rows.items[0].target = Target::Online(catalog::direct(LINK).unwrap());
+            b.display(rows.into(), Load::Open);
+            on_host_event("giligili.key", move |key| {
+                if b.sheet.get_untracked().is_none() {
+                    b.key(key.as_str().unwrap());
+                }
+            });
+            view()
+                .size_full()
+                .child(b.grid(false, false))
+                .child(text(move || b.banner.get().unwrap_or_default()))
+                .child(dynamic(move || match b.sheet.get()? {
+                    Sheet::Card(i) => Some(untracked(|| page(b, i))),
+                    _ => None,
+                }))
+        })
+    }
+
+    fn open_cards(
+        tv: bool,
+        width: u16,
+        clipboard: bool,
+        confirms: bool,
+    ) -> Result<Headless, String> {
+        let root = windowed_root::<Cards>()
+            .app_id("io.github.giligili.cards")
+            .capabilities_json(r#"{"clipboard":true,"host":["giligili.environment","giligili.getEnvironment","giligili.key","giligili.codecs"]}"#);
+        let mut cfg = EngineConfig::new(root);
+        cfg.environment.os = Os::Android;
+        cfg.environment.clipboard_write_result = confirms;
+        cfg.viewport = Size {
+            width: px(1024.),
+            height: px(640.),
+        };
+        let dir = crate::fixture_storage();
+        cfg.support_dir = Some(dir.join("cards-runtime"));
+        cfg.data_dir = Some(dir.join("cards-state"));
+        cfg.host.send(
+            "giligili.environment",
+            json!({
+                "tv":tv,"smallest_width_dp":width,"clipboard":clipboard,"secure_storage":false,
+                "files":dir.join("files"),"cache":dir.join("cache")
+            }),
+        )?;
+        cfg.host
+            .handle("giligili.codecs", |call| call.resolve(json!(["video/avc"])));
+        let mut ui = Headless::start(cfg).map_err(|err| err.to_string())?;
+        ui.first_render()?;
+        ui.wait_for("id:video-card-0")?;
+        ui.long_press("id:video-card-0")?;
+        ui.wait_for("text:播放列表")?;
+        Ok(ui)
+    }
+
+    #[test]
+    fn tablet_copy_preserves_position_and_receives_results_after_closing() -> Result<(), String> {
+        let mut ui = open_cards(false, 800, true, true)?;
+        ui.set_viewport(Size {
+            width: px(390.),
+            height: px(780.),
+        })?;
+        ui.press("text:复制链接")?;
+        assert_eq!(ui.screen().clipboard(), Some(LINK));
+        assert!(ui.screen().id("id:card-actions").is_err());
+        let answer = |ui: &Headless, written| {
+            ui.engine().control().dispatch_event(
+                ROOT_ID,
+                EventKind::ClipboardWrite,
+                EventPayload::Map(vec![("written", PayloadValue::Bool(written))]),
+            );
+        };
+        answer(&ui, true);
+        ui.wait_for("text:已复制")?;
+        ui.send_host_event("giligili.key", json!("menu"))?;
+        ui.wait_for("id:card-actions")?;
+        ui.set_viewport(Size {
+            width: px(1024.),
+            height: px(324.),
+        })?;
+        for key in ["pageDown", "ok"] {
+            ui.send_host_event("giligili.key", json!(key))?;
+        }
+        assert_eq!(ui.screen().clipboard(), Some("BV17x411w7KC"));
+        assert!(ui.screen().accessibility_state("id:video-card-0")?.selected);
+        answer(&ui, false);
+        ui.wait_for("text:无法复制")?;
+        Ok(())
+    }
+
+    #[test]
+    fn copy_requires_a_tablet_clipboard_and_reports_unconfirmed_requests() -> Result<(), String> {
+        for (tv, width, clipboard) in [(true, 800, true), (false, 390, true), (false, 800, false)] {
+            let ui = open_cards(tv, width, clipboard, false)?;
+            assert!(!ui.shows("复制链接") && !ui.shows("复制 BV 号"));
+        }
+        let mut ui = open_cards(false, 800, true, false)?;
+        ui.press("text:复制 BV 号")?;
+        ui.wait_for("text:已请求复制")?;
+        assert_eq!(ui.screen().clipboard(), Some("BV17x411w7KC"));
+        Ok(())
+    }
+
+    #[allow(clippy::unwrap_used)]
+    #[component]
+    fn WatchLaterCards() -> impl IntoElement {
+        crate::with_shell(|shell| {
+            let b = browser(shell);
+            let mut first = super::super::tests::sample_page(1).items.remove(0);
+            let mut second = first.clone();
+            first.title = "待看视频一".into();
+            first.target = Target::Online(catalog::direct(LINK).unwrap());
+            second.title = "待看视频二".into();
+            second.target =
+                Target::Online(catalog::direct("https://www.bilibili.com/video/av170002").unwrap());
+            b.display(
+                catalog::Page {
+                    items: vec![first, second],
+                    next: None,
+                }
+                .into(),
+                Load::Open,
+            );
+            on_host_event("giligili.testWatchLaterRoute", move |value| {
+                let route = if value.as_bool().unwrap_or(false) {
+                    library::section(1)
+                } else {
+                    Browse::default()
+                };
+                b.route.set(route);
+            });
+            on_host_event("giligili.testRemoved", move |value| {
+                let index = value.as_u64().unwrap_or(0) as usize;
+                let key = b.rows.with(|r| r.items.get(index).map(|c| c.target.key()));
+                if let Some(key) = key {
+                    b.watch_later_removed(&key);
+                }
+            });
+            view()
+                .size_full()
+                .child(b.grid(false, false))
+                .child(text(move || {
+                    format!("count:{} focus:{:?}", b.count.get(), b.focus.get())
+                }))
+                .child(text(move || b.banner.get().unwrap_or_default()))
+                .child(dynamic(move || match b.sheet.get()? {
+                    Sheet::Card(i) => Some(untracked(|| page(b, i))),
+                    Sheet::Account => Some(
+                        view()
+                            .test_id("account-prompt")
+                            .child(text("account-sheet"))
+                            .on_press(move || b.sheet.set(None)),
+                    ),
+                    _ => None,
+                }))
+        })
+    }
+
+    fn open_watch_later(tv: bool, width: u16) -> Result<(tempfile::TempDir, Headless), String> {
+        let private = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let dir = crate::fixture_storage();
+        let root = windowed_root::<WatchLaterCards>()
+            .app_id("io.github.giligili.watch-later")
+            .capabilities_json(r#"{"host":["giligili.secure","giligili.environment","giligili.getEnvironment","giligili.key","giligili.codecs","giligili.testWatchLaterRoute","giligili.testRemoved"]}"#);
+        let mut cfg = EngineConfig::new(root);
+        cfg.environment.os = Os::Android;
+        cfg.viewport = Size {
+            width: px(f32::from(width)),
+            height: px(640.),
+        };
+        cfg.support_dir = Some(private.path().join("runtime"));
+        cfg.data_dir = Some(private.path().join("state"));
+        cfg.host.send(
+            "giligili.environment",
+            json!({
+                "tv": tv,
+                "smallest_width_dp": width,
+                "clipboard": false,
+                "secure_storage": true,
+                "files": dir.join("files"),
+                "cache": dir.join("cache")
+            }),
+        )?;
+        cfg.host
+            .handle("giligili.secure", |call| call.resolve(json!(true)));
+        cfg.host
+            .handle("giligili.codecs", |call| call.resolve(json!(["video/avc"])));
+        let mut ui = Headless::start(cfg).map_err(|err| err.to_string())?;
+        ui.first_render()?;
+        ui.wait_for("id:video-card-0")?;
+        Ok((private, ui))
+    }
+
+    #[test]
+    fn watch_later_touch_remove_and_card_menu_work_on_tablet_and_phone() -> Result<(), String> {
+        for width in [800u16, 390] {
+            let (_dir, mut ui) = open_watch_later(false, width)?;
+            assert!(ui.screen().id("id:watch-later-remove-0").is_err());
+            ui.press("id:card-more-0")?;
+            ui.wait_for("text:加入稍后再看")?;
+            assert!(!ui.shows("移出稍后再看"));
+            ui.send_host_event("giligili.key", json!("back"))?;
+            ui.wait_for_gone("id:card-actions", std::time::Duration::from_secs(2))?;
+
+            ui.send_host_event("giligili.testWatchLaterRoute", json!(true))?;
+            ui.wait_for("id:watch-later-remove-0")?;
+            let remove_layout = ui
+                .screen()
+                .layout("id:watch-later-remove-0")?
+                .ok_or("watch-later-remove-0")?;
+            assert!(!remove_layout.hidden && !remove_layout.clipped);
+
+            ui.press("id:card-more-0")?;
+            ui.wait_for("text:移出稍后再看")?;
+            assert!(!ui.shows("加入稍后再看"));
+            ui.send_host_event("giligili.key", json!("back"))?;
+            ui.wait_for_gone("id:card-actions", std::time::Duration::from_secs(2))?;
+
+            ui.press("id:watch-later-remove-0")?;
+            ui.wait_for("id:account-prompt")?;
+            ui.press("id:account-prompt")?;
+            ui.wait_for_gone("id:account-prompt", std::time::Duration::from_secs(2))?;
+
+            ui.send_host_event("giligili.testRemoved", json!(0))?;
+            ui.wait_for("text:count:1 focus:Card(0)")?;
+            assert!(!ui.shows("待看视频一"));
+            assert!(ui.shows("待看视频二"));
+
+            ui.send_host_event("giligili.testRemoved", json!(0))?;
+            ui.wait_for("text:count:0 focus:Filter(1)")?;
+        }
+
+        let (_dir, mut tv_ui) = open_watch_later(true, 1280)?;
+        tv_ui.send_host_event("giligili.testWatchLaterRoute", json!(true))?;
+        assert!(tv_ui.screen().id("id:watch-later-remove-0").is_err());
+        tv_ui.long_press("id:video-card-0")?;
+        tv_ui.wait_for("text:移出稍后再看")?;
+        Ok(())
     }
 }

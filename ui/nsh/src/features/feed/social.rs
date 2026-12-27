@@ -256,7 +256,7 @@ impl Header {
         }
     }
 
-    pub(super) fn view(self, b: Browser, inline: bool) -> View {
+    pub(super) fn view(self, b: Browser) -> View {
         let ctx = b.shell.ui_ctx;
         let subtitle = move || {
             self.data.get().map_or_else(String::new, |data| {
@@ -272,7 +272,7 @@ impl Header {
             .bg(tokens::CHROME)
             .flex_none()
             .test_id("social-header")
-            .when(!inline, |v| v.border_b_1())
+            .border_b_1()
             .border_color(tokens::hairline)
             .child(when(
                 move || self.data.with(Option::is_some),
@@ -305,15 +305,7 @@ impl Header {
                                 .flex_row()
                                 .justify_center()
                                 .items_center()
-                                .h(move || {
-                                    px(if inline {
-                                        ctx.get().top_bar_height() - 2.
-                                    } else if ctx.get().is_tv() {
-                                        56.
-                                    } else {
-                                        46.
-                                    })
-                                })
+                                .h(px(46.))
                                 .pl(move || px(b.left_inset() + tokens::space::SM))
                                 .pr(move || {
                                     px(ctx.get().overscan_padding().right + tokens::space::SM)
@@ -652,50 +644,23 @@ pub(super) fn more(b: Browser) -> View {
         return view();
     };
     let picker = Picker::for_shell(b.shell);
-    let topic = matches!(q.stream, Stream::Topic { .. });
     let order = b.rows.with(|rows| rows.order.clone()).unwrap_or_default();
-    let options = [
-        Stream::Authors,
-        Stream::Timeline(Filter::Forward),
-        Stream::Timeline(Filter::Series),
-    ];
-    if topic {
-        picker.set(
-            "话题排序",
-            order
-                .sorts
-                .iter()
-                .map(|s| Choice::new(s.label.clone(), "", Some(s.id) == order.selected))
-                .collect(),
-            None,
-        );
-    } else {
-        picker.set(
-            "关注动态",
-            options
-                .iter()
-                .map(|stream| {
-                    let label = match stream {
-                        Stream::Timeline(f) => f.label(),
-                        _ => "关注的 UP 主",
-                    };
-                    Choice::new(label, "", q.stream == *stream)
-                })
-                .collect(),
-            None,
-        );
-    }
+    picker.set(
+        "话题排序",
+        order
+            .sorts
+            .iter()
+            .map(|s| Choice::new(s.label.clone(), "", Some(s.id) == order.selected))
+            .collect(),
+        None,
+    );
     let close = move || b.sheet.set(None);
-    let select = stored((q, order, options));
+    let select = stored((q, order));
     let choose = move |i: usize| {
         close();
-        select.with(|(q, order, options)| {
-            if topic {
-                if let Some(sort) = order.sorts.get(i) {
-                    b.sort_topic(q.clone(), sort.id, i.min(3));
-                }
-            } else if let Some(stream) = options.get(i) {
-                b.view_social(stream.clone().into(), Focus::Filter(4));
+        select.with(|(q, order)| {
+            if let Some(sort) = order.sorts.get(i) {
+                b.sort_topic(q.clone(), sort.id, i.min(3));
             }
         });
     };
@@ -730,7 +695,7 @@ pub(super) fn post_menu(b: Browser, index: usize) -> View {
         {
             b.open(Target::Creator(uid.into()));
         } else if b.shell.clipboard {
-            mine::space::copy(b, source.url().to_string());
+            b.copy(source.url().to_string());
         }
     })
 }

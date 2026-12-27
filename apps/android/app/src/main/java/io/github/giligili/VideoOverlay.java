@@ -45,8 +45,9 @@ public final class VideoOverlay extends ViewGroup {
         void reset() { anchored = false; }
 
         double project(long ns, long position, float speed) {
-            boolean active = anchored && ns >= sampledNs;
-            double age = active ? (ns - sampledNs) / 1_000_000.0 : 0;
+            long sampleNs = anchored ? Math.max(ns, sampledNs) : ns;
+            boolean active = anchored;
+            double age = active ? (sampleNs - sampledNs) / 1_000_000.0 : 0;
             double at = active ? Math.min(state[2], state[0] + age * state[1]) : position;
             if (active && state[4] == speed && (age < 50 || position <= state[3])) return at;
             int status = nextMotion(age, position, speed, active, state);
@@ -56,7 +57,7 @@ public final class VideoOverlay extends ViewGroup {
             }
             if (status > 0) {
                 anchored = true;
-                sampledNs = ns;
+                sampledNs = sampleNs;
                 return state[0];
             }
             return at;
@@ -242,7 +243,9 @@ public final class VideoOverlay extends ViewGroup {
             private AnimatingFrame() {}
             @Override public Kind kind() { return Kind.ANIMATING_FRAME; }
         }
-        record WaitingBoundary(long timeMs) implements ClockMode {
+        final class WaitingBoundary implements ClockMode {
+            static final WaitingBoundary INSTANCE = new WaitingBoundary();
+            private WaitingBoundary() {}
             @Override public Kind kind() { return Kind.WAITING_BOUNDARY; }
         }
     }
@@ -266,7 +269,7 @@ public final class VideoOverlay extends ViewGroup {
     private int cursor;
     private boolean active = true, danmakuEnabled = true, subtitlesEnabled = true;
     private boolean released, ready, rebuild = true;
-    private long ticks, transforms, recordings, loadDropped;
+    private long ticks, transforms, recordings;
 
     private record Draft(long start, String text, int color, float width) {}
     private record Comment(long start, long end, String text, int color,
@@ -712,7 +715,6 @@ public final class VideoOverlay extends ViewGroup {
         ticks++;
         long now = Math.max(0, player.getCurrentPosition());
         if (lastPosition > now || (lastPosition >= 0 && now - lastPosition > 1000)) rebuild = true;
-        lastPosition = now;
         if (rebuild) {
             clearVisible();
             cursor = lowerBound(plan.comments, Math.max(0, now - plan.maxDuration));
@@ -726,7 +728,7 @@ public final class VideoOverlay extends ViewGroup {
         while (cursor < plan.comments.length && plan.comments[cursor].start <= now) {
             Comment c = plan.comments[cursor++];
             if (!danmakuEnabled || c.end <= now) continue;
-            if (visible.size() == MAX_ACTIVE) { loadDropped++; continue; }
+            if (visible.size() == MAX_ACTIVE) continue;
             Glyph glyph = pool.pollFirst();
             if (glyph == null) { glyph = new Glyph(getContext()); addView(glyph, new LayoutParams(0, 0)); }
             glyph.bind(plan, c.text, c.width, c.color, c.baseline);
@@ -777,7 +779,7 @@ public final class VideoOverlay extends ViewGroup {
         } else if (next != Long.MAX_VALUE) {
             float rate = Math.max(.1f, player.getPlaybackParameters().speed);
             long delay = Math.max(1, (long) Math.min(Long.MAX_VALUE / 2.0, Math.ceil((next - now) / (double) rate)));
-            clockMode = new ClockMode.WaitingBoundary(next);
+            clockMode = ClockMode.WaitingBoundary.INSTANCE;
             main.postDelayed(boundary, delay);
         }
     }
@@ -1023,13 +1025,13 @@ public final class VideoOverlay extends ViewGroup {
 
     record Metrics(int activeComments, int retainedViews, long estimatedLayerBytes, boolean frameScheduled,
                    boolean boundaryScheduled, long clockUpdates, long translations, long textRecordings,
-                   long loadDropped, int rejected, boolean planReady) {}
+                   int rejected, boolean planReady) {}
     Metrics metrics() {
         Plan current = planState.activePlan();
         return new Metrics(visible.size(), getChildCount(), layerBytes,
                 clockMode.kind() == ClockMode.Kind.ANIMATING_FRAME,
                 clockMode.kind() == ClockMode.Kind.WAITING_BOUNDARY,
-                ticks, transforms, recordings, loadDropped,
+                ticks, transforms, recordings,
                 current == null ? 0 : current.rejected,
                 PlanState.isPlanReady(planState));
     }

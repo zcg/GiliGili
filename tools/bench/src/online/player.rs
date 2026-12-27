@@ -1,8 +1,6 @@
 use crate::{
     adapters::{TargetName, chrome},
-    platform::{
-        macos::{capture, observation::check_interrupted},
-    },
+    platform::{check_interrupted, macos::capture},
 };
 use anyhow::{Result, ensure};
 use std::{

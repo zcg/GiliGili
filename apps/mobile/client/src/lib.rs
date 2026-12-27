@@ -30,10 +30,11 @@ pub mod subjects;
 pub mod timeline;
 pub mod watch;
 
+pub use downloads::{NetworkKind, NetworkState};
 use preferences::Preferences;
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
     thread,
 };
 
@@ -49,6 +50,72 @@ type Job = Box<dyn FnOnce(&Application) + Send>;
 const FOREGROUND_QUEUE_CAPACITY: usize = 32;
 const PLAYBACK_QUEUE_CAPACITY: usize = 16;
 
+#[derive(Default)]
+struct QueueControlState {
+    visible: Option<bool>,
+    network: Option<NetworkState>,
+    closed: bool,
+}
+
+struct QueueControl {
+    pending: Mutex<QueueControlState>,
+    wake: Condvar,
+}
+
+struct QueueControlHandle(Arc<QueueControl>);
+
+impl Drop for QueueControlHandle {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+impl QueueControl {
+    fn new() -> Self {
+        Self {
+            pending: Mutex::new(QueueControlState::default()),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn set_visible(&self, visible: bool) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .visible = Some(visible);
+        self.wake.notify_one();
+    }
+
+    fn set_network(&self, network: NetworkState) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .network = Some(network);
+        self.wake.notify_one();
+    }
+
+    fn close(&self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed = true;
+        self.wake.notify_all();
+    }
+
+    fn take(&self) -> Option<(Option<NetworkState>, Option<bool>)> {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if pending.network.is_some() || pending.visible.is_some() {
+                return Some((pending.network.take(), pending.visible.take()));
+            }
+            if pending.closed {
+                return None;
+            }
+            pending = self.wake.wait(pending).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     preferences: Arc<Mutex<Preferences>>,
@@ -60,7 +127,8 @@ pub struct Client {
     sponsor: sponsor::Service,
     user_agent: &'static str,
     downloads: Option<downloads::Downloads>,
-    visibility: Option<Sender<bool>>,
+    network: Arc<Mutex<NetworkState>>,
+    queue_control: Option<Arc<QueueControlHandle>>,
 }
 
 fn failure() -> RequestError {
@@ -129,7 +197,7 @@ impl Client {
         let prefs = &preferences.network;
         let cache = Cache::open_or_memory(prefs.cache_max_bytes);
         let app = Application::new(
-            adapter::connect(prefs, cache, adapter::MediaBudget::Compact).map_err(|_| failure())?,
+            adapter::connect(prefs, cache, adapter::MediaBudget::Compact),
             storage::Repositories,
             MobileWebDav,
             LocalFiles,
@@ -139,25 +207,38 @@ impl Client {
         let downloads = offline
             .then(|| {
                 downloads::Downloads::open(app.clone())
+                    .inspect(|queue| {
+                        if let Err(error) = queue.set_wifi_only(preferences.wifi_only_download) {
+                            log::warn!("offline wifi policy ({})", error.diagnostic());
+                        }
+                    })
                     .map_err(|error| {
                         log::warn!("offline queue unavailable ({})", error.diagnostic());
                     })
                     .ok()
             })
             .flatten();
-        let visibility = if let Some(queue) = downloads.clone() {
-            let (tx, rx) = bounded(2);
+        let queue_control = if let Some(queue) = downloads.clone() {
+            let control = Arc::new(QueueControl::new());
+            let worker = control.clone();
             thread::Builder::new()
                 .name("giligili-lifecycle".into())
                 .spawn(move || {
-                    while let Ok(visible) = rx.recv_blocking() {
-                        if let Err(e) = queue.set_foreground(visible) {
+                    while let Some((network, visible)) = worker.take() {
+                        if let Some(network) = network
+                            && let Err(e) = queue.set_network(network)
+                        {
+                            log::warn!("offline network ({})", e.diagnostic());
+                        }
+                        if let Some(visible) = visible
+                            && let Err(e) = queue.set_foreground(visible)
+                        {
                             log::warn!("offline lifecycle ({})", e.diagnostic());
                         }
                     }
                 })
                 .map_err(|_| failure())?;
-            Some(tx)
+            Some(Arc::new(QueueControlHandle(control)))
         } else {
             None
         };
@@ -166,7 +247,8 @@ impl Client {
             sponsor: sponsor::Service::new(&preferences.sponsor),
             preferences: Arc::new(Mutex::new(preferences)),
             downloads,
-            visibility,
+            network: Arc::new(Mutex::new(NetworkState::default())),
+            queue_control,
             foreground: workers(&app, "giligili-browse", 2, FOREGROUND_QUEUE_CAPACITY)?,
             playback: workers(&app, "giligili-playback", 1, PLAYBACK_QUEUE_CAPACITY)?,
             background: workers(&app, "giligili-prefetch", 1, 6)?,
@@ -210,6 +292,7 @@ impl Client {
         let value = value.normalized();
         let watch = self.watch.clone();
         let sponsor = self.sponsor.clone();
+        let downloads = self.downloads.clone();
         let preferences = self.preferences.clone();
         self.write(move |app| {
             // A stale window must not re-enable recording through an
@@ -232,6 +315,12 @@ impl Client {
             maintenance::apply(app, &expected.network, &value.network);
             watch.configure(&value);
             sponsor.configure(&value.sponsor);
+            if expected.wifi_only_download != value.wifi_only_download
+                && let Some(queue) = &downloads
+                && let Err(error) = queue.set_wifi_only(value.wifi_only_download)
+            {
+                log::warn!("offline wifi policy ({})", error.diagnostic());
+            }
             if expected.remember() != value.remember() {
                 value.apply_history(app);
             }
@@ -283,9 +372,25 @@ impl Client {
     }
 
     pub fn set_visible(&self, visible: bool) {
-        if let Some(queue) = &self.visibility {
-            // The most recent hide and show take precedence over stale transitions.
-            let _ = queue.force_send(visible);
+        if let Some(control) = &self.queue_control {
+            control.0.set_visible(visible);
+        }
+    }
+
+    pub fn network(&self) -> NetworkState {
+        *self.network.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_network(&self, network: NetworkState) {
+        {
+            let mut current = self.network.lock().unwrap_or_else(|e| e.into_inner());
+            if *current == network {
+                return;
+            }
+            *current = network;
+        }
+        if let Some(control) = &self.queue_control {
+            control.0.set_network(network);
         }
     }
 
@@ -355,9 +460,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn channel_capacities_handle_rapid_transitions() {
-        assert_eq!(FOREGROUND_QUEUE_CAPACITY, 32);
-        assert_eq!(PLAYBACK_QUEUE_CAPACITY, 16);
+    fn queue_control_keeps_latest_visible_and_network_independently() {
+        let control = QueueControl::new();
+        control.set_visible(true);
+        control.set_network(NetworkState::new(NetworkKind::Wifi, false));
+        control.set_network(NetworkState::new(NetworkKind::Cellular, true));
+        assert_eq!(
+            control.take(),
+            Some((
+                Some(NetworkState::new(NetworkKind::Cellular, true)),
+                Some(true)
+            ))
+        );
+    }
+
+    #[test]
+    fn queue_control_drains_pending_updates_and_wakes_closed_worker() {
+        let control = Arc::new(QueueControl::new());
+        let handle = QueueControlHandle(control.clone());
+        handle.0.set_visible(false);
+        drop(handle);
+        assert_eq!(control.take(), Some((None, Some(false))));
+        assert_eq!(control.take(), None);
+
+        let parked = Arc::new(QueueControl::new());
+        let handle = QueueControlHandle(parked.clone());
+        let worker = thread::spawn(move || parked.take());
+        drop(handle);
+        assert_eq!(worker.join().unwrap(), None);
     }
 
     #[test]

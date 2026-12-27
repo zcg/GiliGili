@@ -15,6 +15,8 @@ use super::{
     Author, Comment, Content, Emote, EmoteChoice, EmotePackage, EmoteSize, Page, Picture, Pin,
     RequestError, Subject, SubjectKind, Vote, subject_kind,
 };
+pub(super) use crate::bilibili::dynamics::read::response::{array as list, number};
+use crate::bilibili::dynamics::read::response::text;
 
 pub(super) fn page(value: &Value, prior_offset: Option<&str>) -> Page {
     let mut seen = BTreeSet::new();
@@ -397,10 +399,6 @@ fn emote_label(token: &str) -> String {
         .replacen('_', " · ", 1)
 }
 
-pub(super) fn number(value: &Value) -> Option<u64> {
-    value.as_u64().or_else(|| value.as_str()?.parse().ok())
-}
-
 fn small_number(value: &Value) -> Option<u32> {
     number(value)?.try_into().ok()
 }
@@ -411,16 +409,8 @@ pub(super) fn field_id(value: &Value, number_field: &str, string_field: &str) ->
         .or_else(|| number(&value[number_field]).and_then(NonZeroU64::new))
 }
 
-pub(super) fn list(value: &Value) -> &[Value] {
-    value.as_array().map_or(&[], Vec::as_slice)
-}
-
 fn object_entries(value: &Value) -> impl Iterator<Item = (&String, &Value)> {
     value.as_object().into_iter().flatten()
-}
-
-fn text(value: &Value) -> Option<&str> {
-    value.as_str().filter(|value| !value.trim().is_empty())
 }
 
 fn asset(value: &Value) -> Option<String> {

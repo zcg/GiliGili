@@ -715,7 +715,7 @@ impl SearchView {
         self.clear_input_feedback(cx);
         if let Some(target) = LinkTarget::parse(term) {
             self.open_target(target, None, None, false, cx);
-        } else if looks_like_url(term) {
+        } else if app_core::search::looks_like_url(term) {
             self.notice = Some("无法识别这个链接，请粘贴支持的哔哩哔哩内容链接。".into());
         } else if !term.is_empty() {
             self.search_keyword(term.to_owned(), cx);
@@ -1076,7 +1076,7 @@ impl SearchView {
 
     fn load_suggestions(&mut self, term: &str, cx: &mut Context<Self>) {
         if term.is_empty()
-            || looks_like_url(term)
+            || app_core::search::looks_like_url(term)
             || LinkTarget::parse(term).is_some()
             || !self.suggestions_visible()
         {
@@ -1161,11 +1161,7 @@ impl SearchView {
     }
 }
 
-pub use ui_core::accounts::numeric_uid;
-
-fn looks_like_url(term: &str) -> bool {
-    term.contains("://") || term.starts_with("//") || term.starts_with("www.")
-}
+use ui_core::accounts::numeric_uid;
 
 #[cfg(test)]
 mod tests {

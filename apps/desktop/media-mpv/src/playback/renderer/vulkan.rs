@@ -9,7 +9,6 @@ use std::{
     time::Duration,
 };
 
-use half::f16;
 use libmpv2::Mpv;
 use libmpv2_sys as sys;
 use media_core::playback::{FrameBackend, HardwareDecode};
@@ -20,7 +19,7 @@ use video_frame::{
     yuv::{Hdr10, HdrToSdr},
 };
 
-use super::{RenderContext, end_param, param};
+use super::{RedrawState, RenderContext, end_param, param};
 use decoded::SurfaceCache;
 
 const SLOTS: usize = 4;
@@ -33,7 +32,6 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
 
 const BUF_RGBA8: u32 = 0;
 const BUF_RGB10A2: u32 = 1;
-const BUF_RGBA16F: u32 = 2;
 
 const MEM_DMABUF: u32 = 0;
 const MEM_OPAQUE: u32 = 1;
@@ -112,14 +110,6 @@ impl Slot {
     fn busy(&self) -> bool {
         self.lease.strong_count() != 0
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum RedrawState {
-    #[default]
-    Clean,
-    Dirty,
-    Backpressure,
 }
 
 pub(super) struct NativeRenderer<'mpv> {
@@ -230,10 +220,7 @@ impl<'mpv> NativeRenderer<'mpv> {
     }
 
     pub(super) fn redraw(&mut self) {
-        self.redraw = match self.redraw {
-            RedrawState::Clean | RedrawState::Dirty => RedrawState::Dirty,
-            RedrawState::Backpressure => RedrawState::Backpressure,
-        };
+        self.redraw.mark_dirty();
     }
 
     pub(super) fn context_mut(&mut self) -> &mut RenderContext<'mpv> {
@@ -293,15 +280,10 @@ impl<'mpv> NativeRenderer<'mpv> {
         mirrored: bool,
     ) -> Result<Option<Frame>, String> {
         let ten_bit = pq || range == VideoRange::Pq;
-        let buf_format = if ten_bit {
-            BufferFormat::Rgb10a2Unorm
+        let (buf_format, c_format) = if ten_bit {
+            (BufferFormat::Rgb10a2Unorm, BUF_RGB10A2)
         } else {
-            BufferFormat::Rgba8Unorm
-        };
-        let c_format = match buf_format {
-            BufferFormat::Rgba8Unorm => BUF_RGBA8,
-            BufferFormat::Rgb10a2Unorm => BUF_RGB10A2,
-            BufferFormat::Rgba16Float => BUF_RGBA16F,
+            (BufferFormat::Rgba8Unorm, BUF_RGBA8)
         };
         let reusable = self.slots.iter().position(|slot| {
             slot.as_ref().is_some_and(|s| {
@@ -555,15 +537,7 @@ fn image(
             }
             pixels
         }
-        BufferFormat::Rgba16Float => {
-            let tone = pq.unwrap_or_default();
-            let mut out = Vec::with_capacity(size[0] as usize * size[1] as usize * 4);
-            for pixel in pixels.as_chunks::<8>().0 {
-                let rgb = [0, 2, 4].map(|off| f16::from_le_bytes([pixel[off], pixel[off + 1]]).to_f32());
-                out.extend_from_slice(&tone.bgra(rgb));
-            }
-            out
-        }
+        BufferFormat::Rgba16Float => return Err("不支持的视频像素格式".into()),
     };
     image::RgbaImage::from_raw(size[0], size[1], pixels)
         .map(BgraImage::from_bgra)
@@ -596,18 +570,5 @@ mod tests {
             data.into_bgra().into_raw(),
             video_frame::pq_to_bgra(values.map(|v| v as f32 / 1023.))
         );
-    }
-
-    #[test]
-    fn half_float_readback_converts_rgb_to_opaque_bgra() -> Result<(), String> {
-        let values = [0.25, 0.5, 0.75];
-        let pixels = values
-            .into_iter()
-            .chain([0.])
-            .flat_map(|v| f16::from_f32(v).to_le_bytes())
-            .collect();
-        let data = image([1, 1], pixels, BufferFormat::Rgba16Float, None)?;
-        assert_eq!(data.into_bgra().into_raw(), video_frame::pq_to_bgra(values));
-        Ok(())
     }
 }

@@ -1,5 +1,5 @@
 use super::{AppTarget, TargetName};
-use crate::platform::AppController;
+use crate::platform::macos::Macos;
 use anyhow::{Context, Result, anyhow, ensure};
 use std::{
     collections::HashMap,
@@ -14,12 +14,8 @@ pub const INSTALLED_PRESETS: [TargetName; 5] = [
     TargetName::Piliplus,
 ];
 
-pub trait TargetAdapter {
-    fn resolve(&self, platform: &impl AppController, path: Option<&Path>) -> Result<AppTarget>;
-}
-
-impl TargetAdapter for TargetName {
-    fn resolve(&self, platform: &impl AppController, path: Option<&Path>) -> Result<AppTarget> {
+impl TargetName {
+    pub fn resolve(&self, platform: &Macos, path: Option<&Path>) -> Result<AppTarget> {
         if let Some(path) = path {
             return platform.inspect_target(*self, path, None);
         }
@@ -46,7 +42,7 @@ impl TargetAdapter for TargetName {
 }
 
 pub fn resolve_targets(
-    platform: &impl AppController,
+    platform: &Macos,
     names: &[TargetName],
     paths: &[(TargetName, PathBuf)],
 ) -> Result<Vec<AppTarget>> {

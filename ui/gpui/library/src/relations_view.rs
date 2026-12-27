@@ -595,7 +595,7 @@ impl RelationsView {
                 if !relation.follows() {
                     return Err(RequestError::Unavailable("请先关注此用户。".into()));
                 }
-                Ok(relation.groups().iter().copied().filter(|id| id.is_custom()).collect())
+                Ok(relation.groups.iter().copied().filter(|id| id.is_custom()).collect())
             },
             |view, result, cx| {
                 if let Some(Editor::Assign { choices, .. }) = &mut view.editor {

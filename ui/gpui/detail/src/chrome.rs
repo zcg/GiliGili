@@ -336,7 +336,7 @@ impl DetailView {
         cx: &mut Context<Self>,
     ) -> Option<gpui_kit::AnyElement> {
         let expanded = self.expanded_player_mode(window).is_some();
-        if self.player_episodes_visible() || (!expanded && self.has_sidebar_column(cx)) {
+        if !expanded && self.has_sidebar_column(cx) {
             return None;
         }
         let (tab, _) = self.player_sidebar_episode_tab()?;
@@ -345,7 +345,11 @@ impl DetailView {
             return Some(
                 trigger
                     .on_click(cx.listener(|view, _, window, cx| {
-                        view.open_player_episodes(window, cx);
+                        if view.player_episodes_visible() {
+                            view.close_player_sidebar(window, cx);
+                        } else {
+                            view.open_player_episodes(window, cx);
+                        }
                     }))
                     .into_any_element(),
             );

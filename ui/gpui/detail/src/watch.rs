@@ -5,20 +5,21 @@ use std::{
 };
 
 use app_core::{
-    Application, VideoDetail,
+    Application, VideoDetail, VideoPart,
     accounts::{Identity, Purpose},
     history::{LocalWatch, ResumePoint, WatchPoint, WatchProgress},
     links::Bvid,
-    watch_sync::{SeasonWatch, ResumeMerge, WatchReport, WatchSession, merge_resume},
+    watch_sync::{
+        RESUME_TIMEOUT, ResumeMerge, SeasonWatch, WatchReport, WatchSession, merge_resume,
+        resolve_resume,
+    },
 };
 use gpui_kit::{App, BackgroundExecutor};
 use media_core::playback::Status;
 
-use ui_core::{accounts::AccountChanges, services::LocalHistory, watch_sync};
+use ui_core::{accounts::AccountChanges, incognito::Incognito, services::LocalHistory, watch_sync};
 
 use super::{PlaybackStart, StartPosition};
-
-const RESUME_TIMEOUT: Duration = Duration::from_millis(1200);
 
 pub(super) fn local_position(bvid: &Bvid, cx: &App) -> Result<Option<ResumePoint>, String> {
     let store = cx.global::<LocalHistory>().store()?;
@@ -29,18 +30,11 @@ pub(super) fn local_position(bvid: &Bvid, cx: &App) -> Result<Option<ResumePoint
         .map_err(|error| error.to_string())
 }
 
-#[derive(Clone, Copy)]
-struct Part {
-    number: NonZeroU32,
-    cid: NonZeroU64,
-    duration: Option<Duration>,
-}
-
 pub(super) struct Plan {
     season: Option<SeasonWatch>,
     bvid: Bvid,
     aid: Option<NonZeroU64>,
-    parts: Vec<Part>,
+    parts: Vec<VideoPart>,
     cid: NonZeroU64,
     fixed_part: bool,
     resume: bool,
@@ -71,16 +65,8 @@ impl Plan {
                 duration: Duration::from_millis(playback.episode().duration_ms),
             }),
             bvid: video.bvid.clone(),
-            aid: video.aid(),
-            parts: video
-                .parts()
-                .iter()
-                .map(|part| Part {
-                    number: part.number,
-                    cid: part.cid,
-                    duration: part.duration,
-                })
-                .collect(),
+            aid: video.aid,
+            parts: video.parts.clone(),
             cid,
             fixed_part,
             resume,
@@ -150,23 +136,13 @@ impl Plan {
     }
 
     fn selection(&self, point: WatchPoint) -> Option<PlaybackStart> {
-        if self.fixed_part && point.cid != self.cid {
-            return None;
-        }
-        let index = self.parts.iter().position(|part| part.cid == point.cid)?;
-        let part = if !self.fixed_part && point.progress == WatchProgress::Completed {
-            self.parts.get(index + 1).or_else(|| self.parts.first())?
+        let resolved = resolve_resume(&self.parts, self.fixed_part.then_some(self.cid), point)?;
+        let position = if !resolved.position.is_zero() {
+            StartPosition::Resume(resolved.position)
         } else {
-            &self.parts[index]
+            StartPosition::Beginning
         };
-        let position = match point.progress {
-            WatchProgress::At(position) if part.duration.is_some_and(|duration| position > duration) => {
-                return None;
-            }
-            WatchProgress::At(position) if !position.is_zero() => StartPosition::Resume(position),
-            _ => StartPosition::Beginning,
-        };
-        Some(PlaybackStart { cid: part.cid, part: part.number, position })
+        Some(PlaybackStart { cid: resolved.cid, part: resolved.part, position })
     }
 
     async fn fetch(
@@ -186,6 +162,91 @@ impl Plan {
             .within(executor, RESUME_TIMEOUT)
             .await
             .flatten()
+    }
+}
+
+#[derive(Default)]
+pub(super) enum PlaybackWatch {
+    #[default]
+    Standard,
+    Tracking(Box<Tracking>),
+    Private,
+}
+
+impl PlaybackWatch {
+    pub(super) fn is_private(&self) -> bool {
+        matches!(self, Self::Private)
+    }
+
+    pub(super) fn mark_private(&mut self) {
+        *self = Self::Private;
+    }
+
+    pub(super) fn begin_session(&mut self, private: bool) {
+        *self = if private { Self::Private } else { Self::Standard };
+    }
+
+    pub(super) fn attach(&mut self, tracking: Option<Tracking>, cx: &App) {
+        if self.is_private() || cx.global::<Incognito>().is_enabled() {
+            *self = Self::Private;
+        } else {
+            *self = tracking.map_or(Self::Standard, |tracking| Self::Tracking(Box::new(tracking)));
+        }
+    }
+
+    pub(super) fn tracking_mut(&mut self) -> Option<&mut Tracking> {
+        match self {
+            Self::Tracking(tracking) => Some(tracking),
+            Self::Standard | Self::Private => None,
+        }
+    }
+
+    pub(super) fn observe(&mut self, status: &Status, valid: bool, cx: &mut App) {
+        if cx.global::<Incognito>().is_enabled() {
+            if matches!(self, Self::Tracking(_)) {
+                *self = Self::Private;
+            }
+            return;
+        }
+        if let Self::Tracking(tracking) = self {
+            tracking.observe(status, valid, cx);
+        }
+    }
+
+    pub(super) fn flush(&mut self, cx: &mut App) {
+        if cx.global::<Incognito>().is_enabled() {
+            if matches!(self, Self::Tracking(_)) {
+                *self = Self::Private;
+            }
+            return;
+        }
+        if let Self::Tracking(tracking) = self {
+            tracking.flush(cx);
+        }
+    }
+
+    pub(super) fn detach_tracking(&mut self, cx: &mut App) {
+        if matches!(self, Self::Tracking(_)) {
+            let Self::Tracking(mut tracking) = std::mem::replace(self, Self::Standard) else {
+                unreachable!()
+            };
+            if !cx.global::<Incognito>().is_enabled() {
+                tracking.flush(cx);
+            }
+        }
+    }
+
+    pub(super) fn take_and_flush(&mut self, cx: &mut App) -> bool {
+        match std::mem::take(self) {
+            Self::Private => true,
+            Self::Standard => false,
+            Self::Tracking(mut tracking) => {
+                if !cx.global::<Incognito>().is_enabled() {
+                    tracking.flush(cx);
+                }
+                false
+            }
+        }
     }
 }
 
@@ -277,5 +338,132 @@ impl Tracking {
                 cx,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{TestAppContext, TestDispatcher};
+    use media_core::playback::Phase;
+    use ui_core::services::CurrentSettings;
+
+    fn test_app() -> TestAppContext {
+        let app = TestAppContext::build(TestDispatcher::new(0), None);
+        app.update(|cx| {
+            let settings = ui_core::preferences::Settings {
+                watch_sync_enabled: Some(true),
+                ..Default::default()
+            };
+            cx.set_global(CurrentSettings(settings));
+            cx.set_global(Incognito::Off);
+            watch_sync::init(cx);
+        });
+        app
+    }
+
+    fn primed_session() -> WatchSession {
+        let mut session = WatchSession::default();
+        let now = Instant::now();
+        let _ = session.observe(now - Duration::from_secs(20), &playing_status(0));
+        let _ = session.observe(now - Duration::from_secs(10), &playing_status(10));
+        let _ = session.observe(now - Duration::from_secs(5), &playing_status(15));
+        session
+    }
+
+    fn tracking(cx: &App) -> Tracking {
+        Tracking {
+            season: None,
+            uid: NonZeroU64::MIN,
+            bvid: Bvid::parse("BV1xx411c7mD").unwrap(),
+            aid: Some(NonZeroU64::MIN),
+            cid: NonZeroU64::MIN,
+            part: NonZeroU32::MIN,
+            saved: None,
+            scope: watch_sync::scope(cx),
+            revision: AccountChanges::revision(cx, Purpose::History),
+            session: primed_session(),
+        }
+    }
+
+    fn playing_status(seconds: u64) -> Status {
+        Status {
+            phase: Phase::Playing,
+            position: seconds as f64,
+            confirmed_position: Some(Duration::from_secs(seconds)),
+            duration: 120.,
+            speed: 1.,
+            ..Status::default()
+        }
+    }
+
+    fn paused_status(seconds: u64) -> Status {
+        Status { phase: Phase::Paused, ..playing_status(seconds) }
+    }
+
+    #[test]
+    fn private_playback_detaches_tracking_and_blocks_watch_sync_when_incognito_is_off() {
+        assert!(primed_session().flush().is_some());
+        let app = test_app();
+        app.update(|cx| {
+            let mut watch = PlaybackWatch::default();
+            watch.attach(Some(tracking(cx)), cx);
+            assert!(watch.tracking_mut().is_some());
+            assert!(!watch.is_private());
+
+            watch.mark_private();
+            assert!(watch.is_private());
+            assert!(watch.tracking_mut().is_none());
+
+            watch.observe(&paused_status(25), true, cx);
+            watch.flush(cx);
+            watch.detach_tracking(cx);
+            assert!(watch.is_private());
+
+            watch.attach(Some(tracking(cx)), cx);
+            assert!(watch.is_private());
+            assert!(watch.tracking_mut().is_none());
+            watch.observe(&paused_status(30), true, cx);
+            watch.flush(cx);
+            assert!(watch.take_and_flush(cx));
+            assert!(!watch.is_private());
+        });
+    }
+
+    #[test]
+    fn begin_session_private_ignores_incoming_tracking_with_global_incognito_off() {
+        let app = test_app();
+        app.update(|cx| {
+            let mut watch = PlaybackWatch::default();
+            watch.begin_session(true);
+            assert!(watch.is_private());
+
+            watch.attach(Some(tracking(cx)), cx);
+            assert!(watch.is_private());
+            assert!(watch.tracking_mut().is_none());
+
+            watch.observe(&paused_status(20), true, cx);
+            watch.flush(cx);
+            assert!(watch.take_and_flush(cx));
+            assert!(!watch.is_private());
+        });
+    }
+
+    #[test]
+    fn enabling_global_incognito_turns_active_tracking_private_without_flushing() {
+        let app = test_app();
+        app.update(|cx| {
+            let mut watch = PlaybackWatch::default();
+            watch.attach(Some(tracking(cx)), cx);
+
+            cx.set_global(Incognito::Temporary);
+            watch.observe(&paused_status(20), true, cx);
+            assert!(watch.is_private());
+            assert!(watch.tracking_mut().is_none());
+
+            cx.set_global(Incognito::Off);
+            watch.flush(cx);
+            assert!(watch.take_and_flush(cx));
+        });
     }
 }

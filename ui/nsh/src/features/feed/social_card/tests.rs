@@ -106,7 +106,7 @@ fn Fixture() -> impl IntoElement {
                         .w_full()
                         .p(px(16.))
                         .on_press(move || activate(Action::Read))
-                        .child(post_view(ctx, &i.to_string(), item, false, activate))
+                        .child(post_view(ctx, &i.to_string(), item, activate))
                 }),
         )
 }
@@ -205,7 +205,7 @@ fn DesktopPost() -> impl IntoElement {
             view()
                 .w_full()
                 .on_press(move || activate(Action::Read))
-                .child(large_screen::post(
+                .child(large_post(
                     "0",
                     &video,
                     crate::policy::reactive_context(
@@ -214,7 +214,6 @@ fn DesktopPost() -> impl IntoElement {
                         Some(540.),
                     ),
                     610.,
-                    false,
                     activate,
                 )),
         )

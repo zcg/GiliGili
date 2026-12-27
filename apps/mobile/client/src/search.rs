@@ -8,7 +8,7 @@ use app_core::{
     Application, RequestError,
     links::{LinkTarget, PageLink},
     pgc_browse::BrowseKind,
-    search::{Category, Filters, PublishedRange, SearchItem, SearchKind},
+    search::{Category, Filters, PublishedRange, SearchItem, SearchKind, looks_like_url},
 };
 use chrono::Local;
 
@@ -75,23 +75,6 @@ fn page_target(address: &str) -> Option<Target> {
                 Ok(url) => Target::series_at(link, &url),
                 Err(_) => Some(Target::Series(link)),
             })
-        })
-}
-
-pub(crate) fn looks_like_url(value: &str) -> bool {
-    value.contains("://")
-        || value.split_whitespace().any(|part| {
-            let part = part.to_ascii_lowercase();
-            part.starts_with("//")
-                || part.starts_with("www.")
-                || part.starts_with("b23.tv/")
-                || part.contains("bilibili.com/")
-                || part.split_once('/').is_some_and(|(host, _)| {
-                    host.contains('.')
-                        && host
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
-                })
         })
 }
 
@@ -237,10 +220,6 @@ fn card(item: SearchItem) -> Option<Card> {
         history_key: None,
         progress: None,
     })
-}
-
-pub fn results(app: &Application, query: &Query, number: NonZeroU32) -> Result<Page, RequestError> {
-    results_with_bios(app, query, number, &mut Default::default())
 }
 
 pub type Bios = std::collections::HashMap<std::num::NonZeroU64, String>;

@@ -2,6 +2,37 @@ import UIKit
 @preconcurrency import AVFoundation
 import CoreText
 
+private struct GiliGiliOverlayMotion {
+    private var state = [Double](repeating: 0, count: 6)
+    private var sampledAt = 0.0
+    private var anchored = false
+
+    mutating func reset() { anchored = false }
+
+    mutating func project(timestamp: Double, positionMs: Int64, speed: Float) -> Double {
+        let sampleAt = anchored ? max(timestamp, sampledAt) : timestamp
+        let active = anchored
+        let ageMs = active ? (sampleAt - sampledAt) * 1000.0 : 0.0
+        let at = active ? min(state[2], state[0] + ageMs * state[1]) : Double(positionMs)
+        if active && state[4] == Double(speed) && (ageMs < 50.0 || Double(positionMs) <= state[3]) {
+            return at
+        }
+        let status = state.withUnsafeMutableBufferPointer {
+            giligili_next_motion(ageMs, positionMs, speed, active ? 1 : 0, $0.baseAddress, $0.count)
+        }
+        if status < 0 {
+            reset()
+            return Double(positionMs)
+        }
+        if status > 0 {
+            anchored = true
+            sampledAt = sampleAt
+            return state[0]
+        }
+        return at
+    }
+}
+
 private struct GiliGiliVideoViewport: Equatable, Sendable {
     let rect: CGRect
     let transform: CGAffineTransform
@@ -33,6 +64,7 @@ final class GiliGiliVideoOverlay: UIView {
     }
 
     private let preparation = GiliGiliOverlayPreparation()
+    private var motion = GiliGiliOverlayMotion()
     private var layoutState: LayoutState = .empty
     private var clockSource: ClockSource = .detached
     private var renderSchedule: RenderSchedule = .idle
@@ -224,6 +256,7 @@ final class GiliGiliVideoOverlay: UIView {
             if next == nil && ref.value === mpv { return }
         }
         cancelSchedule()
+        motion.reset()
         switch clockSource {
         case .detached, .mpv:
             break
@@ -335,22 +368,42 @@ final class GiliGiliVideoOverlay: UIView {
         return true
     }
 
-    private func position() -> Double {
+    private func position(timestamp: Double = CACurrentMediaTime()) -> Double {
         switch clockSource {
         case .detached:
+            motion.reset()
             return 0
         case .avPlayer(let player, _, _):
             let time = player.currentTime().seconds * 1000
             return time.isFinite ? max(0, time) : 0
         case .mpv(let ref):
-            return Double(ref.value?.position ?? 0)
+            guard let mpv = ref.value else {
+                motion.reset()
+                return 0
+            }
+            guard mpv.playing else {
+                motion.reset()
+                return Double(mpv.position)
+            }
+            return motion.project(timestamp: timestamp, positionMs: mpv.reportedPosition, speed: mpv.speed)
         }
     }
 
     func clockChanged() {
         guard case .mpv(let ref) = clockSource, let mpv = ref.value else { return }
+        if !mpv.playing {
+            motion.reset()
+            refresh()
+            return
+        }
+        let reported = Double(mpv.reportedPosition)
+        if reported < lastPosition - 100 {
+            motion.reset()
+            refresh()
+            return
+        }
         let now = position()
-        if !mpv.playing || (!moving.isEmpty && !isAnimating) || now < lastPosition || now >= nextChange { refresh() }
+        if (!moving.isEmpty && !isAnimating) || now < lastPosition || now >= nextChange { refresh() }
     }
 
     private func refresh() {
@@ -460,9 +513,9 @@ final class GiliGiliVideoOverlay: UIView {
         schedule(playing: playing)
     }
 
-    fileprivate func frameTick() {
+    fileprivate func frameTick(timestamp: CFTimeInterval) {
         guard eligible(), playing else { refresh(); return }
-        let now = position()
+        let now = position(timestamp: timestamp)
         if now >= nextChange || now < lastPosition - 100 { refresh(); return }
         lastPosition = now
         CATransaction.begin()
@@ -484,7 +537,8 @@ final class GiliGiliVideoOverlay: UIView {
                 break
             }
             let link = CADisplayLink(target: displayTarget, selector: #selector(GiliGiliOverlayDisplayTarget.tick(_:)))
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+            let maxFps = Float(max(60, window?.windowScene?.screen.maximumFramesPerSecond ?? 60))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: maxFps, preferred: maxFps)
             link.add(to: .main, forMode: .common)
             renderSchedule = .displayLink(link)
         } else {
@@ -556,6 +610,7 @@ final class GiliGiliVideoOverlay: UIView {
     }
 
     private func clearLayers() {
+        motion.reset()
         publishCaption(.null, margin: 0)
         for layer in visible.values { layer.removeFromSuperlayer() }
         visible.removeAll(keepingCapacity: false)
@@ -570,7 +625,7 @@ final class GiliGiliVideoOverlay: UIView {
 private final class GiliGiliOverlayDisplayTarget: NSObject {
     weak var overlay: GiliGiliVideoOverlay?
     init(_ overlay: GiliGiliVideoOverlay) { self.overlay = overlay }
-    @objc func tick(_ link: CADisplayLink) { overlay?.frameTick() }
+    @objc func tick(_ link: CADisplayLink) { overlay?.frameTick(timestamp: link.timestamp) }
 }
 
 private struct GiliGiliOverlayTextLine {

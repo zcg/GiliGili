@@ -832,7 +832,7 @@ impl Reader {
                                                 "最新评论  ⇅"
                                             }
                                         },
-                                        if self.shell.tv { 18. } else { 16. },
+                                        18.,
                                         ACCENT,
                                     )),
                             )
@@ -1008,14 +1008,12 @@ impl Reader {
     }
 
     fn copy_link(self) {
-        let copy = set_clipboard_text(self.document.get().source.url().to_string());
+        let copy = crate::kit::status::copy_text(
+            self.document.get().source.url().to_string(),
+            "已复制链接",
+        );
         spawn(async move {
-            let message = match copy.await {
-                ClipboardWrite::Written => "已复制链接",
-                ClipboardWrite::Requested => "已请求复制链接",
-                ClipboardWrite::Failed => "无法复制链接",
-            };
-            self.feedback.set(message.into());
+            self.feedback.set(copy.await.into());
         });
     }
     fn interactions(self) -> View {
@@ -1134,7 +1132,7 @@ impl Reader {
                     self.link(idx)
                 })
             }
-            Some(Block::Rule) => reader::rule(),
+            Some(Block::Rule) => crate::kit::divider(),
             Some(Block::Album(range)) => {
                 let start = range.start;
                 view().items_center().child(rich::post_grid(

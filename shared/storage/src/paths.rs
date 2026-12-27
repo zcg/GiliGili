@@ -8,28 +8,40 @@ struct Roots {
 
 static ROOTS: OnceLock<Option<Roots>> = OnceLock::new();
 
-pub fn set_roots(files: PathBuf, cache: PathBuf) -> io::Result<()> {
+fn requires_explicit_roots(os: &str) -> bool {
+    matches!(os, "android" | "ios" | "tvos")
+}
+
+fn set_roots_in(slot: &OnceLock<Option<Roots>>, files: PathBuf, cache: PathBuf) -> io::Result<()> {
     if !files.is_absolute() || !cache.is_absolute() || files == cache {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "需要独立的绝对路径"));
     }
     let requested = Roots { files, cache };
-    if let Err(other) = ROOTS.set(Some(requested))
-        && ROOTS.get() != Some(&other)
+    if let Err(other) = slot.set(Some(requested))
+        && slot.get() != Some(&other)
     {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, "不可切换运行中的数据目录"));
     }
     Ok(())
 }
 
-fn roots() -> io::Result<Option<&'static Roots>> {
-    if cfg!(any(target_os = "android", target_os = "tvos")) {
-        return ROOTS
+fn roots_in(slot: &OnceLock<Option<Roots>>, explicit_only: bool) -> io::Result<Option<&Roots>> {
+    if explicit_only {
+        return slot
             .get()
             .and_then(Option::as_ref)
             .map(Some)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "未设置应用私有目录"));
     }
-    Ok(ROOTS.get_or_init(|| None).as_ref())
+    Ok(slot.get_or_init(|| None).as_ref())
+}
+
+pub fn set_roots(files: PathBuf, cache: PathBuf) -> io::Result<()> {
+    set_roots_in(&ROOTS, files, cache)
+}
+
+fn roots() -> io::Result<Option<&'static Roots>> {
+    roots_in(&ROOTS, requires_explicit_roots(std::env::consts::OS))
 }
 
 const APPLICATION_DIRECTORY: &str = "giligili";
@@ -70,4 +82,42 @@ pub fn data_dir() -> Result<PathBuf, String> {
     let path = data_root()?;
     fs::create_dir_all(&path).map_err(|error| format!("无法创建应用数据目录。{error}"))?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ios_requires_explicit_roots_without_locking_before_set_roots() {
+        for os in ["android", "ios", "tvos"] {
+            assert!(requires_explicit_roots(os), "{os} should require explicit roots");
+        }
+        for os in ["linux", "macos", "windows"] {
+            assert!(!requires_explicit_roots(os), "{os} should allow default roots");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let files = dir.path().join("files");
+        let cache = dir.path().join("cache");
+
+        let ios_slot = OnceLock::new();
+        let error = roots_in(&ios_slot, requires_explicit_roots("ios")).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+        set_roots_in(&ios_slot, files.clone(), cache.clone()).unwrap();
+        let bound = roots_in(&ios_slot, requires_explicit_roots("ios")).unwrap().unwrap();
+        assert_eq!(bound.files, files);
+        assert_eq!(bound.cache, cache);
+
+        let desktop_slot = OnceLock::new();
+        assert!(
+            roots_in(&desktop_slot, requires_explicit_roots("linux"))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            set_roots_in(&desktop_slot, files, cache).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+    }
 }

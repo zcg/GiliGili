@@ -40,13 +40,8 @@ impl Timeline for Api {
         cid: NonZeroU64,
         cookie: Option<&HeaderValue>,
     ) -> Result<Vec<Chapter>, RequestError> {
-        let data: Value = self.get(
-            "/x/player/v2",
-            &format!("{SITE}video/{bvid}/"),
-            &[("bvid", bvid.as_str()), ("cid", &cid.to_string())],
-            cookie,
-        )?;
-        Ok(chapters(&data["view_points"]))
+        let info = self.play_info(bvid, cid, &format!("{SITE}video/{bvid}/"), cookie, None)?;
+        Ok(chapters(&info.view_points))
     }
 
     fn video_storyboard(

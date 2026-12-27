@@ -7,8 +7,8 @@ use gpui_kit::{
     Subscription, Window,
     base::input::{InputEvent, InputState, TextareaState},
     component::{
-        ActiveTheme, Disableable, Sizable, WindowExt,
-        button::{Button, ButtonVariant, ButtonVariants},
+        ActiveTheme, Disableable, Sizable,
+        button::{Button, ButtonVariants},
         input::Textarea,
         menu::{DropdownMenu, PopupMenuItem},
     },
@@ -21,7 +21,10 @@ use crate::{
     CurrentSettings, InterfaceFonts, SettingsView, local_data,
     preferences::{Settings, WebDavSettings},
     network_data::NetworkPage,
-    ui::feedback::{COPIED_LABEL, Feedback},
+    ui::{
+        self,
+        feedback::{COPIED_LABEL, Feedback},
+    },
 };
 
 use crate::ui::settings::{SettingRow, RowLayout, hint, inset_input, row_inset};
@@ -459,7 +462,7 @@ impl SettingsView {
             async move {
                 let result = worker
                     .spawn(async move {
-                        match application.check_webdav(&prefs) {
+                        match application.settings_transfer().check(&prefs) {
                             Ok(()) => WebDavFeedback::Connected,
                             Err(error) => {
                                 local.record_error("检查 WebDAV 连接失败", &error);
@@ -646,7 +649,13 @@ impl SettingsView {
         if DataWork::busy(cx) {
             return;
         }
-        let prompt = confirmation(window, cx, title, import.confirmation(), label);
+        let prompt = ui::confirm(
+            window,
+            cx,
+            title,
+            Some(import.confirmation().into()),
+            ui::ConfirmAction::Danger(label),
+        );
         self.data_task(
             page,
             window,
@@ -766,12 +775,15 @@ impl SettingsView {
     }
 
     fn confirm_reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let prompt = confirmation(
+        let prompt = ui::confirm(
             window,
             cx,
             "重置全部数据",
-            "重启后将清除本机设置、登录信息、历史记录、黑名单、字体、日志及已下载的离线内容。".into(),
-            "重置并重启",
+            Some(
+                "重启后将清除本机设置、登录信息、历史记录、黑名单、字体、日志及已下载的离线内容。"
+                    .into(),
+            ),
+            ui::ConfirmAction::Danger("重置并重启"),
         );
         self.data_task(
             Some(NetworkPage::Cleanup),
@@ -832,37 +844,6 @@ fn last_backup(webdav: &WebDavSettings) -> String {
         || "未备份".to_owned(),
         |time| time.with_timezone(&Local).format("上次备份 %F %R").to_string(),
     )
-}
-
-fn confirmation(
-    window: &mut Window,
-    cx: &mut App,
-    title: &'static str,
-    detail: String,
-    action: &'static str,
-) -> async_channel::Receiver<bool> {
-    let (answer, receiver) = async_channel::bounded(1);
-    window.open_alert_dialog(cx, move |dialog, _, _| {
-        let confirmed = answer.clone();
-        let dismissed = answer.clone();
-        dialog
-            .confirm()
-            .centered()
-            .title(title)
-            .description(detail.clone())
-            .ok_text(action)
-            .ok_variant(ButtonVariant::Danger)
-            .cancel_text("取消")
-            .cancel_variant(ButtonVariant::Ghost)
-            .on_ok(move |_, _, _| {
-                let _ = confirmed.try_send(true);
-                true
-            })
-            .on_close(move |_, _, _| {
-                let _ = dismissed.try_send(false);
-            })
-    });
-    receiver
 }
 
 pub(crate) fn file_picker(title: &'static str) -> PathPromptOptions {

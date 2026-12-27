@@ -5,19 +5,16 @@ mod suite;
 use crate::{
     benchmark::{Usage, HOME_SETTLE_SECS, HOME_SAMPLE_SECS, PLAY_SETTLE_SECS, PLAY_SAMPLE_SECS},
     adapters::{TargetName, chrome, presets::resolve_targets},
-    metrics::{self, Phase, ProcessIdentity},
+    metrics::ProcessIdentity,
     online::{
         self,
         playback::{Playback, Load},
     },
     path_override,
     platform::{
-        AppController, ProcessTreeSampler, WindowObserver,
-        macos::{
-            self, Macos,
-            native::host_clock_ns,
-            observation::{check_interrupted, confirm, take_sample, wait_until},
-        },
+        self, ProcessTreeSampler, check_interrupted,
+        macos::{self, Macos, Session, observation::confirm},
+        wait_until,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -28,10 +25,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-type Session = <Macos as AppController>::Session;
 const POLL_MS: u64 = 10;
 const TIMEOUT_SECS: u64 = 45;
-const SAMPLE_MS: u64 = 200;
 
 #[derive(Subcommand)]
 pub enum Scenario {
@@ -91,7 +86,7 @@ pub struct VideoArgs {
 }
 
 pub fn run(scenario: Scenario) -> Result<()> {
-    macos::install_interrupt_handler()?;
+    platform::install_interrupt_handler()?;
     Macos.verify_window_session()?;
     match scenario {
         Scenario::Run(options) => suite::run(options),
@@ -271,61 +266,6 @@ fn sample(
     seconds: u64,
     check: impl FnMut(&mut Session) -> Result<()>,
 ) -> Result<Usage> {
-    sample_raw(session, root, seconds, check).map(|(usage, _)| usage)
-}
-
-fn sample_raw(
-    session: &mut Session,
-    root: ProcessIdentity,
-    seconds: u64,
-    mut check: impl FnMut(&mut Session) -> Result<()>,
-) -> Result<(Usage, Vec<metrics::Sample>)> {
-    let mut next_check = Instant::now() + Duration::from_secs(1);
-    let mut samples = Vec::new();
-    let start = host_clock_ns();
-    let end = Instant::now() + Duration::from_secs(seconds);
-    while Instant::now() < end {
-        let next = Instant::now() + Duration::from_millis(SAMPLE_MS);
-        let tree = take_sample(session, &mut samples, start, Phase::Steady)?;
-        ensure!(tree.roots.contains(&root), "采样进程已改变");
-        if Instant::now() >= next_check {
-            check(session)?;
-            next_check += Duration::from_secs(1);
-        }
-        wait_until(next.min(end))?;
-    }
-    let memory = memory_mb(&samples).context("缺少完整的进程树内存样本")?;
-    let cpu = metrics::median(samples.iter().filter_map(|sample| sample.cpu_percent))
-        .context("缺少 CPU 样本")?;
-    Ok((Usage { memory_mb: memory, cpu }, samples))
-}
-
-fn memory_mb(samples: &[metrics::Sample]) -> Option<f64> {
-    metrics::median(
-        samples
-            .iter()
-            .filter_map(|sample| sample.tree_footprint_bytes.map(metrics::megabytes)),
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn steady_memory_uses_decimal_mb_and_excludes_missing_readings() {
-        let sample = |bytes| {
-            let mut sample = metrics::sample(Duration::ZERO, 0, Phase::Steady, Vec::new(), None);
-            sample.tree_footprint_bytes = bytes;
-            sample
-        };
-        let samples = [
-            sample(Some(100_000_000)),
-            sample(None),
-            sample(Some(300_000_000)),
-            sample(Some(110_000_000)),
-        ];
-        assert_eq!(memory_mb(&samples), Some(110.0));
-        assert_eq!(memory_mb(&[sample(None)]), None);
-    }
+    let (cpu, memory_mb, _) = perf::sample_usage(session, root, seconds, check)?;
+    Ok(Usage { memory_mb, cpu })
 }

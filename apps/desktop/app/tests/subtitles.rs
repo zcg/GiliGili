@@ -19,7 +19,7 @@ fn signed_in_subtitles_match_the_guest_transcript() -> Result<(), Box<dyn std::e
         &prefs,
         Cache::open_or_memory(prefs.cache_max_bytes),
         adapter::MediaBudget::Standard,
-    )?;
+    );
     let bvid = Bvid::parse("BV1tUFkzSEn7").ok_or("invalid video ID")?;
     let cid = "35868248506".parse()?;
     api.read_watch_point(session.account().mid, &bvid, cid, &cookie)?;

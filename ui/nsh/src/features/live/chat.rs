@@ -12,7 +12,6 @@ use app_core::{
     live_interaction::{EmoteAction, OutgoingDanmaku, RankPeriod},
 };
 use mobile_client::catalog::engagement::{self, Follow};
-use nsh_core::element::{ClipboardWrite, set_clipboard_text};
 use ui_nsh_widgets::{
     composer::Draft,
     live as widgets,
@@ -726,17 +725,8 @@ impl Chat {
                 } else {
                     format!("https://live.bilibili.com/{id}")
                 };
-                let answer = set_clipboard_text(content);
-                spawn(async move {
-                    r.notify(
-                        match answer.await {
-                            ClipboardWrite::Written => "已复制",
-                            ClipboardWrite::Requested => "已请求复制",
-                            ClipboardWrite::Failed => "复制失败",
-                        }
-                        .into(),
-                    )
-                });
+                let answer = crate::kit::status::copy_text(content, "已复制");
+                spawn(async move { r.notify(answer.await.into()) });
             }
             Action::Space(_) | Action::Browser => {
                 let url = if let Action::Space(id) = action {

@@ -103,7 +103,6 @@ pub struct PageHeader {
     filters: Vec<AnyElement>,
     actions: Vec<AnyElement>,
     batch: Option<BatchBar>,
-    show_divider: bool,
 }
 
 #[derive(Default)]
@@ -156,19 +155,11 @@ impl PageHeader {
             filters: Vec::new(),
             actions: Vec::new(),
             batch: None,
-            show_divider: false,
         }
     }
 
     pub fn tool(mut self, tool: impl IntoElement) -> Self {
         self.tools.push(tool.into_any_element());
-        self
-    }
-
-    pub fn library_toolbar(mut self, mut toolbar: LibraryToolbar) -> Self {
-        self.show_divider = true;
-        self.tools.extend(toolbar.filters.take());
-        self.tools.extend(toolbar.controls());
         self
     }
 
@@ -303,10 +294,6 @@ impl PageLayout {
             .child(list)
     }
 
-    pub fn library_row() -> Div {
-        Self::library_row_width(None)
-    }
-
     pub fn library_row_width(content_width: Option<Pixels>) -> Div {
         match content_width {
             Some(width) => div().w_full().max_w(width).mx_auto(),
@@ -381,12 +368,6 @@ impl RenderOnce for PageHeader {
             .flex_col()
             .gap_2()
             .child(first)
-            .when(self.show_divider && !secondary && !has_batch, |header| {
-                header
-                    .pb_3()
-                    .border_b_1()
-                    .border_color(rgb(self.palette.ink).opacity(0.18))
-            })
             .when(secondary, |header| {
                 header.child(
                     toolbar()

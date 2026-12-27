@@ -628,7 +628,6 @@ pub(super) fn is_frontmost(window: &Window) -> bool {
 }
 
 #[cfg(windows)]
-const DWMWA_USE_HOSTBACKDROPBRUSH: u32 = 17;
 #[cfg(windows)]
 const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
 #[cfg(windows)]

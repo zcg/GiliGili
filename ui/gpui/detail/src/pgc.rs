@@ -584,28 +584,8 @@ impl DetailView {
         } else {
             ("追剧", "已追剧", "取消追剧")
         };
-        let accent = rgb(palette.accent);
-        let button = |label, following: bool| {
-            ui::chip("season-follow", label, !following, palette)
-                .flex_none()
-                .h(px(24.))
-                .px_2()
-                .rounded(px(5.))
-                .text_xs()
-                .border_1()
-                .when(!following, |button| {
-                    button
-                        .bg(accent.opacity(0.14))
-                        .border_color(accent.opacity(0.32))
-                        .text_color(rgb(palette.selection_ink()))
-                })
-                .when(following, |button| {
-                    button
-                        .bg(palette.subtle_fill())
-                        .border_color(palette.panel_border().opacity(0.45))
-                        .text_color(rgb(palette.muted))
-                })
-                .icon(IconName::Heart)
+        let button = |label: String, following: bool| {
+            crate::video::follow_chip("season-follow", label, following, palette).icon(IconName::Heart)
         };
         match &season.follow.status {
             None => button(follow.to_owned(), false)
@@ -754,7 +734,7 @@ impl DetailView {
             Order::Reverse => ("倒序", Order::Shuffle),
             Order::Shuffle => ("随机", Order::Forward),
         };
-        let palette = layout.palette(self.palette);
+        let palette = layout.palette(self);
         let group = season.shown_section;
         let episodes = work.clone();
         let selected = (season.section == group).then_some(*season.queue.current());
@@ -780,6 +760,7 @@ impl DetailView {
             .iter()
             .map(|section| section.episodes.len())
             .sum();
+        let columns = layout.columns();
         let rows = uniform_list("season-episode-list", len, move |range, _, cx| {
             range
                 .map(|position| {
@@ -885,6 +866,11 @@ impl DetailView {
                 })
                 .collect()
         });
+        let rows = if columns > 1 {
+            self.episode_grid(columns, len, None, cx)
+        } else {
+            rows
+        };
         let picker = (work.seasons.len() > 1).then(|| {
             let current = work.id;
             let remote = self.episode_queue.remote_history();
@@ -990,7 +976,10 @@ impl DetailView {
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 if let Some(season) = view.mode.season_mut() {
                                     season.shown_section = section;
-                                    scroll.scroll_to_item(position, gpui_kit::ScrollStrategy::Nearest);
+                                    scroll.scroll_to_item(
+                                        position / columns,
+                                        gpui_kit::ScrollStrategy::Nearest,
+                                    );
                                     cx.notify();
                                 }
                             }))

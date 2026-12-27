@@ -142,6 +142,22 @@ impl HistoryStore {
             return Err("媒体条目过多".into());
         }
         let tx = self.connection.unchecked_transaction()?;
+        let seasons = {
+            let mut query =
+                tx.prepare("SELECT bvid, cid, season, episode, number, total FROM season_metadata")?;
+            query
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>>>()?
+        };
         tx.execute("DELETE FROM media_metadata", [])?;
         for item in entries {
             let cover = item
@@ -162,6 +178,15 @@ impl HistoryStore {
                     item.updated_at.timestamp_millis()
                 ],
             )?;
+        }
+        if !seasons.is_empty() {
+            let mut insert = tx.prepare(
+                "INSERT OR IGNORE INTO season_metadata (bvid, cid, season, episode, number, total)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for (bvid, cid, season, episode, number, total) in seasons {
+                insert.execute(rusqlite::params![bvid, cid, season, episode, number, total])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -289,5 +314,89 @@ mod tests {
         target.restore_search_history(&backup).unwrap();
         assert_eq!(target.search_history(20).unwrap(), ["first", "second"]);
         assert!(!target.search_recording_enabled().unwrap());
+    }
+
+    #[test]
+    fn restoring_metadata_preserves_season_metadata_and_activity() {
+        use std::num::NonZeroU32;
+        use std::time::Duration;
+        use app_core::{
+            accounts::Identity,
+            history::{LocalWatch, SeasonEntry, WatchPoint, WatchProgress},
+            links::Bvid,
+        };
+
+        let store = HistoryStore::open(":memory:").unwrap();
+        let uid = NonZeroU64::new(7).unwrap();
+        let identity = Identity::Saved(uid);
+        let bvid = Bvid::parse("BV1xx411c7mD").unwrap();
+        let cid = NonZeroU64::new(101).unwrap();
+        let season = NonZeroU64::new(500).unwrap();
+        let episode = NonZeroU64::new(600).unwrap();
+        let detail = app_core::VideoDetail {
+            bvid: bvid.clone(),
+            aid: None,
+            title: "番剧第 1 话".into(),
+            owner: "番剧官方".into(),
+            owner_id: Some(NonZeroU64::MIN),
+            owner_avatar: None,
+            published_at: None,
+            stats: None,
+            staff: vec![],
+            warning: None,
+            description: String::new(),
+            cover: None,
+            collection: None,
+            interactive: false,
+            redirected_episode: None,
+            parts: vec![app_core::VideoPart {
+                number: NonZeroU32::MIN,
+                cid,
+                title: "P1".into(),
+                duration: Some(Duration::from_secs(1440)),
+            }],
+            playback: Ok(()),
+        };
+        store.save_metadata(&detail, NonZeroU32::MIN).unwrap();
+        store
+            .save_season_entry(
+                &bvid,
+                cid,
+                SeasonEntry {
+                    season,
+                    episode,
+                    number: NonZeroU32::MIN,
+                    total: NonZeroU32::new(12).unwrap(),
+                },
+            )
+            .unwrap();
+        store
+            .save_account_resume(
+                uid,
+                &bvid,
+                LocalWatch {
+                    part: NonZeroU32::MIN,
+                    point: WatchPoint {
+                        cid,
+                        progress: WatchProgress::At(Duration::from_secs(120)),
+                    },
+                },
+            )
+            .unwrap();
+
+        let before = store.season_activity(identity, &[season]).unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].0.episode, episode);
+
+        let entries = store.backup_metadata().unwrap();
+        store.restore_metadata(&entries).unwrap();
+        let after_same = store.season_activity(identity, &[season]).unwrap();
+        assert_eq!(after_same.len(), 1);
+        assert_eq!(after_same[0].0.episode, episode);
+
+        store.restore_metadata(&[]).unwrap();
+        let after_empty = store.season_activity(identity, &[season]).unwrap();
+        assert_eq!(after_empty.len(), 1);
+        assert_eq!(after_empty[0].0.episode, episode);
     }
 }

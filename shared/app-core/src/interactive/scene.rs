@@ -85,7 +85,7 @@ impl Scene {
                 let default = q.default_choice(&variables)?;
                 let visible = q
                     .choices(&variables)
-                    .filter_map(|(i, c)| c.visible().then_some(i))
+                    .filter_map(|(i, c)| c.visible.then_some(i))
                     .collect();
                 Some(Available { default, visible })
             })
@@ -175,8 +175,8 @@ impl Scene {
             .ok_or_else(unavailable)?;
         let automatic = prompt.action == Action::Automatic(index);
         let destination = choice
-            .destination()
-            .filter(|_| (automatic || choice.visible()) && choice.available(&self.variables))
+            .destination
+            .filter(|_| (automatic || choice.visible) && choice.available(&self.variables))
             .ok_or_else(unavailable)?;
         let variables = choice
             .apply(&self.variables)

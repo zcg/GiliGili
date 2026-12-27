@@ -637,7 +637,7 @@ pub(in crate::bilibili) fn flag(value: &Value) -> bool {
     value == true || number(value) == Some(1)
 }
 
-fn text(value: &Value) -> Option<&str> {
+pub(in crate::bilibili) fn text(value: &Value) -> Option<&str> {
     value.as_str().filter(|text| !text.trim().is_empty())
 }
 

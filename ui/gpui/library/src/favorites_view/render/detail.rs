@@ -2,7 +2,7 @@ use gpui_kit::component::tooltip::ManagedTooltipExt as _;
 use std::num::NonZeroU64;
 
 use app_core::{
-    favorites::{FavoriteResource, Folder, MANUAL_SORT_LIMIT, SubscriptionId, Transfer},
+    favorites::{FavoriteResource, MANUAL_SORT_LIMIT, SubscriptionId, Transfer},
     links::LinkTarget,
 };
 use chrono::Utc;
@@ -203,12 +203,12 @@ impl FavoritesView {
         let folder_info = self
             .folder_id()
             .zip(self.details.info.clone())
-            .filter(|(_, info)| !self.searching_all() && (owned || info.is_public()));
+            .filter(|(_, info)| !self.searching_all() && (owned || info.public));
         let subscription = match self.location {
             Location::Detail { id, .. }
                 if !self.searching_all()
                     && (self.folder_id().is_none()
-                        || self.details.info.as_ref().is_some_and(Folder::is_public)) =>
+                        || self.details.info.as_ref().is_some_and(|folder| folder.public)) =>
             {
                 self.details.subscribed.map(|subscribed| (id, subscribed))
             }
@@ -279,7 +279,7 @@ impl FavoritesView {
                                 },
                             ));
                     }
-                    if info.is_public() {
+                    if info.public {
                         let share_view = view.clone();
                         if owned {
                             menu = menu.separator();
@@ -305,7 +305,7 @@ impl FavoritesView {
                                 },
                             ));
                     }
-                    if owned && !info.is_default() {
+                    if owned && !info.default_folder {
                         let delete_view = view.clone();
                         menu = menu.separator().item(
                             PopupMenuItem::new("删除收藏夹")

@@ -267,23 +267,6 @@ const BILIBILI_HANDLER: &str = "x-scheme-handler/bilibili";
 const BILIBILI_ARGUMENTS: &str = "%u";
 
 #[cfg(target_os = "linux")]
-pub fn register_protocol() -> io::Result<()> {
-    use gio_unix::{DesktopAppInfo, prelude::AppInfoExt};
-
-    let _write = super::super::MIME_ASSOCIATIONS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let path = super::super::write_desktop_entry(
-        BILIBILI_DESKTOP_ID,
-        BILIBILI_ARGUMENTS,
-        &format!("{BILIBILI_HANDLER};"),
-    )?;
-    let app = DesktopAppInfo::from_filename(path)
-        .ok_or_else(|| io::Error::other("系统无法读取 GiliGili 的桌面入口"))?;
-    app.set_as_default_for_type(BILIBILI_HANDLER).map_err(io::Error::other)
-}
-
-#[cfg(target_os = "linux")]
 pub(in crate::desktop) fn remove_appimage_entry(images: &[&std::path::Path]) -> io::Result<()> {
     super::super::entry::remove_appimage_entry(
         BILIBILI_DESKTOP_ID,

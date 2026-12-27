@@ -105,7 +105,7 @@ final class LocalMedia {
                 factory.createMediaSource(item(audio.get(candidate % audioCount), audioMime)));
     }
 
-    private static MediaItem item(Uri uri, String mime) {
+    static MediaItem item(Uri uri, String mime) {
         MediaItem.Builder item = new MediaItem.Builder().setUri(uri);
         if (!mime.isEmpty()) item.setMimeType(mime);
         return item.build();

@@ -1,13 +1,11 @@
 mod common;
 
-use std::num::NonZeroU32;
-
 use app_core::{comments::Sort, search::Category};
 use common::{guest, public};
 use mobile_client::{
     article,
-    catalog::Target,
-    search::{self, Query},
+    catalog::{self, Browse, Target},
+    search::Query,
 };
 
 #[test]
@@ -19,7 +17,7 @@ fn public_article_and_reader_identity() -> Result<(), &'static str> {
         category: Category::Article,
         ..Default::default()
     };
-    let page = public(search::results(&app, &query, NonZeroU32::MIN))?;
+    let page = public(catalog::browse(&app, &Browse::Search(query), None))?.page;
     eprintln!("items={} more={}", page.items.len(), page.next.is_some());
     let mut read = false;
     for (i, card) in page.items.into_iter().take(5).enumerate() {

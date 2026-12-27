@@ -653,7 +653,6 @@ impl LiveView {
     fn media_command(&mut self, command: TrackCommand, window: &mut Window, cx: &mut Context<Self>) {
         let command = match command {
             TrackCommand::System(command) => command,
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
             TrackCommand::OutputDisconnected => {
                 self.set_paused(true, cx);
                 return;
@@ -793,6 +792,13 @@ impl LiveView {
             self.state = State::Dismissed(self.room_status());
             cx.notify();
         }
+    }
+
+    pub fn refreshing(&self) -> bool {
+        matches!(self.state, State::Loading { .. })
+            || self
+                .active()
+                .is_some_and(|active| active.status.phase == media_core::playback::Phase::Loading)
     }
 
     pub fn refresh_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1128,12 +1134,20 @@ impl LiveView {
                     pip,
                     #[cfg(target_os = "macos")]
                     theater,
+                    #[cfg(target_os = "macos")]
                     danmaku: (!self.audio_only).then_some(self.prefs.live_display.danmaku),
+                    #[cfg(target_os = "macos")]
+                    captions: None,
+                    #[cfg(target_os = "macos")]
+                    rate: None,
                     #[cfg(target_os = "macos")]
                     pinned: self.player_window.is_pinned(),
                     #[cfg(target_os = "macos")]
+                    repeat: None,
+                    #[cfg(target_os = "macos")]
+                    copy_time_link: false,
+                    #[cfg(target_os = "macos")]
                     video,
-                    ..Default::default()
                 }),
                 None,
             );

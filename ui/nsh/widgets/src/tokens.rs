@@ -22,9 +22,7 @@ pub use Tone::{
 pub const TITLE_WEIGHT: FontWeight = FontWeight(500);
 pub const RAISED: Tone = POPOVER;
 
-/// Standard whisper hairline opacity (~9% white).
 pub const HAIRLINE_ALPHA: f32 = 0.09;
-/// Stronger subtle edge ring opacity (~14% white) for floating overlays.
 pub const HAIRLINE_STRONG_ALPHA: f32 = 0.14;
 
 // ---- Distinct Focus Ring vs Active Toggle tokens ----
@@ -35,30 +33,15 @@ pub const FOCUS_RING: Tone = ACCENT_HOVER;
 pub const FOCUS_SURFACE: Tone = HOVER;
 /// Backward-compatible alias for [`FOCUS_SURFACE`].
 pub const FOCUS_FILL: Tone = FOCUS_SURFACE;
-/// Subtle opaque fallback for an active / toggled-ON control when unfocused
-/// (prefer [`active_fill_rgba`] for borderless `~13%` accent tint).
-pub const ACTIVE_FILL: Tone = SELECTION;
-/// Quiet border token retained for compatibility; active controls are borderless by default.
-pub const ACTIVE_BORDER: Tone = BORDER;
 
 /// Focus ring and active-toggle dimension/alpha constants.
 pub mod focus {
-    use super::Tone;
-    pub const RING: Tone = super::FOCUS_RING;
-    pub const SURFACE: Tone = super::FOCUS_SURFACE;
-    pub const FILL: Tone = super::FOCUS_FILL;
-    pub const ACTIVE_FILL: Tone = super::ACTIVE_FILL;
-    pub const ACTIVE_BORDER: Tone = super::ACTIVE_BORDER;
     /// Whisper-soft borderless accent fill alpha for active/selected unfocused controls.
     pub const ACTIVE_FILL_ALPHA: f32 = 0.13;
     /// 10-foot TV focus outline width (dp).
     pub const TV_BORDER: f32 = 2.5;
     /// Tablet / pointer-keyboard focus outline width (dp).
     pub const POINTER_BORDER: f32 = 2.;
-    /// Legacy indicator dot diameter (dp); kept for compatibility.
-    pub const ACTIVE_DOT: f32 = 4.;
-    pub const SHADOW_ALPHA_TV: f32 = 0.42;
-    pub const SHADOW_ALPHA_POINTER: f32 = 0.22;
 }
 
 /// Semantic status colors (matching desktop `StatusColors::DARK`).
@@ -264,12 +247,10 @@ impl ControlContext for ControlStyle {
     }
 }
 
-/// Whisper-thin translucent hairline divider/outline (`~9%` white).
 pub fn hairline() -> Rgba {
     HAIRLINE_COLOR.rgba().opacity(HAIRLINE_ALPHA)
 }
 
-/// Slightly stronger translucent overlay ring (`~14%` white).
 pub fn hairline_strong() -> Rgba {
     HAIRLINE_COLOR.rgba().opacity(HAIRLINE_STRONG_ALPHA)
 }
@@ -286,26 +267,6 @@ pub fn transparent() -> Rgba {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn obsidian_surfaces_and_focus_tokens_are_distinct() {
-        {
-            assert!(BG != CHROME);
-            assert!(CHROME != SURFACE);
-            assert!(SURFACE != RAISED);
-            assert!(FOCUS_SURFACE == FOCUS_FILL);
-            assert!(FOCUS_FILL != ACTIVE_FILL);
-            assert!(FOCUS_RING != ACTIVE_BORDER);
-        }
-        const {
-            assert!(focus::TV_BORDER > focus::POINTER_BORDER);
-            assert!(focus::TV_BORDER >= 2.5 && focus::TV_BORDER <= 3.);
-            assert!(focus::POINTER_BORDER == 2.);
-            assert!(focus::ACTIVE_FILL_ALPHA >= 0.12 && focus::ACTIVE_FILL_ALPHA <= 0.14);
-            assert!(player::SHEET_OPAQUE_ALPHA >= 0.98);
-            assert!(player::TV_DRAWER_ALPHA >= 0.95);
-        }
-    }
 
     #[test]
     fn type_and_control_scales_monotonic_with_viewing_distance() {

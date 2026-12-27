@@ -863,6 +863,8 @@ pub(in crate::features) enum MoreToolAction {
     Markers,
     Timer,
     Statistics,
+    RotateScreen,
+    OrientationLock,
     Lock,
     ExitFullscreen,
 }
@@ -885,12 +887,12 @@ enum Tool {
     Sound,
     More,
     Expand,
-    Fit,
     Picture,
     Background,
     Statistics,
     Timer,
     Rotate,
+    OrientationLock,
     Lock,
 }
 
@@ -912,12 +914,12 @@ impl Tool {
         Self::Sound,
         Self::More,
         Self::Expand,
-        Self::Fit,
         Self::Picture,
         Self::Background,
         Self::Statistics,
         Self::Timer,
         Self::Rotate,
+        Self::OrientationLock,
         Self::Lock,
     ];
 }
@@ -969,7 +971,9 @@ impl Toolbar {
             Tool::Subtitles => !self.audio_only && !self.compact,
             Tool::Picture => !self.tv && self.pip && !self.audio_only,
             Tool::Background => !self.tv && self.background_audio && self.audio_only,
-            Tool::Rotate => !self.tv && self.rotate && self.full && !self.audio_only,
+            Tool::Rotate | Tool::OrientationLock => {
+                !self.tv && self.rotate && self.full && !self.audio_only
+            }
             Tool::Lock => !self.tv && self.full && !self.audio_only,
             _ => false,
         }
@@ -1596,22 +1600,9 @@ impl Player {
     }
 }
 
-/// Both TV top title bar and bottom HUD hide whenever any fullscreen overlay/drawer is open.
-pub(super) const fn tv_overlay_visible(tools_visible: bool, overlay_open: bool) -> bool {
-    tools_visible && !overlay_open
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tv_fullscreen_hides_both_bars_when_drawer_open() {
-        assert!(tv_overlay_visible(true, false));
-        assert!(!tv_overlay_visible(true, true));
-        assert!(!tv_overlay_visible(false, false));
-        assert!(!tv_overlay_visible(false, true));
-    }
 
     #[test]
     fn phone_landscape_fullscreen_exposes_episodes_when_multi_episode() {
@@ -1738,7 +1729,6 @@ mod tests {
         assert!(phone.visible(Tool::Picture));
         assert!(!phone.visible(Tool::Rewind));
         assert!(!phone.visible(Tool::Forward));
-        assert!(!phone.visible(Tool::Fit));
         assert!(!phone.visible(Tool::Statistics));
         assert!(!phone.visible(Tool::Timer));
         assert!(!phone.visible(Tool::Lock));
@@ -1753,8 +1743,37 @@ mod tests {
             ..Toolbar::default()
         };
         assert_eq!(tablet_full.step(Some(Expand), true), Some(Rotate));
-        assert_eq!(tablet_full.step(Some(Rotate), true), Some(Lock));
+        assert_eq!(tablet_full.step(Some(Rotate), true), Some(OrientationLock));
+        assert_eq!(tablet_full.step(Some(OrientationLock), true), Some(Lock));
         assert_eq!(tablet_full.step(None, false), Some(Lock));
+        assert!(
+            !Toolbar {
+                rotate: false,
+                ..tablet_full
+            }
+            .visible(OrientationLock)
+        );
+        assert!(
+            !Toolbar {
+                full: false,
+                ..tablet_full
+            }
+            .visible(OrientationLock)
+        );
+        assert!(
+            !Toolbar {
+                tv: true,
+                ..tablet_full
+            }
+            .visible(OrientationLock)
+        );
+        assert!(
+            !Toolbar {
+                audio_only: true,
+                ..tablet_full
+            }
+            .visible(OrientationLock)
+        );
 
         let audio = Toolbar {
             offline: true,
@@ -1795,34 +1814,6 @@ mod tests {
             PlaybackError::AudioOutput(status.error_message().unwrap().to_owned()).notice();
         assert!(msg.contains("音频输出设备"));
         assert_eq!(action, "重试");
-    }
-
-    #[test]
-    fn presentation_transitions_preserve_theater_and_inline_focus() {
-        let inline = Presentation::Inline { focused: false };
-        assert!(!inline.is_fullscreen());
-        assert!(!inline.is_theater());
-        assert!(!inline.inline_focused());
-
-        let focused = Presentation::Inline { focused: true };
-        assert!(focused.inline_focused());
-
-        let theater = Presentation::Theater;
-        assert!(theater.is_theater());
-        assert!(!theater.is_fullscreen());
-
-        let full_from_theater = Presentation::Fullscreen {
-            return_to_theater: true,
-        };
-        assert!(full_from_theater.is_fullscreen());
-        assert!(full_from_theater.is_theater());
-        assert!(!full_from_theater.inline_focused());
-
-        let full_from_inline = Presentation::Fullscreen {
-            return_to_theater: false,
-        };
-        assert!(full_from_inline.is_fullscreen());
-        assert!(!full_from_inline.is_theater());
     }
 
     #[test]

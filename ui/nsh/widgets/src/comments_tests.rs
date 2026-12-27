@@ -2,11 +2,11 @@ use crate::{
     comments::*,
     composer,
     rich_text::{self, Run},
+    test_support::{has_text, node},
     tokens::ControlStyle,
 };
 use nsh_core::{
-    ApproxTextEngine, Core, EventKind, EventPayload, MountBatch, MountItem, element::Root,
-    prelude::*,
+    ApproxTextEngine, Core, EventKind, EventPayload, MountItem, element::Root, prelude::*,
 };
 
 #[test]
@@ -82,22 +82,6 @@ fn Fixture() -> impl IntoElement {
         ))
 }
 
-fn control(batch: &MountBatch, name: &str) -> Result<u32, String> {
-    batch
-        .items
-        .iter()
-        .find_map(|item| match item {
-            MountItem::ViewProps { id, props }
-                if props.accessibility.label.as_deref() == Some(name)
-                    || props.test_id.as_deref() == Some(name) =>
-            {
-                Some(*id)
-            }
-            _ => None,
-        })
-        .ok_or_else(|| name.to_owned())
-}
-
 #[test]
 fn rich_body_actions_previews_and_draft_are_interactive() -> Result<(), String> {
     let mut core = Core::new(
@@ -109,12 +93,7 @@ fn rich_body_actions_previews_and_draft_are_interactive() -> Result<(), String> 
     );
     core.mount_root(&Root::of::<Fixture>());
     let batch = core.commit().ok_or("empty fixture")?;
-    assert!(
-        batch
-            .items
-            .iter()
-            .any(|item| matches!(item,MountItem::Text{text,..} if text.text=="你好\u{fffc}1:30"))
-    );
+    assert!(has_text(&batch, "你好\u{fffc}1:30"));
     let link = batch
         .items
         .iter()
@@ -124,15 +103,9 @@ fn rich_body_actions_previews_and_draft_are_interactive() -> Result<(), String> 
         })
         .ok_or("missing seek link")?;
     core.component_event(link, EventKind::Press, &EventPayload::None);
-    assert!(
-        core.commit()
-            .ok_or("seek")?
-            .items
-            .iter()
-            .any(|item| matches!(item,MountItem::Text{text,..} if text.text=="90"))
-    );
-    let field = control(&batch, "comment-input")?;
-    let send = control(&batch, "comment-send")?;
+    assert!(has_text(&core.commit().ok_or("seek")?, "90"));
+    let field = node(&batch, "comment-input").ok_or("comment-input")?;
+    let send = node(&batch, "comment-send").ok_or("comment-send")?;
     core.component_event(
         field,
         EventKind::ChangeText,
@@ -143,16 +116,10 @@ fn rich_body_actions_previews_and_draft_are_interactive() -> Result<(), String> 
     );
     let _ = core.commit();
     core.component_event(send, EventKind::Press, &EventPayload::None);
-    assert!(
-        core.commit()
-            .ok_or("submit")?
-            .items
-            .iter()
-            .any(|item| matches!(item,MountItem::Text{text,..} if text.text=="你好"))
-    );
-    control(&batch, "[赞]")?;
-    let like = control(&batch, "comment-like-7")?;
-    let replies = control(&batch, "comment-thread-7")?;
+    assert!(has_text(&core.commit().ok_or("submit")?, "你好"));
+    node(&batch, "[赞]").ok_or("[赞]")?;
+    let like = node(&batch, "comment-like-7").ok_or("comment-like-7")?;
+    let replies = node(&batch, "comment-thread-7").ok_or("comment-thread-7")?;
     let frame = |node| {
         batch
             .items
@@ -166,21 +133,14 @@ fn rich_body_actions_previews_and_draft_are_interactive() -> Result<(), String> 
     assert!(frame(like)?.size.height.0 > 0. && frame(replies)?.size.width.0 < 320.);
     for (name, result) in [("comment-like-7", "Like"), ("comment-thread-7", "Thread")] {
         core.component_event(
-            control(&batch, name)?,
+            node(&batch, name).ok_or(name)?,
             EventKind::Press,
             &EventPayload::None,
         );
-        assert!(
-            core.commit()
-                .ok_or(name)?
-                .items
-                .iter()
-                .any(|item| matches!(item,MountItem::Text{text,..} if text.text==result)),
-            "{name}"
-        );
+        assert!(has_text(&core.commit().ok_or(name)?, result), "{name}");
     }
     core.component_event(
-        control(&batch, "取消回复")?,
+        node(&batch, "取消回复").ok_or("取消回复")?,
         EventKind::Press,
         &EventPayload::None,
     );

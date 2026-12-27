@@ -96,9 +96,11 @@ impl DetailView {
         &mut self,
         bvid: Bvid,
         cid: NonZeroU64,
+        private: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let private = private || cx.global::<ui_core::incognito::Incognito>().is_enabled();
         match std::mem::take(&mut self.interaction) {
             state @ (InteractiveState::Opening { .. } | InteractiveState::LoadingChoice { .. }) => {
                 self.interaction = state;
@@ -109,7 +111,14 @@ impl DetailView {
             | InteractiveState::ChoiceFailed { scene, .. } => {
                 let cid = scene.cid();
                 self.interaction = InteractiveState::Playing(scene);
-                self.play_media(bvid, cid, Start::default(), window, cx);
+                self.play_media(
+                    bvid,
+                    cid,
+                    Start::default(),
+                    private || self.watch.is_private(),
+                    window,
+                    cx,
+                );
                 return;
             }
             InteractiveState::Inactive => {}
@@ -118,6 +127,7 @@ impl DetailView {
             Load::Ready(video) => video.start.as_ref().ok().and_then(|start| start.position.time()),
             Load::Loading | Load::Failed(_) => None,
         };
+        self.watch.begin_session(private);
         window.focus(&self.focus, cx);
         let api = self.api.clone();
         let identity = ui_core::feed::BrowseIdentity::playback(cx);
@@ -133,8 +143,16 @@ impl DetailView {
             let _ = update_in_owner_window(&view, cx, |view, window, cx| match result {
                 Ok(scene) => {
                     let bvid = scene.bvid().clone();
+                    let private = view.watch.is_private();
                     view.interaction = InteractiveState::Playing(scene);
-                    view.play_media(bvid, cid, Start { position: start, paused: false }, window, cx);
+                    view.play_media(
+                        bvid,
+                        cid,
+                        Start { position: start, paused: false },
+                        private,
+                        window,
+                        cx,
+                    );
                 }
                 Err(error) => {
                     view.interaction = InteractiveState::Inactive;
@@ -246,8 +264,9 @@ impl DetailView {
                 Ok(scene) => {
                     let bvid = scene.bvid().clone();
                     let cid = scene.cid();
+                    let private = view.watch.is_private();
                     view.interaction = InteractiveState::Playing(scene);
-                    view.play_media(bvid, cid, Start::default(), window, cx);
+                    view.play_media(bvid, cid, Start::default(), private, window, cx);
                 }
                 Err(error) => {
                     if let InteractiveState::LoadingChoice { scene, prompt, .. } =

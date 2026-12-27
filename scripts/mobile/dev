@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 cd "$(dirname "$0")/../.."
 ROOT=$PWD
-MOBILE="$ROOT/.mobile"
+MOBILE="$ROOT/outputs/mobile"
 TOOLCHAINS="${GILIGILI_TOOLCHAINS_DIR:-$MOBILE/toolchains}"
 NSH=$(cat scripts/mobile/nsh.rev)
 NSH_DIR="${GILIGILI_NSH_SOURCE:-$MOBILE/build/sources/nsh}"
@@ -221,17 +221,7 @@ sdk_install() {
 
 host_setup() {
     [[ $(uname -sm) == 'Linux x86_64' ]] || fail 'The bootstrap targets Linux x86_64'
-    if [[ ! -d "$NSH_DIR/.git" ]]; then
-        git init -q "$NSH_DIR"
-        git -C "$NSH_DIR" remote add origin https://github.com/longbridge/nsh.git
-    fi
-    if [[ $(git -C "$NSH_DIR" rev-parse --verify -q HEAD) != "$NSH" ]]; then
-        [[ -z $(git -C "$NSH_DIR" status --porcelain) ]] || fail "NSH checkout has local changes: $NSH_DIR"
-        if ! git -C "$NSH_DIR" cat-file -e "$NSH^{commit}" 2>/dev/null; then
-            git -C "$NSH_DIR" fetch --depth=1 origin "$NSH"
-        fi
-        git -C "$NSH_DIR" checkout -q --detach "$NSH"
-    fi
+    scripts/mobile/nsh-checkout "$NSH_DIR" "$NSH"
     stage_runtime
     if [[ ! -x "$RUST_BIN/cargo" ]]; then
         rustup toolchain install "$RUST" --profile minimal --component clippy,rustfmt
@@ -253,10 +243,10 @@ setup() {
         unzip -qo "$MOBILE/tmp/downloads/tools.zip" -d "$MOBILE/tmp"
         mv "$MOBILE/tmp/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
     fi
-    if [[ ! -x "$MOBILE/toolchains/gradle-$GRADLE/bin/gradle" ]]; then
+    if [[ ! -x "$TOOLCHAINS/gradle-$GRADLE/bin/gradle" ]]; then
         download "https://services.gradle.org/distributions/gradle-$GRADLE-bin.zip" \
             "$MOBILE/tmp/downloads/gradle.zip" bbaeb2fef8710818cf0e261201dab964c572f92b942812df0c3620d62a529a01
-        unzip -qo "$MOBILE/tmp/downloads/gradle.zip" -d "$MOBILE/toolchains"
+        unzip -qo "$MOBILE/tmp/downloads/gradle.zip" -d "$TOOLCHAINS"
     fi
     for package in platforms/android-36 "ndk/$NDK" "build-tools/$TOOLS" platform-tools; do
         sdk_install "$package"

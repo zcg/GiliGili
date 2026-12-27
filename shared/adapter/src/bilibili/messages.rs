@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use super::{
     API, Api, Envelope, RequestError,
     accounts::{Account, Buvid, Session},
+    dynamics::read::response::number,
     http_error, image_url,
     space::SpaceClient,
 };
@@ -465,10 +466,6 @@ fn web_fields() -> impl Iterator<Item = (&'static str, String)> {
 
 fn wire_number<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
     Value::deserialize(deserializer).map(|value| number(&value))
-}
-
-fn number(value: &Value) -> Option<u64> {
-    value.as_u64().or_else(|| value.as_str()?.parse().ok())
 }
 
 fn value_text(value: &Value, keys: &[&str]) -> Option<String> {

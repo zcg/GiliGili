@@ -40,7 +40,7 @@ impl Timeline {
             Origin::Online {
                 bvid: detail.video.bvid.clone(),
                 cid,
-                aid: detail.video.aid(),
+                aid: detail.video.aid,
             }
         };
         Ok(Self { origin })

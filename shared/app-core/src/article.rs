@@ -2,7 +2,7 @@ use crate::{
     RequestError,
     comments::{Content, Subject, SubjectKind},
     dynamics::{AlbumId, DynamicId, Person},
-    links::{PageOrigin, is_main_host, number as path_id, page_path},
+    links::{PageOrigin, is_main_host, number as path_id, page_path, web_page},
     messages::{ShareCard, ShareSource},
     video::VideoAccount,
 };
@@ -20,15 +20,11 @@ pub enum ArticleSource {
 
 impl ArticleSource {
     pub fn from_url(url: &Url) -> Option<Self> {
-        if !matches!(url.scheme(), "https" | "http")
-            || !is_main_host(url.host_str()?)
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.port().is_some()
-        {
+        let (host, path) = web_page(url)?;
+        if !is_main_host(host) {
             return None;
         }
-        let path = page_path(url.path().trim_matches('/'));
+        let path = page_path(path.trim_matches('/'));
         if path == "note-app/view" {
             return url.query_pairs().find_map(|(key, value)| {
                 if key == "cvid" {

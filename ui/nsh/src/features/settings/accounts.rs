@@ -103,7 +103,6 @@ impl Editor {
                     | Overlay::Navigation
                     | Overlay::Confirm(_)
                     | Overlay::Messages(_)
-                    | Overlay::Keyboard(_)
                     | Overlay::Shortcuts
                     | Overlay::Account
                     | Overlay::Text(_)

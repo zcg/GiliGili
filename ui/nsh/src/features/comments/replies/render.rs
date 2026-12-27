@@ -175,7 +175,7 @@ impl Panel {
                                     ctx,
                                     REFRESH,
                                     "刷新回复",
-                                    if self.shell.tv { 36. } else { 30. },
+                                    30.,
                                     move || self.focused(Focus::Refresh),
                                     || false,
                                     move || self.press(Focus::Refresh),

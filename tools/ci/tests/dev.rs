@@ -31,7 +31,7 @@ impl Dev {
             fs::copy(source.join(file), scripts.join(file))?;
         }
         let dev = Self { _dir: dir, root };
-        let mobile = dev.root.join(".mobile");
+        let mobile = dev.root.join("outputs/mobile");
         fs::create_dir_all(mobile.join("toolchains/sdk/emulator"))?;
         fs::create_dir_all(mobile.join("toolchains/sdk/system-images/android-36/default/x86_64"))?;
         fs::create_dir_all(mobile.join("runtime/android/avd"))?;
@@ -42,7 +42,7 @@ impl Dev {
     }
 
     fn tool(&self, name: &str, body: &str) -> Result<()> {
-        script(&self.root.join(".mobile/toolchains/sdk/emulator").join(name), body)
+        script(&self.root.join("outputs/mobile/toolchains/sdk/emulator").join(name), body)
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -69,7 +69,7 @@ fn environment(cmd: &mut Command) -> Result<BTreeMap<String, PathBuf>> {
 #[test]
 fn toolchain_overrides_keep_builds_and_runtime_isolated() -> Result<()> {
     let dev = Dev::new()?;
-    let mobile = dev.root.join(".mobile");
+    let mobile = dev.root.join("outputs/mobile");
     let env = environment(&mut dev.command(&["run", "env"]))?;
     for (key, path) in [
         ("HOME", "runtime/home"),
@@ -109,7 +109,7 @@ fn install_uses_override_then_own_build_then_dist() -> Result<()> {
     let dev = Dev::new()?;
     dev.tool("adb", r#"if [ "$3" = install ]; then echo "$5"; fi"#)?;
     let name = "GiliGili-debug-x86_64.apk";
-    let dir = dev.root.join(".mobile/tmp/builds/a");
+    let dir = dev.root.join("outputs/mobile/tmp/builds/a");
     fs::create_dir_all(&dir)?;
     fs::write(dir.join(name), "")?;
     for (task, path, expected) in [
@@ -299,7 +299,7 @@ exit "$code""#,
     };
     let first = start("a", false)?;
     let base = first.target()?;
-    assert_eq!(base, dev.root.join(".mobile/build/target"));
+    assert_eq!(base, dev.root.join("outputs/mobile/build/target"));
     let second = start("b", false)?;
     let third = start("c", false)?;
     let reused = second.target()?;

@@ -11,7 +11,6 @@ workspace = true
 [dependencies]
 app-core.workspace = true
 ui-model.workspace = true
-dirs.workspace = true
 gpui-kit.workspace = true
 http.workspace = true
 image.workspace = true

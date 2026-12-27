@@ -115,8 +115,13 @@ fn tablet_workspace_handles_rail_hybrid_input_and_live_ime() -> Result<(), Strin
     ui.press("id:settings-cat-4")?;
     ui.wait_for("id:settings-keys")?;
     ui.press("id:settings-keys")?;
-    ui.wait_for("id:settings-key-sidebar")?;
-    assert!(ui.screen().id("id:settings-key-player-sidebar").is_ok());
+    ui.wait_for("id:settings-shortcuts")?;
+    ui.press("id:settings-shortcuts")?;
+    ui.wait_for("id:keys-help")?;
+    assert!(ui.shows("切换导航侧栏"));
+    assert!(ui.shows("切换播放器侧栏"));
+    key(&mut ui, "back")?;
+    ui.wait_for_gone("id:keys-help", Duration::from_secs(2))?;
     ui.press("id:settings-cat-1")?;
     ui.wait_for("id:settings-cat-1")?;
     ui.set_viewport(Size {

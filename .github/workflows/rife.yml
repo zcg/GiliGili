@@ -21,16 +21,11 @@ jobs:
           apt-get install -y --no-install-recommends \
             build-essential ca-certificates cmake curl git libssl-dev libvulkan-dev ninja-build pkg-config python3 zstd
 
-      - name: Install rustup
-        shell: bash
-        run: |
-          curl --fail --silent --show-error https://sh.rustup.rs | sh -s -- -y --default-toolchain none --no-modify-path
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/install-rustup
       - &build
         name: Build and sign component
         shell: bash

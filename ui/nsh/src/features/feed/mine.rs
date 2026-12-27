@@ -164,6 +164,49 @@ impl Browser {
         )
     }
 
+    fn append_media_lines(
+        self,
+        lines: &mut Vec<Vec<Entry>>,
+        account_strips: bool,
+        cloud: bool,
+        require_active_reaction: bool,
+    ) {
+        let state = self.mine_state;
+        for rail in ui_nsh_widgets::mine::strips(
+            account_strips,
+            Some(state.reaction.get_untracked()),
+            self.shell.offline,
+        ) {
+            let count = state.rows[rail as usize].with_untracked(|cards| cards.len());
+            let headings = match rail {
+                Rail::History if cloud => vec![Cloud, Section(rail)],
+                Rail::Later if state.playable() => vec![PlayLater, Section(rail)],
+                Rail::Coins | Rail::Likes => {
+                    if require_active_reaction && count == 0 {
+                        continue;
+                    }
+                    let available: Vec<_> = [Rail::Coins, Rail::Likes]
+                        .into_iter()
+                        .filter(|r| {
+                            state.rows[*r as usize].with_untracked(|cards| !cards.is_empty())
+                        })
+                        .map(Section)
+                        .collect();
+                    if available.is_empty() {
+                        continue;
+                    }
+                    available.into_iter().chain([AllReactions]).collect()
+                }
+                _ => vec![Section(rail)],
+            };
+            lines.push(headings);
+            if count > 0 {
+                lines.push((0..count).map(|i| Video(rail, i)).collect());
+            }
+        }
+        lines.extend(state.preview.with_untracked(|p| p.lines()));
+    }
+
     fn mine_lines(self) -> Vec<Vec<Entry>> {
         let shell = self.shell;
         let state = self.mine_state;
@@ -180,38 +223,12 @@ impl Browser {
         }
         first.extend([Messages, Settings]);
         let mut lines = vec![first];
-        for rail in ui_nsh_widgets::mine::strips(
-            self.shell.secure_storage,
-            Some(state.reaction.get_untracked()),
-            self.shell.offline,
-        ) {
-            let n = state.rows[rail as usize].with_untracked(|cards| cards.len());
-            let headings = match rail {
-                Rail::History if shell.secure_storage => vec![Cloud, Section(rail)],
-
-                Rail::Later if state.playable() => vec![PlayLater, Section(rail)],
-                Rail::Coins | Rail::Likes => {
-                    let available: Vec<_> = [Rail::Coins, Rail::Likes]
-                        .into_iter()
-                        .filter(|r| {
-                            state.rows[*r as usize].with_untracked(|cards| !cards.is_empty())
-                        })
-                        .map(Section)
-                        .collect();
-                    if available.is_empty() {
-                        continue;
-                    }
-                    available.into_iter().chain([AllReactions]).collect()
-                }
-
-                _ => vec![Section(rail)],
-            };
-            lines.push(headings);
-            if n > 0 {
-                lines.push((0..n).map(|i| Video(rail, i)).collect());
-            }
-        }
-        lines.extend(state.preview.with_untracked(|p| p.lines()));
+        self.append_media_lines(
+            &mut lines,
+            shell.secure_storage,
+            shell.secure_storage,
+            false,
+        );
         lines
     }
 
@@ -236,10 +253,8 @@ impl Browser {
             (Focus::Rail(_), "shiftTab") => last,
             (Focus::Rail(_), "up") if bottom => last,
             (Focus::Rail(_), "right") if !bottom => self.mine_start(),
-            (Focus::Rail(_), "up" | "down") if !bottom => nav.adjacent(ctx, current, key == "down"),
-            (Focus::Rail(_), "left" | "right") if bottom => {
-                nav.adjacent(ctx, current, key == "right")
-            }
+            (Focus::Rail(_), "up" | "down") if !bottom => nav.adjacent(current, key == "down"),
+            (Focus::Rail(_), "left" | "right") if bottom => nav.adjacent(current, key == "right"),
             (Focus::Mine(Video(rail, i)), "menu") => {
                 self.mine_options(rail, i);
                 return true;

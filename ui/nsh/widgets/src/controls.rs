@@ -48,7 +48,6 @@ pub fn section_header(
         )
 }
 
-/// Whisper-thin horizontal hairline divider (`~9%` white).
 pub fn divider() -> View {
     view().h(px(1.)).w_full().flex_none().bg(tokens::hairline)
 }
@@ -63,8 +62,6 @@ pub fn inset_divider(inset_left: f32) -> View {
         .child(view().h(px(1.)).w_full().bg(tokens::hairline))
 }
 
-/// Single rounded obsidian card grouping related Settings or menu rows with one outer
-/// whisper hairline and a comfortable `720dp` max reading width (eliminating individual boxes).
 pub fn grouped_surface(
     ctx: Memo<impl ControlContext>,
     content: impl IntoElement + 'static,

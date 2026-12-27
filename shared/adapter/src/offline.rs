@@ -2,16 +2,10 @@ use std::time::Duration;
 
 use app_core::offline::{MediaContent, MediaResponse, MediaTransport};
 use http::{StatusCode, header};
-use reqwest::{
-    blocking::{Client, Response},
-    redirect::Policy,
-};
+use reqwest::blocking::{Client, ClientBuilder, Response};
 use url::Url;
 
-use crate::{
-    bilibili::USER_AGENT,
-    media_http::{parse_range, is_identity, is_redirect, media_url, redirect_url},
-};
+use crate::media_http::{cdn_client, is_identity, is_redirect, media_url, parse_range, redirect_url};
 
 const TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_REDIRECTS: usize = 10;
@@ -22,19 +16,7 @@ pub(crate) struct Transport {
 
 impl Transport {
     pub(crate) fn new() -> Self {
-        let builder = Client::builder()
-            .http1_only()
-            .https_only(true)
-            .user_agent(USER_AGENT)
-            .no_proxy()
-            .no_gzip()
-            .redirect(Policy::none())
-            .referer(false)
-            .retry(reqwest::retry::never())
-            .connect_timeout(TIMEOUT)
-            .timeout(TIMEOUT)
-            .pool_idle_timeout(Duration::from_secs(15))
-            .pool_max_idle_per_host(3);
+        let builder = ClientBuilder::from(cdn_client(TIMEOUT).http1_only()).timeout(TIMEOUT);
         Self { client: builder.build() }
     }
 

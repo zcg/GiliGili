@@ -1122,15 +1122,7 @@ impl MainView {
         }
     }
 
-    pub(crate) fn anime_shortcut_tabs(&self, cx: &Context<Self>) -> Vec<ToolbarTab> {
-        self.pgc_shortcut_tabs(BrowseKind::Anime, cx)
-    }
-
-    pub(crate) fn film_shortcut_tabs(&self, cx: &Context<Self>) -> Vec<ToolbarTab> {
-        self.pgc_shortcut_tabs(BrowseKind::Film, cx)
-    }
-
-    fn pgc_shortcut_tabs(&self, kind: BrowseKind, cx: &Context<Self>) -> Vec<ToolbarTab> {
+    pub(crate) fn pgc_shortcut_tabs(&self, kind: BrowseKind, cx: &Context<Self>) -> Vec<ToolbarTab> {
         let active = self.browse_subpage();
         let Some(page) = self.pgc_page() else {
             return Vec::new();
@@ -1141,19 +1133,6 @@ impl MainView {
                 ToolbarTab::new(label, Some(tab) == active, Self::select_browse_tab(page, tab, cx))
             })
             .collect()
-    }
-
-    fn select_pgc_tab(
-        &self,
-        tab: BrowseSubpage,
-        cx: &Context<Self>,
-    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
-        let visit = self.pgc_page().map(Rc::downgrade);
-        cx.listener(move |view, _, window, cx| {
-            if visit.as_ref().and_then(|visit| view.active_page(visit)).is_some() {
-                view.open_subpage(Subpage::Browse(tab), window, cx);
-            }
-        })
     }
 
     pub(crate) fn pgc_refreshing(&self, kind: BrowseKind, state: &PgcBrowse) -> bool {
@@ -1341,13 +1320,14 @@ impl MainView {
             Mode::Cards(CardList::Follows) => self.follow_contents(kind, has_items, cards, palette, cx),
             Mode::Cards(CardList::Recommendations) if kind == BrowseKind::Anime => BrowseSections::new()
                 .render()
-                .children(self.continue_following(grid, palette, window, cx))
+                .children(self.continue_following(page, grid, palette, window, cx))
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child(self.anime_section_header(
+                        .child(Self::anime_section_header(
+                            page,
                             "featured-recommendations-all",
                             "精选推荐",
                             "查看全部",
@@ -1402,7 +1382,7 @@ impl MainView {
     }
 
     fn anime_section_header(
-        &self,
+        page: &Rc<PageState>,
         id: &'static str,
         title: &'static str,
         link: &'static str,
@@ -1415,10 +1395,11 @@ impl MainView {
             .items_center()
             .justify_between()
             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
-            .child(
-                section_more_link(id, link, palette, cx)
-                    .on_click(self.select_pgc_tab(BrowseSubpage::Anime(Mode::Cards(list)), cx)),
-            )
+            .child(section_more_link(id, link, palette, cx).on_click(Self::select_browse_tab(
+                page,
+                BrowseSubpage::Anime(Mode::Cards(list)),
+                cx,
+            )))
     }
 
     fn pgc_card_list(
@@ -1459,10 +1440,7 @@ impl MainView {
             AppendPage::Finished if empty => {
                 let label = match list {
                     CardList::Recommendations => "暂无推荐作品",
-                    CardList::Follows => match kind {
-                        BrowseKind::Anime => "暂无追番",
-                        BrowseKind::Film => "暂无追剧",
-                    },
+                    CardList::Follows => unreachable!(),
                     CardList::Index => "没有符合条件的作品",
                 };
                 Some(ui::notice(palette, label, None).into_any_element())

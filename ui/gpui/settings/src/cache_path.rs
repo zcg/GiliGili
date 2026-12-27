@@ -2,7 +2,7 @@ use gpui_kit::component::tooltip::ManagedTooltipExt as _;
 use std::{fs, path::PathBuf};
 
 use gpui_kit::{
-    Anchor, Context, Div, Entity, Focusable, PathPromptOptions, Window,
+    Anchor, Context, Div, Entity, Focusable, Window,
     assets::IconName,
     base::input::InputState,
     component::{
@@ -179,32 +179,13 @@ impl SettingsView {
     }
 
     fn pick_cache_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let result = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("选择缓存目录".into()),
-        });
-        cx.spawn_in(window, async move |view, cx| {
-            let result = result.await;
-            match result {
-                Ok(Ok(Some(paths))) => {
-                    if let Some(path) = paths.into_iter().next() {
-                        let _ = view.update_in(cx, |view, window, cx| {
-                            view.set_cache_path(Some(path), window, cx)
-                        });
-                    }
-                }
-                Ok(Err(error)) => {
-                    let _ = view.update_in(cx, |view, _, cx| {
-                        view.maintenance.cache_path.notice = Some(error.to_string());
-                        cx.notify();
-                    });
-                }
-                _ => {}
-            }
-        })
-        .detach();
+        self.pick_directory(
+            "选择缓存目录",
+            window,
+            cx,
+            |view, path, window, cx| view.set_cache_path(Some(path), window, cx),
+            |view, error| view.maintenance.cache_path.notice = Some(error),
+        );
     }
 
     fn set_cache_path(&mut self, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {

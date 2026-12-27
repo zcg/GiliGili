@@ -305,6 +305,11 @@ pub(in crate::perf) struct Logs {
 }
 
 impl Logs {
+    pub(super) fn advance(&mut self, text: &str) {
+        self.consume(text, true);
+        self.state = Value::Null;
+    }
+
     pub(in crate::perf) fn consume(&mut self, text: &str, baseline: bool) -> Vec<Value> {
         let mut events = Vec::new();
         for (time, mut event) in text.lines().filter_map(parse_log_line) {

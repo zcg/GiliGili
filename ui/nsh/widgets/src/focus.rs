@@ -93,24 +93,6 @@ pub fn focus_ring_only(
         })
 }
 
-/// Compact Material 3 / PiliPlus `52×28dp` pill capsule wrapping a bottom-nav icon ONLY.
-///
-/// Renders [`tokens::active_fill_rgba`] when `active`, and [`tokens::FOCUS_RING`] +
-/// [`tokens::FOCUS_SURFACE`] only when [`shows_focus`] is true (never stuck on touch).
-pub fn nav_icon_pill(
-    ctx: Memo<impl ControlContext>,
-    active: impl Fn() -> bool + Copy + 'static,
-    focused: impl Fn() -> bool + Copy + 'static,
-) -> View {
-    let pill = view()
-        .w(px(52.))
-        .h(px(28.))
-        .flex_none()
-        .items_center()
-        .justify_center();
-    focus_chrome(pill, ctx, focused, active, tokens::radius::PILL)
-}
-
 pub fn navigation_button(
     base: View,
     ctx: Memo<impl ControlContext>,

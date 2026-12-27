@@ -33,6 +33,7 @@ use crate::ui::{Palette, emote};
 
 const POSITION_TOLERANCE: f64 = 0.15;
 const PRELOAD_LEAD: f64 = 2.;
+const UPCOMING_WAKE_LEAD: f64 = 0.2;
 const MAX_PREPARED_ADVANCED: usize = 64;
 
 pub const HOVER_HEIGHT: Pixels = px(30.);
@@ -81,6 +82,7 @@ pub struct Overlay {
 
 #[derive(Clone, Copy)]
 enum NextPaint {
+    Available,
     Resume(f64),
     At(f64),
 }
@@ -199,8 +201,11 @@ impl Overlay {
         state.clock = clock;
         if state.next_paint.is_some_and(|next| {
             current.is_some_and(|(position, moving)| match next {
+                NextPaint::Available => true,
                 NextPaint::Resume(paused_at) => moving || position != paused_at,
-                NextPaint::At(target) => position >= target,
+                NextPaint::At(target) => {
+                    position >= target || (moving && target - position < UPCOMING_WAKE_LEAD)
+                }
             })
         }) {
             state.next_paint = None;
@@ -287,13 +292,10 @@ impl Overlay {
                     }
 
                     let frame_time = window.frame_time();
-                    let (position, moving, mask, stabilize_scrolling) = match timeline {
-                        Timeline::Live(start) => (
-                            frame_time.saturating_duration_since(start).as_secs_f64(),
-                            true,
-                            None,
-                            false,
-                        ),
+                    let (position, moving, mask) = match timeline {
+                        Timeline::Live(start) => {
+                            (frame_time.saturating_duration_since(start).as_secs_f64(), true, None)
+                        }
                         Timeline::Video { picture, seek_revision, ref mask, .. } => {
                             if *current_revision != seek_revision {
                                 *current_revision = seek_revision;
@@ -302,10 +304,11 @@ impl Overlay {
                             }
                             let Some((position, moving)) = clock.position(frame_time) else {
                                 interaction.clear();
+                                *next_paint = Some(NextPaint::Available);
                                 return false;
                             };
                             let mask = mask.as_ref().and_then(|mask| mask.at(position, bounds, picture));
-                            (position, moving, mask, true)
+                            (position, moving, mask)
                         }
                     };
 
@@ -341,7 +344,7 @@ impl Overlay {
                     if interactive {
                         interaction.begin_frame();
                     }
-                    for item in layout.draw_cues(bounds, stabilize_scrolling) {
+                    for item in layout.draw_cues(bounds) {
                         if hover.is_some_and(|hover| item.id == Some(hover.id)) {
                             held = Some(item);
                         } else {
@@ -355,10 +358,6 @@ impl Overlay {
                             );
                         }
                     }
-                    #[cfg(target_os = "macos")]
-                    if let Some(Some(face)) = layout.raster.get() {
-                        face.paint_upcoming(&layout.cues, window);
-                    }
                     if let Some(item) = &held {
                         item.paint(
                             bounds,
@@ -367,6 +366,10 @@ impl Overlay {
                             window,
                             cx,
                         );
+                    }
+                    #[cfg(target_os = "macos")]
+                    if let Some(Some(face)) = layout.raster.get() {
+                        face.paint_upcoming(&layout.cues, window);
                     }
 
                     if animate {
@@ -667,11 +670,7 @@ impl Layout {
         self.animating_content |= pending + 1 < self.prepared.len();
     }
 
-    fn draw_cues(
-        &self,
-        viewport: Bounds<Pixels>,
-        stabilize_scrolling: bool,
-    ) -> impl Iterator<Item = DrawCue<'_>> {
+    fn draw_cues(&self, viewport: Bounds<Pixels>) -> impl Iterator<Item = DrawCue<'_>> {
         let position = self.position;
         let regular = self.active.iter().filter_map(move |item| {
             let motion = &item.motion;
@@ -687,7 +686,7 @@ impl Layout {
                 },
                 text: DrawText::Regular {
                     text: &item.text,
-                    stable_glyphs: stabilize_scrolling && motion.velocity != 0.,
+                    stable_glyphs: motion.velocity != 0.,
                 },
             })
         });
@@ -750,7 +749,7 @@ impl Layout {
             || self
                 .cues
                 .get(self.next)
-                .is_some_and(|cue| cue.position - self.position < 0.2)
+                .is_some_and(|cue| cue.position - self.position < UPCOMING_WAKE_LEAD)
     }
 }
 
@@ -1077,15 +1076,26 @@ impl Emote {
 
     fn paint(&self, origin: Point<Pixels>, window: &mut Window) -> bool {
         let Some(image) = &self.image else { return false };
-        let bounds = Bounds::new(origin + self.bounds.origin, self.bounds.size);
+        let scale = window.scale_factor();
+        let bounds = snap_image_bounds(origin + self.bounds.origin, self.bounds.size, scale);
         if !bounds.intersects(&window.content_mask().bounds) {
             return true;
         }
         let fit = ObjectFit::Contain.get_bounds(bounds, image.size(self.frame));
+        let fit = snap_image_bounds(fit.origin, fit.size, scale);
         window
             .paint_image(bounds, fit, Default::default(), image.clone(), self.frame, false)
             .is_ok()
     }
+}
+
+fn snap_image_bounds(origin: Point<Pixels>, extent: Size<Pixels>, scale: f32) -> Bounds<Pixels> {
+    let snap = |value: Pixels| px((f32::from(value) * scale).round() / scale);
+    let extent = size(
+        px((f32::from(extent.width) * scale).round().max(1.) / scale),
+        px((f32::from(extent.height) * scale).round().max(1.) / scale),
+    );
+    Bounds::new(point(snap(origin.x), snap(origin.y)), extent)
 }
 
 impl Text {
@@ -1544,7 +1554,7 @@ mod tests {
         }
         let positions = |layout: &Layout| {
             layout
-                .draw_cues(viewport, true)
+                .draw_cues(viewport)
                 .map(|cue| cue.placement.origin.x)
                 .collect::<Vec<_>>()
         };
@@ -1674,20 +1684,20 @@ mod tests {
         layout.active.push(Item { id: fixed, motion, text });
         layout.advanced.push(advanced_entry(advanced));
         let stage = Bounds::new(point(px(10.), px(20.)), size(px(500.), px(400.)));
-        let positions: Vec<_> = layout.draw_cues(stage, true).map(|cue| cue.placement.origin).collect();
+        let positions: Vec<_> = layout.draw_cues(stage).map(|cue| cue.placement.origin).collect();
         assert_eq!(positions, [point(px(210.), px(20.)), point(px(228.75), px(20.))]);
         let viewport = Bounds::new(Point::default(), layout.size);
         layout.advance(6., fixed);
-        assert_eq!(layout.draw_cues(viewport, true).count(), 2);
+        assert_eq!(layout.draw_cues(viewport).count(), 2);
         layout.advance(7., advanced);
         assert_eq!(layout.next_visual_change(), Some(9.));
         layout.advance(20., advanced);
-        let frame = layout.draw_cues(viewport, true).next().unwrap().placement;
+        let frame = layout.draw_cues(viewport).next().unwrap().placement;
         assert_eq!(frame.origin.x, px(468.75));
         assert_eq!(frame.opacity, 0.25);
         layout.advance(21., None);
         layout.advance(22., None);
-        assert_eq!(layout.draw_cues(viewport, true).next().unwrap().placement.opacity, 0.125);
+        assert_eq!(layout.draw_cues(viewport).next().unwrap().placement.opacity, 0.125);
         layout.advance(23., None);
         assert!(layout.advanced.is_empty());
     }
@@ -1829,6 +1839,124 @@ mod tests {
             let layout = state.layout.as_ref().unwrap();
             assert!(layout.position < 1.14);
             drop(state);
+            assert_eq!(window.simulate_next_frame(cx), 1);
+        });
+    }
+
+    #[test]
+    fn scrolling_image_bounds_preserve_device_size_and_monotonic_position() {
+        let round_half_toward_zero = |value: f32| {
+            let truncated = value.trunc();
+            let frac = value - truncated;
+            if frac.abs() > 0.5 {
+                truncated + value.signum()
+            } else {
+                truncated
+            }
+        };
+        for scale in [1., 1.25, 1.5, 2., 3.] {
+            let width_dp = 137.;
+            let height_dp = 31.;
+            let extent = size(px(width_dp / scale), px(height_dp / scale));
+            let mut previous_left = f32::NEG_INFINITY;
+            for step in -40..=500 {
+                let x = step as f32 * 0.37 / scale;
+                let y = 17.43 / scale;
+                let bounds = snap_image_bounds(point(px(x), px(y)), extent, scale);
+                let left = round_half_toward_zero(f32::from(bounds.left()) * scale);
+                let right = round_half_toward_zero(f32::from(bounds.right()) * scale);
+                let top = round_half_toward_zero(f32::from(bounds.top()) * scale);
+                let bottom = round_half_toward_zero(f32::from(bounds.bottom()) * scale);
+                assert_eq!(right - left, width_dp, "width drifted at scale={scale}, x={x}");
+                assert_eq!(bottom - top, height_dp, "height drifted at scale={scale}, y={y}");
+                assert!(left >= previous_left, "moved backwards at scale={scale}, x={x}");
+                previous_left = left;
+            }
+        }
+    }
+
+    #[test]
+    fn live_and_video_scrolling_cues_enable_stable_glyphs_while_fixed_cues_do_not() {
+        let mut layout = layout();
+        let viewport = Bounds::new(Point::default(), layout.size);
+        for mode in [Mode::Scroll, Mode::Reverse, Mode::Top, Mode::Bottom] {
+            let text = sample_text();
+            let motion = Motion::new(0., mode, &text, layout.size.width, layout.style);
+            layout.active.push(Item { id: None, text, motion });
+        }
+        let flags: Vec<bool> = layout
+            .draw_cues(viewport)
+            .map(|cue| match cue.text {
+                DrawText::Regular { stable_glyphs, .. } => stable_glyphs,
+                DrawText::Advanced(_) => unreachable!(),
+            })
+            .collect();
+        assert_eq!(flags, [true, true, false, false]);
+    }
+
+    #[test]
+    fn overlay_wakes_from_empty_clock_and_before_upcoming_cue_start() {
+        use gpui_kit::{AppContext, Render, TestAppContext, TestDispatcher, ViewElement};
+
+        struct Player {
+            overlay: Entity<Overlay>,
+            cues: Arc<Vec<Cue>>,
+        }
+
+        impl Render for Player {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(ViewElement::new(VideoOverlay {
+                    overlay: self.overlay.clone(),
+                    cues: self.cues.clone(),
+                    style: Style { outline: color::STANDARD_OUTLINE, ..layout().style },
+                    timeline: Timeline::Video {
+                        duration: 120.,
+                        picture: size(px(608.), px(1080.)),
+                        seek_revision: 0,
+                        interaction: None,
+                        mask: None,
+                    },
+                }))
+            }
+        }
+
+        let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+        let (player, cx) = app.add_window_view(|_, cx| Player {
+            overlay: cx.new(|_| Overlay::default()),
+            cues: Arc::new(vec![Cue {
+                occurrences: Default::default(),
+                position: 10.05,
+                mode: Mode::Scroll,
+                font_size: None,
+                color: 0xffffff,
+                colorful: false,
+                parts: smallvec::smallvec![Part::Text("upcoming".into())],
+                advanced: None,
+                own: false,
+            }]),
+        });
+        cx.run_until_parked();
+        let overlay = cx.update(|_, cx| player.read(cx).overlay.clone());
+
+        cx.update(|window, cx| {
+            assert_eq!(window.simulate_next_frame(cx), 0);
+            let mut clock = Clock::default();
+            clock.observe(9., true, 1., Instant::now());
+            overlay.update(cx, |overlay, cx| overlay.set_video_clock(clock, window, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let state = overlay.read(cx).state.borrow();
+            assert!(state.layout.as_ref().is_some_and(|layout| layout.position >= 9.));
+            drop(state);
+            assert_eq!(window.simulate_next_frame(cx), 0);
+
+            let mut approaching = Clock::default();
+            approaching.observe(10., true, 1., Instant::now());
+            overlay.update(cx, |overlay, cx| overlay.set_video_clock(approaching, window, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
             assert_eq!(window.simulate_next_frame(cx), 1);
         });
     }

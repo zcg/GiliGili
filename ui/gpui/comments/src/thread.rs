@@ -469,12 +469,12 @@ mod tests {
     #[test]
     fn blocked_author_is_filtered_for_roots_and_replies() {
         let uid = Id::MIN;
-        let prefs = Default::default();
+        let prefs = ui_core::preferences::CommentPrefs::default();
         for root in [None, Some(uid)] {
             let mut comment = row(Id::new(2).unwrap(), root);
             comment.author.id = Some(uid);
-            assert!(!crate::comment_visible(&comment, &prefs, None, |id| id == uid));
-            assert!(crate::comment_visible(&comment, &prefs, None, |_| false));
+            assert!(!prefs.allows(&comment, None, |id| id == uid));
+            assert!(prefs.allows(&comment, None, |_| false));
         }
     }
 

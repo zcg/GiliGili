@@ -1,8 +1,9 @@
-use crate::{article as a, dynamics as d, messages as m, rich_text::Run};
-use nsh_core::{
-    ApproxTextEngine, Core, EventKind, EventPayload, MountBatch, MountItem, element::Root,
-    prelude::*,
+use crate::{
+    article as a, dynamics as d, messages as m,
+    rich_text::Run,
+    test_support::{has_text as shows, node},
 };
+use nsh_core::{ApproxTextEngine, Core, EventKind, EventPayload, element::Root, prelude::*};
 
 #[component]
 fn Family() -> impl IntoElement {
@@ -94,23 +95,6 @@ fn Family() -> impl IntoElement {
         )
 }
 
-fn node(batch: &MountBatch, name: &str) -> Option<u32> {
-    batch.items.iter().find_map(|item| match item {
-        MountItem::ViewProps { id, props }
-            if props.test_id.as_deref() == Some(name)
-                || props.accessibility.label.as_deref() == Some(name) =>
-        {
-            Some(*id)
-        }
-        _ => None,
-    })
-}
-fn shows(batch: &MountBatch, want: &str) -> bool {
-    batch
-        .items
-        .iter()
-        .any(|item| matches!(item,MountItem::Text{text,..} if text.text==want))
-}
 #[test]
 fn forwarded_media_links_bubbles_notices_and_author_actions() -> Result<(), String> {
     let mut core = Core::new(

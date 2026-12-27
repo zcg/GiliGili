@@ -5,7 +5,7 @@ use gpui_kit::{
     App, Context, Div, Window,
     assets::IconName,
     component::{
-        ActiveTheme, Disableable, Sizable,
+        ActiveTheme, Sizable,
         button::{Button, ButtonVariants},
     },
     div,
@@ -355,11 +355,7 @@ impl SettingsView {
             (
                 card,
                 DISCONNECT,
-                if cfg!(target_os = "linux") {
-                    "当前仅在 macOS 和 Windows 上支持断开检测"
-                } else {
-                    ""
-                },
+                "",
                 self.settings_toggle(
                     "audio-disconnect-pause",
                     DISCONNECT,
@@ -367,7 +363,6 @@ impl SettingsView {
                     |settings| &mut settings.media.system_media.pause_on_disconnect,
                     cx,
                 )
-                .disabled(cfg!(target_os = "linux"))
                 .into_any_element(),
             ),
             cx,

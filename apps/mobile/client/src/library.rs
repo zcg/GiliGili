@@ -245,6 +245,9 @@ impl Cursor {
     }
 
     pub fn rewind_favorite_page(&mut self, remaining_items: usize) -> Option<NonZeroU32> {
+        if matches!(&self.query, Query::Collection(c) if c.reversed()) {
+            return None;
+        }
         let Position::Favorite { page, .. } = &mut self.position else {
             return None;
         };
@@ -252,10 +255,11 @@ impl Cursor {
             u32::try_from((remaining_items as u64) / app_core::favorites::PAGE_SIZE + 1)
                 .ok()
                 .and_then(NonZeroU32::new)
-                .unwrap_or(NonZeroU32::MIN);
+                .unwrap_or(NonZeroU32::MAX);
         if compensated < *page {
             let previous = *page;
             *page = compensated;
+            self.pages = u16::try_from(compensated.get() - 1).unwrap_or(u16::MAX);
             Some(previous)
         } else {
             None
@@ -326,34 +330,36 @@ fn check(app: &Application, purpose: Purpose, expected: &Account) -> Result<(), 
 }
 
 fn cursor_valid(cursor: &Cursor, query: &Query, account: NonZeroU64) -> bool {
-    if cursor.account != account
-        || cursor.query != *query
-        || cursor.pages == 0
-        || cursor.pages >= MAX_PAGES
-    {
+    if cursor.account != account || cursor.query != *query || cursor.pages >= MAX_PAGES {
         return false;
     }
     match (&cursor.position, query) {
-        (Position::Category(page), Query::Category(_)) => page.get() == u32::from(cursor.pages) + 1,
+        (Position::Category(page), Query::Category(_)) => {
+            cursor.pages > 0 && page.get() == u32::from(cursor.pages) + 1
+        }
         (Position::Favorite { page, media_id }, Query::Collection(c)) => {
             let (SubscriptionId::Folder(id) | SubscriptionId::Season(id)) = c.source();
-            *media_id == id && (c.reversed() || page.get() == u32::from(cursor.pages) + 1)
+            *media_id == id
+                && if c.reversed() {
+                    cursor.pages > 0
+                } else {
+                    page.get() == u32::from(cursor.pages) + 1
+                }
         }
         (Position::Favorite { page, media_id }, Query::Favorites { folder, .. }) => {
             folder.is_none_or(|key| key.id == *media_id)
-                && page.get() >= 2
-                && page.get() <= u32::from(MAX_PAGES)
+                && page.get() == u32::from(cursor.pages) + 1
         }
         (Position::List(app_core::list::Cursor::Page(page)), Query::WatchLater { .. }) => {
-            page.get() >= 2 && page.get() <= u32::from(MAX_PAGES)
+            cursor.pages > 0 && page.get() >= 2 && page.get() <= u32::from(MAX_PAGES)
         }
         (Position::List(app_core::list::Cursor::Page(page)), Query::History { keyword })
             if !keyword.is_empty() =>
         {
-            page.get() >= 2 && page.get() <= u32::from(MAX_PAGES)
+            cursor.pages > 0 && page.get() >= 2 && page.get() <= u32::from(MAX_PAGES)
         }
         (Position::List(app_core::list::Cursor::History(_)), Query::History { keyword }) => {
-            keyword.is_empty()
+            cursor.pages > 0 && keyword.is_empty()
         }
         _ => false,
     }
@@ -458,7 +464,7 @@ fn resources(
         (page, fetch(page)?)
     };
     let (SubscriptionId::Folder(media_id) | SubscriptionId::Season(media_id)) = collection.source();
-    let next = if raw.complete() || raw.items.is_empty() {
+    let next = if raw.complete || raw.items.is_empty() {
         None
     } else if reverse {
         number.checked_sub(1).filter(|n| *n > 0)
@@ -561,7 +567,11 @@ pub fn page(
             .next
             .filter(|next| Some(next) != before)
             .map(Position::List);
-        let items = raw.items.into_iter().filter_map(list_card).collect();
+        let items = raw
+            .items
+            .into_iter()
+            .filter_map(Card::from_list_item)
+            .collect();
         (items, next)
     } else if let Query::Category(category) = query {
         let number = match cursor.map(|c| &c.position) {
@@ -651,31 +661,6 @@ pub fn page(
                 position,
                 pages,
             }),
-    })
-}
-
-fn list_card(item: app_core::list::ListItem) -> Option<Card> {
-    Some(Card {
-        target: Target::from_link(item.target?)?,
-        title: item.title,
-        owner: item.subtitle,
-        cover: item.cover,
-        duration: item.duration,
-        views: None,
-        document: None,
-        post: None,
-        published: None,
-        owner_id: None,
-        danmaku: None,
-        history_key: None,
-        progress: item.progress,
-        badge: item.viewed_at.map(|at| {
-            ui_model::format::history_viewed(
-                at.with_timezone(&chrono::Local),
-                chrono::Local::now().date_naive(),
-                true,
-            )
-        }),
     })
 }
 
@@ -917,20 +902,184 @@ mod tests {
         let query = Query::Collection(Collection::new(uid, SubscriptionId::Folder(folder)));
         let mut cursor = Cursor {
             account: uid,
-            query,
+            query: query.clone(),
             position: Position::Favorite {
                 page: NonZeroU32::new(4).unwrap(),
                 media_id: folder,
             },
             pages: 3,
         };
+        assert!(cursor_valid(&cursor, &query, uid));
+        assert!(validate(&query, Some(&cursor), uid).is_ok());
+
         assert_eq!(cursor.rewind_favorite_page(60), None);
         assert_eq!(cursor.favorite_page(), NonZeroU32::new(4));
+        assert!(cursor_valid(&cursor, &query, uid));
+        assert!(validate(&query, Some(&cursor), uid).is_ok());
+
+        assert_eq!(cursor.rewind_favorite_page(usize::MAX), None);
+        assert_eq!(cursor.favorite_page(), NonZeroU32::new(4));
+        assert!(cursor_valid(&cursor, &query, uid));
 
         assert_eq!(cursor.rewind_favorite_page(59), NonZeroU32::new(4));
         assert_eq!(cursor.favorite_page(), NonZeroU32::new(3));
+        assert!(cursor_valid(&cursor, &query, uid));
+        assert!(validate(&query, Some(&cursor), uid).is_ok());
 
         assert_eq!(cursor.rewind_favorite_page(19), NonZeroU32::new(3));
         assert_eq!(cursor.favorite_page(), NonZeroU32::new(1));
+        assert!(cursor_valid(&cursor, &query, uid));
+        assert!(validate(&query, Some(&cursor), uid).is_ok());
+
+        assert_eq!(cursor.rewind_favorite_page(0), None);
+        assert_eq!(cursor.favorite_page(), NonZeroU32::new(1));
+        assert!(cursor_valid(&cursor, &query, uid));
+        assert!(validate(&query, Some(&cursor), uid).is_ok());
+
+        let next = Cursor {
+            account: uid,
+            query: query.clone(),
+            position: Position::Favorite {
+                page: NonZeroU32::new(2).unwrap(),
+                media_id: folder,
+            },
+            pages: cursor.pages + 1,
+        };
+        assert!(cursor_valid(&next, &query, uid));
+        assert!(validate(&query, Some(&next), uid).is_ok());
+    }
+
+    #[test]
+    fn favorites_query_cursor_remains_valid_after_rewind_including_page_one() {
+        let uid = NonZeroU64::MIN;
+        let folder = NonZeroU64::new(9).unwrap();
+        for query in [
+            Query::Favorites {
+                folder: Some(FolderKey {
+                    account: uid,
+                    id: folder,
+                }),
+                order: Sort::Added,
+                keyword: String::new(),
+            },
+            Query::Favorites {
+                folder: None,
+                order: Sort::Added,
+                keyword: String::new(),
+            },
+        ] {
+            let mut cursor = Cursor {
+                account: uid,
+                query: query.clone(),
+                position: Position::Favorite {
+                    page: NonZeroU32::new(4).unwrap(),
+                    media_id: folder,
+                },
+                pages: 3,
+            };
+            assert!(cursor_valid(&cursor, &query, uid));
+            assert!(validate(&query, Some(&cursor), uid).is_ok());
+
+            assert_eq!(cursor.rewind_favorite_page(59), NonZeroU32::new(4));
+            assert_eq!(cursor.favorite_page(), NonZeroU32::new(3));
+            assert!(cursor_valid(&cursor, &query, uid));
+            assert!(validate(&query, Some(&cursor), uid).is_ok());
+
+            assert_eq!(cursor.rewind_favorite_page(0), NonZeroU32::new(3));
+            assert_eq!(cursor.favorite_page(), NonZeroU32::new(1));
+            assert!(cursor_valid(&cursor, &query, uid));
+            assert!(validate(&query, Some(&cursor), uid).is_ok());
+
+            let next = Cursor {
+                account: uid,
+                query: query.clone(),
+                position: Position::Favorite {
+                    page: NonZeroU32::new(2).unwrap(),
+                    media_id: folder,
+                },
+                pages: cursor.pages + 1,
+            };
+            assert!(cursor_valid(&next, &query, uid));
+            assert!(validate(&query, Some(&next), uid).is_ok());
+        }
+    }
+
+    #[test]
+    fn rewind_ignores_reversed_collection_and_cursor_valid_rejects_inconsistent_pages() {
+        let uid = NonZeroU64::MIN;
+        let folder = NonZeroU64::new(9).unwrap();
+
+        let mut reversed = Collection::new(uid, SubscriptionId::Folder(folder));
+        reversed.reverse = true;
+        let reversed_query = Query::Collection(reversed);
+        let mut reversed_cursor = Cursor {
+            account: uid,
+            query: reversed_query.clone(),
+            position: Position::Favorite {
+                page: NonZeroU32::new(2).unwrap(),
+                media_id: folder,
+            },
+            pages: 1,
+        };
+        assert_eq!(reversed_cursor.rewind_favorite_page(0), None);
+        assert_eq!(reversed_cursor.favorite_page(), NonZeroU32::new(2));
+        assert!(cursor_valid(&reversed_cursor, &reversed_query, uid));
+        reversed_cursor.pages = 0;
+        assert!(!cursor_valid(&reversed_cursor, &reversed_query, uid));
+
+        let forward_query = Query::Collection(Collection::new(uid, SubscriptionId::Folder(folder)));
+        for (page, pages) in [(1, 1), (2, 0), (4, 1), (257, MAX_PAGES)] {
+            let bad = Cursor {
+                account: uid,
+                query: forward_query.clone(),
+                position: Position::Favorite {
+                    page: NonZeroU32::new(page).unwrap(),
+                    media_id: folder,
+                },
+                pages,
+            };
+            assert!(!cursor_valid(&bad, &forward_query, uid));
+            assert!(validate(&forward_query, Some(&bad), uid).is_err());
+        }
+
+        let favorites_query = Query::Favorites {
+            folder: Some(FolderKey {
+                account: uid,
+                id: folder,
+            }),
+            order: Sort::Added,
+            keyword: String::new(),
+        };
+        for (page, pages) in [(1, 1), (2, 0), (4, 1), (257, MAX_PAGES)] {
+            let bad = Cursor {
+                account: uid,
+                query: favorites_query.clone(),
+                position: Position::Favorite {
+                    page: NonZeroU32::new(page).unwrap(),
+                    media_id: folder,
+                },
+                pages,
+            };
+            assert!(!cursor_valid(&bad, &favorites_query, uid));
+            assert!(validate(&favorites_query, Some(&bad), uid).is_err());
+        }
+
+        let category_query = Query::Category(FavoriteCategory::Articles);
+        let zero_category = Cursor {
+            account: uid,
+            query: category_query.clone(),
+            position: Position::Category(NonZeroU32::MIN),
+            pages: 0,
+        };
+        assert!(!cursor_valid(&zero_category, &category_query, uid));
+
+        let watch_later = Query::default();
+        let zero_watch_later = Cursor {
+            account: uid,
+            query: watch_later.clone(),
+            position: Position::List(app_core::list::Cursor::Page(NonZeroU32::new(2).unwrap())),
+            pages: 0,
+        };
+        assert!(!cursor_valid(&zero_watch_later, &watch_later, uid));
     }
 }

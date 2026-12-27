@@ -14,10 +14,10 @@ use font_kit::{
 };
 use gpui_kit::{Bounds, Font, Pixels, Point, RenderImage, Rgba, Window, point, px, size};
 
-use super::{Cue, Item, Layout, Part, Text, choose_lane, vip_color};
+use super::{Cue, Item, Layout, Part, Text, choose_lane, snap_image_bounds, vip_color};
 
 const BATCH_SECONDS: f64 = 0.8;
-const PREPARE_LEAD: f64 = 0.25;
+const PREPARE_LEAD: f64 = 0.6;
 const MAX_BYTES: usize = 6 * 1024 * 1024;
 const MAX_LINES: usize = 128;
 const MAX_LINE_BYTES: usize = 384 * 1024;
@@ -364,7 +364,8 @@ impl Line {
     }
 
     pub(super) fn paint(&self, origin: Point<Pixels>, window: &mut Window) -> bool {
-        let bounds = Bounds::new(origin + self.bounds.origin, self.bounds.size);
+        let bounds =
+            snap_image_bounds(origin + self.bounds.origin, self.bounds.size, window.scale_factor());
         window
             .paint_image(bounds, bounds, Default::default(), self.image.clone(), 0, false)
             .is_ok()

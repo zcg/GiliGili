@@ -1,4 +1,3 @@
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub mod audio_output;
 pub mod desktop;
 pub mod media_session;
@@ -47,3 +46,27 @@ pub fn diagnostic_environment() -> &'static str {
 }
 
 const APP_ID: &str = "giligili";
+
+#[cfg(windows)]
+pub(crate) struct ComApartment(bool);
+
+#[cfg(windows)]
+impl ComApartment {
+    pub(crate) fn enter(mode: windows::Win32::System::Com::COINIT) -> windows::core::Result<Self> {
+        let result = unsafe { windows::Win32::System::Com::CoInitializeEx(None, mode) };
+        if result == windows::Win32::Foundation::RPC_E_CHANGED_MODE {
+            return Ok(Self(false));
+        }
+        result.ok()?;
+        Ok(Self(true))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}

@@ -2,9 +2,10 @@ use super::*;
 use app_core::comments::Vote;
 use mobile_client::replies::Edit;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::features) enum Interaction {
     Like,
+    Dislike,
     Reply,
 }
 
@@ -112,6 +113,7 @@ impl Discussion {
         if login.is_some() {
             card = card
                 .action(CardAction::Like, number(row.likes), row.vote == Vote::Like)
+                .action(CardAction::Dislike, "", row.vote == Vote::Dislike)
                 .action(CardAction::Reply, "回复", false);
         } else {
             card.meta.push_str(&format!(" · {} 赞", number(row.likes)));
@@ -121,6 +123,7 @@ impl Discussion {
         }
         let interaction = |kind| match kind {
             CardAction::Like => Some(Interaction::Like),
+            CardAction::Dislike => Some(Interaction::Dislike),
             CardAction::Reply => Some(Interaction::Reply),
             _ => None,
         };
@@ -150,11 +153,15 @@ impl Discussion {
             return;
         };
         match action {
-            Interaction::Like => self.write(
+            Interaction::Like | Interaction::Dislike => self.write(
                 Edit::Vote {
                     id: row.id,
                     previous: row.vote,
-                    button: Vote::Like,
+                    button: if action == Interaction::Like {
+                        Vote::Like
+                    } else {
+                        Vote::Dislike
+                    },
                 },
                 None,
                 login,
@@ -186,5 +193,180 @@ impl Discussion {
                 writable.then_some(login),
             )
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::features::comments::phone::tests::{item, video};
+    use mobile_client::replies::Change;
+    use nsh_core::platform::Os;
+    use nsh_engine::EngineConfig;
+    use nsh_testing::{Headless, windowed_root};
+    use serde_json::json;
+    use std::time::Duration;
+
+    #[component]
+    fn WorkspaceFixture() -> impl IntoElement {
+        with_shell(|shell| {
+            let video = video();
+            let topic = Topic::phone_video(&video).unwrap();
+            let d = Discussion::new(shell, Some(topic), Links::new(shell, true, || {}));
+            let panel = element_ref();
+            let login_count = signal(0usize);
+            let focused_action = signal(None::<Interaction>);
+            let read_only = signal(false);
+            on_host_event("giligili.testVote", move |value| {
+                let next = match value.as_str() {
+                    Some("like") => Vote::Like,
+                    Some("dislike") => Vote::Dislike,
+                    _ => Vote::None,
+                };
+                d.changed(&Change::Vote {
+                    id: NonZeroU64::MIN,
+                    next,
+                });
+            });
+            on_host_event("giligili.testFocusAction", move |value| {
+                focused_action.set(match value.as_str() {
+                    Some("like") => Some(Interaction::Like),
+                    Some("dislike") => Some(Interaction::Dislike),
+                    Some("reply") => Some(Interaction::Reply),
+                    _ => None,
+                });
+            });
+            on_host_event("giligili.testReadOnly", move |value| {
+                read_only.set(value.as_bool().unwrap_or(false));
+            });
+            shell.load(
+                Task::new(),
+                Priority::Interactive,
+                move |app| topic.bind(app, None),
+                move |result| {
+                    d.bound.set(Some(result.unwrap()));
+                    let mut row = item();
+                    row.likes = 5;
+                    d.rows.set(vec![Arc::new(row)]);
+                },
+            );
+            view()
+                .size_full()
+                .child(text(move || format!("login:{}", login_count.get())))
+                .child(when(read_only, move || {
+                    d.view(panel, |list| list, |_| false, |_| {})
+                }))
+                .child(when(
+                    move || !read_only.get(),
+                    move || {
+                        d.workspace_conversation(
+                            panel,
+                            |list| list,
+                            |_| false,
+                            |_| {},
+                            move |i, kind| i == 0 && focused_action.get() == Some(kind),
+                            move || login_count.update(|n| *n += 1),
+                        )
+                    },
+                ))
+        })
+    }
+
+    #[test]
+    fn tablet_top_level_comment_renders_dislike_action_and_updates_vote_state() -> Result<(), String>
+    {
+        let private = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let dir = private.path();
+        let root = windowed_root::<WorkspaceFixture>().capabilities_json(
+            r#"{"host":["giligili.environment","giligili.getEnvironment","giligili.codecs","giligili.testVote","giligili.testFocusAction","giligili.testReadOnly"]}"#,
+        );
+        let mut cfg = EngineConfig::new(root);
+        cfg.environment.os = Os::Android;
+        cfg.viewport = Size {
+            width: px(820.),
+            height: px(660.),
+        };
+        cfg.support_dir = Some(dir.join("runtime"));
+        cfg.data_dir = Some(dir.join("state"));
+        cfg.host
+            .send(
+                "giligili.environment",
+                json!({
+                    "tv": false,
+                    "smallest_width_dp": 820,
+                    "secure_storage": false,
+                    "files": crate::fixture_storage().join("files"),
+                    "cache": crate::fixture_storage().join("cache")
+                }),
+            )
+            .map_err(|_| "launch")?;
+        cfg.host
+            .handle("giligili.codecs", |call| call.resolve(json!(["video/avc"])));
+        let mut ui = Headless::start(cfg).map_err(|e| e.to_string())?;
+        ui.first_render()?;
+        ui.wait_for_within("id:comment-dislike-0", Duration::from_secs(5))?;
+
+        for id in [
+            "id:comment-like-0",
+            "id:comment-dislike-0",
+            "id:comment-reply-0",
+        ] {
+            let layout = ui.screen().layout(id)?.ok_or(id)?;
+            assert!(!layout.hidden && !layout.clipped, "{id}");
+        }
+        assert!(
+            !ui.screen()
+                .accessibility_state("id:comment-dislike-0")?
+                .selected
+        );
+        assert!(ui.shows("5"));
+
+        ui.press("id:comment-dislike-0")?;
+        assert!(ui.shows("login:1"));
+        assert!(
+            !ui.screen()
+                .accessibility_state("id:comment-dislike-0")?
+                .selected
+        );
+
+        ui.send_host_event("giligili.testVote", json!("like"))?;
+        assert!(
+            ui.screen()
+                .accessibility_state("id:comment-like-0")?
+                .selected
+        );
+        assert!(
+            !ui.screen()
+                .accessibility_state("id:comment-dislike-0")?
+                .selected
+        );
+        assert!(ui.shows("6"));
+
+        ui.send_host_event("giligili.testVote", json!("dislike"))?;
+        assert!(
+            !ui.screen()
+                .accessibility_state("id:comment-like-0")?
+                .selected
+        );
+        assert!(
+            ui.screen()
+                .accessibility_state("id:comment-dislike-0")?
+                .selected
+        );
+        assert!(ui.shows("5"));
+
+        ui.send_host_event("giligili.testVote", json!("none"))?;
+        assert!(
+            !ui.screen()
+                .accessibility_state("id:comment-dislike-0")?
+                .selected
+        );
+
+        ui.send_host_event("giligili.testFocusAction", json!("dislike"))?;
+        ui.send_host_event("giligili.testReadOnly", json!(true))?;
+        assert!(ui.screen().id("id:comment-dislike-0").is_err());
+        assert!(ui.screen().id("id:comment-like-0").is_err());
+        Ok(())
     }
 }

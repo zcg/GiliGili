@@ -281,7 +281,7 @@ impl Sink<'_> {
             return None;
         }
         let visible_rect = [x0, y0, x1 - x0, y1 - y0];
-        let color = image.description.color()?;
+        let color = image.description.color(true)?;
         let planes = image.planes_kind()?;
         if planes.is_ten_bit() && !self.ten_bit_yuv {
             return None;

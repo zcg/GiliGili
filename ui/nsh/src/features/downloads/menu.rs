@@ -15,6 +15,7 @@ enum Action {
     ClearCompleted,
     ClearFilter,
     UpdateInfo,
+    ToggleWifiOnly,
     Refresh,
 }
 
@@ -153,6 +154,22 @@ impl Manager {
                     "此设备的全部离线内容".into(),
                 );
             }
+            if selected.is_none() {
+                let wifi_only = self
+                    .shell
+                    .preferences
+                    .with_untracked(|p| p.wifi_only_download);
+                push(
+                    Action::ToggleWifiOnly,
+                    "仅 Wi-Fi 下载",
+                    if wifi_only {
+                        "已开启 · 点击关闭"
+                    } else {
+                        "已关闭 · 点击开启"
+                    }
+                    .into(),
+                );
+            }
             if actions.is_empty() {
                 actions.push(Action::Refresh);
                 choices.push(Choice::new("刷新离线任务", "暂无已完成的内容", false));
@@ -208,6 +225,7 @@ impl Manager {
                 }
             }
             Action::ClearFilter => self.filter_by(""),
+            Action::ToggleWifiOnly => self.toggle_wifi_only(),
             Action::Refresh => self.refresh(),
         }
     }

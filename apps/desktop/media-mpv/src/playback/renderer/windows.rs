@@ -23,7 +23,7 @@ use windows::{
     core::Interface,
 };
 
-use super::{RenderContext, end_param, param, render_image};
+use super::{RedrawState, RenderContext, end_param, param, render_image};
 
 const D3D11_INIT_PARAMS: sys::mpv_render_param_type = 21;
 const D3D11_FBO: sys::mpv_render_param_type = 22;
@@ -37,14 +37,6 @@ struct D3d11InitParams {
 #[repr(C)]
 struct D3d11Fbo {
     texture: *mut c_void,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum RedrawState {
-    #[default]
-    Clean,
-    Dirty,
-    Backpressure,
 }
 
 pub(super) struct D3d11Renderer<'mpv> {
@@ -142,10 +134,7 @@ impl<'mpv> D3d11Renderer<'mpv> {
     }
 
     pub(super) fn redraw(&mut self) {
-        self.redraw = match self.redraw {
-            RedrawState::Clean | RedrawState::Dirty => RedrawState::Dirty,
-            RedrawState::Backpressure => RedrawState::Backpressure,
-        };
+        self.redraw.mark_dirty();
     }
 
     pub(super) fn context_mut(&mut self) -> &mut RenderContext<'mpv> {
@@ -198,7 +187,7 @@ impl<'mpv> D3d11Renderer<'mpv> {
                         });
                     }
                     match slot.render_into(&self.context, feedback, presentation, mirrored, |texture| {
-                        draw(&self.render, Some(texture))
+                        draw(&self.render, texture)
                     }) {
                         Ok(Ok(frame)) => Ok(Frame::Shared(SharedFrame::D3d11(Arc::new(frame)))),
                         Ok(Err(error)) => return Err(error),
@@ -207,7 +196,7 @@ impl<'mpv> D3d11Renderer<'mpv> {
                 }
                 Ok(None) => {
                     if has_frame {
-                        draw(&self.render, None)?;
+                        self.render.skip_frame()?;
                     }
                     self.redraw = RedrawState::Backpressure;
                     return Ok(None);
@@ -244,7 +233,7 @@ impl<'mpv> D3d11Renderer<'mpv> {
             });
         }
         let pixels = pixels.as_ref().ok_or("D3D11 像素输出不可用")?;
-        draw(&self.render, Some(&pixels.texture))?;
+        draw(&self.render, &pixels.texture)?;
         let image = read_pixels(&self.context, &pixels.texture, &pixels.staging, size, false)?;
         self.layout = Some(layout);
         self.redraw = RedrawState::Clean;
@@ -322,22 +311,11 @@ fn create_device(target: Option<&Target>) -> Result<(ID3D11Device, ID3D11DeviceC
     device.zip(context).ok_or_else(|| "D3D11 未返回渲染设备".into())
 }
 
-fn draw(render: &RenderContext<'_>, texture: Option<&ID3D11Texture2D>) -> Result<(), String> {
+fn draw(render: &RenderContext<'_>, texture: &ID3D11Texture2D) -> Result<(), String> {
     let mut block = 0_i32;
-    let mut skip = 1_i32;
-    let mut fbo = D3d11Fbo {
-        texture: texture.map_or(ptr::null_mut(), Interface::as_raw),
-    };
-    let output = if texture.is_some() {
-        param(D3D11_FBO, ptr::from_mut(&mut fbo).cast())
-    } else {
-        param(
-            sys::mpv_render_param_type_MPV_RENDER_PARAM_SKIP_RENDERING,
-            ptr::from_mut(&mut skip).cast(),
-        )
-    };
+    let mut fbo = D3d11Fbo { texture: texture.as_raw() };
     render.render(&mut [
-        output,
+        param(D3D11_FBO, ptr::from_mut(&mut fbo).cast()),
         param(
             sys::mpv_render_param_type_MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
             ptr::from_mut(&mut block).cast(),

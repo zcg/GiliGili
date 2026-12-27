@@ -6,13 +6,6 @@ use crate::{
 };
 use nsh_core::{element::ImageSrc, prelude::*};
 
-pub fn badge(count: u64) -> String {
-    if count > 99 {
-        "99+".into()
-    } else {
-        count.to_string()
-    }
-}
 pub fn tabs(
     inbox: Option<u64>,
     notices: impl IntoIterator<Item = (&'static str, u64)>,
@@ -21,7 +14,7 @@ pub fn tabs(
         if count == 0 {
             item
         } else {
-            item.with_badge(badge(count))
+            item.with_badge(crate::nav_shell::badge_text(count, false))
         }
     };
     inbox
@@ -92,7 +85,7 @@ impl Conversation {
                             .py(px(1.))
                             .bg(ACCENT)
                             .child(
-                                text(badge(self.unread))
+                                text(crate::nav_shell::badge_text(self.unread, false))
                                     .text_size(px(11.))
                                     .text_color(ON_ACCENT),
                             )

@@ -1,6 +1,3 @@
-use crate::metrics::ProcessIdentity;
-use std::collections::{HashMap, HashSet, VecDeque};
-
 const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
 
 pub fn filetime_to_u64(low: u32, high: u32) -> u64 {
@@ -95,29 +92,11 @@ pub fn normalize_windows_path(path: &str) -> String {
     path.strip_prefix(r"\\?\").unwrap_or(path).to_ascii_lowercase()
 }
 
-pub fn descendants(
-    children: &HashMap<i32, Vec<ProcessIdentity>>,
-    seeds: Vec<ProcessIdentity>,
-) -> HashSet<ProcessIdentity> {
-    let mut tracked = HashSet::new();
-    let mut queue = VecDeque::from(seeds);
-    while let Some(id) = queue.pop_front() {
-        if tracked.insert(id)
-            && let Some(kids) = children.get(&id.pid)
-        {
-            queue.extend(
-                kids.iter()
-                    .copied()
-                    .filter(|child| child.started_at_unix_micros >= id.started_at_unix_micros),
-            );
-        }
-    }
-    tracked
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{metrics::ProcessIdentity, platform::descendants};
+    use std::collections::{HashMap, HashSet};
 
     #[test]
     fn converts_filetime_to_unix_micros_and_cpu_ns() {

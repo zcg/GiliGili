@@ -2,6 +2,12 @@ name: Preview
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Build runner preference
+        type: choice
+        options: [auto, local, hosted]
+        default: auto
   schedule:
     - cron: '17 19 * * *'
 
@@ -21,6 +27,8 @@ jobs:
     outputs:
       version: ${{ steps.plan.outputs.version }}
       stable: ${{ steps.plan.outputs.stable }}
+      base: ${{ steps.plan.outputs.base }}
+      base_sha: ${{ steps.plan.outputs.base_sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -45,9 +53,10 @@ jobs:
           (( GITHUB_RUN_NUMBER > previous ))
           base=$stable
           if (( previous > 0 )); then base="$prefix$previous"; fi
-          git merge-base --is-ancestor "$base" HEAD
+          base_sha=$(git rev-parse "$base^{commit}")
+          git merge-base --is-ancestor "$base_sha" HEAD
           scope=$(BEFORE="$base" scripts/ci scope)
-          if ! grep -Eq '^(macos|windows|linux)=true$' <<< "$scope"; then
+          if ! grep -qx 'preview=true' <<< "$scope"; then
             echo "No desktop changes since $base."
             exit 0
           fi
@@ -67,6 +76,8 @@ jobs:
           done
           {
             echo "stable=$stable"
+            echo "base=$base"
+            echo "base_sha=$base_sha"
             echo "version=${prefix#v}$GITHUB_RUN_NUMBER"
           } >> "$GITHUB_OUTPUT"
 
@@ -76,6 +87,9 @@ jobs:
     uses: ./.github/workflows/release.yml
     with:
       preview_version: ${{ needs.plan.outputs.version }}
+      runner: ${{ inputs.runner || 'auto' }}
+    secrets:
+      CI_RUNNERS_READ_TOKEN: ${{ secrets.CI_RUNNERS_READ_TOKEN }}
 
   publish:
     needs: [plan, build]
@@ -86,7 +100,13 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TAG: v${{ needs.plan.outputs.version }}
       STABLE: ${{ needs.plan.outputs.stable }}
+      PREVIEW_BASE: ${{ needs.plan.outputs.base }}
+      PREVIEW_BASE_SHA: ${{ needs.plan.outputs.base_sha }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: '{giligili-*.AppImage,giligili-*.exe,giligili-*.dmg}'
@@ -96,24 +116,9 @@ jobs:
       - name: Publish complete desktop preview
         shell: bash
         run: |
-          cd packages
-          files=(giligili-{linux-{x64,arm64}.AppImage,macos-{x64,arm64}.dmg,windows-{x64,arm64}.exe})
-          for file in "${files[@]}"; do test -s "$file"; done
-          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
-          [[ "$latest" == "$STABLE" ]]
-          gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/${TAG%.*}." |
-            jq -e --argjson run "$GITHUB_RUN_NUMBER" 'all(.[].ref | split(".")[-1] | tonumber; . < $run)'
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --prerelease --latest=false --generate-notes --notes-start-tag "$STABLE" \
-            --notes "预览版可能存在尚未解决的问题。提交 \`$GITHUB_SHA\`" -- "${files[@]}"
-          expected=$(sha256sum "${files[@]}" | sed 's/^/sha256:/' | sort)
-          published=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" |
-            jq -er --arg tag "$TAG" '
-              select(.tag_name == $tag and .prerelease and (.draft | not))
-              | .assets[] | select(.state == "uploaded" and .size > 0)
-              | "\(.digest)  \(.name)"
-            ' | sort)
-          [[ "$published" == "$expected" ]]
+          mapfile -t files < .github/desktop-installers
+          notes="预览版可能存在尚未解决的问题。提交 \`$GITHUB_SHA\`"
+          bash .github/publish-release "$TAG" "$GITHUB_SHA" "$STABLE" "$notes" "${files[@]/#/packages/}"
 
       - name: Keep only the latest preview of this version
         shell: bash

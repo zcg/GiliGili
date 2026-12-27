@@ -61,7 +61,7 @@ impl Simulator {
         let root = env::var_os("GILIGILI_APPLE_ROOT")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(".mobile"));
+            .unwrap_or_else(|| PathBuf::from("outputs/mobile"));
         let runtime = root.join("runtime");
         let id = runtime.join(id_file);
         let udid = if let Some(id) = udid {

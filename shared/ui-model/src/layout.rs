@@ -96,19 +96,6 @@ impl SidebarWidths {
         };
         self.navigation
     }
-
-    pub fn drawer_limit(viewport: f32) -> f32 {
-        (viewport * 0.5).min(f32::from(design::PLAYER_DRAWER_MAX))
-    }
-
-    pub fn can_resize_drawer(viewport: f32) -> bool {
-        Self::drawer_limit(viewport).floor() > f32::from(design::PLAYER_DRAWER_MIN)
-    }
-
-    pub fn fullscreen_width(self, viewport: f32, default: f32) -> f32 {
-        let preferred = self.fullscreen.map_or(default, f32::from);
-        preferred.min(Self::drawer_limit(viewport))
-    }
 }
 
 #[cfg(test)]
@@ -163,10 +150,6 @@ mod tests {
         assert!(!widths.is_navigation_expanded());
 
         widths.fullscreen = Some(480);
-        assert_eq!(widths.fullscreen_width(640., 360.), 320.);
-        assert_eq!(widths.fullscreen_width(1280., 360.), 480.);
-        assert!(!SidebarWidths::can_resize_drawer(640.));
-        assert!(SidebarWidths::can_resize_drawer(900.));
 
         let saved = serde_json::to_value(widths)?;
         let restored: SidebarWidths = serde_json::from_value(saved)?;

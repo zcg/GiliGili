@@ -295,7 +295,7 @@ impl MainView {
                                         .as_ref()
                                         .is_some_and(|preview| preview.frame.entity_id() == frame)
                                     {
-                                        view.stop_feed_preview(window, cx);
+                                        view.clear_feed_preview(Some(window), cx);
                                     }
                                 });
                             });

@@ -29,8 +29,6 @@ const KEY: Option<&str> = if cfg!(all(target_arch = "x86_64", target_os = "linux
 const LIMIT: u64 = 64 * 1024 * 1024;
 const PACKAGE: &str = if cfg!(windows) {
     "rife-windows-x64.ggf"
-} else if cfg!(target_arch = "aarch64") {
-    "rife-linux-arm64.ggf"
 } else {
     "rife-linux-x64.ggf"
 };

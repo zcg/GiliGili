@@ -49,7 +49,7 @@ impl Browser {
                             .child(when(in_chart, move || b.chart_header()))
                             .child(when(
                                 move || route.with(|r| library::keyword(r).is_some()),
-                                move || library::bar(b, false),
+                                move || library::bar(b),
                             ))
                             .child(when(
                                 move || {
@@ -68,12 +68,12 @@ impl Browser {
                                         matches!(r, Browse::Social(_)) && social::topic(r)
                                     })
                                 },
-                                move || b.social.view(b, false),
+                                move || b.social.view(b),
                             ))
                             .child(b.refresh_failure())
                             .child(when(
                                 move || route.with(social::timeline),
-                                move || b.following.strip(b),
+                                move || b.following.strip(b, false),
                             ))
                             .child(
                                 view()

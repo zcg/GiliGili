@@ -1,4 +1,11 @@
+use crate::metrics::ProcessIdentity;
 use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Environment {
@@ -54,4 +61,78 @@ pub struct Shutdown {
     pub requested_gui_quit: bool,
     pub signaled_pids: Vec<i32>,
     pub remaining_pids: Vec<i32>,
+}
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+pub(super) fn mark_interrupted() {
+    INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn install_interrupt_handler() -> anyhow::Result<()> {
+    extern "C" fn stop(_: libc::c_int) {
+        INTERRUPTED.store(true, Ordering::Relaxed);
+    }
+    let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
+    action.sa_sigaction = stop as *const () as usize;
+    unsafe { libc::sigemptyset(&mut action.sa_mask) };
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn install_interrupt_handler() -> anyhow::Result<()> {
+    windows::install_interrupt_handler()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub fn install_interrupt_handler() -> anyhow::Result<()> {
+    Ok(())
+}
+
+pub fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::Relaxed)
+}
+
+pub fn check_interrupted() -> anyhow::Result<()> {
+    anyhow::ensure!(!interrupted(), "benchmark interrupted");
+    Ok(())
+}
+
+pub fn wait_until(deadline: Instant) -> anyhow::Result<()> {
+    while Instant::now() < deadline {
+        check_interrupted()?;
+        thread::sleep(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(50)),
+        );
+    }
+    Ok(())
+}
+
+pub fn descendants(
+    children: &HashMap<i32, Vec<ProcessIdentity>>,
+    seeds: Vec<ProcessIdentity>,
+) -> HashSet<ProcessIdentity> {
+    let mut tracked = HashSet::new();
+    let mut queue = VecDeque::from(seeds);
+    while let Some(id) = queue.pop_front() {
+        if tracked.insert(id)
+            && let Some(kids) = children.get(&id.pid)
+        {
+            queue.extend(
+                kids.iter()
+                    .copied()
+                    .filter(|child| child.started_at_unix_micros >= id.started_at_unix_micros),
+            );
+        }
+    }
+    tracked
 }

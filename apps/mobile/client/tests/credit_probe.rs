@@ -25,7 +25,7 @@ fn official_boundaries() -> Result<(), &'static str> {
             .collect()
     };
     for link in links {
-        let season = public(series::detail(&app, link))?;
+        let season = public(app.viewing_season(link, false, false, None, false))?;
         let ep = match link {
             app_core::pgc::SeasonLink::Episode(id) => public(series::episode(&season, id))?,
             _ => series::selected(&season).ok_or("missing selected episode")?,

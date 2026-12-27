@@ -1,7 +1,10 @@
-use crate::{browse, search, space, tokens::ControlStyle};
+use crate::{
+    browse, search, space,
+    test_support::{find as control, has_text as contains, node},
+    tokens::ControlStyle,
+};
 use nsh_core::{
-    ApproxTextEngine, Core, EventKind, EventPayload, MountBatch, MountItem, ViewProps,
-    element::Root, prelude::*,
+    ApproxTextEngine, Core, EventKind, EventPayload, MountBatch, element::Root, prelude::*,
 };
 
 #[component]
@@ -83,26 +86,6 @@ fn mount() -> Result<(Core<ApproxTextEngine>, MountBatch), &'static str> {
     let batch = core.commit().ok_or("no frame")?;
     Ok((core, batch))
 }
-fn control<'a>(batch: &'a MountBatch, name: &str) -> Result<(u32, &'a ViewProps), &'static str> {
-    batch
-        .items
-        .iter()
-        .find_map(|item| match item {
-            MountItem::ViewProps { id, props }
-                if props.accessibility.label.as_deref() == Some(name) =>
-            {
-                Some((*id, props.as_ref()))
-            }
-            _ => None,
-        })
-        .ok_or("missing control")
-}
-fn contains(batch: &MountBatch, label: &str) -> bool {
-    batch
-        .items
-        .iter()
-        .any(|item| matches!(item,MountItem::Text{text,..} if text.text==label))
-}
 fn activate(label: &str, expected: &str) -> Result<(), &'static str> {
     let (mut core, batch) = mount()?;
     core.component_event(
@@ -149,16 +132,7 @@ fn creator_identity_tabs_and_actions() -> Result<(), &'static str> {
 #[test]
 fn search_input_keeps_the_exact_term() -> Result<(), &'static str> {
     let (mut core, batch) = mount()?;
-    let id = batch
-        .items
-        .iter()
-        .find_map(|item| match item {
-            MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some("query") => {
-                Some(*id)
-            }
-            _ => None,
-        })
-        .ok_or("no query field")?;
+    let id = node(&batch, "query").ok_or("no query field")?;
     core.component_event(
         id,
         EventKind::ChangeText,

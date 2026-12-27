@@ -74,7 +74,7 @@ impl SettingsView {
             },
             cx,
         )
-        .searchable(rems(200. / 14.));
+        .searchable(rems(200. / 14.), "搜索字体");
         let action = if let Some(file) = fonts.stored_font() {
             let view = cx.weak_entity();
             Button::new("manage-font-file")

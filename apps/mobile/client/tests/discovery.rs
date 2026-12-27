@@ -1,14 +1,12 @@
 //! Optional guest integration. Do not print queries, authors, URLs or user-entered data.
 mod common;
 
-use std::num::NonZeroU32;
-
 use app_core::search::{Category, ContentSort, VideoDuration};
 use common::{guest, public};
 use mobile_client::{
     catalog::{self, Browse, Target},
     creator,
-    search::{self, Query},
+    search::Query,
 };
 
 #[test]
@@ -31,7 +29,7 @@ fn discover() -> Result<(), &'static str> {
             query.filters.order = Some(ContentSort::Views);
             query.filters.duration = Some(VideoDuration::UnderTenMinutes);
         }
-        let page = public(search::results(&app, &query, NonZeroU32::MIN))?;
+        let page = public(catalog::browse(&app, &Browse::Search(query), None))?.page;
         eprintln!(
             "{category:?} items={} more={}",
             page.items.len(),

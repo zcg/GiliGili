@@ -130,7 +130,7 @@ impl Catalog {
             let account = app.playback_account()?;
             let mut online = app.subtitles().subtitle_tracks(
                 &video.bvid,
-                video.aid(),
+                video.aid,
                 cid,
                 account.cookie.as_ref(),
             )?;

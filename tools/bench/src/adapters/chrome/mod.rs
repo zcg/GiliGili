@@ -63,9 +63,7 @@ impl Launch {
                 }
             }
             ensure!(Instant::now() < deadline, "B 站网页登录状态校验超时");
-            crate::platform::macos::observation::wait_until(
-                Instant::now() + Duration::from_millis(250),
-            )?;
+            crate::platform::wait_until(Instant::now() + Duration::from_millis(250))?;
         }
     }
 

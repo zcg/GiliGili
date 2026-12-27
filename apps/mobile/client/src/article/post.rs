@@ -432,7 +432,7 @@ fn preview(post: &Post, include_original: bool) -> PostPreview {
 
 pub(crate) fn social_card(post: Post, identity: Identity) -> crate::catalog::Card {
     let preview = Arc::new(preview(&post, true));
-    let mut card = post_card(post, identity, true);
+    let mut card = post_card(post, identity);
     card.post = Some(preview);
     card
 }
@@ -463,7 +463,7 @@ fn summary(post: &Post) -> Option<String> {
     Some(body.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
-pub fn post_card(post: Post, identity: Identity, show_author: bool) -> crate::catalog::Card {
+fn post_card(post: Post, identity: Identity) -> crate::catalog::Card {
     let source = Source::post(post.id);
     let cover = post_cover(&post).or_else(|| post.original.as_deref().and_then(post_cover));
     let title = summary(&post)
@@ -486,14 +486,10 @@ pub fn post_card(post: Post, identity: Identity, show_author: bool) -> crate::ca
     } else {
         "动态"
     };
-    let owner = if show_author {
-        post.author.as_ref().map_or_else(
-            || post.published.clone(),
-            |p| format!("{}   ·   {}", p.name, post.published),
-        )
-    } else {
-        format!("{}   ·   {} 赞", post.published, post.stats.likes)
-    };
+    let owner = post.author.as_ref().map_or_else(
+        || post.published.clone(),
+        |p| format!("{}   ·   {}", p.name, post.published),
+    );
     let prepared = document(source, post, identity)
         .ok()
         .filter(|d| weight(d) <= MAX_PREPARED_ITEM)

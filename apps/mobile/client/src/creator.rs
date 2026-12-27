@@ -5,7 +5,7 @@ use std::{fmt, num::NonZeroU64};
 use crate::catalog::{self, Card, Page, Target};
 use app_core::{
     Application, RequestError,
-    accounts::{AccountReader, Identity, Purpose},
+    accounts::{Identity, Purpose},
     article::ArticleSource,
     links::{PageLink, SpaceLink, SpaceSection},
     space::content::{ContentItem, ContentKind, Cursor, ItemTarget},
@@ -284,21 +284,6 @@ pub fn direct(input: &str) -> Option<Location> {
     })
 }
 
-fn verify_reader(
-    accounts: &dyn AccountReader,
-    expected: Option<NonZeroU64>,
-) -> Result<(), RequestError> {
-    let current = accounts
-        .selected(Purpose::Main)
-        .map_err(|_| RequestError::Retryable("无法读取空间访问身份。".into()))?;
-    if current != expected.map_or(Identity::Guest, Identity::Saved) {
-        return Err(RequestError::Unavailable(
-            "空间访问账号已变更，请重新打开作品页。".into(),
-        ));
-    }
-    Ok(())
-}
-
 fn block_error(_: impl std::fmt::Display) -> RequestError {
     RequestError::Retryable("无法访问本机屏蔽名单，请重试。".into())
 }
@@ -333,10 +318,10 @@ pub fn unhide(app: &Application, uid: NonZeroU64) -> Result<(), RequestError> {
 pub fn profile(app: &Application, uid: NonZeroU64) -> Result<Profile, RequestError> {
     let space = app.space_client()?;
     let profile = space.profile(uid)?;
-    let accounts = app
-        .accounts()
-        .map_err(|_| RequestError::Retryable("无法读取空间访问身份。".into()))?;
-    verify_reader(accounts.as_ref(), space.uid())?;
+    app.verify_reader(
+        Purpose::Main,
+        space.uid().map_or(Identity::Guest, Identity::Saved),
+    )?;
     Ok(profile)
 }
 
@@ -583,10 +568,10 @@ pub(crate) fn filtered_page(
         Shelf::Series => get(ContentKind::Bangumi),
         Shelf::List(id) => space.collection(uid, id, cursor),
     }?;
-    let accounts = app
-        .accounts()
-        .map_err(|_| RequestError::Retryable("无法读取空间访问身份。".into()))?;
-    verify_reader(accounts.as_ref(), reader)?;
+    app.verify_reader(
+        Purpose::Main,
+        reader.map_or(Identity::Guest, Identity::Saved),
+    )?;
     let items = result
         .items
         .into_iter()
@@ -623,7 +608,6 @@ fn next_position(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use app_core::accounts::{Buvid, Session};
 
     #[test]
     fn own_space_switches_streams_without_leaking_a_search_to_another_filter() {
@@ -741,30 +725,5 @@ mod tests {
             direct("space.bilibili.com/42/cheese").unwrap().shelf,
             Shelf::Courses
         );
-    }
-
-    struct Reader(Identity);
-    impl AccountReader for Reader {
-        fn selected(&self, purpose: Purpose) -> Result<Identity, String> {
-            assert_eq!(purpose, Purpose::Main);
-            Ok(self.0)
-        }
-        fn session(&self, _: NonZeroU64) -> Result<Option<Session>, String> {
-            Err("unexpected credential access".into())
-        }
-        fn buvid(&self, _: Identity) -> Result<Option<Buvid>, String> {
-            Err("unexpected guest state access".into())
-        }
-    }
-
-    #[test]
-    fn late_creator_results_are_rejected_after_main_account_switch_without_decrypting_again() {
-        let alice = NonZeroU64::MIN;
-        let bob = NonZeroU64::new(2).unwrap();
-        assert!(verify_reader(&Reader(Identity::Guest), None).is_ok());
-        assert!(verify_reader(&Reader(Identity::Saved(alice)), Some(alice)).is_ok());
-        assert!(verify_reader(&Reader(Identity::Guest), Some(alice)).is_err());
-        assert!(verify_reader(&Reader(Identity::Saved(bob)), Some(alice)).is_err());
-        assert!(verify_reader(&Reader(Identity::Saved(alice)), None).is_err());
     }
 }

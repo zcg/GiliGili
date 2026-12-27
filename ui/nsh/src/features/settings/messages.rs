@@ -196,7 +196,6 @@ impl Editor {
                 | Overlay::Confirm(_)
                 | Overlay::Folders
                 | Overlay::Cloud
-                | Overlay::Keyboard(_)
                 | Overlay::Shortcuts
                 | Overlay::Account
                 | Overlay::Text(_)

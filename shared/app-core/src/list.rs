@@ -409,7 +409,7 @@ impl Application {
             _ => self
                 .catalog()
                 .detail_for_playback(id, Some(account.cookie), true)?
-                .aid()
+                .aid
                 .ok_or_else(|| RequestError::InvalidResponse("缺少视频编号。".into()))?,
         };
         self.library().delete_watch_later(account.cookie, csrf, &[aid])?;
@@ -432,7 +432,11 @@ impl Application {
             library.delete_watch_later(account.cookie, csrf, &[target.aid])?;
             WatchLaterChange::Removed
         } else {
-            self.video_actions().watch_video_later(target, account)?;
+            self.feed_actions().watch_later(
+                account.cookie,
+                csrf,
+                &crate::links::VideoId::Av(target.aid),
+            )?;
             WatchLaterChange::Added
         };
         self.invalidate_watch_later(account.mid);

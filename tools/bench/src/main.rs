@@ -1,15 +1,14 @@
 mod adapters;
 #[cfg(target_os = "macos")]
 mod benchmark;
-mod danmaku_mask;
-mod fixtures;
+#[cfg(target_os = "macos")]
 mod local;
 mod metrics;
+#[cfg(any(target_os = "macos", test))]
 mod online;
 mod perf;
 mod platform;
-mod report;
-mod scenarios;
+#[cfg(target_os = "macos")]
 mod viewport;
 
 #[cfg(target_os = "macos")]
@@ -54,7 +53,7 @@ enum Commands {
         #[arg(long, default_value = "outputs/bench")]
         out: PathBuf,
     },
-    #[command(about = "环境检查和历史报告")]
+    #[command(about = "环境检查")]
     Diagnostics(Box<diagnostics::Cli>),
 }
 
@@ -106,8 +105,13 @@ mod perf_cli_tests {
                 "0.2",
             ],
             vec!["perf", "remote", "--targets", "tvos-sim,ios-sim", "--dry-run"],
+            vec!["perf", "--suite", "core"],
+            vec!["perf", "--suite", "extended"],
+            vec!["perf", "--suite", "all"],
             vec!["perf", "--only", "startup", "--runs", "1", "--display", "weston"],
             vec!["perf", "--only", "startup,idle", "--runs", "1", "--display", "weston"],
+            vec!["perf", "--only", "switch,hidden,detail-ui,idle-anim"],
+            vec!["perf", "--only", "startup,switch,hidden"],
             vec![
                 "perf",
                 "--only",
@@ -139,6 +143,10 @@ mod perf_cli_tests {
         for args in [
             vec!["perf", "--runs", "0"],
             vec!["perf", "--display", "invalid"],
+            vec!["perf", "--suite", "unknown"],
+            vec!["perf", "--suite", "extended", "--only", "switch"],
+            vec!["perf", "--suite", "core", "--only", "startup"],
+            vec!["perf", "--suite", "extended", "baseline"],
             vec!["perf", "import", "report.json"],
             vec!["perf", "compare"],
             vec!["perf", "--only", "startup", "baseline"],
@@ -156,7 +164,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn diagnostics_only_exposes_environment_checks_and_saved_results() {
+    fn diagnostics_only_exposes_environment_checks() {
         use clap::CommandFactory;
         let command = Cli::command();
         let names: Vec<_> = command
@@ -165,7 +173,7 @@ mod tests {
             .flat_map(|diagnostics| diagnostics.get_subcommands())
             .map(|cmd| cmd.get_name())
             .collect();
-        assert_eq!(names, ["doctor", "displays", "compare", "report"]);
+        assert_eq!(names, ["doctor", "displays"]);
     }
 
     #[test]
@@ -181,8 +189,6 @@ mod tests {
             vec!["stress", "--bvid", "BV1GJ411x7h7", "--dense-danmaku"],
             vec!["diagnostics", "doctor"],
             vec!["diagnostics", "displays"],
-            vec!["diagnostics", "report", "result.json"],
-            vec!["diagnostics", "compare", "baseline.json", "current.json"],
         ] {
             assert!(
                 Cli::try_parse_from(std::iter::once("bench").chain(args.iter().copied())).is_ok(),
@@ -197,6 +203,8 @@ mod tests {
             vec!["online-1080p"],
             vec!["online-1080p", "--bvid", "BV1GJ411x7h7", "--dense-danmaku"],
             vec!["stress", "--bvid", "BV1GJ411x7h7", "--xctrace", "metal"],
+            vec!["diagnostics", "report", "result.json"],
+            vec!["diagnostics", "compare", "baseline.json", "current.json"],
             vec!["recovery"],
         ] {
             assert!(

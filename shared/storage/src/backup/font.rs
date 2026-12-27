@@ -39,19 +39,34 @@ fn inspect_font(bytes: &[u8]) -> Result<String, String> {
         .ok_or_else(|| "无法识别字体。请选择有效的 TTF、OTF 或 TTC 文件。".to_owned())
 }
 
+fn read_zip_record(record: &[u8]) -> Result<(String, Vec<u8>), String> {
+    let mut zip = ZipArchive::new(Cursor::new(record)).map_err(|_| RECORD_ERROR)?;
+    if zip.len() != 1 {
+        return Err(RECORD_ERROR.into());
+    }
+    let name = std::str::from_utf8(zip.comment())
+        .ok()
+        .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
+        .ok_or(RECORD_ERROR)?
+        .to_owned();
+    let file = zip.by_name(FILENAME).map_err(|_| RECORD_ERROR)?;
+    Ok((name, read_bounded(file, MAX_FONT_BYTES)?))
+}
+
+pub(super) fn validate_record(record: &[u8]) -> Result<FontFile, String> {
+    if record.starts_with(b"PK\x03\x04") {
+        let (name, bytes) = read_zip_record(record)?;
+        inspect_font(&bytes)?;
+        Ok(FontFile::new(name, &bytes))
+    } else {
+        inspect_font(record)?;
+        Ok(FontFile::new(FILENAME.to_owned(), record))
+    }
+}
+
 pub(super) fn decode_record(record: Vec<u8>) -> Result<CustomFont, String> {
     let (name, bytes) = if record.starts_with(b"PK\x03\x04") {
-        let mut zip = ZipArchive::new(Cursor::new(record)).map_err(|_| RECORD_ERROR)?;
-        if zip.len() != 1 {
-            return Err(RECORD_ERROR.into());
-        }
-        let name = std::str::from_utf8(zip.comment())
-            .ok()
-            .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
-            .ok_or(RECORD_ERROR)?
-            .to_owned();
-        let file = zip.by_name(FILENAME).map_err(|_| RECORD_ERROR)?;
-        (name, read_bounded(file, MAX_FONT_BYTES)?)
+        read_zip_record(&record)?
     } else {
         (FILENAME.to_owned(), record)
     };

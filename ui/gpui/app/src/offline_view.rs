@@ -27,7 +27,7 @@ use gpui_kit::{
 };
 
 use ui_kit::gallery::{CardMenu, CardRemoval};
-use ui_downloads::cache_cover;
+use ui_downloads::{cache_cover, episode_display_title};
 
 use crate::{
     MainView, PageContent, downloads,
@@ -366,7 +366,7 @@ impl MainView {
             } else {
                 "文件不可用".into()
             };
-            let title = episode_title(entry);
+            let title = episode_display_title(&entry.episode);
             let card = if compact {
                 let metrics = ui::MediaRow::new(card_width / scale, scale);
                 div()
@@ -487,15 +487,16 @@ impl MainView {
         let query = query.trim();
         let (grid, _) = cache.layout.row_grid(width, &self.settings);
         let columns = usize::from(grid.columns);
-        if cache.index.as_ref().is_none_or(|index| index.columns != columns) {
-            let index = CacheIndex::build(entries, tab, query, columns);
-            let top = cache.rows.logical_scroll_top();
-            cache.rows.reset(index.rows.len());
-            cache.rows.scroll_to(top);
-            cache.index = Some(index);
-        }
-        let Some(index) = &cache.index else {
-            return (div().into_any_element(), grid);
+        let cache = &mut *cache;
+        let index = match &mut cache.index {
+            Some(index) if index.columns == columns => &*index,
+            slot => {
+                let index = CacheIndex::build(entries, tab, query, columns);
+                let top = cache.rows.logical_scroll_top();
+                cache.rows.reset(index.rows.len());
+                cache.rows.scroll_to(top);
+                slot.insert(index)
+            }
         };
         let cached = index.cached;
         let tabs = [OfflineTab::Cached, OfflineTab::Queue];
@@ -811,7 +812,7 @@ impl MainView {
         let media = queue.media_availability(&key);
         let busy = queue.refreshing();
         let inspect = cache.inspect.as_ref() == Some(&key);
-        let title = episode_title(entry);
+        let title = episode_display_title(&entry.episode);
         let app = crate::application(cx);
         let (status, bytes) = match media {
             Some(MediaAvailability::Available { bytes }) => (None, Some(bytes)),
@@ -893,7 +894,7 @@ impl MainView {
         Some((
             Checkbox::new("select")
                 .small()
-                .accessibility_label(format!("选择 {}", episode_title(entry)))
+                .accessibility_label(format!("选择 {}", episode_display_title(&entry.episode)))
                 .checked(checked)
                 .on_click(cx.listener(move |view, checked: &bool, _, cx| {
                     view.select_cache([key.clone()], *checked, cx);
@@ -959,8 +960,10 @@ impl MainView {
                             .gap_1()
                             .child(div().font_weight(FontWeight::MEDIUM).text_ellipsis().child(
                                 match key.kind {
-                                    Kind::Audio => format!("{} · 音频", episode_title(entry)),
-                                    Kind::Video => episode_title(entry).to_owned(),
+                                    Kind::Audio => {
+                                        format!("{} · 音频", episode_display_title(&entry.episode))
+                                    }
+                                    Kind::Video => episode_display_title(&entry.episode).to_owned(),
                                 },
                             ))
                             .child(
@@ -1204,14 +1207,6 @@ fn cache_progress(entry: &Entry) -> (Duration, Option<Progress>) {
         Some(Progress::Elapsed(position))
     };
     (duration, progress)
-}
-
-fn episode_title(entry: &Entry) -> &str {
-    if entry.episode.title.is_empty() {
-        &entry.episode.video_title
-    } else {
-        &entry.episode.title
-    }
 }
 
 fn cache_folder_label() -> &'static str {

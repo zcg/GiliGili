@@ -744,8 +744,6 @@ pub struct LaterAction {
 }
 
 impl LaterAction {
-    pub const GROUP: &str = "watch-later-cover";
-
     fn new(id: &VideoId, aid: Option<NonZeroU64>, cx: &App) -> Self {
         let (added, pending) = WatchLater::status(id, cx);
         let action = VideoCardAction::watch_later(id.clone(), aid, !added, cx);

@@ -1,4 +1,4 @@
-use super::{InputContext, focus::focus_chrome, style::selection};
+use super::InputContext;
 use crate::{
     policy::UiContext,
     tokens::{self, ControlContext},
@@ -33,7 +33,6 @@ fn navigation_surface(ctx: Memo<UiContext>, vertical: bool) -> View {
         base.bg_linear_to_r()
     };
     surface
-        .bg(tokens::CHROME)
         .gradient_from(move || colors.get()[0])
         .gradient_to(move || colors.get()[1])
         .child(navigation_grain())
@@ -289,30 +288,46 @@ impl SectionBar {
         inset: impl Fn() -> f32 + Copy + 'static,
         items: impl IntoElement + 'static,
     ) -> View {
+        self.with_actions(inset, items, None)
+    }
+
+    pub fn with_actions(
+        self,
+        inset: impl Fn() -> f32 + Copy + 'static,
+        items: impl IntoElement + 'static,
+        actions: Option<View>,
+    ) -> View {
         let ctx = self.input.ui_ctx;
+        let scroll = scroll()
+            .horizontal()
+            .scrollbar(false)
+            .on_layout(move |b: &Bounds<Points>| self.width.set(b.size.width.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .min_w(move || px(self.width.get()))
+                    .gap(move || px(if ctx.get().is_tv() { 4. } else { 2. }))
+                    .child(items),
+            );
+        let row = view()
+            .border_b_1()
+            .border_color(tokens::hairline)
+            .h(move || px(if ctx.get().is_tv() { 54. } else { 47. }));
+        let row = if let Some(actions) = actions {
+            row.flex_row()
+                .items_center()
+                .child(scroll.flex_1().min_w_0())
+                .child(actions.flex_none())
+        } else {
+            row.justify_center().child(scroll.w_full())
+        };
         view()
             .flex_none()
             .min_w_0()
             .pl(move || px(inset()))
             .pr(move || px(inset() + ctx.get().overscan_padding().right))
-            .child(
-                view()
-                    .border_b_1()
-                    .border_color(tokens::hairline)
-                    .h(move || px(if ctx.get().is_tv() { 54. } else { 47. }))
-                    .justify_center()
-                    .on_layout(move |b: &Bounds<Points>| self.width.set(b.size.width.0))
-                    .child(
-                        scroll().horizontal().scrollbar(false).w_full().child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .min_w(move || px(self.width.get()))
-                                .gap(move || px(if ctx.get().is_tv() { 4. } else { 2. }))
-                                .child(items),
-                        ),
-                    ),
-            )
+            .child(row)
     }
 
     pub fn line(self) -> View {
@@ -332,70 +347,10 @@ impl SectionBar {
         focused: impl Fn() -> bool + Copy + 'static,
         press: impl Fn() + 'static,
     ) -> View {
-        let ctx = self.input.ui_ctx;
-        let label = label.into();
-        let target = element_ref();
-        let reveal = move || {
-            target.reveal(
-                RevealOptions::default()
-                    .horizontal(ScrollAlignment::Nearest)
-                    .vertical(ScrollAlignment::Nearest)
-                    .animated(ctx.get_untracked().is_tablet() && !reduce_motion()),
-            )
-        };
-        effect(move || {
-            if focused() {
-                reveal();
-            }
-        });
-        let base = view()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .role(AccessibilityRole::Tab)
-            .test_id(id)
-            .element_ref(&target)
-            .label(label.clone())
-            .accessibility_state(move || selection(active))
-            .px(move || px(if ctx.get().is_tv() { 9. } else { 6. }))
-            .h(move || {
-                px(if ctx.get().is_tv() {
-                    36.
-                } else {
-                    design::TAB_HEIGHT
-                })
-            })
-            .on_layout(move |_: &Bounds<Points>| {
-                if active || focused() {
-                    reveal();
-                }
-            })
-            .on_press(move || {
-                self.input.note_touch();
-                press();
-            })
-            .child(
-                text(label)
-                    .number_of_lines(1)
-                    .text_size(move || {
-                        px(if ctx.get().is_tv() {
-                            crate::tokens::TypeScale::for_distance(ctx.get().distance).label
-                        } else {
-                            design::TAB_FONT
-                        })
-                    })
-                    .text_color(if active {
-                        tokens::ACCENT
-                    } else {
-                        tokens::MUTED
-                    })
-                    .font_weight(if active {
-                        tokens::TITLE_WEIGHT
-                    } else {
-                        FontWeight::NORMAL
-                    }),
-            );
-        focus_chrome(base, ctx, focused, move || active, tokens::radius::SM)
+        ui_nsh_widgets::browse::tab(self.input.ui_ctx, id, label, active, focused, move || {
+            self.input.note_touch();
+            press();
+        })
     }
 
     pub fn divider(self) -> View {

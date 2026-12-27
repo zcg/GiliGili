@@ -1,7 +1,10 @@
 use std::time::Instant;
 
-const MAX_EXTRAPOLATION: f64 = 0.15;
+const MAX_EXTRAPOLATION: f64 = 0.22;
+const SPEED_UP_HOLD: f64 = 0.15;
 const CORRECTION_HORIZON: f64 = 0.35;
+const SETTLE_HORIZON: f64 = 1.0;
+const SMALL_PHASE_ERROR: f64 = 0.025;
 const MIN_RATE_FACTOR: f64 = 0.4;
 const MAX_FORWARD_GAP: f64 = 1.5;
 
@@ -109,7 +112,7 @@ impl Motion {
         self.speed_up_at = if prev.velocity == 0. || self.rate < prev.rate {
             None
         } else if self.rate > prev.rate {
-            Some(prev.limit)
+            Some((prev.progress + SPEED_UP_HOLD * prev.rate).min(prev.limit))
         } else {
             prev.speed_up_at
         }
@@ -117,9 +120,16 @@ impl Motion {
 
         let horizon = if self.speed_up_at.is_some() {
             self.velocity = prev.velocity.min(prev.rate);
+            self.limit = self
+                .limit
+                .min(self.progress + MAX_EXTRAPOLATION * self.velocity.max(prev.rate));
             CORRECTION_HORIZON
         } else {
-            let correction = (self.progress - self.anchor) / CORRECTION_HORIZON;
+            let error = self.progress - self.anchor;
+            let small = SMALL_PHASE_ERROR * self.rate.min(1.);
+            let gentle = error.clamp(-small, small);
+            let excess = error - gentle;
+            let correction = gentle / SETTLE_HORIZON + excess / CORRECTION_HORIZON;
             self.velocity = (self.rate + correction).clamp(self.rate * MIN_RATE_FACTOR, self.rate * 2.);
             MAX_EXTRAPOLATION
         };
@@ -212,11 +222,11 @@ mod tests {
         clock.observe(10.1, true, 2., at(100));
 
         let limit = 10.1 + MAX_EXTRAPOLATION * 2.;
-        assert_eq!(clock.position(at(240)), Some((limit, false)));
-        clock.observe(10.1, true, 2., at(300));
-        assert_eq!(clock.position(at(400)), Some((limit, false)));
-        clock.observe(10.35, true, 2., at(410));
-        assert_eq!(clock.position(at(410)), Some((limit, true)));
+        assert_eq!(clock.position(at(340)), Some((limit, false)));
+        clock.observe(10.1, true, 2., at(400));
+        assert_eq!(clock.position(at(500)), Some((limit, false)));
+        clock.observe(10.35, true, 2., at(510));
+        assert_eq!(clock.position(at(510)), Some((limit, true)));
     }
 
     #[test]
@@ -411,5 +421,82 @@ mod tests {
             (610, 2.116, 3.),
             (710, 2.416, 3.),
         ]);
+    }
+
+    #[test]
+    fn realistic_mpv_cadence_with_slack_and_frame_lag_never_stalls() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        for rate in [0.5, 1., 1.5, 2.] {
+            let mut mpv_clock = Clock::default();
+            let frame_step = 1000. / 24.;
+            let mut last = 10.;
+            mpv_clock.observe(last, true, rate, at(0));
+            let mut ui_clock = mpv_clock;
+            let mut ui_ms = 0u64;
+            let mut sample_ms = 0u64;
+            for cycle in 0..80u64 {
+                let interval = if cycle % 3 == 0 { 132 } else { 116 };
+                let next_sample = sample_ms + interval;
+                let delivered = next_sample + 16;
+                for ms in (ui_ms + 8..delivered).step_by(8) {
+                    let (pos, moving) = ui_clock.position(at(ms)).unwrap();
+                    assert!(moving, "stalled at {ms}ms (rate={rate}, cycle={cycle})");
+                    assert!(pos >= last - 1e-12, "moved backwards at {ms}ms (rate={rate})");
+                    last = pos;
+                }
+                let (before, moving_before) = ui_clock.position(at(delivered)).unwrap();
+                assert!(moving_before, "stalled at delivery {delivered}ms (rate={rate})");
+                assert!(before >= last - 1e-12, "moved backwards at {delivered}ms (rate={rate})");
+                let true_media = 10. + next_sample as f64 / 1000. * rate;
+                let quantized_ms = ((true_media * 1000.) / frame_step).floor() * frame_step;
+                let reported = quantized_ms / 1000.;
+                mpv_clock.observe(reported, true, rate, at(next_sample));
+                ui_clock = mpv_clock;
+                let (after, moving) = ui_clock.position(at(delivered)).unwrap();
+                assert!(moving, "stalled on sample delivery at {delivered}ms (rate={rate})");
+                assert!(
+                    (after - before).abs() < 0.002 * rate.max(1.),
+                    "delivery jump too large at {delivered}ms (rate={rate}): {before} -> {after}"
+                );
+                assert!((after - (true_media + 0.016 * rate)).abs() < 0.08 * rate.max(1.));
+                last = after;
+                ui_ms = delivered;
+                sample_ms = next_sample;
+            }
+        }
+    }
+
+    #[test]
+    fn quantized_sampling_jitter_keeps_velocity_smooth() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut clock = Clock::default();
+        clock.observe(10., true, 1., at(0));
+        let mut prev = 10.;
+        let mut min_step = f64::INFINITY;
+        let mut max_step = 0.0_f64;
+        for cycle in 1..=50u64 {
+            let sample_ms = cycle * 100;
+            for step in 1..=6u64 {
+                let ms = (cycle - 1) * 100 + step * 16;
+                let (pos, moving) = clock.position(at(ms)).unwrap();
+                assert!(moving, "stalled at {ms}ms");
+                let delta = pos - prev;
+                assert!(delta > 0., "non-monotonic at {ms}ms");
+                min_step = min_step.min(delta);
+                max_step = max_step.max(delta);
+                prev = pos;
+            }
+            let jitter = if cycle % 2 == 0 { 0.02 } else { -0.02 };
+            let reported = 10. + sample_ms as f64 / 1000. + jitter;
+            clock.observe(reported, true, 1., at(sample_ms));
+            prev = clock.position(at(sample_ms)).unwrap().0;
+        }
+        let nominal = 0.016;
+        assert!(
+            min_step >= nominal * 0.94 && max_step <= nominal * 1.06,
+            "velocity jitter too wide: min={min_step:.6}, max={max_step:.6}, nominal={nominal:.6}"
+        );
     }
 }

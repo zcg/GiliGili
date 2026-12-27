@@ -107,34 +107,21 @@ pub fn page(app: &Application, browse: Browse, number: NonZeroU32) -> Result<Pag
 }
 
 pub fn direct(input: &str) -> Option<NonZeroU64> {
-    fn number(value: &str) -> Option<NonZeroU64> {
-        let value = value.trim();
-        (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
-            .then(|| value.parse().ok())
-            .flatten()
-    }
     let input = input.trim();
     if input
         .get(..5)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("live:"))
     {
-        return number(&input[5..]);
+        return app_core::links::number(input[5..].trim());
     }
     let url = if input.starts_with("live.bilibili.com/") {
         Url::parse(&format!("https://{input}")).ok()?
     } else {
         Url::parse(input).ok()?
     };
-    if !matches!(url.scheme(), "https" | "http")
-        || url.host_str() != Some("live.bilibili.com")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port().is_some()
-    {
-        return None;
-    }
-    let path = url.path().trim_matches('/');
-    number(path.strip_prefix("blanc/").unwrap_or(path))
+    ui_model::content_links::can_open(&url)
+        .then(|| ui_model::content_links::room_from_url(&url))
+        .flatten()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

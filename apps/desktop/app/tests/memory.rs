@@ -124,7 +124,7 @@ fn worker(file: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         |prefs| {
             let cache = Cache::open_or_memory(prefs.cache_max_bytes);
             Ok(app_core::Application::new(
-                adapter::memory_soak(prefs, cache)?,
+                adapter::memory_soak(prefs, cache),
                 storage::Repositories,
                 backup::WebDav,
                 offline::LocalFiles,

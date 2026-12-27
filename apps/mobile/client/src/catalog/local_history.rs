@@ -2,39 +2,6 @@ use super::*;
 use app_core::list::ListKey;
 use std::collections::HashMap;
 
-impl Card {
-    fn watched(item: app_core::list::ListItem) -> Option<Self> {
-        let LinkTarget::Video(link) = item.target? else {
-            return None;
-        };
-        Some(Self {
-            target: Target::Online(link),
-            title: item.title,
-            owner: item.subtitle,
-            cover: item.cover,
-            duration: item.duration,
-            views: None,
-            document: None,
-            post: None,
-            published: None,
-            owner_id: None,
-            danmaku: None,
-            history_key: match item.key {
-                Some(ListKey::History(key)) => Some(key),
-                _ => None,
-            },
-            progress: item.progress,
-            badge: item.viewed_at.map(|at| {
-                ui_model::format::history_viewed(
-                    at.with_timezone(&chrono::Local),
-                    chrono::Local::now().date_naive(),
-                    true,
-                )
-            }),
-        })
-    }
-}
-
 pub fn history(
     app: &Application,
     keyword: &str,
@@ -55,7 +22,22 @@ pub fn history(
             ));
         }
     };
-    let items = page.items.into_iter().filter_map(Card::watched).collect();
+    let items = page
+        .items
+        .into_iter()
+        .filter_map(|mut item| {
+            if !matches!(item.target, Some(LinkTarget::Video(_))) {
+                return None;
+            }
+            let history_key = match item.key.take() {
+                Some(ListKey::History(key)) => Some(key),
+                _ => None,
+            };
+            let mut card = Card::from_list_item(item)?;
+            card.history_key = history_key;
+            Some(card)
+        })
+        .collect();
     Ok((identity, Page { items, next }))
 }
 

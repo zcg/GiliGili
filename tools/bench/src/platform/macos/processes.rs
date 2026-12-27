@@ -1,7 +1,7 @@
 use crate::{
     adapters::{AppTarget, TargetKind, TargetName, chrome},
     metrics::{ProcessIdentity, ProcessSample},
-    platform::{AppController, ProcessTree, ProcessTreeSampler},
+    platform::{ProcessTree, ProcessTreeSampler, descendants},
 };
 use anyhow::{Result, ensure};
 use mach2::{
@@ -9,7 +9,7 @@ use mach2::{
     mach_time::{mach_timebase_info, mach_timebase_info_data_t},
 };
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     mem::{MaybeUninit, size_of},
     num::NonZeroU32,
@@ -156,27 +156,6 @@ impl ProcessTreeSampler for Session {
     fn sample(&self, tree: &ProcessTree) -> Vec<ProcessSample> {
         tree.members.iter().copied().map(read_usage).collect()
     }
-}
-
-fn descendants(
-    children: &HashMap<i32, Vec<ProcessIdentity>>,
-    seeds: Vec<ProcessIdentity>,
-) -> HashSet<ProcessIdentity> {
-    let mut tracked = HashSet::new();
-    let mut queue = VecDeque::from(seeds);
-    while let Some(id) = queue.pop_front() {
-        if tracked.insert(id)
-            && let Some(children) = children.get(&id.pid)
-        {
-            queue.extend(
-                children
-                    .iter()
-                    .copied()
-                    .filter(|child| child.started_at_unix_micros >= id.started_at_unix_micros),
-            );
-        }
-    }
-    tracked
 }
 
 fn process_table() -> Result<Vec<Process>> {

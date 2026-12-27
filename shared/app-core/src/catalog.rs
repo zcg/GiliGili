@@ -85,12 +85,8 @@ impl VideoDetail {
         VideoLink { id: VideoId::Bv(self.bvid.clone()), part, start }
     }
 
-    pub fn aid(&self) -> Option<NonZeroU64> {
-        self.aid
-    }
-
     pub fn target(&self) -> Option<VideoTarget> {
-        Some(VideoTarget { aid: self.aid()?, bvid: self.bvid.clone() })
+        Some(VideoTarget { aid: self.aid?, bvid: self.bvid.clone() })
     }
 
     pub fn matches_id(&self, id: &VideoId) -> bool {
@@ -98,10 +94,6 @@ impl VideoDetail {
             VideoId::Bv(bvid) => bvid == &self.bvid,
             VideoId::Av(aid) => Some(*aid) == self.aid,
         }
-    }
-
-    pub fn parts(&self) -> &[VideoPart] {
-        &self.parts
     }
 
     pub fn part(&self, requested: Option<NonZeroU32>) -> Result<&VideoPart, String> {

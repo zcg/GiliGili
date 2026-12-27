@@ -53,6 +53,8 @@ final class MpvPlayback {
         }
     }
 
+    var reportedPosition: Int64 { anchor }
+
     var position: Int64 {
         guard playing else { return anchor }
         let elapsed = min(0.25, max(0, CACurrentMediaTime() - sampledAt))

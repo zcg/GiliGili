@@ -934,19 +934,16 @@ impl Render for LibraryView {
                 .is_some_and(|entries| matches!(entries.next, Append::Ready(_)));
         let on_bottom = cx.weak_entity();
         let threshold = window.rem_size() * 3.;
-        let scroll = self.scroll.clone();
         let list = div()
             .when(can_append, |list| {
-                list.on_children_prepainted(move |_, window, cx| {
-                    if scroll.bounds().size.height > px(0.)
-                        && scroll.max_offset().y + scroll.offset().y <= threshold
-                    {
-                        let view = on_bottom.clone();
-                        window.defer(cx, move |_, cx| {
-                            let _ = view.update(cx, |view, cx| view.append(cx));
-                        });
-                    }
-                })
+                ui::page::on_list_near_bottom(
+                    list,
+                    ui::page::PaginationTrigger::AtBottom,
+                    threshold,
+                    move |cx| {
+                        let _ = on_bottom.update(cx, |view, cx| view.append(cx));
+                    },
+                )
             })
             .id("library-items")
             .child(body)

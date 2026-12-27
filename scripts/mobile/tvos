@@ -3,9 +3,9 @@ set -euo pipefail
 umask 077
 cd "$(dirname "$0")/../.."
 ROOT=$PWD
-MOBILE=${GILIGILI_APPLE_ROOT:-$ROOT/.mobile}
+MOBILE=${GILIGILI_APPLE_ROOT:-$ROOT/outputs/mobile}
 NSH=$(cat scripts/mobile/nsh.rev)
-NSH_DIR=${GILIGILI_NSH_DIR:-$ROOT/.mobile/build/sources/nsh}
+NSH_DIR=${GILIGILI_NSH_DIR:-$ROOT/outputs/mobile/build/sources/nsh}
 RUST=1.100.0
 OS=${GILIGILI_APPLE_PLATFORM:-tvos}
 case "$OS" in
@@ -15,6 +15,7 @@ case "$OS" in
 esac
 SIM=$MOBILE/runtime/Devices
 WORK=$MOBILE/build/tvos/project
+RUNTIME=$WORK/outputs/mobile/build/sources/nsh-runtime
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 [[ $(uname -sm) == 'Darwin arm64' ]] || fail 'tvOS packaging requires an Apple Silicon Mac with Xcode'
@@ -26,7 +27,7 @@ if [[ $OS == ios ]]; then export IPHONEOS_DEPLOYMENT_TARGET=18.0; else export TV
 export GIT_TERMINAL_PROMPT=0 CARGO_PROFILE_DEV_STRIP=none
 BIN="$RUSTUP_HOME/toolchains/$RUST-aarch64-apple-darwin/bin"
 export PATH="$BIN:/opt/homebrew/bin:$PATH"
-mkdir -p "$HOME" "$TMPDIR" "$SIM" "$WORK/.mobile/build/sources"
+mkdir -p "$HOME" "$TMPDIR" "$SIM" "${RUNTIME%/*}"
 
 verify() {
     [[ -f "$NSH_DIR/Cargo.toml" ]] || fail 'Run scripts/mobile/tvos setup'
@@ -36,17 +37,7 @@ verify() {
 setup() {
     xcodebuild -version
     xcrun --sdk appletvsimulator --show-sdk-version
-    if [[ ! -d "$NSH_DIR/.git" ]]; then
-        git init -q "$NSH_DIR"
-        git -C "$NSH_DIR" remote add origin https://github.com/longbridge/nsh.git
-    fi
-    if [[ $(git -C "$NSH_DIR" rev-parse --verify -q HEAD) != "$NSH" ]]; then
-        [[ -z $(git -C "$NSH_DIR" status --porcelain) ]] || fail "NSH checkout has local changes: $NSH_DIR"
-        if ! git -C "$NSH_DIR" cat-file -e "$NSH^{commit}" 2>/dev/null; then
-            git -C "$NSH_DIR" fetch --depth=1 origin "$NSH"
-        fi
-        git -C "$NSH_DIR" checkout -q --detach "$NSH"
-    fi
+    scripts/mobile/nsh-checkout "$NSH_DIR" "$NSH"
     verify
     if [[ ! -x "$BIN/cargo" ]]; then
         rustup toolchain install "$RUST" --profile minimal --component clippy,rustfmt
@@ -61,17 +52,17 @@ stage() {
     local staging stamp
     local -a patches=("$ROOT/patches/nsh/core-test-id.patch" "$ROOT"/patches/nsh/tvos*.patch)
     stamp=$({ echo "isolated-$NSH"; cat "${patches[@]}"; } | shasum -a 256 | cut -d' ' -f1)
-    if [[ ! -f "$WORK/.mobile/build/sources/nsh-runtime/.mobile-rev" || $(cat "$WORK/.mobile/build/sources/nsh-runtime/.mobile-rev") != "$stamp" ]]; then
+    if [[ ! -f "$RUNTIME/.mobile-rev" || $(cat "$RUNTIME/.mobile-rev") != "$stamp" ]]; then
         staging=$(mktemp -d "$MOBILE/tmp/nsh.XXXXXX")
         git -C "$NSH_DIR" archive "$NSH" | tar -xf - -C "$staging"
         (cd "$staging" && GIT_CEILING_DIRECTORIES="$TMPDIR" git apply --no-index "${patches[@]}")
         # A removed patch may restore a file with the archive's old mtime.
         find "$staging/crates" -type f -exec touch {} +
         echo "$stamp" >"$staging/.mobile-rev"
-        if [[ -e "$WORK/.mobile/build/sources/nsh-runtime" ]]; then
-            mv "$WORK/.mobile/build/sources/nsh-runtime" "$staging.old"
+        if [[ -e "$RUNTIME" ]]; then
+            mv "$RUNTIME" "$staging.old"
         fi
-        mv "$staging" "$WORK/.mobile/build/sources/nsh-runtime"
+        mv "$staging" "$RUNTIME"
     fi
     cp Cargo.toml Cargo.lock clippy.toml "$WORK/"
     scripts/ci mobile stage "$WORK"
@@ -120,6 +111,7 @@ build() {
         plutil -replace CFBundleIdentifier -string "$APP" "$bundle/Info.plist"
         plutil -replace UIDeviceFamily -json '[1,2]' "$bundle/Info.plist"
         plutil -insert UISupportedInterfaceOrientations -json '["UIInterfaceOrientationPortrait","UIInterfaceOrientationLandscapeRight","UIInterfaceOrientationLandscapeLeft"]' "$bundle/Info.plist"
+        plutil -insert 'UISupportedInterfaceOrientations~ipad' -json '["UIInterfaceOrientationPortrait","UIInterfaceOrientationPortraitUpsideDown","UIInterfaceOrientationLandscapeLeft","UIInterfaceOrientationLandscapeRight"]' "$bundle/Info.plist"
     fi
     xcrun --sdk "$sdk" swiftc -target "$swift" -swift-version 5 "${opts[@]}" -parse-as-library \
         -import-objc-header apps/tvos/Bridge.h apps/tvos/Sources/*.swift apps/tvos/Tests/MpvTest.swift "$CARGO_TARGET_DIR/$triple/$variant/libgili_tv.a" \

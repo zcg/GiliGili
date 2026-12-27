@@ -54,14 +54,6 @@ impl Relationship {
     pub fn blocked(&self) -> bool {
         self.state == FollowState::Blocked
     }
-
-    pub fn special(&self) -> bool {
-        self.special
-    }
-
-    pub fn groups(&self) -> &[GroupId] {
-        &self.groups
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

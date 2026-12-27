@@ -11,20 +11,6 @@ pub struct RelatedStyle<T = Rgba> {
     pub owner_size: f32,
 }
 
-impl RelatedStyle {
-    pub const fn desktop(ink: u32, meta: u32, scale: f32) -> Self {
-        Self {
-            scale,
-            ink: rgb(ink),
-            meta: rgb(meta),
-            gap: 10.5 * scale,
-            inset: 3.5 * scale,
-            menu: 0.,
-            owner_size: 12.25,
-        }
-    }
-}
-
 impl<T: IntoReactive<AdaptiveColor>> RelatedStyle<T> {
     pub fn row(
         self,
@@ -75,51 +61,6 @@ impl<T: IntoReactive<AdaptiveColor>> RelatedStyle<T> {
             }),
             details,
             [self.ink, self.meta],
-        )
-    }
-
-    pub fn mobile_row(
-        cover: impl IntoElement,
-        title: Text,
-        subtitle: Text,
-        stats: Option<Text>,
-        [ink, meta]: [T; 2],
-        gap: f32,
-        sizes: impl Fn() -> [f32; 2] + Copy + 'static,
-    ) -> View {
-        let compact = stats.is_some();
-        let meta = meta.into_reactive();
-        let title = if compact {
-            title.text_size(px(14.)).line_height(px(19.))
-        } else {
-            title
-                .text_size(move || px(sizes()[0]))
-                .font_weight(FontWeight::MEDIUM)
-        };
-        let subtitle = if compact {
-            subtitle.text_size(px(12.)).mr(px(24.))
-        } else {
-            subtitle.text_size(move || px(sizes()[1]))
-        };
-        let stats = stats.map(|label| {
-            label
-                .number_of_lines(1)
-                .text_size(px(12.))
-                .text_color(meta.clone())
-                .mr(px(24.))
-        });
-        CardLayout {
-            stacked: false,
-            gap: if compact { 10. } else { gap },
-            padding: [if compact { 12. } else { 6. }, 6.],
-            label_gap: if compact { 3. } else { 6. },
-        }
-        .render(
-            cover,
-            title,
-            Some(subtitle),
-            stats,
-            [ink.into_reactive(), meta],
         )
     }
 

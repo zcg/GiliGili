@@ -80,7 +80,7 @@ impl Browser {
         view().w_full().flex_none().child(
             when(
                 move || self.route.with(timeline),
-                move || self.following.large_strip(self),
+                move || self.following.strip(self, true),
             )
             .otherwise(move || {
                 dynamic(move || {

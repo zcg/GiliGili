@@ -4,7 +4,6 @@ import android.app.Activity;
 import android.app.AppOpsManager;
 import android.app.PictureInPictureParams;
 import android.content.pm.PackageManager;
-import android.content.res.Configuration;
 import android.graphics.Rect;
 import android.os.Handler;
 import android.os.Looper;
@@ -74,10 +73,8 @@ public final class PlayerPictureInPicture {
     public boolean supported() {
         if (lifecycle.pipState(activity).kind() == PlaybackLifecycle.PipState.Kind.DISPOSED
                 || activity.isFinishing() || activity.isDestroyed()) return false;
-        PackageManager manager = activity.getPackageManager();
-        int type = activity.getResources().getConfiguration().uiMode & Configuration.UI_MODE_TYPE_MASK;
-        if (type == Configuration.UI_MODE_TYPE_TELEVISION || manager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
-                || !manager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return false;
+        if (HostDevice.isTelevision(activity)
+                || !activity.getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return false;
         try {
             AppOpsManager ops = activity.getSystemService(AppOpsManager.class);
             return ops != null && ops.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_PICTURE_IN_PICTURE,

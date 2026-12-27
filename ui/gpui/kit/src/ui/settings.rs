@@ -1,6 +1,6 @@
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Div, ElementId, Entity, FontWeight, Hsla, IntoElement, Rems,
-    RenderOnce, SharedString, Subscription, Window,
+    AnyElement, App, Context, Div, ElementId, Entity, FontWeight, Hsla, IntoElement, Rems, RenderOnce,
+    SharedString, Subscription, Window,
     assets::IconName,
     base::{Tab, Tabs, input::InputState},
     component::{
@@ -181,15 +181,6 @@ pub fn section(
                 .font_weight(FontWeight::SEMIBOLD)
         },
     );
-    section_with_heading(heading, aside, Some(rows), cx)
-}
-
-pub fn section_with_heading(
-    heading: impl IntoElement,
-    aside: Option<AnyElement>,
-    rows: Option<impl IntoIterator<Item = impl IntoElement>>,
-    cx: &App,
-) -> Div {
     div()
         .flex()
         .flex_col()
@@ -205,7 +196,7 @@ pub fn section_with_heading(
                 .child(heading)
                 .children(aside),
         )
-        .children(rows.map(|rows| section_card(rows, cx)))
+        .child(section_card(rows, cx))
 }
 
 pub fn section_card(rows: impl IntoIterator<Item = impl IntoElement>, cx: &App) -> Div {
@@ -441,24 +432,6 @@ pub fn segmented_control(
     change: impl Fn(&usize, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> Div {
-    segmented_control_with_clicks(
-        id,
-        labels.into_iter().map(|label| (label, None)),
-        selected,
-        disabled,
-        move |index, _, window, cx| change(&index, window, cx),
-        cx,
-    )
-}
-
-pub fn segmented_control_with_clicks(
-    id: impl Into<ElementId>,
-    options: impl IntoIterator<Item = (impl Into<SharedString>, Option<&'static str>)>,
-    selected: Option<usize>,
-    disabled: bool,
-    click: impl Fn(usize, &ClickEvent, &mut Window, &mut App) + 'static,
-    cx: &App,
-) -> Div {
     let theme = cx.theme();
     let palette = Palette::wallpaper(cx);
     let thumb = palette.and_then(Palette::segment_fill);
@@ -470,8 +443,7 @@ pub fn segmented_control_with_clicks(
         theme.foreground.alpha(0.06),
         theme.ring,
     );
-    let click = std::rc::Rc::new(click);
-    let options = options.into_iter();
+    let change = std::rc::Rc::new(change);
     let tabs = Tabs::new(id)
         .flex()
         .flex_wrap()
@@ -481,9 +453,9 @@ pub fn segmented_control_with_clicks(
         .p(px(2.))
         .rounded(CONTROL_RADIUS)
         .bg(theme.tab_bar_segmented)
-        .children(options.enumerate().map(|(index, (label, tooltip))| {
+        .children(labels.into_iter().enumerate().map(|(index, label)| {
             let label = label.into();
-            let click = click.clone();
+            let change = change.clone();
             Tab::new(("choice", index))
                 .accessibility_label(label.clone())
                 .selected(selected == Some(index))
@@ -518,10 +490,7 @@ pub fn segmented_control_with_clicks(
                         .disabled(|tab| tab.opacity(0.55))
                 })
                 .child(div().min_w_0().truncate().child(label))
-                .when_some(tooltip, |tab, text| {
-                    tab.managed_tooltip(move |window, cx| Tooltip::new(text).m_1().build(window, cx))
-                })
-                .on_click(move |event, window, cx| click(index, event, window, cx))
+                .on_click(move |_, window, cx| change(&index, window, cx))
         }));
     div().flex().max_w_full().child(tabs)
 }
@@ -558,10 +527,10 @@ struct Picker<I: SearchableListItem + 'static> {
 
 type OnSelect<T> = dyn Fn(T, &mut Window, &mut App);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum ChoicePresentation {
     Adaptive,
-    Searchable(Rems),
+    Searchable(Rems, SharedString),
     Dropdown(Rems),
 }
 
@@ -626,8 +595,8 @@ where
         }
     }
 
-    pub fn searchable(mut self, width: Rems) -> Self {
-        self.presentation = ChoicePresentation::Searchable(width);
+    pub fn searchable(mut self, width: Rems, placeholder: impl Into<SharedString>) -> Self {
+        self.presentation = ChoicePresentation::Searchable(width, placeholder.into());
         self
     }
 
@@ -673,10 +642,14 @@ where
         }
         let selected = index.map(|index| self.items[index].value());
         let index = index.map(IndexPath::new);
-        let searchable = matches!(self.presentation, ChoicePresentation::Searchable(_));
+        let search_placeholder = match &self.presentation {
+            ChoicePresentation::Searchable(_, placeholder) => Some(placeholder.clone()),
+            _ => None,
+        };
+        let searchable = search_placeholder.is_some();
         let width = match self.presentation {
             ChoicePresentation::Adaptive => SELECT_WIDTH,
-            ChoicePresentation::Searchable(width) | ChoicePresentation::Dropdown(width) => width,
+            ChoicePresentation::Searchable(width, _) | ChoicePresentation::Dropdown(width) => width,
         };
         let picker = window.use_keyed_state(self.id.clone(), cx, |window, cx| {
             let select = cx.new(|cx| {
@@ -713,7 +686,9 @@ where
                     .id(self.id)
                     .accessibility_label(self.title)
                     .placeholder(self.placeholder)
-                    .when(searchable, |select| select.search_placeholder("搜索字体"))
+                    .when_some(search_placeholder, |select, placeholder| {
+                        select.search_placeholder(placeholder)
+                    })
                     .when(self.muted, |select| select.text_color(cx.theme().muted_foreground))
                     .bg(control_surface(cx))
                     .h(CONTROL_HEIGHT)

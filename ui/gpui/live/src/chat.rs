@@ -22,6 +22,7 @@ use gpui_kit::{
 };
 
 use media_core::playback::Phase;
+use ui_core::snapshot::Read as Load;
 use ui_kit::ui::player::compose::EditorFocus;
 
 use super::{LiveView, State};
@@ -248,40 +249,6 @@ enum Selection {
         message: LiveDanmaku,
         reason: Option<ReportReason>,
     },
-}
-
-#[derive(Default)]
-enum Load<T> {
-    #[default]
-    Idle,
-    Loading {
-        _task: Task<()>,
-    },
-    Ready(T),
-    Failed(String),
-}
-
-impl<T> Load<T> {
-    fn ready(&self) -> Option<&T> {
-        if let Self::Ready(value) = self {
-            Some(value)
-        } else {
-            None
-        }
-    }
-
-    fn needs_load(&self) -> bool {
-        matches!(self, Self::Idle | Self::Failed(_))
-    }
-}
-
-impl<T> From<Response<T>> for Load<T> {
-    fn from(result: Response<T>) -> Self {
-        match result {
-            Ok(data) => Self::Ready(data),
-            Err(error) => Self::Failed(error.to_string()),
-        }
-    }
 }
 
 #[derive(Default)]

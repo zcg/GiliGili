@@ -5,7 +5,7 @@ use super::{
 use crate::{
     adapters::{AppTarget, TargetKind, TargetName, chrome},
     metrics::ProcessIdentity,
-    platform::{AppController, ProcessTreeSampler, Shutdown},
+    platform::{ProcessTreeSampler, Shutdown},
 };
 use anyhow::{Context, Result, bail, ensure};
 use objc2_app_kit::NSRunningApplication;
@@ -24,10 +24,8 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 const QUIET_PERIOD: Duration = Duration::from_millis(150);
 const SHUTDOWN_POLL: Duration = Duration::from_millis(25);
 
-impl AppController for Macos {
-    type Session = Session;
-
-    fn inspect_target(
+impl Macos {
+    pub fn inspect_target(
         &self,
         name: TargetName,
         path: &Path,
@@ -82,15 +80,15 @@ impl AppController for Macos {
         })
     }
 
-    fn session(&self, target: &AppTarget, chrome: Option<chrome::Launch>) -> Session {
+    pub fn session(&self, target: &AppTarget, chrome: Option<chrome::Launch>) -> Session {
         Session::new(target.clone(), chrome)
     }
 
-    fn launch(&self, session: &mut Self::Session) -> Result<Instant> {
+    pub fn launch(&self, session: &mut Session) -> Result<Instant> {
         self.launch_configured(session, None, false)
     }
 
-    fn ensure_stopped(&self, session: &mut Session) -> Result<Shutdown> {
+    pub fn ensure_stopped(&self, session: &mut Session) -> Result<Shutdown> {
         let started = Instant::now();
         let devtools_quit = session
             .devtools

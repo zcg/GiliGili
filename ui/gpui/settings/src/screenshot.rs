@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use gpui_kit::{
-    Anchor, Context, Div, Entity, FocusHandle, Focusable, PathPromptOptions, Subscription, Task, Window,
+    Anchor, Context, Div, Entity, FocusHandle, Focusable, Subscription, Task, Window,
     assets::IconName,
     base::{
         input::{Escape, InputEvent, InputState},
@@ -11,12 +11,11 @@ use gpui_kit::{
         ActiveTheme, Disableable, Sizable,
         button::{Button, ButtonVariants},
         menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
-        slider::Slider,
         tooltip::ManagedTooltipExt as _,
     },
     div,
     prelude::*,
-    rems, rgb,
+    rems,
 };
 use ui_core::export::{ScreenshotFormat, ScreenshotPrefs, screenshot_preview, screenshot_variables};
 use ui_kit::ui::{
@@ -28,7 +27,7 @@ use ui_kit::ui::{
 
 use crate::{
     Card, Dismiss, SettingsView,
-    controls::{edit_button, segmented},
+    controls::{SliderReset, edit_button, segmented},
     watching::WatchRows,
 };
 
@@ -232,32 +231,21 @@ impl SettingsView {
 
     fn screenshot_quality_control(&self, palette: Palette, cx: &Context<Self>) -> Div {
         let quality = self.screenshot_settings.quality.read(cx).value().end().round() as u8;
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .w(rems(21.))
-            .max_w_full()
-            .child(
-                div().flex_1().min_w_0().px_1().child(
-                    Slider::new(&self.screenshot_settings.quality)
-                        .accessibility_label("截图图片质量")
-                        .bg(rgb(palette.primary_fill())),
-                ),
-            )
-            .child(div().w(rems(3.)).text_sm().text_right().child(format!("{quality}%")))
-            .child(
-                Button::new("reset-screenshot-quality")
-                    .small()
-                    .ghost()
-                    .icon(IconName::RefreshCw)
-                    .tooltip("恢复默认质量")
-                    .accessibility_label("恢复默认质量")
-                    .disabled(quality == ScreenshotPrefs::DEFAULT_QUALITY)
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.set_screenshot_quality(ScreenshotPrefs::DEFAULT_QUALITY, window, cx);
-                    })),
-            )
+        self.slider_with_reset(
+            SliderReset {
+                slider: &self.screenshot_settings.quality,
+                label: "截图图片质量",
+                readout: format!("{quality}%"),
+                reset_id: "reset-screenshot-quality",
+                reset_label: "恢复默认质量",
+                is_default: quality == ScreenshotPrefs::DEFAULT_QUALITY,
+            },
+            palette,
+            |view, window, cx| {
+                view.set_screenshot_quality(ScreenshotPrefs::DEFAULT_QUALITY, window, cx);
+            },
+            cx,
+        )
     }
 
     fn screenshot_template_row(&self, cx: &Context<Self>) -> gpui_kit::Stateful<Div> {
@@ -447,36 +435,19 @@ impl SettingsView {
     }
 
     fn pick_screenshot_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let result = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("选择截图保存目录".into()),
-        });
-        cx.spawn_in(window, async move |view, cx| {
-            let result = result.await;
-            match result {
-                Ok(Ok(Some(paths))) => {
-                    if let Some(path) = paths.into_iter().next() {
-                        let _ = view.update_in(cx, |view, window, cx| {
-                            view.prepare_screenshot_path(path, window, cx, |view, path, window, cx| {
-                                view.edit_settings(window, cx, |settings| {
-                                    settings.media.screenshot.directory = Some(path)
-                                });
-                            });
-                        });
-                    }
-                }
-                Ok(Err(error)) => {
-                    let _ = view.update_in(cx, |view, _, cx| {
-                        view.screenshot_settings.path_notice = Some(error.to_string());
-                        cx.notify();
+        self.pick_directory(
+            "选择截图保存目录",
+            window,
+            cx,
+            |view, path, window, cx| {
+                view.prepare_screenshot_path(path, window, cx, |view, path, window, cx| {
+                    view.edit_settings(window, cx, |settings| {
+                        settings.media.screenshot.directory = Some(path)
                     });
-                }
-                _ => {}
-            }
-        })
-        .detach();
+                });
+            },
+            |view, error| view.screenshot_settings.path_notice = Some(error),
+        );
     }
 
     fn prepare_screenshot_path(

@@ -65,7 +65,9 @@ impl DetailView {
                     }
                 },
             )))
-            .item(row("截取当前画面", "camera", can_capture, DetailView::take_screenshot))
+            .item(row("截取当前画面", "camera", can_capture, |view, window, cx| {
+                view.save_screenshot(window, cx);
+            }))
             .separator()
             .item(row("顺时针旋转 90°", "rotate-cw", video, |view, _, cx| view.rotate_clockwise(cx)))
             .item(row("单集循环", "repeat", active, |view, _, cx| view.toggle_repeat(cx)).checked(repeat))

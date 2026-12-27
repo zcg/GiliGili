@@ -88,8 +88,8 @@ impl<S: BackupSettings> Archive<S> {
         manifest.header.check(Kind::Archive)?;
         let font = if manifest.custom_font {
             entry(&mut zip, font::FILENAME).and_then(|record| {
-                let validated = font::decode_record(record.clone())?;
-                Ok(Some((record, validated.file)))
+                let file = font::validate_record(&record)?;
+                Ok(Some((record, file)))
             })
         } else if zip.file_names_raw().any(|name| name == font::FILENAME.as_bytes()) {
             return Err(ZIP_ERROR.to_owned());

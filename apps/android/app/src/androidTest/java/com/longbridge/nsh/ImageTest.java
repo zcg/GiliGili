@@ -16,10 +16,6 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class ImageTest {
     private ImageTest() {}
 
-    public static void run(Instrumentation runner) {
-        run(runner, false);
-    }
-
     public static void run(Instrumentation runner, boolean imageTrace) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             throw new IllegalStateException("Run image checks on the instrumentation thread");

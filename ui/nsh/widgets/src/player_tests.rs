@@ -1,4 +1,8 @@
-use crate::{player::*, tokens::ControlStyle};
+use crate::{
+    player::*,
+    test_support::{has_text as contains, node, press},
+    tokens::ControlStyle,
+};
 use nsh_core::{
     ApproxTextEngine, Core, EventKind, EventPayload, MountBatch, MountItem, element::Root,
     prelude::*,
@@ -34,28 +38,6 @@ fn PlayerFixture() -> impl IntoElement {
 }
 
 type Result<T = ()> = std::result::Result<T, &'static str>;
-fn press(core: &mut Core<ApproxTextEngine>, batch: &MountBatch, name: &str) -> Result<MountBatch> {
-    let id = batch
-        .items
-        .iter()
-        .find_map(|item| match item {
-            MountItem::ViewProps { id, props }
-                if props.accessibility.label.as_deref() == Some(name) =>
-            {
-                Some(*id)
-            }
-            _ => None,
-        })
-        .ok_or("missing target")?;
-    core.component_event(id, EventKind::Press, &EventPayload::None);
-    core.commit().ok_or("missing update")
-}
-fn contains(batch: &MountBatch, name: &str) -> bool {
-    batch
-        .items
-        .iter()
-        .any(|item| matches!(item, MountItem::Text{text,..} if text.text==name))
-}
 #[test]
 fn playback_and_shortened_menu_keep_working() -> Result {
     let mut core = Core::new(
@@ -148,18 +130,7 @@ fn fixture(root: Root) -> Result<(Core<ApproxTextEngine>, MountBatch)> {
 #[test]
 fn clock_and_playback_rail_update_in_place() -> Result {
     let (mut core, mut batch) = fixture(Root::of::<TimelineFixture>())?;
-    let clock = batch
-        .items
-        .iter()
-        .find_map(|item| match item {
-            MountItem::ViewProps { id, props }
-                if props.test_id.as_deref() == Some("player-time") =>
-            {
-                Some(*id)
-            }
-            _ => None,
-        })
-        .ok_or("clock not mounted")?;
+    let clock = node(&batch, "player-time").ok_or("clock not mounted")?;
     let frame = batch
         .items
         .iter()

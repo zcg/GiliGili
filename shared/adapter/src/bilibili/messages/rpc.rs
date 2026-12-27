@@ -1,21 +1,16 @@
-use std::{
-    io::{Read, Write},
-    num::NonZeroU64,
-};
+use std::num::NonZeroU64;
 use app_core::messages::{AssistantCursor, AssistantMessage, AssistantPage, MessageBody, MessagesSession};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use flate2::{Compression, bufread::GzDecoder, write::GzEncoder};
-use http::{HeaderValue, header};
+use http::header;
 use prost::Message;
 
 use super::{ConversationId, MessagesClient, session_type, timestamp, unavailable};
 use crate::bilibili::{
-    RequestError, api_error, http_error,
+    ANDROID_USER_AGENT, RequestError, api_error, grpc, http_error,
     network::{BODY_LIMIT, ResponseRead},
 };
 
-const APP_UA: &str = "Mozilla/5.0 BiliDroid/8.43.0 (bbcallen@gmail.com) os/android model/android mobi_app/android build/8430300 channel/master innerVer/8430300 osVer/15 network/2";
 const HD_UA: &str = "Mozilla/5.0 BiliDroid/2.0.1 (bbcallen@gmail.com) os/android model/android_hd mobi_app/android_hd build/2001100 channel/master innerVer/2001100 osVer/15 network/2";
 const HD_APP: &str = "android_hd";
 const HD_BUILD: i32 = 2_001_100;
@@ -173,12 +168,12 @@ impl MessagesClient {
         let key = self.session.access_key().ok_or_else(|| {
             RequestError::SignIn("当前登录缺少 App 凭据，请重新扫码登录主账号。".into())
         })?;
-        let authorization = sensitive_header(&format!("identify_v1 {key}"))?;
+        let authorization = grpc::sensitive_header(&format!("identify_v1 {key}"))?;
 
         let hd = service == IM_INTERFACE;
         let body = request.encode_to_vec();
         let gzip = hd && body.len() > GRPC_GZIP_THRESHOLD;
-        let frame = request_frame(body, gzip)?;
+        let frame = grpc::frame_bytes(body, gzip)?;
 
         let mut request = self
             .api
@@ -203,31 +198,24 @@ impl MessagesClient {
                 buvid: buvid.unwrap_or_default().into(),
                 platform: "android".into(),
             };
-            let metadata = sensitive_header(&STANDARD.encode(metadata.encode_to_vec()))?;
+            let metadata = grpc::sensitive_header(&STANDARD.encode(metadata.encode_to_vec()))?;
             request = request
                 .header(header::USER_AGENT, HD_UA)
                 .header("app-key", HD_APP)
                 .header("x-bili-metadata-bin", metadata);
             if let Some(buvid) = buvid {
-                request = request.header("buvid", sensitive_header(buvid)?);
+                request = request.header("buvid", grpc::sensitive_header(buvid)?);
             }
         } else {
             request = request
-                .header(header::USER_AGENT, APP_UA)
+                .header(header::USER_AGENT, ANDROID_USER_AGENT)
                 .header("app-key", "android64");
         }
         if gzip {
             request = request.header("grpc-encoding", "gzip");
         }
         let mut response = request.send(frame).map_err(http_error)?;
-        let get_header = |name| response.headers().get(name).and_then(|value| value.to_str().ok());
-        if get_header("grpc-status") != Some("0") {
-            let code = get_header("bili-status-code")
-                .and_then(|code| code.parse::<i32>().ok())
-                .filter(|code| *code != 0);
-            let message = get_header("grpc-message")
-                .filter(|msg| !msg.is_empty())
-                .map(str::to_owned);
+        if let Err((code, message)) = grpc::check_status(response.headers()) {
             return Err(match code {
                 Some(REPLY_REQUIRED) => unavailable("对方回复或关注你后，才可继续发送私信。"),
                 Some(code) => api_error(code, message),
@@ -239,53 +227,9 @@ impl MessagesClient {
         if bytes.is_empty() {
             return Ok(T::default());
         }
-        let invalid_response =
-            || RequestError::Retryable("哔哩哔哩返回了无法读取的会话请求结果。".into());
-        let (header, data) = bytes
-            .split_first_chunk::<5>()
-            .filter(|(header, data)| {
-                u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize == data.len()
-            })
-            .ok_or_else(invalid_response)?;
-        match header[0] {
-            0 => T::decode(data),
-            1 => {
-                let mut decoded = Vec::new();
-                GzDecoder::new(data)
-                    .take(BODY_LIMIT + 1)
-                    .read_to_end(&mut decoded)
-                    .map_err(|_| invalid_response())?;
-                if decoded.len() as u64 > BODY_LIMIT {
-                    return Err(invalid_response());
-                }
-                T::decode(decoded.as_slice())
-            }
-            _ => return Err(invalid_response()),
-        }
-        .map_err(|_| invalid_response())
+        grpc::decode_frame(&bytes, BODY_LIMIT)
+            .ok_or_else(|| RequestError::Retryable("哔哩哔哩返回了无法读取的会话请求结果。".into()))
     }
-}
-
-fn sensitive_header(value: &str) -> Result<HeaderValue, RequestError> {
-    let mut value =
-        HeaderValue::from_str(value).map_err(|_| unavailable("登录凭据无效，请重新登录。"))?;
-    value.set_sensitive(true);
-    Ok(value)
-}
-
-fn request_frame(mut body: Vec<u8>, gzip: bool) -> Result<Vec<u8>, RequestError> {
-    if gzip {
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        body = encoder
-            .write_all(&body)
-            .and_then(|_| encoder.finish())
-            .map_err(|_| RequestError::Retryable("无法编码会话请求。".into()))?;
-    }
-    let mut frame = Vec::with_capacity(5 + body.len());
-    frame.push(u8::from(gzip));
-    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
-    frame.extend_from_slice(&body);
-    Ok(frame)
 }
 
 #[derive(Message)]
@@ -379,8 +323,11 @@ mod tests {
 
     #[test]
     fn compressed_request_frame_carries_the_protobuf_body() {
+        use std::io::Read;
+        use flate2::bufread::GzDecoder;
+
         let body = vec![b'x'; GRPC_GZIP_THRESHOLD + 1];
-        let frame = request_frame(body.clone(), true).unwrap();
+        let frame = grpc::frame_bytes(body.clone(), true).unwrap();
         let (header, compressed) = frame.split_first_chunk::<5>().unwrap();
         assert_eq!(header[0], 1);
         assert_eq!(u32::from_be_bytes(header[1..].try_into().unwrap()) as usize, compressed.len());

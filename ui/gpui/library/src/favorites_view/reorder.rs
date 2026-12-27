@@ -66,7 +66,7 @@ impl OrderItem for Folder {
     }
 
     fn movable(&self) -> bool {
-        !self.is_default()
+        !self.default_folder
     }
 }
 

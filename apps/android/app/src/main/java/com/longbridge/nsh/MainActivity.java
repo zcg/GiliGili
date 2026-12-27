@@ -4,7 +4,6 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.MutableContextWrapper;
 import android.content.pm.ApplicationInfo;
-import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.os.Build;
 import android.os.Bundle;
@@ -17,6 +16,7 @@ import android.view.WindowManager;
 import android.view.WindowInsetsController;
 import android.widget.EditText;
 import io.github.giligili.BuildConfig;
+import io.github.giligili.HostDevice;
 import io.github.giligili.VideoSurface;
 import io.github.giligili.VideoCodecs;
 import io.github.giligili.ListeningService;
@@ -141,9 +141,7 @@ public final class MainActivity extends Activity {
         launch.put("files", getFilesDir().getAbsolutePath());
         launch.put("cache", getCacheDir().getAbsolutePath());
         Configuration config = getResources().getConfiguration();
-        int mode = config.uiMode & Configuration.UI_MODE_TYPE_MASK;
-        boolean tv = mode == Configuration.UI_MODE_TYPE_TELEVISION
-                || getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK);
+        boolean tv = HostDevice.isTelevision(this);
         launch.put("tv", tv);
         launch.put("device_kind", tv ? "android_tv" : "handheld");
         int smallestWidth = config.smallestScreenWidthDp;
@@ -205,7 +203,8 @@ public final class MainActivity extends Activity {
         app.handle("giligili.fullscreen", (value, reply) -> setFullscreen(Boolean.TRUE.equals(value)));
         app.handle("giligili.rotate", (value, reply) -> {
             String mode = Boolean.TRUE.equals(value) ? "toggle" : value instanceof String s ? s : null;
-            reply.resolve(fullscreen && mode != null && rotation.request(mode));
+            boolean releasing = WindowRotation.isReleaseMode(mode);
+            reply.resolve(mode != null && (releasing || fullscreen) && rotation.request(mode));
         });
         app.handle("giligili.pip", (value, reply) -> reply.resolve(Boolean.TRUE.equals(value) && pip.request()));
         app.handle("giligili.finish", (ignored, reply) -> finish());

@@ -1,11 +1,11 @@
 use super::parse::{
-    descendants, parse_btime, parse_proc_stat, parse_proc_status, select_linux_memory,
-    starttime_to_unix_micros, ticks_to_ns,
+    parse_btime, parse_proc_stat, parse_proc_status, select_linux_memory, starttime_to_unix_micros,
+    ticks_to_ns,
 };
 use crate::{
     adapters::AppTarget,
     metrics::{ProcessIdentity, ProcessSample},
-    platform::{ProcessTree, ProcessTreeSampler},
+    platform::{ProcessTree, ProcessTreeSampler, descendants},
 };
 use anyhow::Result;
 use std::{
@@ -195,7 +195,7 @@ fn read_usage(process: ProcessIdentity) -> ProcessSample {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::{EnvironmentProbe, linux::Linux};
+    use crate::platform::linux::Linux;
 
     #[test]
     fn samples_current_linux_process_and_environment() -> Result<()> {

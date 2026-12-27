@@ -20,10 +20,7 @@ pub struct Reader {
 
 impl Reader {
     pub fn selected(api: &Application, purpose: Purpose) -> Result<Self, RequestError> {
-        let (session, buvid) = api
-            .read_account(purpose, crate::accounts::AccountScope::IncludeGuest)
-            .and_then(|account| account.require_saved("所选账号已退出，请重试。"))
-            .map_err(|reason| RequestError::Retryable(format!("无法读取账号。{reason}")))?;
+        let (session, buvid) = api.selected_session(purpose)?;
         Ok(Self { session, buvid })
     }
 

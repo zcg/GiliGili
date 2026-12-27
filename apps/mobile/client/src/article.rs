@@ -1,8 +1,8 @@
 //! Read-only columns and Opus posts. Turn the desktop parser's blocks into
 //! bounded paragraphs on the worker. No HTML or arbitrary URL reaches a webview.
 mod post;
+pub use post::PostCache;
 pub(crate) use post::social_card;
-pub use post::{PostCache, post_card};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use url::Url;

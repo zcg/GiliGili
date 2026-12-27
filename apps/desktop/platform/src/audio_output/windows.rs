@@ -2,7 +2,7 @@ use std::ptr;
 
 use windows::{
     Win32::{
-        Foundation::{ERROR_DEVICE_NOT_CONNECTED, ERROR_NOT_FOUND, RPC_E_CHANGED_MODE},
+        Foundation::{ERROR_DEVICE_NOT_CONNECTED, ERROR_NOT_FOUND},
         Media::{
             Audio::{
                 AUDCLNT_E_DEVICE_INVALIDATED, DEVICE_STATE_ACTIVE, IDeviceTopology, IMMDevice,
@@ -14,8 +14,7 @@ use windows::{
             },
         },
         System::Com::{
-            CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-            CoTaskMemFree, CoUninitialize,
+            CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoTaskMemFree,
         },
     },
     core::{HRESULT, HSTRING, Interface, Result},
@@ -42,7 +41,7 @@ impl Output {
     }
 
     fn sample(&mut self) -> Result<bool> {
-        let _apartment = Apartment::enter()?;
+        let _apartment = crate::ComApartment::enter(COINIT_MULTITHREADED)?;
         let enumerator: IMMDeviceEnumerator =
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)? };
         let mut next = Endpoint::current(&enumerator)?;
@@ -135,25 +134,4 @@ fn part_interface<T: Interface>(part: &IPart) -> Option<T> {
     let mut raw = ptr::null_mut();
     unsafe { part.Activate(CLSCTX_ALL.0, &T::IID, Some(&mut raw)) }.ok()?;
     (!raw.is_null()).then(|| unsafe { T::from_raw(raw) })
-}
-
-struct Apartment(bool);
-
-impl Apartment {
-    fn enter() -> Result<Self> {
-        let result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        if result == RPC_E_CHANGED_MODE {
-            return Ok(Self(false));
-        }
-        result.ok()?;
-        Ok(Self(true))
-    }
-}
-
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe { CoUninitialize() };
-        }
-    }
 }

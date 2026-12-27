@@ -1,5 +1,8 @@
 use gpui_kit::{App, Task};
 
+#[cfg(target_os = "linux")]
+#[path = "audio_output/linux.rs"]
+mod platform;
 #[cfg(target_os = "macos")]
 #[path = "audio_output/macos.rs"]
 mod platform;
@@ -7,7 +10,7 @@ mod platform;
 #[path = "audio_output/windows.rs"]
 mod platform;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn watch(cx: &App, disconnected: impl Fn() + 'static) -> Task<()> {
     platform::watch(cx, disconnected)
 }

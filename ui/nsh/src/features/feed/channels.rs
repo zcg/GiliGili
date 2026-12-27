@@ -1,4 +1,5 @@
 mod sections;
+mod weekly;
 use mobile_client::live::Browse as LiveSection;
 pub(super) use sections::Sections;
 use std::sync::Arc;
@@ -22,7 +23,6 @@ use crate::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Directory {
-    Following(FollowQuery),
     Ranks,
     Weeks,
     Calendar,
@@ -153,11 +153,6 @@ fn select(b: Browser, tab: Home, index: usize) {
 
 pub(super) fn open(b: Browser) {
     let route = b.route.get_untracked();
-    if let Browse::Channel(Channel::Following(query)) = route {
-        b.sheet
-            .set(Some(Sheet::Channels(Directory::Following(query))));
-        return;
-    }
     if let Some((active, _)) = controls(&route)
         && let Some(tab) = route.tab()
     {
@@ -175,15 +170,11 @@ pub(super) fn open(b: Browser) {
 
 fn label_for(route: &Browse, i: usize) -> String {
     match route {
-        Browse::Channel(Channel::Rank(category)) => format!("分区榜  ·  {}", category.label()),
-        Browse::Channel(Channel::Weekly(issue)) => format!("第 {} 期", issue.number),
         Browse::Channel(Channel::Schedule { label, .. }) if i == 1 => label.clone(),
         Browse::Channel(Channel::Index(IndexCategory::Film(kind), _)) if i == 1 => {
             format!("{}  ·  索引", kind.label())
         }
         _ => match (route.tab(), i) {
-            (Some(Home::Ranking), _) => "分区榜  ·  全站",
-            (Some(Home::Weekly), _) => "最新一期",
             (Some(Home::Film), 1) => "影视索引",
             (Some(Home::Anime), 1) => "时间表",
             (Some(Home::Anime), 2) => "分类索引",
@@ -195,13 +186,6 @@ fn label_for(route: &Browse, i: usize) -> String {
 
 fn context_label(route: &Browse) -> String {
     match route {
-        Browse::Channel(Channel::Weekly(issue)) => {
-            if issue.subject.is_empty() {
-                issue.name.clone()
-            } else {
-                issue.subject.clone()
-            }
-        }
         Browse::Channel(Channel::Index(_, filters)) => filters
             .groups()
             .iter()
@@ -220,7 +204,7 @@ pub(super) fn bar(b: Browser) -> View {
         .flex_none()
         .items_center()
         .test_id("channel-bar")
-        .h(move || px(if ctx.get().is_tv() { 56. } else { 48. }))
+        .h(px(48.))
         .bg(tokens::CHROME)
         .border_b_1()
         .border_color(tokens::hairline)
@@ -233,13 +217,7 @@ pub(super) fn bar(b: Browser) -> View {
                 })
         })
         .pr(move || px(ctx.get().overscan_padding().right + tokens::space::MD))
-        .gap(move || {
-            px(if ctx.get().is_phone() {
-                tokens::space::XS
-            } else {
-                tokens::space::SM
-            })
-        });
+        .gap(px(tokens::space::XS));
     filters(b, row)
 }
 
@@ -330,11 +308,6 @@ fn filters(b: Browser, row: View) -> View {
         let (Some(tab), Some((active, last))) = (route.tab(), controls(&route)) else {
             return Vec::new();
         };
-        let last = if matches!(tab, Home::Ranking | Home::Weekly) {
-            0
-        } else {
-            last
-        };
         (0..=last)
             .map(|i| {
                 let label_text = label_for(&route, i);
@@ -352,13 +325,7 @@ fn filters(b: Browser, row: View) -> View {
                         activate(b, tab, i);
                     },
                 )
-                .px(move || {
-                    px(if ctx.get().is_phone() {
-                        tokens::space::SM
-                    } else {
-                        tokens::space::MD
-                    })
-                })
+                .px(px(tokens::space::SM))
                 .test_id(&format!("channel-option-{i}"))
             })
             .collect::<Vec<_>>()
@@ -371,14 +338,6 @@ fn filters(b: Browser, row: View) -> View {
             .flex_1()
             .min_w_0(),
     )
-    .child(when(
-        move || {
-            b.route.with(|route| {
-                matches!(route.tab(), Some(Home::Ranking | Home::Weekly)) && !route.portrait()
-            })
-        },
-        move || playlist::button(b, 1),
-    ))
 }
 
 #[derive(Clone)]
@@ -466,7 +425,7 @@ impl Panel {
         self.error.set(None);
         let shell = self.browser.shell;
         match directory {
-            Directory::Ranks | Directory::Following(_) => self.root(None),
+            Directory::Ranks => self.root(None),
             Directory::Weeks => shell.load(
                 self.request,
                 Priority::Interactive,
@@ -532,33 +491,6 @@ impl Panel {
     fn root(self, focus: Option<usize>) {
         let route = self.browser.route.get_untracked();
         match self.directory.get() {
-            Directory::Following(query) => {
-                let rows = std::iter::once(None)
-                    .chain(FollowStatus::FOLLOWING.into_iter().map(Some))
-                    .map(|status| {
-                        (
-                            Choice::new(
-                                status.map_or("全部", FollowStatus::label),
-                                "",
-                                query.status == status,
-                            ),
-                            Action::Visit(Browse::Channel(Channel::Following(FollowQuery {
-                                status,
-                                ..query
-                            }))),
-                        )
-                    })
-                    .collect();
-                self.show(
-                    match query.kind {
-                        BrowseKind::Anime => "我的追番",
-                        BrowseKind::Film => "我的追剧",
-                    },
-                    rows,
-                    None,
-                    focus,
-                );
-            }
             Directory::Ranks => {
                 let active = if let Browse::Channel(Channel::Rank(c)) = route {
                     c

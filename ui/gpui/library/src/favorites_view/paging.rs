@@ -226,7 +226,7 @@ impl Source {
         } else {
             data
         };
-        let next = if data.complete() || data.items.is_empty() {
+        let next = if data.complete || data.items.is_empty() {
             Append::Finished
         } else {
             Append::after(number, data.has_more, reverse)

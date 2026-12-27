@@ -376,7 +376,7 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
                     return;
                 }
                 if (running.pendingSeekMs != null) {
-                    if (engine instanceof EngineState.Running) main.postDelayed(refresh, 16);
+                    main.postDelayed(refresh, 16);
                     return;
                 }
                 if (value.optLong("revision") >= running.revision) {

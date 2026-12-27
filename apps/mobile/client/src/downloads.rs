@@ -15,6 +15,33 @@ use app_core::{
 };
 use media_core::source::{LocalMedia, LocalTracks};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NetworkKind {
+    #[default]
+    Unknown,
+    Offline,
+    Wifi,
+    Cellular,
+    Wired,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetworkState {
+    pub kind: NetworkKind,
+    pub metered: bool,
+}
+
+impl NetworkState {
+    pub const fn new(kind: NetworkKind, metered: bool) -> Self {
+        Self { kind, metered }
+    }
+
+    pub const fn allows_wifi_only(self) -> bool {
+        !self.metered && !matches!(self.kind, NetworkKind::Cellular | NetworkKind::Offline)
+    }
+}
+
 #[derive(Clone)]
 pub struct Downloads(Arc<Owner>);
 
@@ -92,7 +119,28 @@ struct Queue {
     store: Box<dyn QueueStore>,
     scheduler: Scheduler,
     lifecycle: QueueLifecycle,
+    wifi_only: bool,
+    network: NetworkState,
     notice: Option<String>,
+}
+
+impl Queue {
+    fn wifi_blocked(&self) -> bool {
+        self.wifi_only && !self.network.allows_wifi_only()
+    }
+
+    fn waiting_for_wifi(&self) -> bool {
+        self.wifi_blocked()
+            && self
+                .store
+                .entries()
+                .iter()
+                .any(|entry| matches!(entry.state, State::Queued | State::Downloading))
+    }
+
+    fn can_start(&self) -> bool {
+        self.lifecycle.is_foreground() && !self.wifi_blocked()
+    }
 }
 
 /// Reserve only the affected entry. Never hold the queue lock over HTTP.
@@ -152,6 +200,7 @@ pub struct Snapshot {
     pub rows: Vec<Row>,
     pub hidden_complete: Vec<Row>,
     pub notice: Option<String>,
+    pub waiting_for_wifi: bool,
 }
 
 pub struct OfflinePlayback {
@@ -186,15 +235,6 @@ fn queue_error(message: String) -> RequestError {
 impl Shared {
     fn start_update(&self, key: &Key) -> Result<(Entry, UpdateGuard<'_>), RequestError> {
         let mut queue = self.lock()?;
-        if !queue.lifecycle.is_foreground() {
-            return Err(failure("请在前台更新离线信息。"));
-        }
-        if matches!(
-            queue.lifecycle,
-            QueueLifecycle::Foreground { updating: Some(_) }
-        ) {
-            return Err(failure("已有更新正在进行，请稍后重试。"));
-        }
         let entry = Scheduler::refresh_entries(queue.store.as_ref(), std::slice::from_ref(key))
             .pop()
             .ok_or_else(|| failure("任务尚未完成或已删除。"))?;
@@ -221,6 +261,24 @@ impl Drop for Owner {
 
 fn pause_all(queue: &mut Queue) -> Result<(), String> {
     queue.scheduler.set_paused(queue.store.as_mut(), true)
+}
+
+fn hold_active(queue: &mut Queue) -> Result<(), String> {
+    let active: Vec<Key> = queue
+        .store
+        .entries()
+        .iter()
+        .filter(|entry| entry.state == State::Downloading)
+        .map(Entry::key)
+        .collect();
+    let Queue {
+        scheduler, store, ..
+    } = queue;
+    for key in active {
+        scheduler.activate(store.as_mut(), &key)?;
+        scheduler.activate(store.as_mut(), &key)?;
+    }
+    Ok(())
 }
 
 // Android may bind-mount the same files under /data/data and /data/user/… .
@@ -257,6 +315,8 @@ impl Downloads {
             store,
             scheduler: Scheduler::default(),
             lifecycle: QueueLifecycle::Background,
+            wifi_only: false,
+            network: NetworkState::default(),
             notice: None,
         };
         pause_all(&mut queue).map_err(queue_error)?;
@@ -327,6 +387,7 @@ impl Downloads {
             rows,
             hidden_complete,
             notice: queue.notice.clone(),
+            waiting_for_wifi: queue.waiting_for_wifi(),
         })
     }
 
@@ -335,6 +396,34 @@ impl Downloads {
         queue.lifecycle.set_foreground(foreground);
         if !foreground {
             pause_all(&mut queue).map_err(queue_error)?;
+        }
+        drop(queue);
+        self.0.shared.wake.notify_one();
+        Ok(())
+    }
+
+    pub fn set_wifi_only(&self, wifi_only: bool) -> Result<(), RequestError> {
+        let mut queue = self.0.shared.lock()?;
+        if queue.wifi_only == wifi_only {
+            return Ok(());
+        }
+        queue.wifi_only = wifi_only;
+        if queue.wifi_blocked() {
+            hold_active(&mut queue).map_err(queue_error)?;
+        }
+        drop(queue);
+        self.0.shared.wake.notify_one();
+        Ok(())
+    }
+
+    pub fn set_network(&self, network: NetworkState) -> Result<(), RequestError> {
+        let mut queue = self.0.shared.lock()?;
+        if queue.network == network {
+            return Ok(());
+        }
+        queue.network = network;
+        if queue.wifi_blocked() {
+            hold_active(&mut queue).map_err(queue_error)?;
         }
         drop(queue);
         self.0.shared.wake.notify_one();
@@ -542,7 +631,7 @@ fn run(shared: Arc<Shared>, app: Application) {
                 if queue.lifecycle.is_shutdown() {
                     return;
                 }
-                if queue.lifecycle.is_foreground() {
+                if queue.can_start() {
                     let Queue {
                         scheduler, store, ..
                     } = &mut *queue;
@@ -662,6 +751,8 @@ mod tests {
                 store: Box::new(store),
                 scheduler: Scheduler::default(),
                 lifecycle: QueueLifecycle::Foreground { updating: None },
+                wifi_only: false,
+                network: NetworkState::default(),
                 notice: None,
             }),
             wake: Condvar::new(),
@@ -806,6 +897,8 @@ mod tests {
             store: Box::new(store),
             scheduler: Scheduler::default(),
             lifecycle: QueueLifecycle::Foreground { updating: None },
+            wifi_only: false,
+            network: NetworkState::default(),
             notice: None,
         };
         let (_, cancelled) = queue
@@ -858,6 +951,8 @@ mod tests {
             store: Box::new(store),
             scheduler: Scheduler::default(),
             lifecycle: QueueLifecycle::Background,
+            wifi_only: false,
+            network: NetworkState::default(),
             notice: None,
         };
         pause_all(&mut queue).unwrap();
@@ -887,5 +982,153 @@ mod tests {
         drop(queue);
         let store = storage::offline::Queue::open(dir.path()).unwrap();
         assert!(store.entries().is_empty());
+    }
+
+    #[test]
+    fn network_policy_distinguishes_unmetered_links_from_cellular_metered_and_offline() {
+        for allowed in [
+            NetworkState::new(NetworkKind::Wifi, false),
+            NetworkState::new(NetworkKind::Wired, false),
+            NetworkState::new(NetworkKind::Unknown, false),
+            NetworkState::new(NetworkKind::Other, false),
+        ] {
+            assert!(allowed.allows_wifi_only(), "{allowed:?} should be allowed");
+        }
+        for blocked in [
+            NetworkState::new(NetworkKind::Cellular, false),
+            NetworkState::new(NetworkKind::Cellular, true),
+            NetworkState::new(NetworkKind::Wifi, true),
+            NetworkState::new(NetworkKind::Wired, true),
+            NetworkState::new(NetworkKind::Offline, false),
+        ] {
+            assert!(!blocked.allows_wifi_only(), "{blocked:?} should be blocked");
+        }
+    }
+
+    #[test]
+    fn wifi_only_on_cellular_holds_and_pauses_active_without_failing_and_resumes_on_wifi() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = storage::offline::Queue::open(dir.path()).unwrap();
+        let episodes: Vec<_> = (1..=3)
+            .map(|cid| {
+                let mut item = episode();
+                item.cid = NonZeroU64::new(cid).unwrap();
+                item
+            })
+            .collect();
+        store
+            .enqueue(
+                episodes,
+                Options::Video {
+                    video: 64,
+                    audio: None,
+                    play_info: true,
+                },
+                Identity::Guest,
+                dir.path(),
+            )
+            .unwrap();
+        let mut manually_paused = store.entries()[2].clone();
+        manually_paused.state = State::Paused;
+        store.replace(manually_paused).unwrap();
+
+        let mut queue = Queue {
+            store: Box::new(store),
+            scheduler: Scheduler::default(),
+            lifecycle: QueueLifecycle::Foreground { updating: None },
+            wifi_only: true,
+            network: NetworkState::new(NetworkKind::Wifi, false),
+            notice: None,
+        };
+        assert!(queue.can_start());
+        assert!(!queue.waiting_for_wifi());
+
+        let (active, cancelled) = queue
+            .scheduler
+            .start(queue.store.as_mut())
+            .unwrap()
+            .unwrap();
+        assert_eq!(queue.store.entries()[0].state, State::Downloading);
+        assert_eq!(queue.store.entries()[1].state, State::Queued);
+        assert_eq!(queue.store.entries()[2].state, State::Paused);
+
+        queue.network = NetworkState::new(NetworkKind::Cellular, true);
+        assert!(queue.wifi_blocked());
+        assert!(!queue.can_start());
+        hold_active(&mut queue).unwrap();
+        assert!(cancelled.load(Ordering::Relaxed));
+        queue
+            .scheduler
+            .finish(queue.store.as_mut(), &active.key(), Err("cancelled".into()))
+            .unwrap();
+
+        assert_eq!(queue.store.entries()[0].state, State::Queued);
+        assert_eq!(queue.store.entries()[1].state, State::Queued);
+        assert_eq!(queue.store.entries()[2].state, State::Paused);
+        assert!(queue.waiting_for_wifi());
+        assert!(!queue.can_start());
+
+        queue.network = NetworkState::new(NetworkKind::Wifi, false);
+        assert!(!queue.wifi_blocked());
+        assert!(!queue.waiting_for_wifi());
+        assert!(queue.can_start());
+
+        let (resumed, _) = queue
+            .scheduler
+            .start(queue.store.as_mut())
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.key(), active.key());
+        assert_eq!(queue.store.entries()[0].state, State::Downloading);
+        assert_eq!(queue.store.entries()[1].state, State::Queued);
+        assert_eq!(queue.store.entries()[2].state, State::Paused);
+    }
+
+    #[test]
+    fn disabling_wifi_only_on_cellular_resumes_waiting_downloads_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = storage::offline::Queue::open(dir.path()).unwrap();
+        store
+            .enqueue(
+                vec![episode()],
+                Options::Video {
+                    video: 64,
+                    audio: None,
+                    play_info: false,
+                },
+                Identity::Guest,
+                dir.path(),
+            )
+            .unwrap();
+        let mut queue = Queue {
+            store: Box::new(store),
+            scheduler: Scheduler::default(),
+            lifecycle: QueueLifecycle::Foreground { updating: None },
+            wifi_only: true,
+            network: NetworkState::new(NetworkKind::Cellular, true),
+            notice: None,
+        };
+        assert!(queue.wifi_blocked());
+        assert!(queue.waiting_for_wifi());
+        assert!(!queue.can_start());
+
+        queue.network = NetworkState::new(NetworkKind::Wifi, true);
+        assert!(queue.wifi_blocked());
+        assert!(queue.waiting_for_wifi());
+        assert!(!queue.can_start());
+
+        queue.network = NetworkState::new(NetworkKind::Cellular, true);
+        queue.wifi_only = false;
+        assert!(!queue.wifi_blocked());
+        assert!(!queue.waiting_for_wifi());
+        assert!(queue.can_start());
+
+        let (started, _) = queue
+            .scheduler
+            .start(queue.store.as_mut())
+            .unwrap()
+            .unwrap();
+        assert_eq!(started.key().cid, episode().cid);
+        assert_eq!(queue.store.entries()[0].state, State::Downloading);
     }
 }

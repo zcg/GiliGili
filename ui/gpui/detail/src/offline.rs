@@ -80,15 +80,10 @@ fn completed_episodes(playlist: &Playlist<Key>, entries: &[Entry]) -> Vec<Cached
         .enumerate()
         .filter_map(|(index, key)| {
             let &(entry_index, episode) = ready.get(key)?;
-            let title = if episode.title.is_empty() {
-                &episode.video_title
-            } else {
-                &episode.title
-            };
             Some(CachedEpisode {
                 index,
                 entry_index,
-                title: title.clone(),
+                title: downloads::episode_display_title(episode).to_owned(),
                 duration: (episode.duration_ms > 0).then(|| Duration::from_millis(episode.duration_ms)),
             })
         })
@@ -393,11 +388,8 @@ impl DetailView {
             self.tool_button("cache-video", "download", label, self.download_panel.is_some())
                 .size(px(28.))
                 .rounded(px(6.))
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    if view.download_panel.take().is_none() {
-                        view.open_download_panel(source.clone(), window, cx);
-                    }
-                    cx.notify();
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.toggle_download_panel(window, cx);
                 })),
         )
     }

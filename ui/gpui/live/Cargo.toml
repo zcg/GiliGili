@@ -12,7 +12,6 @@ workspace = true
 app-core.workspace = true
 serde.workspace = true
 async-channel.workspace = true
-dirs.workspace = true
 gpui-kit.workspace = true
 http.workspace = true
 media-core.workspace = true

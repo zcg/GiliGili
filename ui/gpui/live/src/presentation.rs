@@ -20,7 +20,7 @@ use ui_kit::ui::{
         overlay::{ControlPolicy, ExpandedSidebar, ControlsOverlay, PlayerControls, bottom_scrim},
     },
     split::{HandleEdge, horizontal_split_handle, resize_rail_available},
-    theme::PlayerTheme,
+    player::shell::TheaterDrawerMode,
 };
 
 use super::{LiveView, Phase, State};
@@ -100,6 +100,7 @@ impl RoomStatus {
 }
 
 pub(super) struct ExpandedChat {
+    pub(super) mode: TheaterDrawerMode,
     open: bool,
     preferred_width: Option<f32>,
     origin: Option<FocusHandle>,
@@ -109,6 +110,7 @@ pub(super) struct ExpandedChat {
 impl ExpandedChat {
     pub(super) fn new(cx: &Context<LiveView>) -> Self {
         Self {
+            mode: TheaterDrawerMode::Push,
             open: false,
             preferred_width: None,
             origin: None,
@@ -162,10 +164,12 @@ impl PlayerControls for LiveView {
         let held = stream_holds_controls(self.audio_only, playback)
             || self.control_menu.active().is_some()
             || self.editing_player_chat(window, cx)
+            || self.is_player_fullscreen(window) && player::input::editing_input(window)
             || self.controls_focus.contains_focused(window, cx)
             || window.last_input_was_keyboard()
                 && self.focus.contains_focused(window, cx)
-                && !self.focus.is_focused(window);
+                && !self.focus.is_focused(window)
+                && !self.chat_region().contains_focused(window, cx);
         let hide_cursor = self.expanded(window)
             && !self.expanded_chat_open()
             && !self.details_open
@@ -337,6 +341,10 @@ impl LiveView {
         })
     }
 
+    pub(super) fn chat_palette(&self) -> Palette {
+        self.expanded_chat.mode.palette(self.palette)
+    }
+
     pub(super) fn expanded_chat_drawer(
         &self,
         layout: ExpandedSidebar,
@@ -345,11 +353,11 @@ impl LiveView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
-        let palette = self.palette;
+        let palette = self.chat_palette();
         let scale = ui_kit::ui::scale(window);
         let (min, max) = ExpandedChat::width_range(viewport / scale).into_inner();
         let resize = self.expanded_chat_open() && max > min && resize_rail_available(window, cx);
-        PlayerTheme::sidebar_scope(
+        layout.mode.scope(
             div()
                 .id("live-chat-drawer")
                 .absolute()
@@ -371,12 +379,12 @@ impl LiveView {
                 .p_2()
                 .border_l_1()
                 .border_color(rgb(palette.border))
-                .bg(palette.background_fill())
+                .bg(layout.mode.background(self.palette))
                 .text_color(rgb(palette.ink))
                 .overflow_hidden()
                 .occlude()
                 .on_scroll(ui_kit::ui::stop_vertical_scroll_propagation)
-                .child(self.keyboard_chat_region())
+                .child(self.keyboard_chat_region(true))
                 .children(resize.then(|| {
                     horizontal_split_handle(
                         "live-chat-drawer-width",

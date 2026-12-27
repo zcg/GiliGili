@@ -38,7 +38,7 @@ impl LiveView {
         let time = SuperChatTime::remaining(chat, now);
         let remaining = time.as_ref().map_or_else(|| "已结束".into(), SuperChatTime::label);
         let price = format!("¥{}", ui::grouped_count(u64::from(chat.price)));
-        let palette = self.palette;
+        let palette = self.chat_palette();
         let ink: Hsla = rgb(if time.is_some() {
             palette.warning.ink
         } else {

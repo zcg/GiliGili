@@ -1,8 +1,10 @@
-use crate::{login::*, shortcuts::*, tokens::ControlStyle};
-use nsh_core::{
-    ApproxTextEngine, Core, EventKind, EventPayload, MountBatch, MountItem, element::Root,
-    prelude::*,
+use crate::{
+    login::*,
+    shortcuts::*,
+    test_support::{has_text as shows, press},
+    tokens::ControlStyle,
 };
+use nsh_core::{ApproxTextEngine, Core, element::Root, prelude::*};
 
 #[test]
 fn qr_runs_preserve_quiet_zone_and_scale() -> Result<(), &'static str> {
@@ -30,32 +32,6 @@ fn shortcuts_group_alternatives_without_splitting_chords() {
     assert_eq!(group.rows[0].1, [vec!["Shift", "→"], vec!["S"]]);
 }
 
-fn press(
-    core: &mut Core<ApproxTextEngine>,
-    batch: &MountBatch,
-    label: &str,
-) -> Result<MountBatch, &'static str> {
-    let id = batch
-        .items
-        .iter()
-        .find_map(|i| match i {
-            MountItem::ViewProps { id, props }
-                if props.accessibility.label.as_deref() == Some(label) =>
-            {
-                Some(*id)
-            }
-            _ => None,
-        })
-        .ok_or("button")?;
-    core.component_event(id, EventKind::Press, &EventPayload::None);
-    core.commit().ok_or("update")
-}
-fn shows(batch: &MountBatch, label: &str) -> bool {
-    batch
-        .items
-        .iter()
-        .any(|i| matches!(i, MountItem::Text{text,..} if text.text==label))
-}
 #[component]
 fn Challenge() -> impl IntoElement {
     let state = signal(Qr::Loading);

@@ -1,7 +1,7 @@
 use super::*;
 use crate::kit::{
     controls::switch_row,
-    sheet::{Popover, percent_slider, sheet_row},
+    sheet::{Popover, percent_slider},
 };
 
 #[derive(Clone, Copy)]
@@ -249,19 +249,6 @@ impl Player {
                 )
                 .test_id("player-choice-0"),
             )
-            .child(self.can_reset_light().then(|| {
-                sheet_row(
-                    ctx,
-                    None,
-                    "亮度恢复跟随系统",
-                    None,
-                    move || self.item.get() == 1,
-                    || false,
-                    false,
-                    true,
-                    move || self.choose(Menu::Sound, 1),
-                )
-            }))
             .child(
                 percent_slider(
                     ctx,

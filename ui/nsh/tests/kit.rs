@@ -1,7 +1,7 @@
 //! Headless UI tests for `kit/` primitives (`ScrollableTabs`, `AdaptiveSheet`,
 //! `more_tools_sheet_with_quick_actions`, `grouped_surface`/`grouped_row`,
 //! `floating_pill_button`, and reactive `UiContext` transitions).
-use nsh_core::{element::ImageSrc, platform::Os, prelude::*};
+use nsh_core::{platform::Os, prelude::*};
 use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, windowed_root};
 use serde_json::json;
@@ -9,7 +9,7 @@ use ui_nsh::{
     kit::{
         QuickActionTile, ScrollableTabs, SheetConfig, TabItem, ToolEntry, action_pill,
         adaptive_sheet, floating_pill_button, grouped_row, grouped_surface, hud_chip,
-        hud_icon_button, more_tools_key, more_tools_sheet_with_quick_actions, nav_icon_pill,
+        hud_icon_button, more_tools_key, more_tools_sheet_with_quick_actions,
     },
     policy::{DeviceKind, reactive_context},
     tokens,
@@ -120,15 +120,6 @@ fn KitFixture() -> impl IntoElement {
                 .child(
                     action_pill(ctx, tokens::icons::SPEED, "倍速", || false, || false, || {})
                         .test_id("kit-action-pill-idle"),
-                )
-                .child(
-                    nav_icon_pill(ctx, || true, || false)
-                        .test_id("kit-nav-pill")
-                        .child(
-                            svg(ImageSrc::svg_markup(tokens::icons::UNLOCK))
-                                .size(px(20.))
-                                .text_color(|| tokens::ACCENT.rgba()),
-                        ),
                 )
                 .child(
                     hud_icon_button(

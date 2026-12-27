@@ -105,6 +105,26 @@ impl State {
         }
         rows.set(Rc::new(cards));
     }
+    pub(in crate::features::feed) fn has_later(self, predicate: impl Fn(&Card) -> bool) -> bool {
+        self.rows[Rail::Later as usize].with_untracked(|items| items.iter().any(predicate))
+    }
+
+    pub(in crate::features::feed) fn remove_later(self, remove: impl Fn(&Card) -> bool) {
+        let rows = self.rows[Rail::Later as usize];
+        let updated = rows.with_untracked(|items| {
+            items.iter().any(&remove).then(|| {
+                items
+                    .iter()
+                    .filter(|card| !remove(card))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+        });
+        if let Some(items) = updated {
+            rows.set(Rc::new(items));
+        }
+    }
+
     pub(super) fn playable(self) -> bool {
         self.rows[Rail::Later as usize].with(|cards| {
             cards

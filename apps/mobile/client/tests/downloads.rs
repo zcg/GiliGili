@@ -3,11 +3,10 @@ mod common;
 
 use common::{guest, public};
 use mobile_client::{
-    catalog::{self, Target},
+    catalog::{self, Browse, Target},
     downloads::{Downloads, Field},
-    search::{self, Query},
+    search::Query,
 };
-use std::num::NonZeroU32;
 
 #[test]
 #[ignore = "uses the guest catalog and download permissions"]
@@ -19,7 +18,7 @@ fn prepare_public_catalog_without_submitting() -> Result<(), &'static str> {
         term: "Rust".into(),
         ..Default::default()
     };
-    let results = public(search::results(&app, &query, NonZeroU32::MIN))?;
+    let results = public(catalog::browse(&app, &Browse::Search(query), None))?.page;
     let mut prepared = 0;
     for card in results.items.iter().take(3) {
         let Target::Online(link) = &card.target else {

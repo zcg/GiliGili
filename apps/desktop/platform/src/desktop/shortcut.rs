@@ -8,10 +8,9 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::RPC_E_CHANGED_MODE,
         System::Com::{
-            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-            CoTaskMemFree, CoUninitialize, IPersistFile, STGM_READ,
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoTaskMemFree,
+            IPersistFile, STGM_READ,
         },
         UI::Shell::{
             Common::ITEMIDLIST, ILIsEqual, IShellLinkW, SHCNE_CREATE, SHCNE_DELETE, SHCNE_ID,
@@ -26,13 +25,13 @@ use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 use crate::APP_NAME;
 
 pub fn present() -> io::Result<bool> {
-    let _apartment = Apartment::enter()?;
+    let _apartment = crate::ComApartment::enter(COINIT_APARTMENTTHREADED)?;
     let path = shortcut_path()?;
     existing(&path)
 }
 
 pub fn set_present(present: bool) -> io::Result<bool> {
-    let _apartment = Apartment::enter()?;
+    let _apartment = crate::ComApartment::enter(COINIT_APARTMENTTHREADED)?;
     let path = shortcut_path()?;
     let directory = path.parent().ok_or_else(|| io::Error::other("找不到当前用户的桌面"))?;
     if present == existing(&path)? {
@@ -170,26 +169,5 @@ impl ItemId {
 impl Drop for ItemId {
     fn drop(&mut self) {
         unsafe { CoTaskMemFree(Some(self.0.as_ptr().cast())) };
-    }
-}
-
-struct Apartment(bool);
-
-impl Apartment {
-    fn enter() -> windows::core::Result<Self> {
-        let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        if result == RPC_E_CHANGED_MODE {
-            return Ok(Self(false));
-        }
-        result.ok()?;
-        Ok(Self(true))
-    }
-}
-
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe { CoUninitialize() };
-        }
     }
 }

@@ -101,6 +101,18 @@ struct Launch {
     platform: Platform,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OrientationMode {
+    Unlocked,
+    Locked,
+}
+
+impl OrientationMode {
+    pub(crate) const fn is_locked(self) -> bool {
+        matches!(self, Self::Locked)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Shell {
     client: Stored<Client>,
@@ -117,13 +129,14 @@ struct Shell {
     system_menu: bool,
     pip: bool,
     can_rotate: Signal<bool>,
+    orientation: Signal<OrientationMode>,
+    orientation_epoch: Stored<u64>,
     incoming: bool,
     clipboard: bool,
     fullscreen_input: bool,
     in_pip: Signal<bool>,
     tv: bool,
     family: UiFamily,
-    device_kind: policy::DeviceKind,
     ui_ctx: Memo<policy::UiContext>,
     sidebars: sidebar::Sidebars,
     keys: Signal<bool>,
@@ -178,22 +191,14 @@ impl From<Shell> for kit::InputContext {
 }
 
 impl Shell {
-    #[allow(dead_code)]
     fn policy(self) -> policy::UiContext {
         self.ui_ctx.get()
     }
 
-    #[allow(dead_code)]
     fn policy_untracked(self) -> policy::UiContext {
         self.ui_ctx.get_untracked()
     }
 
-    #[allow(dead_code)]
-    fn input_mode(self) -> policy::InputMode {
-        self.device_kind.input_mode(self.keys.get())
-    }
-
-    #[allow(dead_code)]
     fn note_key_input(self) {
         self.keys.set(true);
     }
@@ -206,7 +211,6 @@ impl Shell {
         }
     }
 
-    #[allow(dead_code)]
     fn note_touch_input(self) {
         kit::InputContext::from(self).note_touch();
     }
@@ -258,18 +262,87 @@ impl Shell {
         });
     }
 
+    fn orientation_locked(self) -> bool {
+        self.orientation.get().is_locked()
+    }
+
+    fn orientation_locked_untracked(self) -> bool {
+        self.orientation.get_untracked().is_locked()
+    }
+
+    fn bump_orientation_epoch(self) -> u64 {
+        self.orientation_epoch.with(|epoch| {
+            *epoch += 1;
+            *epoch
+        })
+    }
+
     fn rotate_screen(self, denied: impl FnOnce() + 'static) {
         if !self.can_rotate.get_untracked() || self.in_pip.get_untracked() {
             return;
         }
         spawn(async move {
             if !matches!(
-                host_call("giligili.rotate", Value::Bool(true)).await,
+                host_call("giligili.rotate", Value::String("toggle".into())).await,
                 Ok(Value::Bool(true))
             ) {
                 denied();
             }
         });
+    }
+
+    fn set_orientation_locked(
+        self,
+        lock: bool,
+        changed: impl FnOnce(bool) + 'static,
+        denied: impl FnOnce() + 'static,
+    ) {
+        if lock && (!self.can_rotate.get_untracked() || self.in_pip.get_untracked()) {
+            denied();
+            return;
+        }
+        if !lock && !self.orientation_locked_untracked() {
+            return;
+        }
+        let epoch = self.bump_orientation_epoch();
+        let command = if lock { "lock" } else { "unlock" };
+        spawn(async move {
+            let ok = matches!(
+                host_call("giligili.rotate", Value::String(command.into())).await,
+                Ok(Value::Bool(true))
+            );
+            if self.orientation_epoch.get() != epoch {
+                return;
+            }
+            if ok {
+                let next = if lock {
+                    OrientationMode::Locked
+                } else {
+                    OrientationMode::Unlocked
+                };
+                self.orientation.set(next);
+                changed(lock);
+            } else {
+                denied();
+            }
+        });
+    }
+
+    fn toggle_orientation_lock(
+        self,
+        changed: impl FnOnce(bool) + 'static,
+        denied: impl FnOnce() + 'static,
+    ) {
+        self.set_orientation_locked(!self.orientation_locked_untracked(), changed, denied);
+    }
+
+    fn release_orientation(self) {
+        let was_locked = self.orientation.get_untracked().is_locked();
+        self.bump_orientation_epoch();
+        self.orientation.set(OrientationMode::Unlocked);
+        if was_locked || self.can_rotate.get_untracked() {
+            host_post("giligili.rotate", Value::String("release".into()));
+        }
     }
 
     fn next_session(self) -> i64 {
@@ -343,6 +416,20 @@ fn describe(error: &RequestError) -> String {
         RequestError::Cooldown { .. } | RequestError::RiskControl => error.to_string(),
         RequestError::Retryable(_) => "请求暂时失败，请稍后重试".into(),
     }
+}
+
+fn map_network(net: nsh_core::platform::Network) -> mobile_client::NetworkState {
+    use mobile_client::NetworkKind as Kind;
+    use nsh_core::platform::NetworkKind as NshKind;
+    let kind = match net.kind {
+        NshKind::None => Kind::Offline,
+        NshKind::Wifi => Kind::Wifi,
+        NshKind::Cellular => Kind::Cellular,
+        NshKind::Wired => Kind::Wired,
+        NshKind::Other => Kind::Other,
+        _ => Kind::Unknown,
+    };
+    mobile_client::NetworkState::new(kind, net.expensive)
 }
 
 struct VisibleClient(Client);
@@ -523,9 +610,16 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
                     ctx
                 });
                 let can_rotate = signal(!tv && initial_rotation == Some(true));
+                let orientation = signal(OrientationMode::Unlocked);
+                let orientation_epoch = stored(0u64);
                 if !tv && initial_rotation.is_some() {
                     on_host_event("giligili.canRotate", move |value| {
-                        can_rotate.set(value.as_bool() == Some(true));
+                        let allowed = value.as_bool() == Some(true);
+                        can_rotate.set(allowed);
+                        if !allowed {
+                            orientation_epoch.with(|e| *e += 1);
+                            orientation.set(OrientationMode::Unlocked);
+                        }
                     });
                 }
                 let in_pip = signal(false);
@@ -533,10 +627,16 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
                     on_host_event("giligili.pipMode", move |value| {
                         if let Some(active) = value.as_bool() {
                             in_pip.set(active);
+                            if active {
+                                orientation_epoch.with(|e| *e += 1);
+                                orientation.set(OrientationMode::Unlocked);
+                            }
                         }
                     });
                 }
                 let guard = stored(VisibleClient(client.clone()));
+                let route = computed(|| map_network(network()));
+                effect(move || guard.with(|client| client.0.set_network(route.get())));
                 let visible = computed(|| lifecycle() != Lifecycle::Background);
                 effect(move || guard.with(|client| client.0.set_visible(visible.get())));
                 let shell = Shell {
@@ -556,6 +656,8 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
                     system_menu,
                     pip,
                     can_rotate,
+                    orientation,
+                    orientation_epoch,
                     incoming,
                     clipboard,
                     fullscreen_input,
@@ -563,7 +665,6 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
                     client: stored(client),
                     tv,
                     family: ui_ctx.get_untracked().family(),
-                    device_kind,
                     ui_ctx,
                     keys,
                     codecs: stored(vec![Codec::Avc]),
@@ -662,5 +763,216 @@ mod tests {
         assert_eq!(input_after("GoBack"), policy::InputMode::Touch);
         assert_eq!(input_after("BrowserBack"), policy::InputMode::Touch);
         assert_eq!(input_after("down"), policy::InputMode::PointerKeyboard);
+    }
+
+    #[test]
+    fn shell_orientation_toggle_lock_unlock_and_cleanup() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::Duration;
+
+        #[component]
+        fn OrientationHarness() -> impl IntoElement {
+            with_shell(|shell| {
+                let status = signal(SharedString::from("idle"));
+                view()
+                    .size_full()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        view()
+                            .size(px(44.))
+                            .test_id("act-rotate")
+                            .on_press(move || {
+                                shell.rotate_screen(move || status.set("denied".into()))
+                            }),
+                    )
+                    .child(kit::player_chrome::orientation_lock_button(
+                        shell.ui_ctx,
+                        || false,
+                        move || shell.orientation_locked(),
+                        move || {
+                            shell.toggle_orientation_lock(
+                                move |locked| {
+                                    status.set(if locked { "locked" } else { "unlocked" }.into())
+                                },
+                                move || status.set("lock-denied".into()),
+                            )
+                        },
+                    ))
+                    .child(
+                        view()
+                            .size(px(44.))
+                            .test_id("act-release")
+                            .on_press(move || {
+                                shell.release_orientation();
+                            }),
+                    )
+                    .child(
+                        text(move || {
+                            format!(
+                                "can={} locked={} status={}",
+                                shell.can_rotate.get(),
+                                shell.orientation_locked(),
+                                status.get()
+                            )
+                        })
+                        .test_id("orientation-state"),
+                    )
+            })
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = nsh_testing::windowed_root::<OrientationHarness>()
+            .app_id("io.github.giligili.orientation.test")
+            .capabilities_json(r#"{"host":["giligili.environment","giligili.getEnvironment","giligili.codecs","giligili.rotate","giligili.canRotate","giligili.pipMode"]}"#);
+        let mut cfg = nsh_engine::EngineConfig::new(root);
+        cfg.environment.os = nsh_core::platform::Os::Android;
+        cfg.viewport = Size {
+            width: px(800.),
+            height: px(1280.),
+        };
+        cfg.support_dir = Some(dir.path().join("runtime"));
+        cfg.data_dir = Some(dir.path().join("state"));
+        cfg.host
+            .send(
+                "giligili.environment",
+                serde_json::json!({
+                    "tv": false,
+                    "smallest_width_dp": 800,
+                    "can_rotate": true,
+                    "pip": true,
+                    "secure_storage": false,
+                    "files": fixture_storage().join("files"),
+                    "cache": fixture_storage().join("cache")
+                }),
+            )
+            .unwrap();
+        cfg.host.handle("giligili.codecs", |call| {
+            call.resolve(serde_json::json!(["video/avc"]))
+        });
+        let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let accept = Arc::new(AtomicBool::new(true));
+        let recorded = calls.clone();
+        let allow = accept.clone();
+        cfg.host.handle("giligili.rotate", move |call| {
+            let mode = call.data().as_str().unwrap_or_default().to_owned();
+            recorded.lock().unwrap().push(mode.clone());
+            let ok = mode == "release" || mode == "unlock" || allow.load(Ordering::Relaxed);
+            call.resolve(Value::Bool(ok));
+        });
+
+        let mut ui = nsh_testing::Headless::start(cfg).unwrap();
+        ui.first_render().unwrap();
+        ui.wait_for_within(
+            "text:can=true locked=false status=idle",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        ui.press("id:act-rotate").unwrap();
+        ui.wait_until("toggle recorded", Duration::from_secs(2), |_| {
+            calls.lock().unwrap().as_slice() == ["toggle"]
+        })
+        .unwrap();
+
+        accept.store(false, Ordering::Relaxed);
+        ui.press("id:lock-orientation").unwrap();
+        ui.wait_for_within(
+            "text:can=true locked=false status=lock-denied",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(
+            !ui.screen()
+                .accessibility_state("id:lock-orientation")
+                .unwrap()
+                .selected
+        );
+
+        accept.store(true, Ordering::Relaxed);
+        ui.press("id:lock-orientation").unwrap();
+        ui.wait_for_within(
+            "text:can=true locked=true status=locked",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(
+            ui.screen()
+                .accessibility_state("id:lock-orientation")
+                .unwrap()
+                .selected
+        );
+
+        ui.press("id:lock-orientation").unwrap();
+        ui.wait_for_within(
+            "text:can=true locked=false status=unlocked",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(
+            !ui.screen()
+                .accessibility_state("id:lock-orientation")
+                .unwrap()
+                .selected
+        );
+
+        ui.press("id:lock-orientation").unwrap();
+        ui.wait_for_within(
+            "text:can=true locked=true status=locked",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        ui.press("id:act-release").unwrap();
+        ui.wait_for_within(
+            "text:can=true locked=false status=locked",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+
+        ui.press("id:lock-orientation").unwrap();
+        ui.wait_for_within(
+            "text:can=true locked=true status=locked",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        ui.send_host_event("giligili.canRotate", serde_json::json!(false))
+            .unwrap();
+        ui.wait_for_within(
+            "text:can=false locked=false status=locked",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+
+        ui.send_host_event("giligili.canRotate", serde_json::json!(true))
+            .unwrap();
+        ui.wait_for_within(
+            "text:can=true locked=false status=locked",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        ui.press("id:lock-orientation").unwrap();
+        ui.wait_for_within(
+            "text:can=true locked=true status=locked",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        ui.send_host_event("giligili.pipMode", serde_json::json!(true))
+            .unwrap();
+        ui.wait_for_within(
+            "text:can=true locked=false status=locked",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                "toggle", "lock", "lock", "unlock", "lock", "release", "lock", "lock"
+            ]
+        );
     }
 }

@@ -86,7 +86,7 @@ impl Data {
                     api.snapshots(),
                     &settings,
                     Purpose::ALL.map(|purpose| saved.selected(purpose)),
-                    crate::HomeFeeds::source_for(&settings.feed, account),
+                    settings.feed.source_for(account),
                 )
             });
         Ok(Self {

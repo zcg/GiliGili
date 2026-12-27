@@ -2,7 +2,13 @@ name: Release builds
 
 on:
   workflow_call:
+    secrets:
+      CI_RUNNERS_READ_TOKEN:
+        required: false
     inputs:
+      runner:
+        type: string
+        default: auto
       target:
         type: string
         default: desktop
@@ -11,10 +17,15 @@ on:
         required: true
   workflow_dispatch:
     inputs:
+      runner:
+        description: Build runner preference on main
+        type: choice
+        options: [auto, local, hosted]
+        default: auto
       target:
         description: Build target
         type: choice
-        options: [desktop, mobile, android, ios, tvos, linux, windows, macos, all]
+        options: [desktop, mobile, android, ios, tvos, linux, linux-arm64-core, windows, macos, all]
         default: desktop
       android_abi:
         description: Android APK architecture
@@ -26,10 +37,88 @@ permissions:
   contents: read
 
 jobs:
-  android:
-    name: Android / ${{ inputs.android_abi }}
-    if: inputs.target == 'android' || inputs.target == 'mobile' || inputs.target == 'all'
+  route:
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      macos: ${{ steps.select.outputs.macos }}
+      linux: ${{ steps.select.outputs.linux }}
+      arm64: ${{ steps.select.outputs.arm64 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+      - id: select
+        if: >-
+          github.repository == 'mengdehong/GiliGili' && github.ref == 'refs/heads/main' &&
+          github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
+          (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') &&
+          inputs.runner != 'hosted'
+        env:
+          MODE: ${{ inputs.runner }}
+          GH_TOKEN: ${{ secrets.CI_RUNNERS_READ_TOKEN }}
+        run: bash .github/select-runners
+
+  apple_host:
+    needs: route
+    if: needs.route.outputs.macos != '' && contains(fromJSON('["macos","desktop","ios","tvos","mobile","all"]'), inputs.target)
+    runs-on: ${{ needs.route.outputs.macos }}
+    timeout-minutes: 3
+    outputs:
+      arm64: ${{ steps.check.outputs.arm64 }}
+      x64: ${{ steps.check.outputs.x64 }}
+      ios: ${{ steps.check.outputs.ios }}
+      tvos: ${{ steps.check.outputs.tvos }}
+    steps:
+      - id: check
+        run: |
+          if [[ $(df -Pk "$RUNNER_TEMP" | awk 'END {print $4}') -lt $((24 * 1024 * 1024)) ]]; then
+            echo "::notice::Low Mac disk space. Using GitHub-hosted runners."
+            exit 0
+          fi
+          if xcrun --sdk macosx --show-sdk-path >/dev/null &&
+             python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' &&
+             which dylibbundler ninja pkg-config autoreconf glibtoolize >/dev/null; then
+            echo 'arm64=true' >> "$GITHUB_OUTPUT"
+            if command -v nasm >/dev/null && arch -x86_64 /usr/bin/python3 --version; then
+              echo 'x64=true' >> "$GITHUB_OUTPUT"
+            fi
+          fi
+          if xcrun --sdk iphoneos --show-sdk-path >/dev/null; then
+            echo 'ios=true' >> "$GITHUB_OUTPUT"
+          fi
+          if xcrun --sdk appletvos --show-sdk-path >/dev/null; then
+            echo 'tvos=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  linux_host:
+    needs: route
+    if: needs.route.outputs.linux != '' && contains(fromJSON('["linux","desktop","android","mobile","all"]'), inputs.target)
+    runs-on: ${{ needs.route.outputs.linux }}
+    timeout-minutes: 3
+    outputs:
+      appimage: ${{ steps.check.outputs.appimage }}
+      android: ${{ steps.check.outputs.android }}
+    steps:
+      - id: check
+        run: |
+          if [[ $(df -Pk "$RUNNER_TEMP" | awk 'END {print $4}') -lt $((30 * 1024 * 1024)) ]]; then
+            echo "::notice::Low Debian disk space. Using GitHub-hosted runners."
+            exit 0
+          fi
+          if timeout 15 docker info >/dev/null; then
+            echo 'appimage=true' >> "$GITHUB_OUTPUT"
+          fi
+          if [[ -x "$JAVA_HOME/bin/javac" && -s "$GILIGILI_TOOLCHAINS_DIR/sdk/licenses/android-sdk-license" ]]; then
+            echo 'android=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  android:
+    needs: [route, linux_host]
+    name: Android / ${{ inputs.android_abi }}
+    if: "!cancelled() && (inputs.target == 'android' || inputs.target == 'mobile' || inputs.target == 'all')"
+    runs-on: ${{ needs.linux_host.outputs.android == 'true' && needs.route.outputs.linux || 'ubuntu-24.04' }}
     timeout-minutes: 90
     env:
       ANDROID_ABI: ${{ inputs.android_abi }}
@@ -41,11 +130,12 @@ jobs:
           persist-credentials: false
 
       - name: Prepare isolated Android SDK and JDK 21
+        if: runner.environment == 'github-hosted'
         run: |
-          mkdir -p .mobile/toolchains/sdk
-          cp -R "$ANDROID_HOME/licenses" .mobile/toolchains/sdk/
+          mkdir -p outputs/mobile/toolchains/sdk
+          cp -R "$ANDROID_HOME/licenses" outputs/mobile/toolchains/sdk/
           echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$PWD/.mobile/toolchains/sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$PWD/outputs/mobile/toolchains/sdk" >> "$GITHUB_ENV"
 
       - name: Install Android build tools and NSH
         run: scripts/mobile/dev setup
@@ -63,9 +153,10 @@ jobs:
           if-no-files-found: error
 
   apple:
+    needs: [route, apple_host]
     name: ${{ matrix.platform }} / arm64 (unsigned)
-    if: inputs.target == 'ios' || inputs.target == 'tvos' || inputs.target == 'mobile' || inputs.target == 'all'
-    runs-on: macos-26
+    if: "!cancelled() && (inputs.target == 'ios' || inputs.target == 'tvos' || inputs.target == 'mobile' || inputs.target == 'all')"
+    runs-on: ${{ needs.apple_host.outputs[matrix.platform] == 'true' && needs.route.outputs.macos || 'macos-26' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -76,6 +167,9 @@ jobs:
       ARTIFACT_NAME: GiliGili-${{ matrix.platform }}-release-device.app.zip
     steps:
       - *checkout
+      - name: Use temporary Apple build directory
+        if: runner.environment == 'self-hosted'
+        run: echo "GILIGILI_APPLE_ROOT=$RUNNER_TEMP/apple" >> "$GITHUB_ENV"
       - name: Prepare Apple toolchain and NSH
         run: scripts/mobile/tvos setup
       - name: Build device app
@@ -89,15 +183,16 @@ jobs:
       runner: ubuntu-24.04
 
   libmpv_arm64:
-    if: *linux
+    if: contains(fromJSON('["linux","desktop","all","linux-arm64-core"]'), inputs.target)
     uses: ./.github/workflows/linux-libmpv.yml
     with:
       runner: ubuntu-24.04-arm
 
   linux:
     name: x86_64-unknown-linux-gnu
-    needs: libmpv_x64
-    runs-on: ubuntu-24.04
+    needs: [route, linux_host, libmpv_x64]
+    if: "!cancelled() && needs.libmpv_x64.result == 'success'"
+    runs-on: ${{ needs.linux_host.outputs.appimage == 'true' && needs.route.outputs.linux || 'ubuntu-24.04' }}
     container: ubuntu:22.04
     timeout-minutes: 90
     env:
@@ -113,20 +208,16 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            build-essential bison ca-certificates cmake curl desktop-file-utils file git jq ninja-build pkg-config python3-pip zstd \
+            build-essential bison ca-certificates curl desktop-file-utils file git jq ninja-build pkg-config python3-pip zstd \
             libfontconfig-dev libgbm-dev libglib2.0-dev libssl-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev \
             libxpresent-dev libxrandr-dev libxss-dev \
             libasound2 libpulse0 libva-drm2 libva-x11-2 libvdpau1 libzimg2 liblcms2-2 \
             libegl1 libgl1 libvulkan1 libfribidi0 libharfbuzz0b libgnutls30
           python3 -m pip install --timeout 90 --no-deps meson==1.11.0
 
-      - name: Install rustup
-        shell: bash
-        run: |
-          curl --fail --silent --show-error https://sh.rustup.rs | sh -s -- -y --default-toolchain none --no-modify-path
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-
       - *checkout
+
+      - uses: ./.github/actions/install-rustup
 
       - &install-rust
         name: Install Rust toolchain
@@ -138,10 +229,11 @@ jobs:
           fi
           rustup toolchain install --profile minimal --no-self-update
           rustup target add "$RUST_TARGET"
-          echo "CARGO_BUILD_JOBS=${NUMBER_OF_PROCESSORS:-$(getconf _NPROCESSORS_ONLN)}" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-${NUMBER_OF_PROCESSORS:-$(getconf _NPROCESSORS_ONLN)}}" >> "$GITHUB_ENV"
 
       - &cache-rust
         name: Cache Rust dependencies
+        if: runner.environment == 'github-hosted' || runner.os == 'Linux'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: ${{ env.BUILD_SYSTEM }}-${{ env.RUST_TARGET }}-${{ env.RELEASE_PROFILE }}
@@ -218,6 +310,7 @@ jobs:
       - *upload-installer
 
   linux_arm64:
+    if: *linux
     needs: libmpv_arm64
     name: aarch64-unknown-linux-gnu
     runs-on: ubuntu-24.04-arm
@@ -324,7 +417,7 @@ jobs:
       - name: Install Windows playback dependencies
         shell: msys2 {0}
         run: |
-          packages=(vulkan-loader vulkan-headers ninja pkgconf python-pip python-jinja libass lcms2 zimg libiconv zlib shaderc spirv-cross)
+          packages=(vulkan-loader vulkan-headers ninja pkgconf python python-jinja libass lcms2 zimg libiconv zlib shaderc spirv-cross)
           if [[ $MSYSTEM == CLANGARM64 ]]; then
             packages+=(clang llvm lld)
           else
@@ -380,33 +473,39 @@ jobs:
           if-no-files-found: error
 
   macos:
-    if: inputs.target == 'macos' || inputs.target == 'desktop' || inputs.target == 'all'
+    needs: [route, apple_host]
+    if: "!cancelled() && (inputs.target == 'macos' || inputs.target == 'desktop' || inputs.target == 'all')"
     name: ${{ matrix.target }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ needs.apple_host.outputs[matrix.cpu] == 'true' && needs.route.outputs.macos || matrix.runner }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - cpu: arm64
+            runner: macos-15
             target: aarch64-apple-darwin
-            package: macos-arm64.dmg
-          - runner: macos-15-intel
+          - cpu: x64
+            runner: macos-15-intel
             target: x86_64-apple-darwin
-            package: macos-x64.dmg
     env:
-      BUILD_SYSTEM: ${{ matrix.runner }}
+      BUILD_SYSTEM: ${{ needs.apple_host.outputs[matrix.cpu] == 'true' && 'macos-26' || matrix.runner }}
       RUST_TARGET: ${{ matrix.target }}
-      ARTIFACT_NAME: giligili-${{ matrix.package }}
+      ARTIFACT_NAME: giligili-macos-${{ matrix.cpu }}.dmg
       RELEASE_PROFILE: dist
     steps:
       - *checkout
-      - name: Install macOS build tools
-        if: runner.arch == 'ARM64'
-        run: brew install autoconf automake libtool pkgconf dylibbundler uv
+      - name: Isolate the Intel target from the native runner cache
+        if: runner.environment == 'self-hosted' && matrix.cpu == 'x64'
+        run: echo "CARGO_TARGET_DIR=$RUNNER_TEMP/intel-target" >> "$GITHUB_ENV"
+
+      - name: Install macOS packaging tools
+        if: runner.arch == 'ARM64' && runner.environment == 'github-hosted'
+        run: brew install dylibbundler
 
       - name: Install Intel macOS build tools
         if: runner.arch == 'X64'
+        timeout-minutes: 12
         env:
           MACPORTS_URL: https://github.com/macports/macports-base/releases/download/v2.12.7/MacPorts-2.12.7-15-Sequoia.pkg
           MACPORTS_SHA256: 87b2e87ed7adc4aca947b42eb7ff991614cc0edfccb486237f2bbc75f28aae63
@@ -416,7 +515,7 @@ jobs:
           printf '%s  %s\n' "$MACPORTS_SHA256" "$installer" | shasum -a 256 --check
           sudo installer -pkg "$installer" -target /
           sudo /opt/local/bin/port -N sync
-          sudo /opt/local/bin/port -N install autoconf automake libtool pkgconfig nasm dylibbundler uv
+          sudo /opt/local/bin/port -N install autoconf automake libtool pkgconfig nasm dylibbundler ninja
           echo /opt/local/bin >> "$GITHUB_PATH"
       - *install-rust
       - *cache-rust
@@ -426,7 +525,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          cargo run --locked -p xtask -- bundle macos "$RELEASE_BINARY" "dist/$ARTIFACT_NAME" "$RELEASE_RESOURCES"
+          cargo run --locked -p xtask --target "$RUST_TARGET" -- bundle macos "$RELEASE_BINARY" "dist/$ARTIFACT_NAME" "$RELEASE_RESOURCES"
 
       - name: Verify macOS DMG and bundled playback library
         run: |
@@ -438,7 +537,8 @@ jobs:
           app="$mount/GiliGili.app"
           codesign --verify --deep --strict "$app"
           cd "$app/Contents"
-          arch=$(uname -m)
+          arch=${RUST_TARGET%%-*}
+          if [[ "$arch" == aarch64 ]]; then arch=arm64; fi
           for file in MacOS/giligili Frameworks/*.dylib; do
             lipo "$file" -verify_arch "$arch"
             otool -arch "$arch" -l "$file" | awk -v file="$file" -v target="$MACOSX_DEPLOYMENT_TARGET" '
@@ -480,6 +580,7 @@ jobs:
   verify_appimage:
     name: AppImage x64 dependencies on ${{ matrix.system }}
     needs: linux
+    if: "!cancelled() && needs.linux.result == 'success'"
     runs-on: ubuntu-24.04
     env:
       ARTIFACT_NAME: giligili-linux-x64.AppImage
@@ -595,10 +696,10 @@ jobs:
           if-no-files-found: error
 
   verify_linux_arm64:
-    needs: libmpv_arm64
+    needs: [route, libmpv_arm64]
     name: Linux ARM64 / ${{ matrix.suite }}
-    runs-on: ubuntu-24.04-arm
-    continue-on-error: true
+    runs-on: ${{ matrix.suite == 'core' && needs.route.outputs.arm64 || 'ubuntu-24.04-arm' }}
+    continue-on-error: ${{ inputs.target != 'linux-arm64-core' }}
     timeout-minutes: 45
     defaults:
       run:
@@ -606,7 +707,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [core, desktop]
+        suite: ${{ fromJSON(inputs.target == 'linux-arm64-core' && '["core"]' || '["core","desktop"]') }}
     env:
       CARGO_BUILD_JOBS: '4'
       CARGO_TERM_COLOR: always
@@ -619,11 +720,13 @@ jobs:
           rustc -vV | grep -Fx 'host: aarch64-unknown-linux-gnu'
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: runner.environment == 'github-hosted'
         with:
           key: ubuntu-24.04-arm-${{ matrix.suite }}
           cache-bin: 'false'
 
       - name: Install system dependencies
+        if: runner.environment == 'github-hosted'
         run: |
           packages=(libgbm-dev libssl-dev pkg-config)
           if [[ '${{ matrix.suite }}' == desktop ]]; then
@@ -656,6 +759,7 @@ jobs:
         if: "!cancelled() && matrix.suite == 'desktop'"
         with:
           name: linux-arm64-playback
+          overwrite: true
           path: playback-results/
           if-no-files-found: ignore
           retention-days: 7

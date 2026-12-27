@@ -174,23 +174,19 @@ impl Api {
     }
 
     fn nav(&self, cookie: HeaderValue, method: LoginMethod) -> Result<Account, AuthError> {
-        let mut response = self.auth_get(&format!("{API}/x/web-interface/nav"), Some(cookie))?;
+        let mut response = self.auth_get(&format!("{API}/x/web-interface/nav"), cookie)?;
         let data: Nav = read_data(&mut response)?;
         data.into_account(method)
     }
 
-    fn auth_get(&self, url: &str, cookie: Option<HeaderValue>) -> Result<Response, AuthError> {
-        let mut request = self
+    fn auth_get(&self, url: &str, cookie: HeaderValue) -> Result<Response, AuthError> {
+        let request = self
             .transport
             .get(url)
             .no_redirect()
             .header(header::REFERER, SITE)
-            .header(header::ACCEPT, "application/json");
-        if let Some(cookie) = cookie {
-            request = request.header(header::COOKIE, cookie);
-        } else {
-            request = request.independent();
-        }
+            .header(header::ACCEPT, "application/json")
+            .header(header::COOKIE, cookie);
         checked_response(request.limit(256 * 1024).call())
     }
 

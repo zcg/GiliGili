@@ -46,15 +46,14 @@ fn guest_tracks_and_cues() -> Result<(), &'static str> {
                 &NetworkPrefs::default(),
                 storage::cache::Cache::open_or_memory(8 << 20),
                 adapter::MediaBudget::Compact,
-            )
-            .map_err(|_| "offline metadata service")?;
+            );
             let video = &detail.video;
             let cid = video.part(Some(part)).map_err(|_| "unknown part")?.cid;
             let episode = Episode {
                 bvid: video.bvid.clone(),
                 cid,
                 part,
-                aid: video.aid(),
+                aid: video.aid,
                 episode_id: None,
                 video_title: String::new(),
                 title: String::new(),

@@ -11,10 +11,7 @@ impl Player {
         blocked: impl FnOnce() -> bool,
         page: impl FnOnce(Shortcut) -> bool,
     ) {
-        let action = self
-            .shell
-            .preferences
-            .with_untracked(|p| p.shortcuts.resolve(key));
+        let action = mobile_client::preferences::keyboard::resolve(key);
         if self.surface.get_untracked() == PlayerSurface::Statistics
             && action == Some(Shortcut::Stats)
         {

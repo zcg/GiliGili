@@ -5,20 +5,13 @@ use super::{
         parse_os_release, parse_smaps_rollup_pss_bytes,
     },
 };
-use crate::{
-    metrics::{FootprintReading, ProcessIdentity},
-    platform::{Display, Environment, EnvironmentProbe, Gpu},
-};
-use anyhow::{Result, bail};
+use crate::platform::{Display, Environment, Gpu};
 use std::{ffi::CStr, fs, mem::MaybeUninit, process::Command};
 
-impl EnvironmentProbe for Linux {
-    fn snapshot(&self) -> Environment {
+impl Linux {
+    #[cfg(test)]
+    pub fn snapshot(&self) -> Environment {
         snapshot_with_runtime(super::detect_native_display(), None, None)
-    }
-
-    fn footprint(&self, _processes: &[ProcessIdentity]) -> Result<FootprintReading> {
-        bail!("footprint CLI is macOS-only; Linux uses /proc smaps_rollup PSS")
     }
 }
 

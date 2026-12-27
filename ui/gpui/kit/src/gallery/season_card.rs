@@ -32,8 +32,6 @@ pub struct SeasonAction {
 }
 
 impl SeasonAction {
-    pub const GROUP: &str = "season-card";
-
     pub fn new(card: &PgcCard, kind: BrowseKind, known_followed: bool, cx: &App) -> Option<Self> {
         let id = match card.target {
             SeasonLink::Season(id) => id,

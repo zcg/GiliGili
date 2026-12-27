@@ -68,16 +68,12 @@ impl TabItem {
 
 type TabTouch = Stored<Box<dyn Fn(usize, &TouchEvent)>>;
 
-/// Horizontal scrollable underlined tab strip using NSH `scroll().horizontal()`.
-///
-/// Active tab renders a bold `INK` label paired with a crisp `2dp` `ACCENT` bottom
-/// indicator bar (rounded `1dp`). Inactive tabs render quiet `MUTED` text. Focus rings
-/// appear ONLY on TV/keyboard (`shows_focus_ring()`), keeping touch chrome editorial and box-free.
 #[derive(Clone, Copy)]
 pub struct ScrollableTabs {
     items: Stored<Vec<ElementRef>>,
     touch: Option<TabTouch>,
     leading: bool,
+    keyboard_taps: KeyboardTaps,
 }
 
 impl Default for ScrollableTabs {
@@ -92,11 +88,17 @@ impl ScrollableTabs {
             items: stored(Vec::new()),
             touch: None,
             leading: false,
+            keyboard_taps: KeyboardTaps::default(),
         }
     }
 
     pub fn on_tab_touch(mut self, handler: impl Fn(usize, &TouchEvent) + 'static) -> Self {
         self.touch = Some(stored(Box::new(handler)));
+        self
+    }
+
+    pub fn keyboard_taps(mut self, taps: KeyboardTaps) -> Self {
+        self.keyboard_taps = taps;
         self
     }
 
@@ -150,6 +152,7 @@ impl ScrollableTabs {
             ControlLayout::Desktop => 3.,
             ControlLayout::Tv => 4.,
         });
+        let strip = scroll().horizontal().keyboard_taps(self.keyboard_taps);
         view()
             .flex_1()
             .min_w_0()
@@ -160,7 +163,7 @@ impl ScrollableTabs {
                 }
             })
             .child(
-                scroll().horizontal().scrollbar(false).w_full().child(
+                strip.scrollbar(false).w_full().child(
                     view()
                         .flex_row()
                         .items_center()

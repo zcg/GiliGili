@@ -17,7 +17,8 @@ use app_core::{
     links::Bvid,
     network::Priority,
     watch_sync::{
-        ResumeMerge, SeasonWatch, WatchReport, WatchSession, merge_resume, same_checkpoint,
+        ResumeMerge, SeasonWatch, WatchReport, WatchSession, merge_resume, resolve_resume,
+        same_checkpoint,
     },
 };
 use async_channel::Sender;
@@ -25,7 +26,7 @@ use media_core::playback::Phase;
 
 use crate::{Client, Job, Preferences, catalog::Detail, history::Recording, workers};
 
-pub const RESUME_TIMEOUT: Duration = Duration::from_millis(1200);
+pub use app_core::watch_sync::RESUME_TIMEOUT;
 
 #[derive(Default, Clone)]
 struct Permission(Arc<Mutex<Option<Arc<AtomicBool>>>>);
@@ -127,7 +128,7 @@ impl Client {
                 uid,
             },
             bvid: detail.video.bvid.clone(),
-            aid: detail.video.aid()?,
+            aid: detail.video.aid?,
             cid: detail.video.part(Some(part)).ok()?.cid,
             season,
         })
@@ -147,6 +148,7 @@ impl Client {
         };
         let scope = target.scope.clone();
         let fixed = detail.requested.part.is_some();
+        let fixed_cid = fixed.then_some(target.cid);
         let request = self.read(Priority::Interactive, move |app| {
             if !target.scope.allowed(app)? {
                 return Ok(None);
@@ -183,7 +185,8 @@ impl Client {
         if let Some(point) = result
             && scope.valid()
         {
-            resume_point(&detail.video.parts, detail.requested.part, point).unwrap_or(local)
+            resolve_resume(&detail.video.parts, fixed_cid, point)
+                .map_or(local, |resolved| (resolved.part, resolved.position))
         } else {
             local
         }
@@ -197,31 +200,6 @@ impl Client {
             client: self.clone(),
         })
     }
-}
-
-fn resume_point(
-    parts: &[app_core::VideoPart],
-    fixed: Option<NonZeroU32>,
-    point: WatchPoint,
-) -> Option<(NonZeroU32, Duration)> {
-    let part = parts
-        .iter()
-        .find(|p| p.cid == point.cid && fixed.is_none_or(|n| p.number == n))?;
-    let position = match point.progress {
-        WatchProgress::Completed if fixed.is_none() => {
-            let index = parts.iter().position(|p| p.cid == point.cid)?;
-            return Some((
-                parts.get(index + 1).or_else(|| parts.first())?.number,
-                Duration::ZERO,
-            ));
-        }
-        WatchProgress::Completed => Duration::ZERO,
-        WatchProgress::At(position) if part.duration.is_none_or(|length| position <= length) => {
-            position
-        }
-        _ => return None,
-    };
-    Some((part.number, position))
 }
 
 pub struct Tracker {
@@ -340,7 +318,6 @@ fn post(
 mod tests {
     use super::*;
     use crate::preferences::HistoryMode;
-    use app_core::VideoPart;
 
     #[test]
     fn privacy_changes_revoke_outstanding_reports_without_reusing_an_old_grant() {
@@ -363,33 +340,5 @@ mod tests {
             assert!(!queued.load(Ordering::Acquire));
             assert!(permission.capture().unwrap().load(Ordering::Acquire));
         }
-    }
-
-    #[test]
-    fn remote_progress_has_to_match_the_clip_and_requested_part() {
-        let parts = [1, 2].map(|n| VideoPart {
-            number: NonZeroU32::new(n).unwrap(),
-            cid: NonZeroU64::new(u64::from(n)).unwrap(),
-            title: String::new(),
-            duration: Some(Duration::from_secs(60)),
-        });
-        let mut point = WatchPoint {
-            cid: parts[1].cid,
-            progress: WatchProgress::At(Duration::from_secs(30)),
-        };
-        assert_eq!(
-            resume_point(&parts, None, point),
-            Some((parts[1].number, Duration::from_secs(30)))
-        );
-        assert_eq!(resume_point(&parts, Some(parts[0].number), point), None);
-        point.progress = WatchProgress::At(Duration::from_secs(61));
-        assert_eq!(resume_point(&parts, None, point), None);
-        point.progress = WatchProgress::Completed;
-        assert_eq!(
-            resume_point(&parts, None, point),
-            Some((parts[0].number, Duration::ZERO))
-        );
-        point.cid = NonZeroU64::new(3).unwrap();
-        assert_eq!(resume_point(&parts, None, point), None);
     }
 }

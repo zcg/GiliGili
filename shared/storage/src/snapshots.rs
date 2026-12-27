@@ -398,7 +398,6 @@ impl SnapshotStore for PageSnapshots {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use app_core::snapshots::{read_json, write_json};
     use std::sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -663,33 +662,28 @@ mod tests {
     fn schema_changes_and_invalid_json_are_misses_and_can_be_replaced() {
         let directory = tempfile::tempdir().unwrap();
         let database = Clock::default().open(&directory.path().join(FILENAME), MAX_BYTES);
+        let read_vec = |schema| {
+            database
+                .read(PUBLIC, KEY, schema, POLICY)
+                .and_then(|bytes| serde_json::from_slice::<Vec<u64>>(&bytes).ok())
+        };
+        let payload = serde_json::to_vec(&vec![1_u64]).unwrap();
+
         assert_eq!(write(&database, PUBLIC, KEY, "invalid"), SnapshotWrite::Updated);
-        assert_eq!(
-            read_json::<Vec<u64>>(&database, PUBLIC, KEY, SCHEMA, POLICY),
-            SnapshotLookup::Miss
-        );
+        assert_eq!(read_vec(SCHEMA), SnapshotLookup::Miss);
 
         assert_eq!(
-            write_json(&database, PUBLIC, KEY, SCHEMA, &vec![1_u64], POLICY.max_stale),
+            database.write(PUBLIC, KEY, SCHEMA, &payload, POLICY.max_stale),
             SnapshotWrite::Updated
         );
-        assert_eq!(
-            read_json::<Vec<u64>>(&database, PUBLIC, KEY, SCHEMA, POLICY),
-            SnapshotLookup::Fresh(vec![1])
-        );
-        assert_eq!(
-            read_json::<Vec<u64>>(&database, PUBLIC, KEY, SCHEMA + 1, POLICY),
-            SnapshotLookup::Miss
-        );
+        assert_eq!(read_vec(SCHEMA), SnapshotLookup::Fresh(vec![1]));
+        assert_eq!(read_vec(SCHEMA + 1), SnapshotLookup::Miss);
 
         assert_eq!(
-            write_json(&database, PUBLIC, KEY, SCHEMA + 1, &vec![1_u64], POLICY.max_stale),
+            database.write(PUBLIC, KEY, SCHEMA + 1, &payload, POLICY.max_stale),
             SnapshotWrite::Updated
         );
-        assert_eq!(
-            read_json::<Vec<u64>>(&database, PUBLIC, KEY, SCHEMA + 1, POLICY),
-            SnapshotLookup::Fresh(vec![1])
-        );
+        assert_eq!(read_vec(SCHEMA + 1), SnapshotLookup::Fresh(vec![1]));
     }
 
     #[test]

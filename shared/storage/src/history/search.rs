@@ -2,9 +2,8 @@ use app_core::history::{HistoryResult, SearchRecords};
 use std::num::NonZeroU64;
 
 use app_core::history::SearchHint;
-use rusqlite::{Error, types::Type};
 
-use super::HistoryStore;
+use super::{HistoryStore, comments::read_id};
 
 pub(super) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS search_settings (
@@ -101,11 +100,7 @@ impl SearchRecords for HistoryStore {
         Ok(self
             .connection
             .prepare("SELECT uid FROM search_blocked_users ORDER BY length(uid), uid")?
-            .query_map([], |row| {
-                row.get::<_, String>(0)?
-                    .parse()
-                    .map_err(|error| Error::FromSqlConversionFailure(0, Type::Text, Box::new(error)))
-            })?
+            .query_map([], |row| read_id(row, 0))?
             .collect::<rusqlite::Result<_>>()?)
     }
 

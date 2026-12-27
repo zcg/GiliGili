@@ -31,7 +31,7 @@ pub fn check(group: &str, mode: &str, snapshot: Option<&Snapshot<'_>>) -> Result
                 .env("PATH", &snapshot.path)
                 .env("CARGO_TARGET_DIR", snapshot.cache.join(group));
             if group == "mobile" {
-                command.env("CARGO_HOME", snapshot.root.join(".mobile/toolchains/cargo"));
+                command.env("CARGO_HOME", snapshot.root.join("outputs/mobile/toolchains/cargo"));
             }
         }
         run(command.arg(mode).args(args))
@@ -128,7 +128,7 @@ fn export(repo: &Path, revision: &str, dest: &Path, git_vars: &str) -> Result<()
 }
 
 fn prepare_mobile(root: &Path, work: &Path, git_vars: &str) -> Result<()> {
-    let sources = ".mobile/build/sources";
+    let sources = "outputs/mobile/build/sources";
     let runtime = work.join(sources).join("nsh-runtime");
     let revision = fs::read_to_string(work.join("scripts/mobile/nsh.rev"))?;
     let source = root.join(sources).join("nsh");
@@ -158,7 +158,7 @@ pub fn pre_push() -> Result<()> {
         let (local, remote) = (fields[1], fields[3]);
         if !local.trim_matches('0').is_empty() {
             let head = git(&["rev-parse", &format!("{local}^{{commit}}")])?;
-            let jobs = scope::changes(remote, &head, true)?;
+            let (jobs, _) = scope::changes(remote, &head, true)?;
             pending.entry(head).or_default().extend(jobs);
         }
     }
@@ -194,7 +194,7 @@ pub fn pre_push() -> Result<()> {
         if jobs.contains("mobile") {
             prepare_mobile(root, &snapshot, &git_vars)?;
         } else {
-            sync.arg("--exclude=/.mobile");
+            sync.arg("--exclude=/outputs/mobile");
         }
         run(sync.arg(snapshot.join("")).arg(&work))?;
         let cargo = output(Command::new("rustup").args(["which", "cargo"]).current_dir(&work))?;

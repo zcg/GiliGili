@@ -45,6 +45,7 @@ pub(super) enum Setting {
     CacheLimit,
     ClearCache,
     OfflineMedia,
+    WifiOnlyDownload,
     LocalHistory,
     ClearSearch,
     CopyInfo,
@@ -106,8 +107,6 @@ pub(super) enum Setting {
     QuickFavorite,
     FavoriteFolder,
     Shortcuts,
-    Binding(ui_model::shortcuts::Shortcut, &'static str),
-    ResetKeys,
     Visual(personal::Visual),
     Source,
     Keep,
@@ -133,6 +132,7 @@ pub(super) enum Setting {
     CommentWords,
     PostWords,
     FoldLines,
+    FoldDepth,
     MentionLimit,
     Attachment(AttachmentKind),
     Blocked(blocks::Kind),
@@ -175,6 +175,7 @@ impl Setting {
             Self::MentionsOnly => ("settings-mentions-only", "屏蔽只包含 @ 用户的评论"),
             Self::CommercialPost => ("settings-commercial-post", "屏蔽带货动态"),
             Self::FoldLines => ("settings-fold-lines", "长评论折叠行数"),
+            Self::FoldDepth => ("settings-fold-depth", "树形回复折叠层数"),
             Self::MentionLimit => ("settings-mention-limit", "@ 人数过滤"),
             Self::CommentWords => ("settings-comment-words", "评论关键词"),
             Self::PostWords => ("settings-post-words", "动态关键词"),
@@ -228,8 +229,6 @@ impl Setting {
             Self::Search(Some(SearchHint::Default)) => ("settings-search-default", "默认搜索词"),
             Self::ManageAccounts => ("settings-manage-accounts", "账号管理"),
             Self::Shortcuts => ("settings-shortcuts", "键盘快捷键"),
-            Self::ResetKeys => ("settings-reset-keys", "恢复所有默认快捷键"),
-            Self::Binding(action, id) => (id, keyboard::title(action)),
             Self::Muted => ("settings-muted", "默认静音"),
             Self::Autoplay => ("settings-autoplay", "自动播放"),
             Self::EnterFullscreen => ("settings-enter-fullscreen", "开始播放时进入全屏"),
@@ -262,6 +261,7 @@ impl Setting {
             Self::CacheLimit => ("settings-cache-limit", "HTTP 缓存上限"),
             Self::ClearCache => ("settings-clear-cache", "清理缓存"),
             Self::OfflineMedia => ("settings-offline-media", "离线下载"),
+            Self::WifiOnlyDownload => ("settings-wifi-only-download", "仅 Wi-Fi 下载"),
             Self::LocalHistory => ("settings-local-history", "本机观看历史"),
             Self::ClearSearch => ("settings-clear-search", "本机搜索记录"),
             Self::CopyInfo => ("settings-copy-info", "复制诊断信息"),
@@ -333,8 +333,6 @@ impl Setting {
         }
     }
 
-    /// Helper description adapted to the active [`InputMode`] so touch phones
-    /// never show remote-only hints and Apple TV never shows Android-only Menu hints.
     pub(super) fn description(self, input: InputMode) -> &'static str {
         match self {
             Self::DragCaptions => "在视频中上下拖动字幕，松手后保存为默认位置。",
@@ -375,6 +373,7 @@ impl Setting {
             Self::CdnStart => "最多测试 4 条线路，每条读取不超过 256 KiB 的视频数据。",
             Self::CacheUsage => "不含离线下载和系统图片缓存。",
             Self::ClearCache => "清理请求与页面缓存，保留下载和个人数据。",
+            Self::WifiOnlyDownload => "开启后仅在 Wi-Fi 或有线网络下下载，使用移动网络时自动暂停。",
             Self::CopyInfo => "仅复制上方环境信息，不含账号、播放记录或网络地址。",
             Self::Export => {
                 "包含外观、导航、播放和屏蔽规则。文件为明文，不含账号、历史和网络配置。"
@@ -445,20 +444,12 @@ impl Setting {
             Self::CommercialPost => toggle(p.dynamics.hide_commercial, |p, v| {
                 p.dynamics.hide_commercial = v
             }),
-            Self::FoldLines => choices(
-                p.comments.fold_lines,
-                (0..=30).map(|n| {
-                    (
-                        n,
-                        if n == 0 {
-                            "不折叠".into()
-                        } else {
-                            format!("{n} 行")
-                        },
-                    )
-                }),
-                |p, v| p.comments.fold_lines = v,
-            ),
+            Self::FoldLines => folding(p.comments.fold_lines, "行", |p, v| {
+                p.comments.fold_lines = v
+            }),
+            Self::FoldDepth => folding(p.comments.fold_depth, "层", |p, v| {
+                p.comments.fold_depth = v
+            }),
             Self::MentionLimit => choices(
                 p.comments.mention_limit,
                 (0..=30).map(|n| {
@@ -715,6 +706,7 @@ impl Setting {
                 }
             }
             Self::Http2 => toggle(p.network.http2, |p, b| p.network.http2 = b),
+            Self::WifiOnlyDownload => toggle(p.wifi_only_download, |p, b| p.wifi_only_download = b),
             Self::RetryCount => choices(
                 p.network.retry_count,
                 (0..=app_core::NetworkPrefs::MAX_RETRY_COUNT).map(|v| {
@@ -918,15 +910,6 @@ impl Setting {
             }
             Self::ManageAccounts | Self::FavoriteFolder => Link(String::new()),
             Self::Shortcuts => Link("查看".into()),
-            Self::ResetKeys => Link(
-                if p.shortcuts.is_default() {
-                    "默认"
-                } else {
-                    "自定义"
-                }
-                .into(),
-            ),
-            Self::Binding(action, _) => Link(keyboard::value(p, action)),
             Self::Feed => Link(feed::source_label(&p.feed).into()),
             Self::Navigation => Link(p.navigation.home_start.label().into()),
             Self::Rules => Link(format!("{} 条", p.danmaku.rules().len())),
@@ -993,6 +976,21 @@ impl Field {
 
 fn toggle(checked: bool, write: impl Fn(&mut Preferences, bool) + 'static) -> Field {
     Field::Switch(checked, Some(Box::new(write)))
+}
+
+fn folding(current: u16, unit: &str, write: fn(&mut Preferences, u16)) -> Field {
+    choices(
+        current,
+        (0..=30).map(|n| {
+            let label = if n == 0 {
+                "不折叠".into()
+            } else {
+                format!("{n} {unit}")
+            };
+            (n, label)
+        }),
+        write,
+    )
 }
 
 pub(super) fn choices<T: Copy + PartialEq + 'static>(

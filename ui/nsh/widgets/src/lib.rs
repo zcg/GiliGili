@@ -56,7 +56,7 @@ mod user_card;
 mod video_row;
 
 pub use card::VideoCard;
-pub use finished::{FinishedMetrics, FinishedPanel};
+pub use finished::FinishedPanel;
 pub use media_rail::MediaRail;
 pub use poster::PosterCard;
 pub use related::RelatedStyle;
@@ -76,3 +76,5 @@ mod kit_tests;
 
 #[cfg(test)]
 mod card_tests;
+#[cfg(test)]
+mod test_support;

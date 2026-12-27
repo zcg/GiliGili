@@ -52,7 +52,8 @@ objc2-application-services = { version = "0.3.2", default-features = false, feat
 objc2-core-foundation = "0.3.2"
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
     "CGError", "CGImage", "CGEvent", "CGEventTypes", "CGEventSource", "CGRemoteOperation",
-    "CGColorSpace", "CGContext", "CGBitmapContext", "CGDirectDisplay", "CGDisplayConfiguration", "libc",
+    "CGColorSpace", "CGContext", "CGBitmapContext", "CGDirectDisplay", "CGDisplayConfiguration",
+    "CGWindow", "CGGeometry", "libc",
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSValue", "NSString", "NSEnumerator",

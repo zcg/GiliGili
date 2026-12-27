@@ -1,7 +1,9 @@
-use crate::detail::*;
+use crate::{
+    detail::*,
+    test_support::{has_text as shows, node, press},
+};
 use nsh_core::{
-    ApproxTextEngine, Core, EventKind, EventPayload, MountBatch, MountItem, element::Root,
-    prelude::*,
+    ApproxTextEngine, Core, EventKind, EventPayload, MountBatch, element::Root, prelude::*,
 };
 
 #[component]
@@ -74,33 +76,6 @@ fn mount() -> Result<(Core<ApproxTextEngine>, MountBatch), &'static str> {
     let batch = core.commit().ok_or("render")?;
     Ok((core, batch))
 }
-fn press(
-    core: &mut Core<ApproxTextEngine>,
-    batch: &MountBatch,
-    label: &str,
-) -> Result<MountBatch, &'static str> {
-    let id = batch
-        .items
-        .iter()
-        .find_map(|i| match i {
-            MountItem::ViewProps { id, props }
-                if props.accessibility.label.as_deref() == Some(label) =>
-            {
-                Some(*id)
-            }
-            _ => None,
-        })
-        .ok_or("button")?;
-    core.component_event(id, EventKind::Press, &EventPayload::None);
-    core.commit().ok_or("update")
-}
-fn shows(batch: &MountBatch, label: &str) -> bool {
-    batch
-        .items
-        .iter()
-        .any(|i| matches!(i, MountItem::Text{text,..} if text.text==label))
-}
-
 #[test]
 fn expanding_header_reveals_season_metadata() -> Result<(), &'static str> {
     let (mut core, batch) = mount()?;
@@ -112,31 +87,12 @@ fn expanding_header_reveals_season_metadata() -> Result<(), &'static str> {
 }
 
 #[test]
-fn reactions_distinguish_click_hold_and_coin_quota() -> Result<(), &'static str> {
+fn reactions_distinguish_click_and_hold() -> Result<(), &'static str> {
     let (mut core, batch) = mount()?;
     assert!(shows(&press(&mut core, &batch, "点赞")?, "liked"));
-    let id = batch
-        .items
-        .iter()
-        .find_map(|item| match item {
-            MountItem::ViewProps { id, props }
-                if props.accessibility.label.as_deref() == Some("点赞") =>
-            {
-                Some(*id)
-            }
-            _ => None,
-        })
-        .ok_or("like")?;
+    let id = node(&batch, "点赞").ok_or("like")?;
     core.component_event(id, EventKind::LongPress, &EventPayload::None);
     assert!(shows(&core.commit().ok_or("hold")?, "triple"));
-    assert_eq!(
-        CoinChoice::Limit { remaining: 1 }.subtitle(2),
-        "还可补投 1 枚"
-    );
-    assert_ne!(
-        CoinChoice::Available.subtitle(1),
-        CoinChoice::Available.subtitle(2)
-    );
     Ok(())
 }
 

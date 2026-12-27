@@ -118,16 +118,8 @@ impl Question {
 }
 
 impl Choice {
-    pub fn destination(&self) -> Option<Destination> {
-        self.destination
-    }
-
-    pub fn visible(&self) -> bool {
-        self.visible
-    }
-
     pub fn available(&self, variables: &Variables) -> bool {
-        self.destination().is_some()
+        self.destination.is_some()
             && (self.condition.trim().is_empty()
                 || variables.evaluate(&self.condition).is_some_and(|value| value != 0.))
     }

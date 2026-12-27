@@ -87,6 +87,8 @@ impl MainView {
                 _ => None,
             },
             Route::Favorites { view, .. } => observe(self, view, current, cx),
+            Route::Detail { view, .. } => observe(self, view, current, cx),
+            Route::Live { view, .. } => observe(self, view, current, cx),
             _ => None,
         };
     }

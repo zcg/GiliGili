@@ -240,7 +240,7 @@ struct MainView {
     live_input: Entity<InputState>,
     live_input_invalid: bool,
     link_request: Option<Task<()>>,
-    link_status: Option<String>,
+    link_status: Option<navigation::links::LinkStatus>,
     blacklist: mine::Blacklist,
     timer: Entity<shutdown::Timer>,
     settings: Settings,
@@ -1207,7 +1207,8 @@ impl MainView {
     ) {
         let title = season.title.clone();
         let Some(playback) = detail::SeasonPlayback::new(season) else {
-            self.link_status = Some(format!("{title} 暂无可播放分集。"));
+            self.link_status =
+                Some(navigation::links::LinkStatus::error(format!("{title} 暂无可播放分集。")));
             cx.notify();
             return;
         };
@@ -1610,11 +1611,7 @@ impl MainView {
     }
 
     fn leave_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.leave_current_for(Departure::Other, window, cx);
-    }
-
-    fn leave_current_for(&mut self, departure: Departure, window: &mut Window, cx: &mut Context<Self>) {
-        self.prepare_route_transition(departure, window, cx);
+        self.prepare_route_transition(Departure::Other, window, cx);
     }
 
     fn prepare_route_transition(
@@ -1809,7 +1806,7 @@ impl MainView {
     }
 
     pub(crate) fn prepare_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.leave_current_for(Departure::Closing, window, cx);
+        self.prepare_route_transition(Departure::Closing, window, cx);
         self.stop_background_playback(Some(window), cx);
         let id = window.window_handle().window_id();
         SuspendedPlayback::release_for_window(id, cx);
@@ -2209,7 +2206,7 @@ impl Render for MainView {
         }
         if cx.reduce_motion() {
             self.reduce_live_preview_motion(window, cx);
-            self.reduce_feed_preview_motion(window, cx);
+            self.clear_feed_preview(Some(window), cx);
         }
         let image_scope = self.history.current().image_claim_scope();
         ui::begin_image_cache_frame(window, self.history.current_visit_id(), image_scope, cx);
@@ -2702,15 +2699,8 @@ impl Render for MainView {
                     .relative()
                     .flex()
                     .flex_col()
-                    .children(self.link_status.as_ref().map(|status| {
-                        div()
-                            .px_4()
-                            .py_2()
-                            .text_sm()
-                            .text_color(rgb(palette.muted))
-                            .child(status.clone())
-                    }))
                     .child(content)
+                    .children(self.link_status_banner(palette, cx))
                     .children(audio.and_then(|audio| self.audio_bar(audio, width, palette, window, cx)))
                     .children(mini_player),
             ))

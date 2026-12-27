@@ -350,12 +350,6 @@ impl Player {
             return true;
         }
         self.set_surface(PlayerSurface::Story);
-        self.cancel_hold();
-        self.end_sample();
-        self.levels.clear();
-        self.stall.cancel();
-        self.tool.set(None);
-        self.chrome.hide();
         let mut rows = Vec::new();
         let question = if let Stage::Question(prompt) = stage {
             rows.extend(scene.buttons(prompt).map(|(index, choice)| Row {

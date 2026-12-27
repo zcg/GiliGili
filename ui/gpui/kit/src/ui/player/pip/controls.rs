@@ -2,7 +2,7 @@ use gpui_kit::{
     App, Context, Div, MouseButton, Pixels, SharedString, Window,
     assets::IconName,
     base::slider::{Slider, SliderIndicator, SliderThumb, SliderTrack, SliderValue},
-    component::{Sizable, Size, button::Button},
+    component::{Icon, Sizable, Size, button::Button},
     div,
     prelude::*,
     px, relative, rgb, rgba,
@@ -27,18 +27,18 @@ impl<T: PipSource> MiniPlayer<T> {
         dimmed: bool,
         action: PipAction,
     ) -> Button {
-        Self::control(cx, id, icon, label, dimmed)
+        Self::control(cx, id, ui::player::control_glyph(icon), label, dimmed)
             .on_click(cx.listener(move |view, _, window, cx| view.action(action, window, cx)))
     }
 
     fn control(
         cx: &App,
         id: &'static str,
-        icon: &'static str,
+        icon: impl Into<Icon>,
         label: impl Into<SharedString>,
         dimmed: bool,
     ) -> Button {
-        ui::player::icon_button(id, icon, label, cx)
+        ui::player::icon_button_with(id, icon, label, cx)
             .h(ui::rem(24.))
             .w(ui::rem(24.))
             .rounded_full()
@@ -164,8 +164,7 @@ impl<T: PipSource> MiniPlayer<T> {
         }
         if self.locked {
             right = right.child(
-                Self::control(cx, "pip-unlock", "arrow-up", "解锁", false)
-                    .icon(IconName::Lock)
+                Self::control(cx, "pip-unlock", IconName::Lock, "解锁", false)
                     .on_click(cx.listener(|view, _, window, cx| view.toggle_control_lock(window, cx))),
             );
         } else if Self::can_pin(cx) {
@@ -173,21 +172,26 @@ impl<T: PipSource> MiniPlayer<T> {
                 Self::control(
                     cx,
                     "pin-pip",
-                    "arrow-up",
+                    IconName::Pin,
                     if self.pinned { "取消置顶" } else { "置顶" },
                     !self.pinned,
                 )
-                .icon(IconName::Pin)
                 .on_click(cx.listener(|view, _, window, cx| view.toggle_pin(window, cx))),
             );
         }
         right = right.child(
-            Self::control(cx, "return-from-pip", "external-link", "返回主窗口", false)
-                .on_click(cx.listener(|view, _, window, cx| view.exit(PipExit::Return, window, cx))),
+            Self::control(
+                cx,
+                "return-from-pip",
+                ui::player::control_glyph("external-link"),
+                "返回主窗口",
+                false,
+            )
+            .on_click(cx.listener(|view, _, window, cx| view.exit(PipExit::Return, window, cx))),
         );
 
         let close = capsule().absolute().top(CONTROL_INSET).left(CONTROL_INSET).child(
-            Self::control(cx, "close-pip", "xmark", "关闭画中画", false)
+            Self::control(cx, "close-pip", ui::player::control_glyph("xmark"), "关闭画中画", false)
                 .on_click(cx.listener(|view, _, window, cx| view.exit(PipExit::Close, window, cx))),
         );
         let bottom = (!self.locked && (content.playback.is_some() || content.can_refresh)).then(|| {

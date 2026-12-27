@@ -763,11 +763,7 @@ impl DownloadPanel {
         let episode = catalog.episode(id)?;
         let playing = self.origin == Origin::Playback && id == catalog.selected;
         let checked = enabled && picker.selected().contains(&id);
-        let mut title = if episode.title.is_empty() {
-            episode.video_title.clone()
-        } else {
-            episode.title.clone()
-        };
+        let mut title = crate::episode_display_title(episode).to_owned();
         if !enabled {
             title.push_str(" · 已添加");
         }

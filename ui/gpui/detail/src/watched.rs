@@ -234,9 +234,9 @@ impl DetailView {
                     | PlaybackSession::Failed { retry: Some(_), .. }
             )
         {
-            self.private_playback = true;
+            self.watch.mark_private();
         }
-        if self.sync_watched_context(Scope::read(self.private_playback, cx), cx) {
+        if self.sync_watched_context(Scope::read(self.watch.is_private(), cx), cx) {
             if self.playback.is_active() {
                 self.bind_watched(cx);
             }
@@ -256,7 +256,7 @@ impl DetailView {
     }
 
     pub(super) fn bind_watched(&mut self, cx: &App) {
-        let scope = Scope::read(self.private_playback, cx);
+        let scope = Scope::read(self.watch.is_private(), cx);
         self.sync_watched_context(scope, cx);
         let result = self.watched.bind(scope, Instant::now(), |media| {
             let identity = self.api.accounts()?.selected(Purpose::History)?;
@@ -274,11 +274,11 @@ impl DetailView {
     }
 
     pub(super) fn watched_ranges(&self, cx: &App) -> &[TimeRange] {
-        self.watched.ranges(Scope::read(self.private_playback, cx))
+        self.watched.ranges(Scope::read(self.watch.is_private(), cx))
     }
 
     pub(super) fn save_watched(&mut self, force: bool, cx: &App) {
-        let scope = Scope::read(self.private_playback, cx);
+        let scope = Scope::read(self.watch.is_private(), cx);
         self.sync_watched_context(scope, cx);
         self.flush_watched(scope, force, cx);
     }

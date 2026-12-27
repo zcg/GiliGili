@@ -4,15 +4,14 @@ pub mod parse;
 #[cfg(windows)]
 mod native {
     use super::parse::{
-        descendants, detect_virtualized, filetime_to_cpu_ns, filetime_to_unix_micros, format_os_build,
+        detect_virtualized, filetime_to_cpu_ns, filetime_to_unix_micros, format_os_build,
         format_os_version, normalize_windows_path, select_memory_bytes,
     };
     use crate::{
         adapters::{AppTarget, TargetKind, TargetName},
-        metrics::{FootprintReading, ProcessIdentity, ProcessSample},
+        metrics::{ProcessIdentity, ProcessSample},
         platform::{
-            AppController, Environment, EnvironmentProbe, ProcessTree, ProcessTreeSampler, Shutdown,
-            WindowObserver,
+            Environment, ProcessTree, ProcessTreeSampler, Shutdown, descendants, mark_interrupted,
         },
     };
     use anyhow::{Context, Result, bail, ensure};
@@ -20,8 +19,7 @@ mod native {
         collections::{BTreeSet, HashMap, HashSet},
         mem::{MaybeUninit, size_of},
         path::Path,
-        process::{Child, Command, Stdio},
-        sync::atomic::{AtomicBool, Ordering},
+        process::Child,
         thread,
         time::{Duration, Instant},
     };
@@ -59,36 +57,13 @@ mod native {
 
     pub struct Windows;
 
-    static INTERRUPTED: AtomicBool = AtomicBool::new(false);
-
     pub fn install_interrupt_handler() -> Result<()> {
         unsafe extern "system" fn handler(_: u32) -> i32 {
-            INTERRUPTED.store(true, Ordering::Relaxed);
+            mark_interrupted();
             1
         }
         let ok = unsafe { SetConsoleCtrlHandler(Some(handler), 1) };
         ensure!(ok != 0, "failed to install Windows console control handler");
-        Ok(())
-    }
-
-    pub fn interrupted() -> bool {
-        INTERRUPTED.load(Ordering::Relaxed)
-    }
-
-    pub fn check_interrupted() -> Result<()> {
-        ensure!(!interrupted(), "benchmark interrupted");
-        Ok(())
-    }
-
-    pub fn wait_until(deadline: Instant) -> Result<()> {
-        while Instant::now() < deadline {
-            check_interrupted()?;
-            thread::sleep(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(50)),
-            );
-        }
         Ok(())
     }
 
@@ -359,23 +334,15 @@ mod native {
         ctx.found
     }
 
-    impl WindowObserver for Windows {
-        fn verify_window_session(&self) -> Result<()> {
-            Ok(())
-        }
-
-        fn has_main_window(&self, members: &[ProcessIdentity]) -> Result<bool> {
+    impl Windows {
+        pub fn has_main_window(&self, members: &[ProcessIdentity]) -> Result<bool> {
             if members.is_empty() {
                 return Ok(false);
             }
             Ok(!visible_windows_for(members).is_empty())
         }
-    }
 
-    impl AppController for Windows {
-        type Session = Session;
-
-        fn inspect_target(
+        pub fn inspect_target(
             &self,
             name: TargetName,
             path: &Path,
@@ -397,24 +364,11 @@ mod native {
             })
         }
 
-        fn session(&self, target: &AppTarget) -> Session {
+        pub fn session(&self, target: &AppTarget) -> Session {
             Session::new(target.clone())
         }
 
-        fn launch(&self, session: &mut Self::Session) -> Result<Instant> {
-            let mut command = Command::new(&session.target.executable);
-            command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-            let t0 = Instant::now();
-            let child = command
-                .spawn()
-                .with_context(|| format!("launch {}", session.target.path.display()))?;
-            let pid = i32::try_from(child.id())?;
-            session.launched_root = identity(pid);
-            session.launcher = Some(child);
-            Ok(t0)
-        }
-
-        fn ensure_stopped(&self, session: &mut Session) -> Result<Shutdown> {
+        pub fn ensure_stopped(&self, session: &mut Session) -> Result<Shutdown> {
             let started = Instant::now();
             let mut quiet_since = None;
             let mut requested_gui_quit = false;
@@ -485,8 +439,8 @@ mod native {
         }
     }
 
-    impl EnvironmentProbe for Windows {
-        fn snapshot(&self) -> Environment {
+    impl Windows {
+        pub fn snapshot(&self) -> Environment {
             let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
             let cv = hklm.open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion").ok();
             let product_name: Option<String> = cv.as_ref().and_then(|k| k.get_value("ProductName").ok());
@@ -542,12 +496,8 @@ mod native {
                 memory_metric: Some("private_working_set_mb".into()),
             }
         }
-
-        fn footprint(&self, _processes: &[ProcessIdentity]) -> Result<FootprintReading> {
-            bail!("footprint CLI is macOS-only; Windows uses PrivateWorkingSetSize")
-        }
     }
 }
 
 #[cfg(windows)]
-pub use native::{Session, Windows, check_interrupted, install_interrupt_handler, wait_until};
+pub use native::{Session, Windows, install_interrupt_handler};

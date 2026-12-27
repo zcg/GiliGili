@@ -1,5 +1,5 @@
-use crate::{metrics::ProcessIdentity, platform::Gpu};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use crate::platform::Gpu;
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProcStat {
@@ -242,29 +242,11 @@ pub fn detect_virtualized_strings(
     None
 }
 
-pub fn descendants(
-    children: &HashMap<i32, Vec<ProcessIdentity>>,
-    seeds: Vec<ProcessIdentity>,
-) -> HashSet<ProcessIdentity> {
-    let mut tracked = HashSet::new();
-    let mut queue = VecDeque::from(seeds);
-    while let Some(id) = queue.pop_front() {
-        if tracked.insert(id)
-            && let Some(kids) = children.get(&id.pid)
-        {
-            queue.extend(
-                kids.iter()
-                    .copied()
-                    .filter(|child| child.started_at_unix_micros >= id.started_at_unix_micros),
-            );
-        }
-    }
-    tracked
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{metrics::ProcessIdentity, platform::descendants};
+    use std::collections::{HashMap, HashSet};
 
     #[test]
     fn parses_proc_stat_with_parentheses_and_spaces_in_comm() {

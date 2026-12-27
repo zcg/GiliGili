@@ -6,25 +6,6 @@ use app_core::{pgc::FollowStatus, video::CoinAmount};
 use mobile_client::catalog::engagement::{self, Edit, Follow, Status};
 
 pub(super) use ui_nsh_widgets::detail::Action as Button;
-pub(super) trait Caption {
-    fn caption(self, stats: Option<&app_core::video::VideoStats>) -> String;
-}
-impl Caption for Button {
-    fn caption(self, stats: Option<&app_core::video::VideoStats>) -> String {
-        stats
-            .and_then(|s| match self {
-                Self::Like => s.likes,
-                Self::Coin => s.coins,
-                Self::Favorite => s.favorites,
-                _ => None,
-            })
-            .filter(|&v| v > 0)
-            .map_or_else(
-                || self.info().1.to_owned(),
-                ui_model::format::reaction_count,
-            )
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State<T> {
@@ -85,6 +66,7 @@ pub(in crate::features::detail) struct Panel {
     status: Signal<State<Status>>,
     follow: Signal<State<Follow>>,
     subscription: Signal<State<engagement::Subscription>>,
+    watch_later: Signal<Option<bool>>,
     pub(super) counts: Signal<[i64; 3]>,
     pub(super) header_height: Stored<f32>,
     pub(super) followers: Signal<Option<u64>>,
@@ -113,6 +95,7 @@ impl Panel {
             status: signal(State::Loading),
             follow: signal(State::Loading),
             subscription: signal(State::Loading),
+            watch_later: signal(None),
             counts: signal([0; 3]),
             header_height: stored(0.),
             followers: signal(None),
@@ -153,6 +136,10 @@ impl Panel {
                 self.counts.set([0; 3]);
                 self.tags.set(Vec::new());
                 self.followers.set(None);
+                let in_watch_later = d
+                    .browser
+                    .is_some_and(|b| b.has_watch_later_video(&d.data.get().video.bvid));
+                self.watch_later.set(in_watch_later.then_some(true));
                 if (d.workspace.phone().is_some() || d.tablet_upload())
                     && let Some(owner) = d.author()
                 {
@@ -406,21 +393,7 @@ impl Panel {
             }
             Shortcut::ToggleOwnerFollow if d.author().is_some() => self.tap(d, Button::Follow),
             Shortcut::WatchLater if d.data.get().is_upload() => {
-                if let Some(actor) = self.actor(d)
-                    && let Some(target) = d.data.get().video.target()
-                {
-                    self.commit(
-                        d,
-                        move |app| engagement::toggle_watch_later(app, &target, actor),
-                        move |added| {
-                            d.player.message(if added {
-                                "已加入稍后再看"
-                            } else {
-                                "已移出稍后再看"
-                            })
-                        },
-                    );
-                }
+                self.toggle_watch_later(d, true);
             }
             Shortcut::ComposeDanmaku => self.compose(d),
             _ => return false,
@@ -849,9 +822,73 @@ impl Panel {
         self.present(&format!("弹幕 · {}", clock(draft.position.as_secs())), rows);
     }
 
+    fn watch_later_choice(state: Option<bool>) -> Choice {
+        match state {
+            Some(true) => Choice::new("移出稍后再看", "", true),
+            Some(false) => Choice::new("加入稍后再看", "", false),
+            None => Choice::new("稍后再看", "加入或移出", false),
+        }
+    }
+
+    fn toggle_watch_later(self, d: Details, force_toggle: bool) {
+        let Some(actor) = self.actor(d) else { return };
+        let data = d.data.get();
+        let bvid = data.video.bvid.clone();
+        let known = if force_toggle {
+            None
+        } else {
+            self.watch_later.get_untracked()
+        };
+        let finish = move |added: bool| {
+            self.watch_later.set(Some(added));
+            if let Some(browser) = d.browser {
+                if added {
+                    browser.watch_later_changed();
+                } else {
+                    browser.watch_later_removed_video(&bvid);
+                }
+            }
+            d.player.message(if added {
+                "已加入稍后再看"
+            } else {
+                "已移出稍后再看"
+            });
+        };
+        if let Some(in_list) = known {
+            let id = data.requested.id.clone();
+            self.commit(
+                d,
+                move |app| {
+                    if in_list {
+                        engagement::remove_watch_later(app, &id, actor)
+                    } else {
+                        engagement::add_watch_later(app, &id, actor)
+                    }
+                },
+                move |()| finish(!in_list),
+            );
+        } else if let Some(target) = data.video.target() {
+            self.commit(
+                d,
+                move |app| engagement::toggle_watch_later(app, &target, actor),
+                finish,
+            );
+        } else {
+            let id = data.requested.id.clone();
+            self.commit(
+                d,
+                move |app| engagement::add_watch_later(app, &id, actor),
+                move |()| finish(true),
+            );
+        }
+    }
+
     fn video_menu(self, d: Details) {
         let mut items = vec![
-            (Choice::new("加入稍后再看", "", false), Action::Watch),
+            (
+                Self::watch_later_choice(self.watch_later.get_untracked()),
+                Action::Watch,
+            ),
             (Choice::new("选择收藏夹", "", false), Action::Folders),
         ];
         items.push((Choice::new("发送弹幕", "", false), Action::Compose));
@@ -1067,7 +1104,7 @@ impl Panel {
                         rows.push((
                             Choice::new(
                                 format!("确认投 {} 枚硬币", amount.count()),
-                                widgets::CoinChoice::Available.subtitle(amount.count()),
+                                ui_model::detail::CoinChoice::Available.subtitle(amount.count()),
                                 false,
                             ),
                             Action::Edit(status, Edit::Coin(amount)),
@@ -1076,7 +1113,8 @@ impl Panel {
                             rows.push((
                                 Choice::new(
                                     format!("投 {} 枚并点赞", amount.count()),
-                                    widgets::CoinChoice::Available.subtitle(amount.count()),
+                                    ui_model::detail::CoinChoice::Available
+                                        .subtitle(amount.count()),
                                     false,
                                 ),
                                 Action::Edit(status, Edit::CoinLike(amount)),
@@ -1356,15 +1394,8 @@ impl Panel {
                     },
                 );
             }
-            Some(action @ (Action::Watch | Action::Dislike)) => match self.status.get_untracked() {
-                State::Ready(s) if matches!(action, Action::Watch) => {
-                    let id = d.data.get().requested.id.clone();
-                    self.commit(
-                        d,
-                        move |app| engagement::add_watch_later(app, &id, s.actor),
-                        move |()| d.player.message("已加入稍后再看"),
-                    );
-                }
+            Some(Action::Watch) => self.toggle_watch_later(d, false),
+            Some(Action::Dislike) => match self.status.get_untracked() {
                 State::Ready(s) => self.edit_video(d, s, Edit::Dislike),
                 State::Guest => self.account_needed(d),
                 _ => {
@@ -1511,5 +1542,28 @@ impl Details {
             self.player.key("pause");
             panel.login.set(true);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detail_watch_later_menu_reflects_unknown_added_and_removed_states() {
+        let unknown = Panel::watch_later_choice(None);
+        assert_eq!(unknown.label, "稍后再看");
+        assert_eq!(unknown.detail, "加入或移出");
+        assert!(!unknown.selected);
+
+        let added = Panel::watch_later_choice(Some(true));
+        assert_eq!(added.label, "移出稍后再看");
+        assert_eq!(added.detail, "");
+        assert!(added.selected);
+
+        let removed = Panel::watch_later_choice(Some(false));
+        assert_eq!(removed.label, "加入稍后再看");
+        assert_eq!(removed.detail, "");
+        assert!(!removed.selected);
     }
 }

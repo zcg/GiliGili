@@ -1142,7 +1142,7 @@ impl CommentsView {
             .then(|| self.content())
             .flatten()
             .map(|content| content.description.as_str());
-        comment_visible(row, &self.prefs, description, |id| {
+        self.prefs.allows(row, description, |id| {
             self.platform.contains(id) || self.blocked.iter().any(|blocked| blocked.uid == id)
         })
     }
@@ -1371,15 +1371,6 @@ impl CommentsView {
     fn link_for(&self, row: &Comment) -> Url {
         CommentAnchor { id: row.id, root: row.root }.url(&self.url)
     }
-}
-
-fn comment_visible(
-    row: &Comment,
-    prefs: &CommentPrefs,
-    description: Option<&str>,
-    is_blocked: impl FnOnce(Id) -> bool,
-) -> bool {
-    prefs.allows(row, description, is_blocked)
 }
 
 fn clear_owner_pin(rows: &mut [Comment], id: Id, pin: bool) {

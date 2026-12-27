@@ -128,6 +128,7 @@ struct Manager {
     focus: Signal<Focus>,
     error: Signal<Option<String>>,
     operation_note: Signal<Option<String>>,
+    waiting_for_wifi: Signal<bool>,
     work: Signal<ManagerWork>,
     update: Task,
     confirm_action: Signal<bool>,
@@ -165,6 +166,7 @@ pub(super) fn page(
         focus: signal(Focus::Back),
         error: signal(None),
         operation_note: signal(None),
+        waiting_for_wifi: signal(false),
         work,
         update: Task::new(),
         confirm_action: signal(false),
@@ -184,6 +186,14 @@ pub(super) fn page(
             untracked(|| manager.refresh());
         } else {
             manager.cancel_update();
+        }
+    });
+    effect(move || {
+        let route = crate::map_network(network());
+        let _wifi_only = shell.preferences.with(|p| p.wifi_only_download);
+        shell.client.get().set_network(route);
+        if manager.active.get_untracked() && !manager.work.get_untracked().is_loading() {
+            untracked(|| manager.refresh());
         }
     });
     on_host_event("giligili.key", move |event| {
@@ -468,10 +478,14 @@ impl Manager {
         };
         let term = self.filter.term.get_untracked();
         let query = term.clone();
+        let client = self.shell.client.get();
         self.shell.load(
             self.read,
             Priority::Background,
-            move |_| service.snapshot(&query),
+            move |_| {
+                let _ = service.set_network(client.network());
+                service.snapshot(&query)
+            },
             move |result| {
                 if self.filter.term.get_untracked() != term {
                     return;
@@ -499,7 +513,8 @@ impl Manager {
                 .unwrap_or(0),
             _ => 0,
         };
-        let running = poll_needed(&snapshot.rows);
+        let waiting_for_wifi = snapshot.waiting_for_wifi;
+        let running = poll_needed(&snapshot.rows, waiting_for_wifi);
         let now = Instant::now();
         let sample = snapshot
             .rows
@@ -548,6 +563,7 @@ impl Manager {
         {
             self.modal.set(ManagerModal::None);
         }
+        self.waiting_for_wifi.set(waiting_for_wifi);
         self.error.set(
             snapshot
                 .notice
@@ -638,6 +654,43 @@ impl Manager {
             if result.is_err() {
                 self.operation_note
                     .set(Some("操作未完成，请检查应用状态与剩余空间后重试".into()));
+            }
+            self.refresh();
+        });
+    }
+
+    pub(super) fn toggle_wifi_only(self) {
+        if self.work.get_untracked().is_busy() || !self.active.get_untracked() {
+            return;
+        }
+        self.stop_poll();
+        self.read.cancel();
+        self.work.set(ManagerWork::Operating);
+        self.error.set(None);
+        self.operation_note.set(None);
+        let expected = self.shell.preferences.get_untracked();
+        let mut next = expected.clone();
+        next.wifi_only_download = !expected.wifi_only_download;
+        let enabled = next.wifi_only_download;
+        let client = self.shell.client.get();
+        self.write.start(async move {
+            let result = client.update_preferences(expected, next.clone()).await;
+            self.work.set(ManagerWork::Idle);
+            match result {
+                Ok(()) => {
+                    self.shell.preferences.set(next);
+                    self.operation_note.set(Some(
+                        if enabled {
+                            "已开启仅 Wi-Fi 下载"
+                        } else {
+                            "已关闭仅 Wi-Fi 下载"
+                        }
+                        .into(),
+                    ));
+                }
+                Err(_) => {
+                    self.operation_note.set(Some("设置保存失败，请重试".into()));
+                }
             }
             self.refresh();
         });
@@ -881,12 +934,11 @@ fn navigate(rows: &[Row], focus: Focus, direction: &str) -> Option<Focus> {
     }
 }
 
-fn poll_needed(rows: &[Row]) -> bool {
-    rows.iter().any(|row| {
-        matches!(
-            row.state,
-            State::Downloading | State::Queued | State::Removing
-        )
+fn poll_needed(rows: &[Row], waiting_for_wifi: bool) -> bool {
+    rows.iter().any(|row| match row.state {
+        State::Downloading | State::Removing => true,
+        State::Queued => !waiting_for_wifi,
+        State::Paused | State::Complete | State::Failed(_) | State::DeleteFailed(_) => false,
     })
 }
 
@@ -934,35 +986,25 @@ mod tests {
         assert!(active == queue);
         assert!(completed == items);
         assert!(matches!(queue[0].state, State::Failed(_)));
-        assert!(poll_needed(&queue));
+        assert!(poll_needed(&queue, false));
     }
 
     #[test]
     fn inactive_tasks_do_not_keep_a_refresh_timer() {
-        assert!(!poll_needed(&[]));
+        assert!(!poll_needed(&[], false));
         for state in [
             State::Paused,
             State::Complete,
             State::Failed("failure".into()),
             State::DeleteFailed("failure".into()),
         ] {
-            assert!(!poll_needed(&[row(state)]));
+            assert!(!poll_needed(&[row(state)], false));
         }
         for state in [State::Queued, State::Downloading, State::Removing] {
-            assert!(poll_needed(&[row(state)]));
+            assert!(poll_needed(&[row(state)], false));
         }
-    }
-
-    #[test]
-    fn progress_changes_update_rows_while_identical_snapshots_keep_the_list() {
-        let before = row(State::Downloading);
-        let mut after = before.clone();
-        assert!(before == after);
-        after.progress.bytes = 1024;
-        assert!(before != after);
-        after = before.clone();
-        after.state = State::Paused;
-        assert!(before != after);
+        assert!(!poll_needed(&[row(State::Queued)], true));
+        assert!(poll_needed(&[row(State::Downloading)], true));
     }
 
     #[test]

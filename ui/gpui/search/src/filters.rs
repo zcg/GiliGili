@@ -35,8 +35,78 @@ enum Choice {
     ArticleZone(ArticleRegion),
 }
 
-type Choices = &'static [(&'static str, Choice)];
 use Choice::*;
+
+#[derive(Clone, Copy)]
+enum Options {
+    Static(&'static [(&'static str, Choice)]),
+    Duration,
+    VideoZone,
+    UserType,
+    UserSort,
+    ArticleZone,
+}
+
+impl Options {
+    fn placeholder(self) -> &'static str {
+        match self {
+            Self::Static(choices) => choices[0].0,
+            Self::Duration => "全部时长",
+            Self::VideoZone | Self::ArticleZone => "全部分区",
+            Self::UserType => "全部用户",
+            Self::UserSort => "默认排序",
+        }
+    }
+
+    fn selected_label(self, selected: Choice) -> Option<&'static str> {
+        if selected == Default {
+            return None;
+        }
+        match (self, selected) {
+            (Self::Static(choices), _) => choices
+                .iter()
+                .find_map(|&(title, choice)| (choice == selected).then_some(title)),
+            (Self::Duration, Duration(value)) => Some(value.label()),
+            (Self::VideoZone, VideoZone(value)) => Some(value.label()),
+            (Self::UserType, UserType(value)) => Some(value.label()),
+            (Self::UserSort, UserSort(value)) => Some(value.label()),
+            (Self::ArticleZone, ArticleZone(value)) => Some(value.label()),
+            _ => None,
+        }
+    }
+
+    fn entries(self) -> Vec<(&'static str, Choice)> {
+        let mut items = Vec::new();
+        match self {
+            Self::Static(choices) => items.extend_from_slice(choices),
+            Self::Duration => {
+                items.push((self.placeholder(), Default));
+                items.extend(VideoDuration::ALL.into_iter().map(|v| (v.label(), Duration(v))));
+            }
+            Self::VideoZone => {
+                items.push((self.placeholder(), Default));
+                items.extend(VideoRegion::ALL.into_iter().map(|v| (v.label(), VideoZone(v))));
+            }
+            Self::UserType => {
+                items.push((self.placeholder(), Default));
+                items.extend(UserKind::ALL.into_iter().map(|v| (v.label(), UserType(v))));
+            }
+            Self::UserSort => {
+                items.push((self.placeholder(), Default));
+                items.extend(UserSortOrder::ALL.into_iter().map(|v| (v.label(), UserSort(v))));
+            }
+            Self::ArticleZone => {
+                items.push((self.placeholder(), Default));
+                items.extend(ArticleRegion::ALL.into_iter().map(|v| (v.label(), ArticleZone(v))));
+            }
+        }
+        items
+    }
+
+    fn has_date_range(self) -> bool {
+        matches!(self, Self::Static(choices) if choices.iter().any(|(_, option)| *option == DateRange))
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Control {
@@ -44,115 +114,45 @@ enum Control {
     Sort,
 }
 
-const FILTERS: &[(Category, Control, Choices)] = &[
+const FILTERS: &[(Category, Control, Options)] = &[
     (
         Category::All,
         Control::Sort,
-        &[
+        Options::Static(&[
             ("默认排序", Default),
             ("播放量", Sort(ContentSort::Views)),
             ("发布时间", Sort(ContentSort::Published)),
             ("弹幕量", Sort(ContentSort::Danmaku)),
             ("收藏量", Sort(ContentSort::Favorites)),
             ("评论量", Sort(ContentSort::Comments)),
-        ],
+        ]),
     ),
-    (
-        Category::All,
-        Control::Filter("视频时长"),
-        &[
-            ("全部时长", Default),
-            ("0–10 分钟", Duration(VideoDuration::UnderTenMinutes)),
-            ("10–30 分钟", Duration(VideoDuration::TenToThirtyMinutes)),
-            ("30–60 分钟", Duration(VideoDuration::ThirtyToSixtyMinutes)),
-            ("60 分钟以上", Duration(VideoDuration::OverSixtyMinutes)),
-        ],
-    ),
-    (
-        Category::All,
-        Control::Filter("视频分区"),
-        &[
-            ("全部分区", Default),
-            ("动画", VideoZone(VideoRegion::Animation)),
-            ("番剧", VideoZone(VideoRegion::Bangumi)),
-            ("国创", VideoZone(VideoRegion::ChineseAnimation)),
-            ("音乐", VideoZone(VideoRegion::Music)),
-            ("舞蹈", VideoZone(VideoRegion::Dance)),
-            ("游戏", VideoZone(VideoRegion::Games)),
-            ("知识", VideoZone(VideoRegion::Knowledge)),
-            ("科技", VideoZone(VideoRegion::Technology)),
-            ("运动", VideoZone(VideoRegion::Sports)),
-            ("汽车", VideoZone(VideoRegion::Cars)),
-            ("生活", VideoZone(VideoRegion::Life)),
-            ("美食", VideoZone(VideoRegion::Food)),
-            ("动物", VideoZone(VideoRegion::Animals)),
-            ("鬼畜", VideoZone(VideoRegion::Kichiku)),
-            ("时尚", VideoZone(VideoRegion::Fashion)),
-            ("资讯", VideoZone(VideoRegion::News)),
-            ("娱乐", VideoZone(VideoRegion::Entertainment)),
-            ("影视", VideoZone(VideoRegion::Film)),
-            ("纪录片", VideoZone(VideoRegion::Documentaries)),
-            ("电影", VideoZone(VideoRegion::Movies)),
-            ("电视剧", VideoZone(VideoRegion::Series)),
-        ],
-    ),
+    (Category::All, Control::Filter("视频时长"), Options::Duration),
+    (Category::All, Control::Filter("视频分区"), Options::VideoZone),
     (
         Category::All,
         Control::Filter("发布时间"),
-        &[
+        Options::Static(&[
             ("全部日期", Default),
             ("最近一天", Recent(1)),
             ("最近一周", Recent(7)),
             ("最近半年", Recent(180)),
             ("自定义日期", DateRange),
-        ],
+        ]),
     ),
-    (
-        Category::User,
-        Control::Filter("用户类型"),
-        &[
-            ("全部用户", Default),
-            ("UP 主", UserType(UserKind::Creator)),
-            ("普通用户", UserType(UserKind::Regular)),
-            ("认证用户", UserType(UserKind::Verified)),
-        ],
-    ),
-    (
-        Category::User,
-        Control::Sort,
-        &[
-            ("默认排序", Default),
-            ("粉丝数从高到低", UserSort(UserSortOrder::MostFollowers)),
-            ("粉丝数从低到高", UserSort(UserSortOrder::FewestFollowers)),
-            ("等级从高到低", UserSort(UserSortOrder::HighestLevel)),
-            ("等级从低到高", UserSort(UserSortOrder::LowestLevel)),
-        ],
-    ),
-    (
-        Category::Article,
-        Control::Filter("专栏分区"),
-        &[
-            ("全部分区", Default),
-            ("动画", ArticleZone(ArticleRegion::Animation)),
-            ("游戏", ArticleZone(ArticleRegion::Games)),
-            ("影视", ArticleZone(ArticleRegion::Film)),
-            ("生活", ArticleZone(ArticleRegion::Life)),
-            ("兴趣", ArticleZone(ArticleRegion::Interests)),
-            ("轻小说", ArticleZone(ArticleRegion::LightNovels)),
-            ("科技", ArticleZone(ArticleRegion::Technology)),
-            ("笔记", ArticleZone(ArticleRegion::Notes)),
-        ],
-    ),
+    (Category::User, Control::Filter("用户类型"), Options::UserType),
+    (Category::User, Control::Sort, Options::UserSort),
+    (Category::Article, Control::Filter("专栏分区"), Options::ArticleZone),
     (
         Category::Article,
         Control::Sort,
-        &[
+        Options::Static(&[
             ("综合排序", Default),
             ("最新发布", Sort(ContentSort::Published)),
             ("最多点击", Sort(ContentSort::Views)),
             ("最多喜欢", Sort(ContentSort::Likes)),
             ("最多评论", Sort(ContentSort::Comments)),
-        ],
+        ]),
     ),
 ];
 
@@ -233,10 +233,10 @@ impl SearchFilters {
     }
 
     fn reset(&mut self, category: Category, window: &mut Window, cx: &mut App) {
-        for ((group, _, choices), choice) in FILTERS.iter().zip(&mut self.selected) {
+        for ((group, _, options), choice) in FILTERS.iter().zip(&mut self.selected) {
             if *group == category {
                 *choice = Default;
-                if choices.iter().any(|(_, option)| *option == DateRange) {
+                if options.has_date_range() {
                     self.dates.update(cx, |dates, cx| {
                         dates.set_date(Date::Range(None, None), window, cx);
                     });
@@ -297,16 +297,14 @@ impl SearchFilters {
     ) -> FilterBar {
         let mut row = FilterBar::wrapping();
         let mut sort = None;
-        for (index, &(group, control, choices)) in FILTERS.iter().enumerate() {
+        for (index, &(group, control, options)) in FILTERS.iter().enumerate() {
             if group != category {
                 continue;
             }
             let selected = self.selected[index];
             let selection = FilterSelection::ValueOnly {
-                placeholder: choices[0].0,
-                selected: choices.iter().find_map(|&(title, choice)| {
-                    (choice != Default && choice == selected).then_some(title)
-                }),
+                placeholder: options.placeholder(),
+                selected: options.selected_label(selected),
             };
             let id = ("search-filter", index);
             let button = match control {
@@ -318,7 +316,7 @@ impl SearchFilters {
             let view = cx.weak_entity();
             let button = button.dropdown_menu_with_anchor(anchor, move |mut menu, _, _| {
                 menu = menu.scrollable(true).max_h(px(288.));
-                for &(title, choice) in choices {
+                for (title, choice) in options.entries() {
                     let view = view.clone();
                     menu = menu.item(PopupMenuItem::new(title).checked(choice == selected).on_click(
                         move |_, _, cx| {

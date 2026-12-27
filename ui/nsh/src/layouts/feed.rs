@@ -2,10 +2,7 @@ use crate::{
     kit::media::TileMetrics,
     policy::{UiContext, UiFamily, WindowClass},
 };
-use ui_model::{
-    grid::{CardDensity, GridKind},
-    navigation::NavigationLayout,
-};
+use ui_model::grid::{CardDensity, GridKind};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Geometry {
@@ -34,7 +31,6 @@ impl Geometry {
     pub(crate) fn from_policy(
         ctx: UiContext,
         portrait: bool,
-        layout: NavigationLayout,
         primary_count: usize,
         density: CardDensity,
     ) -> Self {
@@ -46,7 +42,6 @@ impl Geometry {
             } else {
                 GridKind::Home
             },
-            layout,
             primary_count,
             density,
             None,
@@ -57,13 +52,12 @@ impl Geometry {
         inset: f32,
         ctx: UiContext,
         kind: GridKind,
-        layout: NavigationLayout,
         primary_count: usize,
         density: CardDensity,
         previous: Option<u16>,
     ) -> Self {
         let portrait = kind == GridKind::Posters;
-        let bottom = primary_count > 0 && ctx.uses_bottom_nav(layout, primary_count);
+        let bottom = primary_count > 0 && ctx.uses_bottom_nav();
         let compact = ctx.window == WindowClass::Compact;
         let rail = if bottom || primary_count == 0 {
             0.
@@ -154,15 +148,7 @@ mod tests {
                 Inset::ZERO,
                 Some(800.),
             );
-            let grid = Geometry::for_pane(
-                0.,
-                ctx,
-                GridKind::Live,
-                NavigationLayout::Sidebar,
-                7,
-                CardDensity::Standard,
-                None,
-            );
+            let grid = Geometry::for_pane(0., ctx, GridKind::Live, 7, CardDensity::Standard, None);
             assert_eq!(grid.columns, expected);
             assert!(grid.width >= GridKind::Live.minimum_width(CardDensity::Standard.widths().0));
         }
@@ -185,7 +171,6 @@ mod tests {
                 0.,
                 ctx,
                 GridKind::Live,
-                NavigationLayout::Sidebar,
                 7,
                 CardDensity::Standard,
                 Some(previous),
@@ -208,13 +193,7 @@ mod tests {
             Inset::ZERO,
             Some(800.),
         );
-        let grid = Geometry::from_policy(
-            ctx,
-            false,
-            NavigationLayout::Sidebar,
-            7,
-            CardDensity::Standard,
-        );
+        let grid = Geometry::from_policy(ctx, false, 7, CardDensity::Standard);
         assert_eq!(grid.columns, 4);
         assert_eq!(grid.margin + ctx.rail_width(), 175.);
         assert_eq!(grid.spacing, 6.);

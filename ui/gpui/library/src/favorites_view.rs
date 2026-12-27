@@ -221,7 +221,7 @@ impl Source {
             {
                 return Err(RequestError::Unavailable(format!("最多可以手动排序 {limit} 个内容。")));
             }
-            let end = result.complete() || !result.has_more;
+            let end = result.complete || !result.has_more;
             items.extend(result.items);
             if end {
                 self.filter_season(&mut items);
@@ -1912,7 +1912,7 @@ impl FavoritesView {
             }
             input
         });
-        let public = folder.as_ref().is_none_or(Folder::is_public);
+        let public = folder.as_ref().is_none_or(|folder| folder.public);
         let cover = folder.as_ref().and_then(|folder| folder.cover.clone());
         self.panel = Some(Panel::Editor(Editor {
             folder,
@@ -2054,7 +2054,7 @@ impl FavoritesView {
     fn confirm_folder_deletion(&self, id: NonZeroU64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(folder) = self
             .owned_folder()
-            .filter(|folder| self.folder_id() == Some(id) && folder.id == id && !folder.is_default())
+            .filter(|folder| self.folder_id() == Some(id) && folder.id == id && !folder.default_folder)
         else {
             return;
         };

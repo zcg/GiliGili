@@ -117,6 +117,92 @@ impl Browser {
         self.remove_cards_inner(|card| keys.contains(&card.target.key()), rewind_forward)
     }
 
+    pub(in crate::features) fn watch_later_changed(self) {
+        self.invalidate_creators(watch_later);
+    }
+
+    pub(super) fn watch_later_removed(self, key: &str) {
+        self.remove_watch_later_where(|card| card.target.key() == key);
+    }
+
+    pub(in crate::features) fn watch_later_removed_video(self, bvid: &app_core::links::Bvid) {
+        self.remove_watch_later_where(|card| {
+            matches!(&card.target, Target::Online(link) if link.id.bvid().as_deref() == Some(bvid))
+        });
+    }
+
+    pub(in crate::features) fn has_watch_later_video(self, bvid: &app_core::links::Bvid) -> bool {
+        let matches_bvid = |card: &Card| matches!(&card.target, Target::Online(link) if link.id.bvid().as_deref() == Some(bvid));
+        if self.route.with_untracked(watch_later)
+            && self
+                .rows
+                .with(|rows| rows.items.iter().any(|c| matches_bvid(c)))
+        {
+            return true;
+        }
+        self.mine_state.has_later(matches_bvid)
+    }
+
+    fn remove_watch_later_where(self, remove: impl Fn(&Card) -> bool) {
+        self.invalidate_creators(watch_later);
+        self.mine_state.remove_later(&remove);
+        if !self.route.with_untracked(watch_later) {
+            return;
+        }
+        if self.load.with_untracked(FeedLoad::is_loading) {
+            self.request.cancel();
+            self.load.set(FeedLoad::Idle);
+        }
+        self.remove_cards_inner(remove, false);
+    }
+
+    pub(super) fn remove_watch_later(self, index: usize) {
+        if !self.shell.secure_storage || !self.route.with_untracked(watch_later) {
+            return;
+        }
+        let Some(card) = self.rows.with(|rows| rows.items.get(index).cloned()) else {
+            return;
+        };
+        let Target::Online(link) = card.target.clone() else {
+            return;
+        };
+        let key = card.target.key();
+        let mut inserted = false;
+        self.watch_later_removing.update(|keys| {
+            inserted = keys.insert(key.clone());
+        });
+        if !inserted {
+            return;
+        }
+        let epoch = self.shell.identity_epoch.get_untracked();
+        let client = self.shell.client.get();
+        let removing = self.watch_later_removing;
+        self.shell.owner.run(|| {
+            spawn(async move {
+                let result = client
+                    .write(move |app| {
+                        let uid = mobile_client::catalog::engagement::interaction_account(app)?;
+                        mobile_client::catalog::engagement::remove_watch_later(app, &link.id, uid)
+                    })
+                    .await;
+                removing.update(|keys| {
+                    keys.remove(&key);
+                });
+                if self.shell.identity_epoch.get_untracked() != epoch {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        self.watch_later_removed(&key);
+                        self.notify("已移出稍后再看");
+                    }
+                    Err(RequestError::SignIn(_)) => self.sheet.set(Some(Sheet::Account)),
+                    Err(error) => self.notify(describe(&error)),
+                }
+            });
+        });
+    }
+
     fn remove_cards(self, remove: impl Fn(&Card) -> bool) {
         self.remove_cards_inner(remove, false);
     }
@@ -166,7 +252,10 @@ impl Browser {
         };
         if let Focus::Card(i) = self.focus.get_untracked() {
             if count == 0 {
-                self.focus.set(Focus::Filter(0));
+                let filter = self
+                    .route
+                    .with_untracked(|route| focus_range(self, route).map_or(0, |r| r.0));
+                self.focus.set(Focus::Filter(filter));
             } else {
                 let next = restore(i);
                 self.focus.set(Focus::Card(next));
@@ -187,6 +276,10 @@ impl Browser {
         }
         removed.len()
     }
+}
+
+pub(super) fn watch_later(route: &Browse) -> bool {
+    matches!(route, Browse::Library(Query::WatchLater { .. }, _))
 }
 
 pub(super) fn history(route: &Browse) -> bool {
@@ -347,7 +440,7 @@ pub(super) fn select(b: Browser, index: usize) {
     }
 }
 
-pub(super) fn bar(b: Browser, inline: bool) -> View {
+pub(super) fn bar(b: Browser) -> View {
     let ctx = b.shell.ui_ctx;
     let secure = b.shell.secure_storage;
     let count = sections(secure);
@@ -363,17 +456,9 @@ pub(super) fn bar(b: Browser, inline: bool) -> View {
         .items_center()
         .justify_center()
         .flex_none()
-        .h(move || {
-            px(if inline {
-                ctx.get().top_bar_height() - 2.
-            } else if ctx.get().is_tv() {
-                56.
-            } else {
-                46.
-            })
-        })
+        .h(px(46.))
         .bg(tokens::CHROME)
-        .when(!inline, |v| v.border_b_1())
+        .border_b_1()
         .border_color(tokens::hairline)
         .pl(move || px(b.left_inset() + if compact() { 4. } else { 14. }))
         .pr(move || px(ctx.get().overscan_padding().right + if compact() { 4. } else { 14. }))

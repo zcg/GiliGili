@@ -74,11 +74,11 @@ pub struct LinkPlayback {
 }
 
 pub fn room_from_url(url: &url::Url) -> Option<NonZeroU64> {
-    if url.host_str()? != "live.bilibili.com" {
+    if url.host_str()? != "live.bilibili.com" || url.port().is_some() {
         return None;
     }
     let room = url.path().trim_matches('/');
-    room.strip_prefix("blanc/").unwrap_or(room).parse().ok()
+    app_core::links::number(room.strip_prefix("blanc/").unwrap_or(room))
 }
 
 pub fn video_card_preview(
@@ -394,5 +394,22 @@ mod tests {
             )),
         );
         assert_eq!(description_markup("file://path/00:15 bilibili://unsupported/123"), None);
+    }
+
+    #[test]
+    fn live_room_urls_reject_explicit_ports_and_signed_ids() {
+        assert_eq!(
+            room_from_url(&Url::parse("https://live.bilibili.com/blanc/42?from=app").unwrap()),
+            NonZeroU64::new(42)
+        );
+        for invalid in [
+            "https://live.bilibili.com:8443/42",
+            "https://live.bilibili.com/+42",
+            "https://live.bilibili.com/0",
+            "https://live.bilibili.com/42/43",
+        ] {
+            let url = Url::parse(invalid).unwrap();
+            assert_eq!(room_from_url(&url), None, "{invalid}");
+        }
     }
 }

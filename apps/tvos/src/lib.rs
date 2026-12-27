@@ -4,19 +4,31 @@ mod credentials;
 #[cfg(target_os = "ios")]
 mod documents;
 mod video;
-pub use native_overlay::{giligili_plan_comments, picture::giligili_picture_size};
+pub use native_overlay::{
+    giligili_next_motion, giligili_plan_comments, picture::giligili_picture_size,
+};
 
 use nsh_core::element::{Appearance, Root};
+use nsh_engine::HostCall;
 use nsh_platform_ios::{AppView, SurfaceOptions};
 use objc2::MainThreadMarker;
 use objc2_ui_kit::UIView;
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     ffi::{CStr, c_char},
     path::PathBuf,
     ptr,
     rc::Rc,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
+
+static CAN_ROTATE: AtomicBool = AtomicBool::new(false);
+static ROTATE_ID: AtomicU64 = AtomicU64::new(1);
+static ROTATE_CALLS: Mutex<Option<HashMap<u64, HostCall>>> = Mutex::new(None);
 
 struct Log;
 impl log::Log for Log {
@@ -75,6 +87,7 @@ pub unsafe extern "C" fn giligili_install(
     };
     let view = AppView::new(mtm, bounds, options);
     let host = view.host();
+    CAN_ROTATE.store(!TV, Ordering::Relaxed);
     let params = json!({
         "tv": TV,
         "device_kind": if TV { "apple_tv" } else { "handheld" },
@@ -86,6 +99,7 @@ pub unsafe extern "C" fn giligili_install(
         "audio_disconnect": true,
         "playback_tuning": true,
         "caption_drag": true,
+        "can_rotate": !TV,
         "clipboard": !TV,
         "system_menu": TV,
         "fullscreen_input": TV,
@@ -95,7 +109,9 @@ pub unsafe extern "C" fn giligili_install(
         return ptr::null_mut();
     }
     host.handle("giligili.getEnvironment", move |call| {
-        call.resolve(environment.clone());
+        let mut current = environment.clone();
+        current["can_rotate"] = Value::Bool(CAN_ROTATE.load(Ordering::Relaxed));
+        call.resolve(current);
     });
     host.handle("giligili.codecs", |call| {
         call.resolve(json!(["video/hevc", "video/avc"]))
@@ -110,11 +126,11 @@ pub unsafe extern "C" fn giligili_install(
         }
         call.resolve(Value::Null);
     });
+    let parent_id = std::ptr::from_ref(parent) as usize;
     #[cfg(target_os = "ios")]
     {
-        let id = std::ptr::from_ref(parent) as usize;
         host.handle("giligili.exportSettings", move |call| {
-            documents::export(id, call)
+            documents::export(parent_id, call)
         });
     }
     host.handle("giligili.secure", |call| {
@@ -124,9 +140,43 @@ pub unsafe extern "C" fn giligili_install(
         unsafe { giligili_account_privacy(call.data().as_bool().unwrap_or(false)) };
         call.resolve(Value::String("privacy-shield".into()));
     });
-    for method in ["giligili.fullscreen", "giligili.finish"] {
-        host.handle(method, |call| call.resolve(Value::Null));
-    }
+    host.handle("giligili.fullscreen", move |call| {
+        unsafe extern "C" {
+            fn giligili_fullscreen(parent: usize, active: bool);
+        }
+        let active = call.data().as_bool().unwrap_or(false);
+        unsafe { giligili_fullscreen(parent_id, active) };
+        call.resolve(Value::Null);
+    });
+    host.handle("giligili.rotate", move |call| {
+        let mode = match call.data() {
+            Value::Bool(true) => Some("toggle"),
+            Value::String(s) => match s.as_str() {
+                "toggle" => Some("toggle"),
+                "landscape" => Some("landscape"),
+                "portrait" => Some("portrait"),
+                "lock" => Some("lock"),
+                "unlock" => Some("unlock"),
+                "release" => Some("release"),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(mode) = mode else {
+            call.resolve(Value::Bool(false));
+            return;
+        };
+        let id = ROTATE_ID.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut pending = ROTATE_CALLS.lock().unwrap_or_else(|e| e.into_inner());
+            pending.get_or_insert_with(HashMap::new).insert(id, call);
+        }
+        unsafe extern "C" {
+            fn giligili_rotate_request(id: u64, parent: usize, bytes: *const u8, length: usize);
+        }
+        unsafe { giligili_rotate_request(id, parent_id, mode.as_ptr(), mode.len()) };
+    });
+    host.handle("giligili.finish", |call| call.resolve(Value::Null));
     view.set_ui_scale(UI_SCALE as f32);
     view.set_font_scale(Some(1.0));
     view.register_component("giligili.video", Rc::new(video::make));
@@ -135,7 +185,7 @@ pub unsafe extern "C" fn giligili_install(
         .app_id(if TV { "io.github.giligili.tv" } else { "io.github.giligili.ios" })
         .appearance(Appearance::Dark)
         .capabilities_json(r#"{
-          "host":["giligili.environment","giligili.getEnvironment","giligili.key","giligili.keyUp","giligili.shortcut","giligili.codecs","giligili.fullscreen","giligili.finish","giligili.secure","giligili.exportSettings","giligili.canBack"],
+          "host":["giligili.environment","giligili.getEnvironment","giligili.key","giligili.keyUp","giligili.shortcut","giligili.codecs","giligili.fullscreen","giligili.rotate","giligili.canRotate","giligili.finish","giligili.secure","giligili.exportSettings","giligili.canBack"],
           "picker":true,
           "clipboard":true,
           "webview":{"hosts":[]},
@@ -143,6 +193,30 @@ pub unsafe extern "C" fn giligili_install(
           "network":{"hosts":["hdslb.com","*.hdslb.com"]}
         }"#));
     Box::into_raw(Box::new(view))
+}
+
+/// # Safety
+/// The handle must come from giligili_install and still be owned by GiliGiliController.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn giligili_can_rotate(host: *mut AppView, allowed: bool) {
+    CAN_ROTATE.store(allowed, Ordering::Relaxed);
+    if host.is_null() {
+        return;
+    }
+    let view = unsafe { &*host };
+    let _ = view.host().send("giligili.canRotate", Value::Bool(allowed));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn giligili_rotate_result(request: u64, ok: bool) {
+    let call = ROTATE_CALLS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|pending| pending.remove(&request));
+    if let Some(call) = call {
+        call.resolve(Value::Bool(ok));
+    }
 }
 
 /// # Safety

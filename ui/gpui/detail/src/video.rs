@@ -19,9 +19,9 @@ use app_core::{
 use chrono::{DateTime, Local};
 use gpui_kit::{
     Animation, AnimationExt, AnyElement, App, AvailableSpace, ClipboardItem, Context, Div, FocusHandle,
-    FontWeight, Task, Window,
+    FontWeight, IntoElement, RenderOnce, Task, Window,
     component::{
-        ActiveTheme, Disableable, Icon, WindowExt,
+        ActiveTheme, Disableable, FocusableExt, Icon, Sizable, WindowExt,
         button::{Button, ButtonVariants},
     },
     canvas, div, size,
@@ -171,10 +171,11 @@ pub(super) enum ActionSite {
 }
 
 impl ActionSite {
-    pub(super) fn palette(self, page: ui::Palette) -> ui::Palette {
+    pub(super) fn palette(self, view: &DetailView) -> ui::Palette {
         match self {
-            Self::Video => page,
-            Self::Sidebar | Self::Fullscreen => page.player(),
+            Self::Video => view.palette,
+            Self::Sidebar => view.sidebar_palette(),
+            Self::Fullscreen => view.palette.player(),
         }
     }
 }
@@ -183,6 +184,7 @@ struct ActionButtons {
     more: FocusHandle,
     details: FocusHandle,
     share: FocusHandle,
+    cache: FocusHandle,
     like: FocusHandle,
     coin: FocusHandle,
     favorite: FocusHandle,
@@ -200,6 +202,7 @@ impl DetailView {
             more: cx.focus_handle(),
             details: cx.focus_handle(),
             share: cx.focus_handle(),
+            cache: cx.focus_handle(),
             like: cx.focus_handle(),
             coin: cx.focus_handle(),
             favorite: cx.focus_handle(),
@@ -414,7 +417,7 @@ impl DetailView {
                     .map(|date| date.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string());
                 let part = self.interaction.active_title().map(str::to_owned).or_else(|| {
                     self.selected_part()
-                        .filter(|_| video.parts().len() > 1)
+                        .filter(|_| video.parts.len() > 1)
                         .map(|part| format!("第 {part} P"))
                 });
                 let stats = video.stats.as_ref();
@@ -528,33 +531,18 @@ impl DetailView {
         video.owner_id.filter(|&owner| self.can_follow_owner(owner)).map(|_| {
             let following = self.owner_following();
             let busy = self.owner_follow_pending();
-            let accent = rgb(palette.accent);
-            let button =
-                ui::chip("follow-owner", if following { "已关注" } else { "关注" }, !following, palette)
-                    .flex_none()
-                    .h(px(24.))
-                    .px_2()
-                    .rounded(px(5.))
-                    .text_xs()
-                    .border_1()
-                    .when(!following, |button| {
-                        button
-                            .bg(accent.opacity(0.14))
-                            .border_color(accent.opacity(0.32))
-                            .text_color(rgb(palette.selection_ink()))
-                    })
-                    .when(following, |button| {
-                        button
-                            .bg(palette.subtle_fill())
-                            .border_color(palette.panel_border().opacity(0.45))
-                            .text_color(rgb(palette.muted))
-                    })
-                    .disabled(busy)
-                    .toggled(following)
-                    .on_click(cx.listener(|view, event, window, cx| {
-                        ui_kit::ui::player::input::focus_after_pointer(event, &view.focus, window, cx);
-                        view.toggle_owner_follow(window, cx);
-                    }));
+            let button = follow_chip(
+                "follow-owner",
+                if following { "已关注" } else { "关注" },
+                following,
+                palette,
+            )
+            .disabled(busy)
+            .toggled(following)
+            .on_click(cx.listener(|view, event, window, cx| {
+                ui_kit::ui::player::input::focus_after_pointer(event, &view.focus, window, cx);
+                view.toggle_owner_follow(window, cx);
+            }));
             self.shortcut_hints.beside(Shortcut::ToggleOwnerFollow, button, cx)
         })
     }
@@ -593,7 +581,7 @@ impl DetailView {
                 palette,
                 cx,
             ));
-        if let Some(aid) = video.aid() {
+        if let Some(aid) = video.aid {
             ids = ids.child(self.copy_video_button(
                 "copy-av",
                 "av",
@@ -664,7 +652,7 @@ impl DetailView {
                                 .when(compact, |caption| caption.text_xs()),
                         )
                         .child(
-                            self.video_button("retry-tags", "重试标签", false)
+                            ui::button("retry-tags", "重试标签", false)
                                 .on_click(cx.listener(|view, _, _, cx| view.load_video_tags(cx))),
                         ),
                 ),
@@ -1071,10 +1059,6 @@ impl DetailView {
             .flatten()
     }
 
-    fn video_button(&self, id: impl Into<gpui_kit::ElementId>, label: &str, selected: bool) -> Button {
-        ui::button(id, label, selected)
-    }
-
     pub(super) fn tool_button(
         &self,
         id: impl Into<gpui_kit::ElementId>,
@@ -1142,8 +1126,91 @@ fn fade_in<E: IntoElement + Styled + 'static>(
         .into_any_element()
 }
 
+pub(super) fn follow_chip(
+    id: &'static str,
+    label: impl Into<gpui_kit::SharedString>,
+    following: bool,
+    palette: ui::Palette,
+) -> Button {
+    let accent = rgb(palette.accent);
+    ui::chip(id, label, !following, palette)
+        .flex_none()
+        .h(px(24.))
+        .px_2()
+        .rounded(px(5.))
+        .text_xs()
+        .border_1()
+        .when(!following, |button| {
+            button
+                .bg(accent.opacity(0.14))
+                .border_color(accent.opacity(0.32))
+                .text_color(rgb(palette.selection_ink()))
+        })
+        .when(following, |button| {
+            button
+                .bg(palette.subtle_fill())
+                .border_color(palette.panel_border().opacity(0.45))
+                .text_color(rgb(palette.muted))
+        })
+}
+
 fn button_row() -> Div {
     div().flex().flex_wrap().items_center().gap_2()
+}
+
+const SIDEBAR_ACTION: &str = "sidebar-video-action";
+
+#[derive(IntoElement)]
+struct SidebarActionContent {
+    focus: FocusHandle,
+    palette: ui::Palette,
+    icon: AnyElement,
+    caption: Div,
+}
+
+impl RenderOnce for SidebarActionContent {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let hover = self.palette.hover_fill().opacity(0.7);
+        let focused = self.focus.is_focused(window) && window.last_input_was_keyboard();
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_0p5()
+            .min_w_0()
+            .px(px(5.))
+            .py(px(3.))
+            .rounded(px(6.))
+            .group_hover(SIDEBAR_ACTION, |style| style.bg(hover))
+            .when(focused, |content| {
+                content.bg(hover).shadow(vec![
+                    gpui_kit::BoxShadow::new(px(0.), px(0.), rgb(self.palette.focus_ring()).into())
+                        .spread_radius(px(1.))
+                        .inset(),
+                ])
+            })
+            .child(self.icon)
+            .child(self.caption.text_xs())
+    }
+}
+
+fn sidebar_action_button(
+    button: Button,
+    focus: &FocusHandle,
+    palette: ui::Palette,
+    icon: AnyElement,
+    caption: Div,
+) -> Button {
+    button
+        .small()
+        .group(SIDEBAR_ACTION)
+        .track_focus(focus)
+        .focus_ring(false)
+        .w_full()
+        .h(px(48.))
+        .px_1()
+        .child(SidebarActionContent { focus: focus.clone(), palette, icon, caption })
 }
 
 fn video_icon(name: &str, size: f32) -> Icon {

@@ -1,5 +1,5 @@
 use crate::adapters::DanmakuState;
-use crate::platform::macos::{interrupted, native::host_clock_ns};
+use crate::platform::{interrupted, macos::native::host_clock_ns};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};

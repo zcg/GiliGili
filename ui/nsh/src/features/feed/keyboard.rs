@@ -24,11 +24,7 @@ impl Browser {
                 self.travel(true);
                 return;
             }
-            let Some(action) = self
-                .shell
-                .preferences
-                .with_untracked(|p| p.shortcuts.resolve_app(key))
-            else {
+            let Some(action) = mobile_client::preferences::keyboard::resolve_app(key) else {
                 return;
             };
             if let Some(sheet) = self.sheet.get_untracked() {

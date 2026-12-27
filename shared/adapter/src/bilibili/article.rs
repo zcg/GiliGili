@@ -17,7 +17,9 @@ use super::{
     comments::{Subject, SubjectKind},
     dynamics::{
         DynamicId,
-        read::response::{array, asset, comment_subject, flag, ident, matching_item, number, person},
+        read::response::{
+            array, asset, comment_subject, flag, ident, matching_item, number, person, text,
+        },
     },
     video::VideoAccount,
 };
@@ -235,10 +237,6 @@ fn publish_time(value: &Value) -> Option<String> {
             .format("%Y-%m-%d %H:%M")
             .to_string(),
     )
-}
-
-fn text(value: &Value) -> Option<&str> {
-    value.as_str().filter(|value| !value.trim().is_empty())
 }
 
 fn missing_body() -> RequestError {

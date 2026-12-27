@@ -542,6 +542,26 @@ impl Body {
         });
     }
 
+    fn needs_initial_load(&self) -> bool {
+        match self {
+            Self::Post(_, post, _) => matches!(post, Read::Idle),
+            Self::Topics { results, .. } => matches!(results, Read::Idle),
+            Self::Topic { details, listing, .. } => {
+                matches!(details, Read::Idle)
+                    || (!listing.posts.loaded && listing.posts.request.is_none())
+            }
+            Self::User(_, listing) | Self::Folded(_, listing) => {
+                !listing.posts.loaded && listing.posts.request.is_none()
+            }
+            Self::Feed(_) => false,
+        }
+    }
+
+    fn needs_refresh(&self, content_revision: u64, latest_revision: u64) -> bool {
+        !matches!(self, Self::Feed(_))
+            && (self.needs_initial_load() || content_revision != latest_revision)
+    }
+
     fn reset_inactive(&mut self) {
         match self {
             Self::Post(_, state, _) => *state = Read::Idle,
@@ -920,26 +940,13 @@ impl DynamicsView {
     pub fn activate(&mut self, cx: &mut Context<Self>) {
         self.refresh_local_blocks(cx);
         if self.account_revision != AccountChanges::revision(cx, Purpose::Main) {
-            let feed = matches!(self.body, Body::Feed(_));
-            self.account_changed(!feed, cx);
-            if !feed {
-                return;
-            }
+            self.account_changed(false, cx);
         }
-        let revision = Self::revision(cx);
         if matches!(self.body, Body::Feed(_)) {
             self.resume_feed(cx);
             return;
         }
-        let initial = match &mut self.body {
-            Body::Post(_, post, _) => matches!(post, Read::Idle),
-            Body::Topics { results, .. } => matches!(results, Read::Idle),
-            body => body
-                .listing_mut()
-                .is_some_and(|listing| !listing.posts.loaded && listing.posts.request.is_none()),
-        };
-        if initial || self.content_revision != revision {
-            self.content_revision = revision;
+        if self.body.needs_refresh(self.content_revision, Self::revision(cx)) {
             self.refresh(cx);
         }
     }
@@ -995,7 +1002,17 @@ impl DynamicsView {
                 return true;
             }
         }
-        false
+        self.dismiss_refresh_error(cx)
+    }
+
+    fn sign_in_and_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match LoginTarget::selected(&ui_core::services::application(cx), Purpose::Main) {
+            Ok(target) => login_and_resume(target, window, cx, |view, _, cx| {
+                view.account_changed(false, cx);
+                view.refresh(cx);
+            }),
+            Err(_) => cx.emit(DynamicsEvent::SignIn),
+        }
     }
 
     fn cookie(&self) -> Option<HeaderValue> {
@@ -1019,6 +1036,7 @@ impl DynamicsView {
             self.refresh_feed(cx);
             return;
         }
+        self.content_revision = Self::revision(cx);
         let api = self.api.clone();
         let cookie = self.cookie();
         self.expanded.clear();
@@ -1563,5 +1581,74 @@ mod tests {
             }
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn non_feed_screens_need_refresh_when_idle_stale_or_reset_after_account_sync() {
+        let mut app = gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(0), None);
+        let cx = app.add_empty_window();
+        cx.update(|window, cx| {
+            let initial_revision = DynamicsView::revision(cx);
+
+            let idle_post = Body::Post(
+                DetailTarget::Dynamic(DynamicId(NonZeroU64::MIN)),
+                Read::Idle,
+                Discussion::default(),
+            );
+            assert!(idle_post.needs_refresh(initial_revision, initial_revision));
+
+            let loaded_post = Body::Post(
+                DetailTarget::Dynamic(DynamicId(NonZeroU64::MIN)),
+                Read::Failed(RequestError::Unavailable("loaded".into())),
+                Discussion::default(),
+            );
+            assert!(!loaded_post.needs_refresh(initial_revision, initial_revision));
+
+            let bumped = DynamicsView::note_change(cx);
+            assert!(loaded_post.needs_refresh(initial_revision, bumped));
+            assert!(!loaded_post.needs_refresh(bumped, bumped));
+
+            let query = cx.new(|cx| InputState::new(window, cx));
+            let mut topics = Body::Topics { query, keyword: String::new(), results: Read::Idle };
+            assert!(topics.needs_refresh(bumped, bumped));
+            if let Body::Topics { results, .. } = &mut topics {
+                *results = Read::Ready(Vec::new());
+            }
+            assert!(!topics.needs_refresh(bumped, bumped));
+            topics.reset_inactive();
+            assert!(topics.needs_refresh(bumped, bumped));
+
+            let mut user = Body::User(
+                Person {
+                    id: NonZeroU64::MIN,
+                    name: "u".into(),
+                    avatar: None,
+                },
+                Listing::new(Source::User(NonZeroU64::MIN)),
+            );
+            assert!(user.needs_refresh(bumped, bumped));
+            if let Some(listing) = user.listing_mut() {
+                listing.posts.loaded = true;
+            }
+            assert!(!user.needs_refresh(bumped, bumped));
+            let next = DynamicsView::note_change(cx);
+            assert!(user.needs_refresh(bumped, next));
+            user.reset_inactive();
+            assert!(user.needs_refresh(next, next));
+
+            let mut topic = Body::Topic {
+                topic: Topic { id: NonZeroU64::MIN, name: "t".into() },
+                details: Read::Idle,
+                listing: Listing::new(Source::Topic { id: NonZeroU64::MIN, sort: None }),
+            };
+            assert!(topic.needs_refresh(next, next));
+            if let Body::Topic { details, listing, .. } = &mut topic {
+                *details = Read::Failed(RequestError::Unavailable("x".into()));
+                listing.posts.loaded = true;
+            }
+            assert!(!topic.needs_refresh(next, next));
+            topic.reset_inactive();
+            assert!(topic.needs_refresh(next, next));
+        });
     }
 }

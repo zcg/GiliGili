@@ -5,11 +5,12 @@ use crate::{
     sheet::sheet_row,
     status::Notice,
     tabs::{ScrollableTabs, TabItem},
+    test_support::{find, has_text as contains, node},
     tokens::{self, ControlStyle, UiPalette},
 };
 use nsh_core::{
-    ApproxTextEngine, Core, EventKind, EventPayload, MountBatch, MountItem, ViewProps,
-    element::Root, prelude::*,
+    ApproxTextEngine, Core, EventKind, EventPayload, MountBatch, MountItem, element::Root,
+    prelude::*,
 };
 
 #[component]
@@ -106,28 +107,6 @@ fn mount() -> Result<(Core<ApproxTextEngine>, MountBatch)> {
     Ok((core, batch))
 }
 
-fn find<'a>(batch: &'a MountBatch, label: &str) -> Result<(u32, &'a ViewProps)> {
-    batch
-        .items
-        .iter()
-        .find_map(|item| match item {
-            MountItem::ViewProps { id, props }
-                if props.accessibility.label.as_deref() == Some(label) =>
-            {
-                Some((*id, props.as_ref()))
-            }
-            _ => None,
-        })
-        .ok_or("control missing")
-}
-
-fn contains(batch: &MountBatch, label: &str) -> bool {
-    batch
-        .items
-        .iter()
-        .any(|item| matches!(item, MountItem::Text {text,..} if text.text == label))
-}
-
 #[test]
 fn disabled_button_rejects_activation() -> Result {
     let (mut core, batch) = mount()?;
@@ -184,16 +163,7 @@ fn sign_in_notice_invokes_action() -> Result {
 #[test]
 fn surface_follows_palette_color_and_opacity_changes() -> Result {
     let (mut core, batch) = mount()?;
-    let id = batch
-        .items
-        .iter()
-        .find_map(|item| match item {
-            MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some("surface") => {
-                Some(*id)
-            }
-            _ => None,
-        })
-        .ok_or("surface missing")?;
+    let id = node(&batch, "surface").ok_or("surface missing")?;
     let fill = |batch: &MountBatch| {
         batch.items.iter().find_map(|item| match item {
             MountItem::ViewStyle { id: node, style } if *node == id => Some(style.background_color),
@@ -288,16 +258,7 @@ fn tablet_controls_show_check_and_accent_underline_with_quiet_switch_thumb() -> 
     );
     core.mount_root(&Root::of::<TabletControls>());
     let batch = core.commit().ok_or("missing controls")?;
-    let track = batch
-        .items
-        .iter()
-        .find_map(|item| match item {
-            MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some("track") => {
-                Some(*id)
-            }
-            _ => None,
-        })
-        .ok_or("missing switch")?;
+    let track = node(&batch, "track").ok_or("missing switch")?;
     let thumb = batch
         .items
         .iter()

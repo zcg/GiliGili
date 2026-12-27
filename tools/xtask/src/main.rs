@@ -39,7 +39,7 @@ fn main() -> Result<()> {
                     "--",
                     "mobile",
                     "mpv-apple",
-                    ".mobile/build/mpv",
+                    "outputs/mobile/build/mpv",
                 ])
                 .arg(arch),
         ),
@@ -59,7 +59,7 @@ fn main() -> Result<()> {
             github::stage(repository, branch, commit, Path::new(destination))
         }
         _ => bail!(
-            "Usage: xtask perf ... | xtask mpv apple <arch> | xtask stage <repository> <branch> <commit> <destination> | xtask store | xtask aur ... | xtask bundle ... | xtask build-libmpv <directory>"
+            "Usage: xtask perf ... | xtask mpv apple <arch> | xtask stage <repository> <branch> <commit> <destination> | xtask store | xtask aur ... | xtask bundle ... | xtask build-libmpv <directory> | xtask pack-rife <binary> <source> <target>"
         ),
     }
 }

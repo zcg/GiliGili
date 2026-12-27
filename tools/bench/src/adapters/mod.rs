@@ -59,25 +59,6 @@ pub enum DanmakuState {
 #[cfg(target_os = "macos")]
 pub mod presets;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChromeLoginSource {
-    #[default]
-    Guest,
-    CookieFile,
-    TestProfile,
-    RealProfile,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
-#[serde(rename_all = "kebab-case")]
-pub enum ChromeStartupMode {
-    #[default]
-    Isolated,
-    RealProfileCold,
-    ResidentTabOpen,
-}
-
 #[cfg(target_os = "macos")]
 pub mod chrome;
 

@@ -85,12 +85,12 @@ struct Drawn {
 }
 
 impl Drawn {
-    fn contains(&self, position: Point<Pixels>, sprites: &[Bounds<Pixels>], margin: Pixels) -> bool {
-        self.bounds.dilate(margin).contains(&position)
+    fn contains(&self, position: Point<Pixels>, sprites: &[Bounds<Pixels>]) -> bool {
+        self.bounds.contains(&position)
             && (self.target.is_some()
                 || sprites[self.sprites.clone()]
                     .iter()
-                    .any(|bounds| bounds.dilate(margin).contains(&position)))
+                    .any(|bounds| bounds.contains(&position)))
     }
 }
 
@@ -154,7 +154,7 @@ impl Interaction {
             .drawn
             .iter()
             .rev()
-            .find(|item| item.contains(position, &self.sprites, px(0.)))?;
+            .find(|item| item.contains(position, &self.sprites))?;
         Some(Hover {
             id: item.id?,
             target: item.target,

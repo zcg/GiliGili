@@ -9,7 +9,7 @@ publish.workspace = true
 workspace = true
 
 [features]
-memory-soak = []
+memory-soak = ["media-core/memory-soak", "ui-kit/memory-soak"]
 playback-test = []
 
 [dependencies]
@@ -17,7 +17,6 @@ app-core.workspace = true
 serde.workspace = true
 chrono.workspace = true
 danmaku-core.workspace = true
-dirs.workspace = true
 gpui.workspace = true
 gpui-kit.workspace = true
 http.workspace = true

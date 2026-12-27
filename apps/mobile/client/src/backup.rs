@@ -8,7 +8,6 @@ pub use app_core::backup::MAX_MOBILE_SETTINGS_BYTES as MAX_BYTES;
 const PORTABLE: &[&str] = &[
     "appearance",
     "navigation",
-    "shortcuts",
     "card_density",
     "card_widths",
     "sidebars",
@@ -45,6 +44,7 @@ const PORTABLE: &[&str] = &[
     "opening",
     "ending",
     "end_behavior",
+    "wifi_only_download",
 ];
 
 #[derive(Serialize, Deserialize)]
@@ -260,6 +260,7 @@ mod tests {
         source.live_buffer.mib = 16;
         source.playback_layouts.video = crate::preferences::PlaybackLayout::Theater;
         source.theater_sidebar_open = true;
+        source.wifi_only_download = true;
         let tabs = [
             ui_model::split_sidebar::Tab::Related,
             ui_model::split_sidebar::Tab::Comments,
@@ -278,6 +279,7 @@ mod tests {
             "watch_sync",
             "remember",
             "search",
+            "shortcuts",
         ] {
             assert!(!doc.settings.contains_key(key), "{key}");
             assert!(doc.settings["comments"].get(key).is_none());
@@ -293,6 +295,8 @@ mod tests {
         assert_eq!(copy.live_buffer, source.live_buffer);
         assert_eq!(copy.playback_layouts, source.playback_layouts);
         assert_eq!(copy.theater_sidebar_open, source.theater_sidebar_open);
+        assert!(copy.wifi_only_download);
+        assert!(!reset(&copy).wifi_only_download);
         assert_eq!(copy.split_sidebar, source.split_sidebar);
         assert_eq!(copy.dynamics, source.dynamics);
         assert_eq!(copy.video, current.video);
@@ -312,6 +316,7 @@ mod tests {
         doc["settings"]["watch_sync"] = false.into();
         doc["settings"]["system_media"] = serde_json::json!({"hide_metadata": false});
         doc["settings"]["video"] = serde_json::json!({});
+        doc["settings"]["shortcuts"] = serde_json::json!({"mute": "shift-x", "search": null});
         let next = restore(doc.to_string().as_bytes(), &current).unwrap();
         assert_eq!(next.network, current.network);
         for p in [next, reset(&current)] {

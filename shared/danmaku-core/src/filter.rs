@@ -80,15 +80,6 @@ impl Filter {
             || self.patterns.as_ref().is_some_and(|patterns| patterns.is_match(text))
     }
 
-    pub fn select<'a>(
-        &self,
-        rows: impl IntoIterator<Item = &'a Danmaku>,
-        prefs: &Prefs,
-        uid: Option<UserHash>,
-    ) -> Vec<Group<'a>> {
-        self.select_with_cloud(rows, prefs, uid, None)
-    }
-
     pub fn select_with_cloud<'a>(
         &self,
         rows: impl IntoIterator<Item = &'a Danmaku>,
@@ -207,7 +198,7 @@ mod tests {
         let too_low = Danmaku { mode: Mode::Bottom, ..line(6, 6, "low") };
         let rows = [blocked, duplicate, reverse, colored, black, one, too_low];
         let filter = Filter::compile(&[Rule::Keyword("cad".into())]).unwrap();
-        let cues = filter.select(&rows, &prefs, None);
+        let cues = filter.select_with_cloud(&rows, &prefs, None, None);
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].row.id.get(), 5);
         assert_eq!(cues[0].count, 1);
@@ -225,14 +216,19 @@ mod tests {
             own,
         ];
         let prefs = Prefs { merge: true, ..Prefs::default() };
-        let cues = Filter::default().select(&rows, &prefs, Some(UserHash::new(42)));
+        let cues = Filter::default().select_with_cloud(&rows, &prefs, Some(UserHash::new(42)), None);
         assert_eq!(
             cues.iter()
                 .map(|g| (g.row.id.get(), g.count, g.own))
                 .collect::<Vec<_>>(),
             [(1, 3, false), (9, 1, true), (5, 1, false)]
         );
-        assert_eq!(Filter::default().select(&rows, &Prefs::default(), None).len(), 5);
+        assert_eq!(
+            Filter::default()
+                .select_with_cloud(&rows, &Prefs::default(), None, None)
+                .len(),
+            5
+        );
     }
 
     #[test]

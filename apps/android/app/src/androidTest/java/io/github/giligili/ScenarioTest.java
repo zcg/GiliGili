@@ -5,7 +5,6 @@ import android.app.Instrumentation;
 import android.app.UiAutomation;
 import android.content.Intent;
 import android.graphics.Bitmap;
-import android.graphics.Color;
 import android.graphics.Rect;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
@@ -556,17 +555,7 @@ final class ScenarioTest {
             Bitmap image = screen.takeScreenshot();
             if (image != null) {
                 try {
-                    StringBuilder colors = new StringBuilder();
-                    for (int dy : new int[] { -dyOff, dyOff }) {
-                        for (int dx : new int[] { -dxOff, dxOff }) {
-                            int px = Math.max(0, Math.min(image.getWidth() - 1, cx + dx));
-                            int py = Math.max(0, Math.min(image.getHeight() - 1, cy + dy));
-                            int p = image.getPixel(px, py);
-                            boolean r = Color.red(p) > 150, g = Color.green(p) > 150, b = Color.blue(p) > 150;
-                            colors.append(r && g ? 'Y' : r ? 'R' : g ? 'G' : b ? 'B' : '_');
-                        }
-                    }
-                    last = colors.toString();
+                    last = PictureTest.sampleQuadrants(image, cx, cy, dxOff, dyOff);
                 } finally {
                     image.recycle();
                 }

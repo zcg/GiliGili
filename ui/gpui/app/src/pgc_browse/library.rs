@@ -1224,6 +1224,7 @@ impl MainView {
 
     pub(super) fn continue_following(
         &self,
+        page: &Rc<crate::PageState>,
         grid: CardGrid,
         palette: Palette,
         window: &Window,
@@ -1251,7 +1252,8 @@ impl MainView {
             .pb_3()
             .border_b_1()
             .border_color(palette.panel_border().opacity(0.65))
-            .child(self.anime_section_header(
+            .child(Self::anime_section_header(
+                page,
                 "continue-following-all",
                 "继续追番",
                 "全部",

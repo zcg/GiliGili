@@ -1,14 +1,13 @@
 use super::*;
 use crate::picker::{choice_header, choice_panel};
-use ui_model::shortcuts::{self, Shortcut, ShortcutSpec};
+use mobile_client::preferences::keyboard;
+use ui_model::shortcuts::{self, SecondaryModifier, Shortcut, ShortcutSpec};
 use ui_nsh_widgets::{
     sheet::sheet_key,
     shortcuts::{Group, guide},
 };
 
-use mobile_client::preferences::keyboard::{self, Bindings};
-
-pub(super) fn label((action, name, _): ShortcutSpec) -> &'static str {
+fn label((action, name, _): ShortcutSpec) -> &'static str {
     if action == Shortcut::Lock {
         "锁定或解锁全屏控件"
     } else {
@@ -16,15 +15,22 @@ pub(super) fn label((action, name, _): ShortcutSpec) -> &'static str {
     }
 }
 
-fn modifier() -> &'static str {
+fn secondary_modifier() -> SecondaryModifier {
     if try_os() == Some(nsh_core::platform::Os::Ios) {
-        "Cmd"
+        SecondaryModifier::Command
     } else {
-        "Ctrl"
+        SecondaryModifier::Control
     }
 }
 
-pub(super) fn display(key: &str) -> String {
+fn modifier() -> &'static str {
+    match secondary_modifier() {
+        SecondaryModifier::Command => "Cmd",
+        SecondaryModifier::Control => "Ctrl",
+    }
+}
+
+fn display(key: &str) -> String {
     match key {
         "space" => "空格".into(),
         "right" => "→".into(),
@@ -39,16 +45,7 @@ pub(super) fn display(key: &str) -> String {
     }
 }
 
-pub(super) fn summary(keys: &Bindings, (action, _, defaults): ShortcutSpec) -> String {
-    let keys = keys.keys(action, defaults).map(display).collect::<Vec<_>>();
-    if keys.is_empty() {
-        "未绑定".into()
-    } else {
-        keys.join(" / ")
-    }
-}
-
-pub(super) fn available(shell: Shell, action: Shortcut) -> bool {
+fn available(shell: Shell, action: Shortcut) -> bool {
     match action {
         Shortcut::Theater
         | Shortcut::PlayerSidebar
@@ -68,13 +65,10 @@ pub(super) fn available(shell: Shell, action: Shortcut) -> bool {
 
 pub(super) fn help(shell: Shell, close: impl Fn() + Copy + 'static) -> View {
     use shortcuts::app;
-    let keys = shell.preferences.with_untracked(|p| p.shortcuts.clone());
     let add = |group: &mut Group, spec: ShortcutSpec| {
         group.add(
             label(spec),
-            keys.keys(spec.0, spec.2)
-                .map(|key| vec![display(key)])
-                .collect(),
+            spec.2.iter().map(|key| vec![display(key)]).collect(),
         );
     };
     let mut navigation = Group::new("应用与导航");

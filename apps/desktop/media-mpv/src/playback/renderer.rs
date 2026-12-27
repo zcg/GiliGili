@@ -1,4 +1,4 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod color;
 #[cfg(target_os = "linux")]
 mod vulkan;
@@ -32,6 +32,25 @@ use macos::NativeRenderer;
 use windows::D3d11Renderer as NativeRenderer;
 
 const DEFAULT_SIZE: [u32; 2] = [640, 360];
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RedrawState {
+    #[default]
+    Clean,
+    Dirty,
+    Backpressure,
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl RedrawState {
+    fn mark_dirty(&mut self) {
+        *self = match *self {
+            Self::Clean | Self::Dirty => Self::Dirty,
+            Self::Backpressure => Self::Backpressure,
+        };
+    }
+}
 
 enum Output<'mpv> {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -296,26 +315,11 @@ impl<'mpv> Renderer<'mpv> {
 
     #[cfg(any(test, not(target_os = "macos")))]
     pub(super) fn next_target(&mut self) -> Option<Instant> {
-        let mut info = sys::mpv_render_frame_info { flags: 0, target_time: 0 };
-        let request = param(
-            sys::mpv_render_param_type_MPV_RENDER_PARAM_NEXT_FRAME_INFO,
-            ptr::from_mut(&mut info).cast(),
-        );
-        let result =
-            unsafe { sys::mpv_render_context_get_info(self.context_mut().context.as_ptr(), request) };
-        if result < 0
-            || info.flags != u64::from(sys::mpv_render_frame_info_flag_MPV_RENDER_FRAME_INFO_PRESENT)
-            || info.target_time <= 0
-        {
-            return None;
-        }
-        let now = Instant::now();
-        let clock = unsafe { sys::mpv_get_time_ns(self.mpv.ctx.as_ptr()) };
-        let ahead = [info.target_time, info.target_time.saturating_mul(1000)]
-            .into_iter()
-            .map(|target| target.saturating_sub(clock))
-            .find(|offset| (-100_000_000..=100_000_000).contains(offset))?;
-        Some(now + Duration::from_nanos(ahead.max(0) as u64))
+        let (now, target, clock) = self.context_mut().next_target_raw()?;
+        let ahead = target_offset_ns(target, clock)?;
+        (-100_000_000..=100_000_000)
+            .contains(&ahead)
+            .then(|| now + Duration::from_nanos(ahead.max(0) as u64))
     }
 
     pub(super) fn take_render_time(&mut self) -> Option<Duration> {
@@ -499,7 +503,7 @@ impl<'mpv> RenderContext<'mpv> {
         flags & u64::from(sys::mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME) != 0
     }
 
-    fn next_target(&self) -> Option<Instant> {
+    fn next_target_raw(&self) -> Option<(Instant, i64, i64)> {
         let mut info = sys::mpv_render_frame_info { flags: 0, target_time: 0 };
         let request = param(
             sys::mpv_render_param_type_MPV_RENDER_PARAM_NEXT_FRAME_INFO,
@@ -512,7 +516,12 @@ impl<'mpv> RenderContext<'mpv> {
         }
         let now = Instant::now();
         let clock = unsafe { sys::mpv_get_time_ns(self.mpv.ctx.as_ptr()) };
-        let delta = target_offset(info.target_time, clock)?;
+        Some((now, info.target_time, clock))
+    }
+
+    fn next_target(&self) -> Option<Instant> {
+        let (now, target, clock) = self.next_target_raw()?;
+        let delta = target_offset(target, clock)?;
         now.checked_add(delta)
     }
 
@@ -546,7 +555,7 @@ impl<'mpv> RenderContext<'mpv> {
     }
 }
 
-fn target_offset(target: i64, clock_ns: i64) -> Option<Duration> {
+fn target_offset_ns(target: i64, clock_ns: i64) -> Option<i64> {
     if target <= 0 || clock_ns <= 0 {
         return None;
     }
@@ -556,7 +565,12 @@ fn target_offset(target: i64, clock_ns: i64) -> Option<Duration> {
     } else {
         target
     };
-    let delay = Duration::from_nanos(u64::try_from(nanos - clock_ns).ok()?);
+    Some(nanos.saturating_sub(clock_ns))
+}
+
+fn target_offset(target: i64, clock_ns: i64) -> Option<Duration> {
+    let offset = target_offset_ns(target, clock_ns)?;
+    let delay = Duration::from_nanos(u64::try_from(offset).ok()?);
     (delay <= super::VIDEO_RENDER_LEAD).then_some(delay)
 }
 

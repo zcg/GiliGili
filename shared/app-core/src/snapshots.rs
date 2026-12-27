@@ -144,31 +144,6 @@ pub fn fingerprint(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-pub fn read_json<T: DeserializeOwned>(
-    store: &dyn SnapshotStore,
-    scope: SnapshotScope,
-    key: &str,
-    schema_version: u32,
-    policy: SnapshotPolicy,
-) -> SnapshotLookup<T> {
-    store
-        .read(scope, key, schema_version, policy)
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-}
-
-pub fn write_json<T: Serialize>(
-    store: &dyn SnapshotStore,
-    scope: SnapshotScope,
-    key: &str,
-    schema_version: u32,
-    value: &T,
-    max_stale: Duration,
-) -> SnapshotWrite {
-    serde_json::to_vec(value).map_or(SnapshotWrite::Skipped, |bytes| {
-        store.write(scope, key, schema_version, &bytes, max_stale)
-    })
-}
-
 pub(crate) struct NoSnapshots;
 
 impl SnapshotStore for NoSnapshots {
@@ -258,20 +233,23 @@ impl<T> Snapshot<T> {
 
 impl<T: DeserializeOwned> Snapshot<T> {
     pub fn read(self, store: &dyn SnapshotStore) -> SnapshotLookup<T> {
-        read_json(store, self.scope, &self.key.name(), self.schema_version, self.policy)
+        store
+            .read(self.scope, &self.key.name(), self.schema_version, self.policy)
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
     }
 }
 
 impl<T: Serialize> Snapshot<T> {
     pub fn write(self, store: &dyn SnapshotStore, value: &T) -> SnapshotWrite {
-        write_json(
-            store,
-            self.scope,
-            &self.key.name(),
-            self.schema_version,
-            value,
-            self.policy.max_stale,
-        )
+        serde_json::to_vec(value).map_or(SnapshotWrite::Skipped, |bytes| {
+            store.write(
+                self.scope,
+                &self.key.name(),
+                self.schema_version,
+                &bytes,
+                self.policy.max_stale,
+            )
+        })
     }
 
     pub fn write_at(self, store: &dyn SnapshotStore, revision: u64, value: &T) -> SnapshotWrite {

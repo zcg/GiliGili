@@ -1,11 +1,18 @@
+use std::path::PathBuf;
+
 use gpui_kit::{
-    App, Context, Div, ElementId, Entity, Focusable, IntoElement, SharedString, Subscription, Window,
+    App, Context, Div, ElementId, Entity, Focusable, IntoElement, PathPromptOptions, SharedString,
+    Subscription, Window,
     assets::IconName,
-    base::input::{InputEvent, InputState},
+    base::{
+        input::{InputEvent, InputState},
+        slider::SliderState,
+    },
     component::{
         ActiveTheme, Disableable, Selectable, Sizable,
         button::{Button, ButtonVariants},
         input::Input,
+        slider::Slider,
         switch::Switch,
     },
     div,
@@ -27,11 +34,23 @@ use crate::{
 
 pub(super) use ui_kit::ui::settings::{SELECT_WIDTH, choice, segmented_control};
 
+pub(super) struct SliderReset<'a> {
+    pub(super) slider: &'a Entity<SliderState>,
+    pub(super) label: &'static str,
+    pub(super) readout: String,
+    pub(super) reset_id: &'static str,
+    pub(super) reset_label: &'static str,
+    pub(super) is_default: bool,
+}
+
 impl SettingsView {
-    pub(super) fn toolbar_height_control(&self, palette: Palette, cx: &Context<Self>) -> Div {
-        use gpui_kit::component::slider::Slider;
-        use platform::desktop::WindowPrefs;
-        let height = self.toolbar_height.read(cx).value().end().round() as u8;
+    pub(super) fn slider_with_reset(
+        &self,
+        config: SliderReset<'_>,
+        palette: Palette,
+        reset: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &Context<Self>,
+    ) -> Div {
         div()
             .flex()
             .items_center()
@@ -40,24 +59,71 @@ impl SettingsView {
             .max_w_full()
             .child(
                 div().flex_1().min_w_0().px_1().child(
-                    Slider::new(&self.toolbar_height)
-                        .accessibility_label("顶部栏高度")
+                    Slider::new(config.slider)
+                        .accessibility_label(config.label)
                         .bg(rgb(palette.primary_fill())),
                 ),
             )
-            .child(div().w(rems(3.)).text_sm().text_right().child(format!("{height} px")))
+            .child(div().w(rems(3.)).text_sm().text_right().child(config.readout))
             .child(
-                Button::new("reset-toolbar-height")
+                Button::new(config.reset_id)
                     .small()
                     .ghost()
                     .icon(IconName::RefreshCw)
-                    .tooltip("恢复默认高度")
-                    .accessibility_label("恢复默认高度")
-                    .disabled(height == WindowPrefs::DEFAULT_TOOLBAR_HEIGHT)
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.set_toolbar_height(WindowPrefs::DEFAULT_TOOLBAR_HEIGHT, window, cx)
-                    })),
+                    .tooltip(config.reset_label)
+                    .accessibility_label(config.reset_label)
+                    .disabled(config.is_default)
+                    .on_click(cx.listener(move |view, _, window, cx| reset(view, window, cx))),
             )
+    }
+
+    pub(super) fn pick_directory(
+        &mut self,
+        prompt: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_pick: impl FnOnce(&mut Self, PathBuf, &mut Window, &mut Context<Self>) + 'static,
+        on_error: impl FnOnce(&mut Self, String) + 'static,
+    ) {
+        let result = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn_in(window, async move |view, cx| match result.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = view.update_in(cx, |view, window, cx| on_pick(view, path, window, cx));
+                }
+            }
+            Ok(Err(error)) => {
+                let _ = view.update_in(cx, |view, _, cx| {
+                    on_error(view, error.to_string());
+                    cx.notify();
+                });
+            }
+            _ => {}
+        })
+        .detach();
+    }
+
+    pub(super) fn toolbar_height_control(&self, palette: Palette, cx: &Context<Self>) -> Div {
+        use platform::desktop::WindowPrefs;
+        let height = self.toolbar_height.read(cx).value().end().round() as u8;
+        self.slider_with_reset(
+            SliderReset {
+                slider: &self.toolbar_height,
+                label: "顶部栏高度",
+                readout: format!("{height} px"),
+                reset_id: "reset-toolbar-height",
+                reset_label: "恢复默认高度",
+                is_default: height == WindowPrefs::DEFAULT_TOOLBAR_HEIGHT,
+            },
+            palette,
+            |view, window, cx| view.set_toolbar_height(WindowPrefs::DEFAULT_TOOLBAR_HEIGHT, window, cx),
+            cx,
+        )
     }
 }
 

@@ -1,5 +1,5 @@
 use std::{
-    num::NonZeroU64,
+    num::{NonZeroU32, NonZeroU64},
     time::{Duration, Instant},
 };
 
@@ -7,13 +7,14 @@ use http::HeaderValue;
 use media_core::playback::{Phase, Status};
 
 use crate::{
-    Application, RequestError,
+    Application, RequestError, VideoPart,
     accounts::{AccountScope, Buvid, Identity, Purpose, Session},
     history::{RemotePlaybackActivity, WatchPoint, WatchProgress},
     links::Bvid,
     list::{HistoryPosition, Progress},
 };
 
+pub const RESUME_TIMEOUT: Duration = Duration::from_millis(1200);
 const MINIMUM_PLAYBACK: Duration = Duration::from_secs(4);
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
 const SAMPLE_JITTER: Duration = Duration::from_millis(150);
@@ -212,6 +213,37 @@ pub fn merge_resume(
     } else {
         ResumeMerge::Conflict
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResolvedResume {
+    pub cid: NonZeroU64,
+    pub part: NonZeroU32,
+    pub position: Duration,
+}
+
+pub fn resolve_resume(
+    parts: &[VideoPart],
+    fixed_cid: Option<NonZeroU64>,
+    point: WatchPoint,
+) -> Option<ResolvedResume> {
+    if fixed_cid.is_some_and(|cid| point.cid != cid) {
+        return None;
+    }
+    let index = parts.iter().position(|part| part.cid == point.cid)?;
+    let part = if fixed_cid.is_none() && point.progress == WatchProgress::Completed {
+        parts.get(index + 1).or_else(|| parts.first())?
+    } else {
+        &parts[index]
+    };
+    let position = match point.progress {
+        WatchProgress::At(position) if part.duration.is_some_and(|duration| position > duration) => {
+            return None;
+        }
+        WatchProgress::At(position) => position,
+        WatchProgress::Completed => Duration::ZERO,
+    };
+    Some(ResolvedResume { cid: part.cid, part: part.number, position })
 }
 
 pub fn same_checkpoint(left: WatchPoint, right: WatchPoint) -> bool {
@@ -703,5 +735,49 @@ mod tests {
             None
         );
         assert_eq!(session.flush(), None);
+    }
+
+    #[test]
+    fn resolve_resume_enforces_part_duration_and_completion_wrap() {
+        let parts = [1, 2].map(|n| VideoPart {
+            number: NonZeroU32::new(n).unwrap(),
+            cid: NonZeroU64::new(u64::from(n)).unwrap(),
+            title: String::new(),
+            duration: Some(Duration::from_secs(60)),
+        });
+        let mut point = WatchPoint {
+            cid: parts[1].cid,
+            progress: WatchProgress::At(Duration::from_secs(30)),
+        };
+        assert_eq!(
+            resolve_resume(&parts, None, point),
+            Some(ResolvedResume {
+                cid: parts[1].cid,
+                part: parts[1].number,
+                position: Duration::from_secs(30),
+            })
+        );
+        assert_eq!(resolve_resume(&parts, Some(parts[0].cid), point), None);
+        point.progress = WatchProgress::At(Duration::from_secs(61));
+        assert_eq!(resolve_resume(&parts, None, point), None);
+        point.progress = WatchProgress::Completed;
+        assert_eq!(
+            resolve_resume(&parts, None, point),
+            Some(ResolvedResume {
+                cid: parts[0].cid,
+                part: parts[0].number,
+                position: Duration::ZERO,
+            })
+        );
+        assert_eq!(
+            resolve_resume(&parts, Some(parts[1].cid), point),
+            Some(ResolvedResume {
+                cid: parts[1].cid,
+                part: parts[1].number,
+                position: Duration::ZERO,
+            })
+        );
+        point.cid = NonZeroU64::new(3).unwrap();
+        assert_eq!(resolve_resume(&parts, None, point), None);
     }
 }

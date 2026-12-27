@@ -1,5 +1,3 @@
-//! Commit device-only changes on the ordered writer. A dismissed panel cannot
-//! cancel a queued write or receive its response. The grid still sees it.
 use super::*;
 use mobile_client::{blocks::Scope, creator};
 use std::num::NonZeroU64;

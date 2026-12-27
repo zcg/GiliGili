@@ -21,7 +21,7 @@ impl MainView {
             return;
         }
         let route = self.history.current().clone();
-        self.leave_current_for(Departure::SameView, window, cx);
+        self.prepare_route_transition(Departure::SameView, window, cx);
         self.history.push_at(route, Some(subpage));
         self.show_current(window, cx);
     }

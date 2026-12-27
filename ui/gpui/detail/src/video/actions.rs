@@ -243,7 +243,11 @@ impl Change {
                 Some(Feedback::Favorite(summary))
             }
             Self::AddToWatchLater => {
-                api.video_actions().watch_video_later(target, account)?;
+                api.feed_actions().watch_later(
+                    account.cookie,
+                    account.csrf()?,
+                    &app_core::links::VideoId::Av(target.aid),
+                )?;
                 api.invalidate_watch_later(account.mid);
                 Some(Feedback::WatchLater(WatchLaterChange::Added))
             }
@@ -686,7 +690,7 @@ impl DetailView {
     pub(crate) fn collection_subscription(&self, cx: &Context<Self>) -> Option<Button> {
         let (season, subscribed, label) = self.collection_subscription_option()?;
         Some(
-            self.video_button("subscribe-video-collection", label, subscribed)
+            ui_kit::ui::button("subscribe-video-collection", label, subscribed)
                 .disabled(self.video_busy())
                 .on_click(cx.listener(move |view, event, window, cx| {
                     ui_kit::ui::player::input::focus_after_pointer(event, &view.focus, window, cx);

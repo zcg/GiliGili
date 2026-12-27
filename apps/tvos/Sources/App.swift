@@ -31,6 +31,16 @@ final class GiliGiliScene: UIResponder, UIWindowSceneDelegate {
         self.window = window
         window.makeKeyAndVisible()
     }
+
+    #if os(iOS)
+    @available(iOS 26.0, *)
+    func windowScene(
+        _ windowScene: UIWindowScene,
+        didUpdateEffectiveGeometry previousEffectiveGeometry: UIWindowScene.Geometry
+    ) {
+        (window?.rootViewController as? GiliGiliController)?.updateRotationAvailability()
+    }
+    #endif
 }
 
 final class GiliGiliWindow: UIWindow {
@@ -116,6 +126,11 @@ final class GiliGiliController: UIViewController {
     private var host: UnsafeMutableRawPointer?
     #if os(iOS)
     let documents = SettingsDocument()
+    private var fullscreen = false
+    private var lockedOrientations: UIInterfaceOrientationMask?
+    private var overriddenOrientation = false
+    private var lastCanRotate: Bool?
+    private var inPiP = false
     #endif
     #if targetEnvironment(simulator) && GILIGILI_TESTS
     private var testInput: DispatchSourceFileSystemObject?
@@ -126,10 +141,47 @@ final class GiliGiliController: UIViewController {
     var handlesBack = false
     var editingText = false
 
-    #if targetEnvironment(simulator)
+    #if os(iOS)
+    override var prefersStatusBarHidden: Bool { fullscreen }
+    override var prefersHomeIndicatorAutoHidden: Bool { fullscreen }
+
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        if let locked = lockedOrientations {
+            return locked
+        }
+        return UIDevice.current.userInterfaceIdiom == .pad ? .all : .allButUpsideDown
+    }
+    #endif
+
+    static func find(parent: UInt) -> GiliGiliController? {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .compactMap { $0.rootViewController as? GiliGiliController }
+            .first { $0.isViewLoaded && UInt(bitPattern: Unmanaged.passUnretained($0.view).toOpaque()) == parent }
+    }
+
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        #if targetEnvironment(simulator)
         (UIApplication.shared.delegate as? GiliGiliApplication)?.presented()
+        #endif
+        #if os(iOS)
+        updateRotationAvailability()
+        #endif
+    }
+
+    #if os(iOS)
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        updateRotationAvailability()
+    }
+
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+            self?.updateRotationAvailability()
+        }
     }
     #endif
 
@@ -195,6 +247,7 @@ final class GiliGiliController: UIViewController {
         center.addObserver(self, selector: #selector(privacy(_:)), name: UIApplication.didBecomeActiveNotification, object: nil)
         #if os(iOS)
         center.addObserver(self, selector: #selector(privacy(_:)), name: UIScreen.capturedDidChangeNotification, object: nil)
+        center.addObserver(self, selector: #selector(sceneChanged), name: UIScene.didActivateNotification, object: nil)
         #endif
         center.addObserver(self, selector: #selector(beginText(_:)), name: UITextField.textDidBeginEditingNotification, object: nil)
         center.addObserver(self, selector: #selector(endText), name: UITextField.textDidEndEditingNotification, object: nil)
@@ -226,6 +279,136 @@ final class GiliGiliController: UIViewController {
     @objc private func endText() { editingText = false }
     @objc private func cancelKeys() { route("cancelKeys") }
     @objc private func backState(_ note: Notification) { handlesBack = note.object as? Bool ?? false }
+
+    #if os(iOS)
+    @objc private func sceneChanged() {
+        updateRotationAvailability()
+    }
+
+    func setPiPActive(_ active: Bool) {
+        guard inPiP != active else { return }
+        inPiP = active
+        updateRotationAvailability()
+    }
+
+    func updateRotationAvailability() {
+        guard let host else { return }
+        let allowed = canRotateNow()
+        if !allowed {
+            releaseOrientation()
+        }
+        if lastCanRotate != allowed {
+            lastCanRotate = allowed
+            giligili_can_rotate(host, allowed)
+        }
+    }
+
+    private func isFullScreenScene(_ scene: UIWindowScene) -> Bool {
+        let windowSize = view.window?.bounds.size ?? .zero
+        let screenSize = scene.screen.bounds.size
+        guard windowSize.width > 0, windowSize.height > 0,
+              screenSize.width > 0, screenSize.height > 0 else {
+            return false
+        }
+        return abs(windowSize.width - screenSize.width) <= 1.0
+            && abs(windowSize.height - screenSize.height) <= 1.0
+    }
+
+    private func canRotateNow() -> Bool {
+        guard !inPiP, let scene = view.window?.windowScene else { return false }
+        let orientation = scene.effectiveGeometry.interfaceOrientation
+        guard orientation.isPortrait || orientation.isLandscape else { return false }
+        return isFullScreenScene(scene)
+    }
+
+    func setFullscreen(_ active: Bool) {
+        fullscreen = active
+        if !active {
+            releaseOrientation()
+        }
+        setNeedsStatusBarAppearanceUpdate()
+        setNeedsUpdateOfHomeIndicatorAutoHidden()
+    }
+
+    func handleRotate(_ mode: String) -> Bool {
+        if mode == "release" || mode == "unlock" {
+            releaseOrientation()
+            return true
+        }
+        guard fullscreen && canRotateNow(),
+              let scene = view.window?.windowScene else {
+            return false
+        }
+        let current = scene.effectiveGeometry.interfaceOrientation
+        switch mode {
+        case "lock":
+            guard let mask = lockMask(for: current) else { return false }
+            lockedOrientations = mask
+            overriddenOrientation = true
+            setNeedsUpdateOfSupportedInterfaceOrientations()
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+            return true
+        case "toggle":
+            let target: UIInterfaceOrientationMask = current.isPortrait ? .landscape : .portrait
+            applyOrientation(target, in: scene)
+            return true
+        case "landscape":
+            applyOrientation(.landscape, in: scene)
+            return true
+        case "portrait":
+            applyOrientation(.portrait, in: scene)
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func lockMask(for orientation: UIInterfaceOrientation) -> UIInterfaceOrientationMask? {
+        switch orientation {
+        case .portrait: return .portrait
+        case .portraitUpsideDown:
+            return UIDevice.current.userInterfaceIdiom == .pad ? .portraitUpsideDown : .portrait
+        case .landscapeLeft: return .landscapeLeft
+        case .landscapeRight: return .landscapeRight
+        default: return nil
+        }
+    }
+
+    private func applyOrientation(_ target: UIInterfaceOrientationMask, in scene: UIWindowScene) {
+        if lockedOrientations != nil {
+            lockedOrientations = target
+            setNeedsUpdateOfSupportedInterfaceOrientations()
+        }
+        overriddenOrientation = true
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in }
+    }
+
+    private func releaseOrientation() {
+        let hadLock = lockedOrientations != nil
+        let hadOverride = overriddenOrientation
+        lockedOrientations = nil
+        overriddenOrientation = false
+        if hadLock {
+            setNeedsUpdateOfSupportedInterfaceOrientations()
+        }
+        if (hadLock || hadOverride),
+           let scene = view.window?.windowScene,
+           isFullScreenScene(scene),
+           let deviceMask = physicalOrientationMask() {
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: deviceMask)) { _ in }
+        }
+    }
+
+    private func physicalOrientationMask() -> UIInterfaceOrientationMask? {
+        switch UIDevice.current.orientation {
+        case .portrait: return .portrait
+        case .portraitUpsideDown:
+            return UIDevice.current.userInterfaceIdiom == .pad ? .portraitUpsideDown : nil
+        case .landscapeLeft, .landscapeRight: return .landscape
+        default: return nil
+        }
+    }
+    #endif
 
     @objc private func swipe(_ gesture: UISwipeGestureRecognizer) {
         guard !editingText && gesture.state == .ended else { return }
@@ -267,4 +450,29 @@ func setAccountPrivacy(_ active: Bool) {
     DispatchQueue.main.async {
         NotificationCenter.default.post(name: .accountPrivacy, object: active)
     }
+}
+
+@_cdecl("giligili_fullscreen")
+func setAppFullscreen(_ parent: UInt, _ active: Bool) {
+    #if os(iOS)
+    DispatchQueue.main.async {
+        GiliGiliController.find(parent: parent)?.setFullscreen(active)
+    }
+    #else
+    _ = (parent, active)
+    #endif
+}
+
+@_cdecl("giligili_rotate_request")
+func requestAppRotation(_ id: UInt64, _ parent: UInt, _ bytes: UnsafePointer<UInt8>, _ length: Int) {
+    let mode = String(decoding: UnsafeBufferPointer(start: bytes, count: length), as: UTF8.self)
+    #if os(iOS)
+    DispatchQueue.main.async {
+        let ok = GiliGiliController.find(parent: parent)?.handleRotate(mode) ?? false
+        giligili_rotate_result(id, ok)
+    }
+    #else
+    _ = (parent, mode)
+    giligili_rotate_result(id, false)
+    #endif
 }

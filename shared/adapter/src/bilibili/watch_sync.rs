@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use super::{
     Api, RequestError, SITE, api_error, download::AuthenticatedEnvelope, http_error, links::Bvid,
-    network::ResponseRead, pgc::SeasonStatus,
+    pgc::SeasonStatus,
 };
 
 const WATCH_READ_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -49,7 +49,7 @@ impl WatchRemote for Api {
         target: SeasonWatch,
         cookie: &HeaderValue,
     ) -> Result<Option<Progress>, RequestError> {
-        let mut response = self
+        let response = self
             .envelope_request(
                 "/pgc/view/web/season",
                 &SeasonLink::Episode(target.episode).address(),
@@ -59,7 +59,9 @@ impl WatchRemote for Api {
             .timeout(WATCH_READ_TIMEOUT)
             .call()
             .map_err(http_error)?;
-        let envelope: AuthenticatedEnvelope<SeasonStatus> = response.read_json().map_err(http_error)?;
+        let url = response.url().clone();
+        let envelope: AuthenticatedEnvelope<SeasonStatus> = AuthenticatedEnvelope::read(response)?;
+        self.transport.observe_api_code(&url, envelope.code);
         envelope.into_data(api_error)?.progress(target)
     }
 
@@ -310,6 +312,14 @@ mod tests {
         assert_eq!(read(12, 22, 756).unwrap(), None);
         assert_eq!(read(12, 0, 0).unwrap(), None);
         assert!(read(13, 21, 756).is_err());
+
+        let denied: reqwest::blocking::Response =
+            http::Response::new(r#"{"code":-101,"message":"账号未登录","result":[]}"#).into();
+        let error = AuthenticatedEnvelope::<SeasonStatus>::read(denied)
+            .and_then(|envelope| envelope.into_data(api_error))
+            .err()
+            .unwrap();
+        assert!(error.needs_sign_in(), "{error:?}");
     }
 
     #[test]

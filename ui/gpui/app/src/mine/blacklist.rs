@@ -660,11 +660,6 @@ impl MainView {
         cx.notify();
     }
 
-    fn blacklist_notice(&mut self, notice: String, cx: &mut Context<Self>) {
-        self.blacklist.notice = Some(notice);
-        cx.notify();
-    }
-
     fn import_blacklist_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let parsed = parse_uids(self.blacklist.input.read(cx).value().as_str());
         if self.import_blacklist(parsed, window, cx) {
@@ -695,7 +690,8 @@ impl MainView {
                 true
             }
             Err(error) => {
-                self.blacklist_notice(error, cx);
+                self.blacklist.notice = Some(error);
+                cx.notify();
                 false
             }
         }

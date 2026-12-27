@@ -194,10 +194,6 @@ impl Playback {
         })
     }
 
-    pub fn quality_count(&self) -> usize {
-        self.catalog.video.len()
-    }
-
     pub fn qualities(&self) -> Vec<String> {
         self.catalog
             .video

@@ -15,7 +15,7 @@ use reqwest::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{SpaceClient, checked, endpoint_url};
+use super::{SpaceClient, endpoint_url};
 use crate::bilibili::network::ResponseRead;
 use crate::bilibili::{Envelope, RequestError, SITE, api_error, http_error, signing::sign_app_query};
 
@@ -251,7 +251,7 @@ impl OwnSpaceSession for OwnSpace {
         }
 
         let response: Envelope<ProfileUpdate> = self.post_account("/x/member/web/update", &form)?;
-        if let Some(update) = checked(response)? {
+        if let Some(update) = response.checked()? {
             if update.code == 40014 && !update.name_list.is_empty() {
                 return Err(invalid(&format!(
                     "该昵称暂不可用。可选昵称：{}",
@@ -298,7 +298,7 @@ impl OwnSpaceSession for OwnSpace {
             .map_err(http_error)?
             .read_json()
             .map_err(http_error)?;
-        checked(response).map(drop)
+        response.checked().map(drop)
     }
 
     fn privacy(&self) -> Result<Vec<PrivacySetting>, RequestError> {
@@ -344,7 +344,7 @@ impl OwnSpaceSession for OwnSpace {
             .map_err(http_error)?
             .read_json()
             .map_err(http_error)?;
-        checked(response).map(drop)
+        response.checked().map(drop)
     }
 
     fn devices(&self) -> Result<Vec<LoginDevice>, RequestError> {
@@ -380,7 +380,8 @@ impl OwnSpaceSession for OwnSpace {
         let mut response: Envelope<Devices> =
             self.0.get_response(LOGIN_DEVICES, ACCOUNT_SETTINGS, &query, true)?;
         response.message = None;
-        Ok(super::response_data(response)?
+        Ok(response
+            .into_data()?
             .devices
             .unwrap_or_default()
             .into_iter()

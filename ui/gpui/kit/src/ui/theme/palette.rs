@@ -928,6 +928,9 @@ mod tests {
             let player = p.player();
             check_text(player.accent, player.background);
             check_text(player.accent, player.selection);
+            let drawer = crate::ui::player::shell::TheaterDrawerMode::Overlay.background(p);
+            let brightest = rgb(0xffffff).blend(drawer);
+            check_text(player.accent, u32::from(brightest) >> 8);
         }
     }
 

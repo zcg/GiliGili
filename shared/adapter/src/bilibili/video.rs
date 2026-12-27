@@ -13,10 +13,7 @@ use http::header;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
 
-use super::{
-    API, Api, Envelope, Flag, RequestError, SITE, http_error,
-    links::{Bvid, VideoId},
-};
+use super::{API, Api, Envelope, Flag, RequestError, SITE, http_error, links::Bvid};
 
 #[derive(Deserialize)]
 pub(super) struct WireVideoStats {
@@ -399,14 +396,6 @@ impl VideoActions for Api {
         remove: &[NonZeroU64],
     ) -> Result<(), RequestError> {
         self.set_favorite_resources(account, &[ResourceId::video(target.aid)], add, remove)
-    }
-
-    fn watch_video_later(
-        &self,
-        target: &VideoTarget,
-        account: &VideoAccount<'_>,
-    ) -> Result<(), RequestError> {
-        self.watch_later(account.cookie, account.csrf()?, &VideoId::Av(target.aid))
     }
 }
 

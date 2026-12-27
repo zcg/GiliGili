@@ -5,7 +5,7 @@ use app_core::{
     Application, RequestError,
     accounts::Purpose,
     live_events::{Events, LiveDanmaku, LiveEvent, SuperChat},
-    live_interaction::{OutgoingDanmaku, Shields},
+    live_interaction::OutgoingDanmaku,
 };
 use async_channel::Receiver;
 
@@ -61,19 +61,13 @@ pub struct Snapshot {
     pub diagnostic: Option<&'static str>,
 }
 
-struct Entry {
-    row: Arc<Row>,
-    sender: Option<NonZeroU64>,
-}
-
 /// Contains the only receiver. Dropping it closes the adapter's bounded
 /// channel, which stops its websocket, heartbeat and reconnect task.
 pub struct Subscription {
     events: Receiver<Events>,
-    rows: VecDeque<Entry>,
+    rows: VecDeque<Arc<Row>>,
     highlights: Vec<Arc<Highlight>>,
     ids: VecDeque<String>,
-    shields: Shields,
     status: Status,
     diagnostic: Option<&'static str>,
     key: u64,
@@ -118,10 +112,6 @@ impl Subscription {
             rows: VecDeque::new(),
             highlights: Vec::new(),
             ids: VecDeque::new(),
-            shields: Shields {
-                keywords: Vec::new(),
-                users: Vec::new(),
-            },
             status: Status::Connecting,
             diagnostic: None,
             key: 0,
@@ -175,7 +165,7 @@ impl Subscription {
                 .rows
                 .iter()
                 .skip(self.rows.len().saturating_sub(rows))
-                .map(|entry| entry.row.clone())
+                .cloned()
                 .collect(),
             highlights: self
                 .highlights
@@ -188,28 +178,6 @@ impl Subscription {
             status: self.status,
             diagnostic: self.diagnostic,
         }
-    }
-
-    /// Schedule one UI wakeup at this time if highlights are visible. Call
-    /// snapshot again when it fires. Expiry does not need incoming messages
-    /// or a continuously running timer.
-    pub fn next_expiry(&self) -> Option<SystemTime> {
-        let now = SystemTime::now();
-        self.highlights
-            .iter()
-            .filter(|item| item.expires_at > now)
-            .map(|item| item.expires_at)
-            .min()
-    }
-
-    /// Reuses desktop keyword/author matching, including hiding already
-    /// retained messages. Changing shields never writes to the server.
-    pub fn set_shields(&mut self, shields: Shields) {
-        self.shields = shields;
-        self.rows
-            .retain(|entry| !blocked(&entry.row.text, entry.sender, &self.shields));
-        self.highlights
-            .retain(|item| !blocked(&item.text, None, &self.shields));
     }
 
     pub fn clear(&mut self) {
@@ -242,8 +210,7 @@ impl Subscription {
     }
 
     fn message(&mut self, mut message: LiveDanmaku) {
-        let sender = message.sender.as_ref().map(|sender| sender.uid);
-        if message.text.trim().is_empty() || blocked(&message.text, sender, &self.shields) {
+        if message.text.trim().is_empty() {
             return;
         }
         if let Some(id) = message
@@ -275,17 +242,11 @@ impl Subscription {
         if self.rows.len() == ROWS {
             self.rows.pop_front();
         }
-        self.rows.push_back(Entry {
-            row: Arc::new(row),
-            sender,
-        });
+        self.rows.push_back(Arc::new(row));
     }
 
     fn highlight(&mut self, message: SuperChat, now: SystemTime) {
-        if message.expires_at <= now
-            || message.message.trim().is_empty()
-            || blocked(&message.message, None, &self.shields)
-        {
+        if message.expires_at <= now || message.message.trim().is_empty() {
             return;
         }
         let item = Highlight {
@@ -324,19 +285,10 @@ fn limited(value: &str, count: usize) -> String {
         .collect()
 }
 
-fn blocked(text: &str, sender: Option<NonZeroU64>, shields: &Shields) -> bool {
-    shields
-        .keywords
-        .iter()
-        .any(|word| !word.is_empty() && text.contains(word))
-        || sender.is_some_and(|uid| shields.users.iter().any(|user| user.uid == uid))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use app_core::live_events::{DanmakuSender, LiveDanmaku};
-    use app_core::live_interaction::ShieldUser;
     use std::time::Duration;
 
     fn message(text: &str, id: Option<&str>) -> Events {
@@ -437,30 +389,6 @@ mod tests {
             Poll::Ready(false)
         ));
         assert_eq!(sub.snapshot(5).status, Status::Closed);
-    }
-
-    #[test]
-    fn shields_remove_retained_messages_and_prevent_new_ones() {
-        let (_tx, rx) = async_channel::bounded(128);
-        let mut sub = Subscription::new(rx);
-        let now = SystemTime::now();
-        sub.apply(message("保留的合成文本", None), now);
-        sub.set_shields(Shields {
-            keywords: vec!["合成".into()],
-            users: Vec::new(),
-        });
-        assert!(sub.snapshot(ROWS).rows.is_empty());
-        sub.apply(message("合成新文本", None), now);
-        assert!(sub.snapshot(ROWS).rows.is_empty());
-        sub.set_shields(Shields {
-            keywords: Vec::new(),
-            users: vec![ShieldUser {
-                uid: NonZeroU64::MIN,
-                name: String::new(),
-            }],
-        });
-        sub.apply(message("其他内容", None), now);
-        assert!(sub.snapshot(ROWS).rows.is_empty());
     }
 
     #[test]

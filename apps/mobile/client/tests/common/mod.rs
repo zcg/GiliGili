@@ -9,8 +9,7 @@ pub fn guest() -> Result<(tempfile::TempDir, Application), &'static str> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let prefs = NetworkPrefs::default();
     let cache = Cache::open_or_memory(8 << 20);
-    let api = adapter::connect(&prefs, cache, adapter::MediaBudget::Compact)
-        .map_err(|_| "guest network")?;
+    let api = adapter::connect(&prefs, cache, adapter::MediaBudget::Compact);
     Ok((
         dir,
         Application::new(api, storage::Repositories, WebDav, LocalFiles),

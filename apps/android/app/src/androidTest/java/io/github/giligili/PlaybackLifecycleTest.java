@@ -133,13 +133,13 @@ final class PlaybackLifecycleTest {
         if (PlaybackLifecycle.keepVisibleInMultiWindow(true, true, false, false, true)) {
             throw new AssertionError("destroyed multi-window releases");
         }
-        if (!VideoSurface.foregroundForHost(false, false, true)) {
+        if (!VideoSurface.inForeground(VideoSurface.resolveHostVisibility(false, false, true, false))) {
             throw new AssertionError("visible multi-window keeps foreground across source transition");
         }
-        if (VideoSurface.foregroundForHost(false, false, false)) {
+        if (VideoSurface.inForeground(VideoSurface.resolveHostVisibility(false, false, false, false))) {
             throw new AssertionError("stopped or backgrounded host stays non-foreground");
         }
-        if (!VideoSurface.foregroundForHost(false, true, false)) {
+        if (!VideoSurface.inForeground(VideoSurface.resolveHostVisibility(false, true, false, false))) {
             throw new AssertionError("pip lease keeps foreground across source transition");
         }
         if (VideoSurface.resolveHostVisibility(false, true, true, false) != VideoSurface.HostVisibility.PIP) {
@@ -201,14 +201,14 @@ final class PlaybackLifecycleTest {
                 throw new AssertionError("non-idle state must block open: " + kind);
             }
         }
-        VideoSurface.PlaybackState draining = new VideoSurface.PlaybackState.FallbackDraining(7, 1000);
+        VideoSurface.PlaybackState draining = new VideoSurface.PlaybackState.FallbackDraining(7);
         if (!VideoSurface.canFinishFallback(draining, 7, 7)) {
             throw new AssertionError("matching fallback token must finish");
         }
         if (VideoSurface.canFinishFallback(draining, 7, 8)) {
             throw new AssertionError("bumped generation must reject stale fallback");
         }
-        if (VideoSurface.canFinishFallback(new VideoSurface.PlaybackState.FallbackDraining(8, 1000), 7, 8)) {
+        if (VideoSurface.canFinishFallback(new VideoSurface.PlaybackState.FallbackDraining(8), 7, 8)) {
             throw new AssertionError("mismatched draining token must reject stale fallback");
         }
         if (VideoSurface.canFinishFallback(VideoSurface.PlaybackState.Idle.INSTANCE, 7, 7)) {

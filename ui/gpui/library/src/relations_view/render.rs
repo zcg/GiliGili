@@ -229,7 +229,7 @@ impl RelationsView {
         if let Read::Ready(status) = &self.status {
             let relation = &status.relationship;
             if !relation.blocked() && relation.follows() {
-                let special = relation.special();
+                let special = relation.special;
                 menu = menu
                     .separator()
                     .item(
@@ -577,18 +577,8 @@ impl RelationsView {
     fn list_user(&self, panel: Panel, user: &RelationUser, cx: &Context<Self>) -> Div {
         let uid = user.uid;
         let name = user.name.clone();
-        let compact = !matches!(self.presentation, Presentation::Profile);
-        let entry = if compact {
-            interactive_row(("relation-user", uid.get()), self.palette)
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap_3()
-                .p_2()
-        } else {
-            row().id(("relation-user", uid.get()))
-        };
-        let entry = entry
+        let entry = row()
+            .id(("relation-user", uid.get()))
             .child(
                 div()
                     .size(px(36.))
@@ -610,60 +600,42 @@ impl RelationsView {
                             .map(|signature| self.muted(signature).line_clamp(1).text_ellipsis()),
                     ),
             );
-        let action = |id, icon, label| {
-            let button = if compact {
-                icon_button((id, uid.get()), icon, label)
-            } else {
-                ui::button((id, uid.get()), label, false)
-            };
-            button.disabled(self.edit.is_editing())
-        };
+        let action =
+            |id, label| ui::button((id, uid.get()), label, false).disabled(self.edit.is_editing());
         let actions = match panel {
-            Panel::Following if self.is_own() => Some(
-                action("space-assign-user", IconName::FolderCog, "设置分组").on_click(cx.listener(
-                    move |view, _, _, cx| {
-                        view.open_assignment(uid, name.clone(), cx);
-                    },
-                )),
-            ),
-            Panel::Fans if self.is_own() => Some(
-                action("space-remove-fan-user", IconName::UserRoundMinus, "移除粉丝").on_click(
-                    cx.listener(move |view, _, _, cx| {
-                        view.open_editor(
-                            Editor::Confirm {
-                                action: "移除粉丝",
-                                subject: name.clone(),
-                                change: RelationEdit::Relationship(uid, RelationshipChange::RemoveFan),
-                            },
-                            cx,
-                        );
-                    }),
-                ),
-            ),
-            Panel::Blacklist => {
-                Some(action("space-unblock-user", IconName::ShieldOff, "解除拉黑").on_click(
-                    cx.listener(move |view, _, _, cx| {
-                        view.open_editor(
-                            Editor::Confirm {
-                                action: "解除拉黑",
-                                subject: name.clone(),
-                                change: RelationEdit::Relationship(uid, RelationshipChange::Unblock),
-                            },
-                            cx,
-                        );
-                    }),
-                ))
-            }
+            Panel::Following if self.is_own() => Some(action("space-assign-user", "设置分组").on_click(
+                cx.listener(move |view, _, _, cx| {
+                    view.open_assignment(uid, name.clone(), cx);
+                }),
+            )),
+            Panel::Fans if self.is_own() => Some(action("space-remove-fan-user", "移除粉丝").on_click(
+                cx.listener(move |view, _, _, cx| {
+                    view.open_editor(
+                        Editor::Confirm {
+                            action: "移除粉丝",
+                            subject: name.clone(),
+                            change: RelationEdit::Relationship(uid, RelationshipChange::RemoveFan),
+                        },
+                        cx,
+                    );
+                }),
+            )),
+            Panel::Blacklist => Some(action("space-unblock-user", "解除拉黑").on_click(cx.listener(
+                move |view, _, _, cx| {
+                    view.open_editor(
+                        Editor::Confirm {
+                            action: "解除拉黑",
+                            subject: name.clone(),
+                            change: RelationEdit::Relationship(uid, RelationshipChange::Unblock),
+                        },
+                        cx,
+                    );
+                },
+            ))),
             _ => None,
         };
         column()
-            .child(entry.when_some(actions, |entry, action| {
-                if compact {
-                    entry.child(RowActions::default().child(action))
-                } else {
-                    entry.child(action)
-                }
-            }))
+            .child(entry.when_some(actions, |entry, action| entry.child(action)))
             .children(self.editor_at(EditorLocation::User(uid), cx))
     }
 
@@ -686,11 +658,6 @@ impl RelationsView {
 
     fn user_link(&self, uid: NonZeroU64, name: &str, cx: &Context<Self>) -> Stateful<Div> {
         let palette = self.palette;
-        let ink = if matches!(self.presentation, Presentation::Profile) {
-            palette.accent
-        } else {
-            palette.ink
-        };
         div()
             .id(("space-relation-user", uid.get()))
             .role(Role::Link)
@@ -698,7 +665,7 @@ impl RelationsView {
             .focusable()
             .tab_stop(true)
             .cursor_pointer()
-            .text_color(rgb(ink))
+            .text_color(rgb(palette.accent))
             .font_weight(FontWeight::SEMIBOLD)
             .hover(move |style| style.underline().text_color(rgb(palette.accent)))
             .focus_visible(move |style| style.underline().text_color(rgb(palette.accent)))

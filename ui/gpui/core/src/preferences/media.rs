@@ -17,6 +17,7 @@ use media_core::playback::{
     SuperResolution, Volume,
 };
 pub use ui_model::export::{ScreenshotFormat, ScreenshotPrefs};
+pub use ui_model::layout::{PlaybackLayout, PlaybackLayouts};
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(from = "StoredStreamPrefs")]
@@ -139,22 +140,6 @@ impl StreamPrefs {
             true
         });
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlaybackLayout {
-    #[default]
-    Standard,
-    Theater,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct PlaybackLayouts {
-    pub video: PlaybackLayout,
-    pub bangumi: PlaybackLayout,
-    pub live: PlaybackLayout,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -298,9 +283,9 @@ pub struct MediaPrefs {
 #[serde(rename_all = "snake_case")]
 pub enum PlayerSidebarTab {
     #[default]
+    #[serde(alias = "episodes", alias = "Episodes")]
     Intro,
     Comments,
-    Episodes,
     Subtitles,
 }
 
@@ -797,6 +782,14 @@ mod tests {
     #[test]
     fn theater_sidebar_state_defaults_and_persists() {
         let mut prefs: MediaPrefs = serde_json::from_str("{}").unwrap();
+        for legacy in ["episodes", "Episodes"] {
+            let saved: MediaPrefs = serde_json::from_value(serde_json::json!({
+                "theater_sidebar_tab": legacy, "theater_sidebar_open": true
+            }))
+            .unwrap();
+            assert_eq!(saved.theater_sidebar_tab, PlayerSidebarTab::Intro);
+            assert!(saved.theater_sidebar_open);
+        }
         assert!(!prefs.theater_sidebar_open);
         assert_eq!(prefs.theater_sidebar_tab, PlayerSidebarTab::Intro);
         MediaChange::TheaterSidebarOpen(true).apply(&mut prefs);

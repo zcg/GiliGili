@@ -317,7 +317,7 @@ impl BrowseColumns {
             * if posters {
                 BrowseCardLayout::poster_scale(tile, fit.scale)
             } else {
-                VideoTile::feed_scales(tile, fit.scale).0
+                ui_core::design::feed_scales(tile, fit.scale).0
             };
         let (stage, preferred) =
             ui_core::design::browse_grid_fit(width, tile, minimum, density, gap, posters, adaptive);

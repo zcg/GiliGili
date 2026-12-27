@@ -2,7 +2,7 @@ use std::num::NonZeroU64;
 
 use crate::{
     Application, RequestError,
-    accounts::{AccountScope, Buvid, Identity, Purpose, Session},
+    accounts::{Buvid, Identity, Purpose, Session},
     live_interaction::LiveClient,
     messages::MessagesClient,
     space::{
@@ -55,12 +55,12 @@ impl Application {
     }
 
     pub fn space_client(&self) -> Result<SpaceClient, RequestError> {
-        let (session, buvid) = self.space_account()?;
+        let (session, buvid) = self.selected_session(Purpose::Main)?;
         Ok(self.remote.space(session, buvid))
     }
 
     pub fn own_space_client(&self, owner: NonZeroU64) -> Result<OwnSpace, RequestError> {
-        let (session, buvid) = self.space_account()?;
+        let (session, buvid) = self.selected_session(Purpose::Main)?;
         let session = session
             .filter(|session| session.account().mid == owner)
             .ok_or_else(|| RequestError::Unavailable("请使用当前主账号打开自己的空间。".into()))?;
@@ -81,12 +81,6 @@ impl Application {
     pub fn live_client(&self, purpose: Purpose) -> Result<LiveClient, RequestError> {
         let (session, buvid) = self.selected_session(purpose)?;
         Ok(self.remote.live(session.as_ref(), buvid.as_ref()))
-    }
-
-    fn space_account(&self) -> Result<(Option<Session>, Option<Buvid>), RequestError> {
-        self.read_account(Purpose::Main, AccountScope::IncludeGuest)
-            .and_then(|selection| selection.require_saved("请重新登录。"))
-            .map_err(main_account_error)
     }
 }
 

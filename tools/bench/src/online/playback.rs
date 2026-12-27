@@ -5,17 +5,12 @@ use super::{
 use crate::{
     adapters::{DanmakuState, TargetName, bilibili, chrome},
     local::WindowSize,
-    platform::{
-        AppController,
-        macos::{Macos, capture, observation::confirm},
-    },
+    platform::macos::{Session, capture, observation::confirm},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
     time::{Duration, Instant},
 };
-
-type Session = <Macos as AppController>::Session;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Load {

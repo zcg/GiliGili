@@ -144,21 +144,13 @@ pub struct Folder {
 pub fn default_folder(folders: &[Folder]) -> Option<&Folder> {
     folders
         .iter()
-        .find(|folder| folder.is_default())
+        .find(|folder| folder.default_folder)
         .or_else(|| folders.first())
 }
 
 impl Folder {
-    pub fn is_default(&self) -> bool {
-        self.default_folder
-    }
-
-    pub fn is_public(&self) -> bool {
-        self.public
-    }
-
     pub fn capacity(&self) -> u64 {
-        if self.is_default() { 50_000 } else { 1_000 }
+        if self.default_folder { 50_000 } else { 1_000 }
     }
 
     pub fn is_full(&self) -> bool {
@@ -251,7 +243,7 @@ impl FavoritePage {
         if !first.has_more {
             return Ok((1, first));
         }
-        if first.complete() {
+        if first.complete {
             return Ok(((first.items.len() as u64).div_ceil(PAGE_SIZE), first));
         }
         let mut low = 1;
@@ -288,10 +280,6 @@ impl FavoritePage {
             }
         }
         Ok((1, first))
-    }
-
-    pub fn complete(&self) -> bool {
-        self.complete
     }
 
     pub fn page(mut self, page: u64) -> Self {

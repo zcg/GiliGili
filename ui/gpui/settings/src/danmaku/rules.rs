@@ -35,7 +35,6 @@ pub(super) struct RuleList {
     kind: Option<RuleKind>,
     search: Entity<InputState>,
     _events: Subscription,
-    counts: [usize; 3],
     matches: Vec<usize>,
     duplicate: bool,
     clear_after_add: bool,
@@ -471,7 +470,6 @@ impl RuleList {
             }
         });
         Self {
-            counts: source.counts(),
             matches: (0..source.len()).collect(),
             source,
             kind: None,
@@ -506,9 +504,6 @@ impl RuleList {
             (Source::Cloud(a), Source::Cloud(b)) => a.data.rules != b.data.rules,
             _ => true,
         };
-        if changed {
-            self.counts = source.counts();
-        }
         self.source = source;
         if clear {
             self.search.update(cx, |input, cx| input.set_value("", window, cx));
@@ -988,7 +983,6 @@ mod interaction_tests {
         app.add_empty_window().update(|window, cx| {
             let search = cx.new(|cx| InputState::new(window, cx));
             let mut list = RuleList {
-                counts: [200, 0, 0],
                 source: source(200),
                 kind: None,
                 _events: cx.subscribe(&search, |_, _: &InputEvent, _| {}),

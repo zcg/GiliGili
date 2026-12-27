@@ -5,7 +5,6 @@ mod tablet;
 mod tv;
 
 use crate::policy::{Experience, UiContext, WindowClass};
-use ui_model::navigation::NavigationLayout;
 
 pub(crate) struct Metrics {
     pub rail_width: f32,
@@ -36,12 +35,11 @@ impl UiContext {
     pub(crate) fn grid(self, portrait: bool, usable: f32) -> Grid {
         match self.experience {
             Experience::Phone => phone::grid(self.window, portrait, usable),
-            Experience::Tablet => tablet::grid(portrait),
-            Experience::Tv => tv::grid(portrait),
+            Experience::Tablet | Experience::Tv => tablet::grid(portrait),
         }
     }
 
-    pub fn uses_side_rail(&self, _pref: NavigationLayout, _primary_count: usize) -> bool {
+    pub fn uses_side_rail(&self) -> bool {
         match self.experience {
             Experience::Tv | Experience::Tablet => true,
             Experience::Phone => self.window == WindowClass::ShortWide,

@@ -9,7 +9,6 @@ pub(super) enum Confirm {
     SearchHistory,
     Block(mobile_client::blocks::Scope, std::num::NonZeroU64),
     Reset,
-    Bindings,
     Wallpaper,
     Font,
     Upload,
@@ -143,12 +142,6 @@ impl Editor {
                 "将移除应用内的字体副本，保留文字大小设置。",
                 "恢复",
             ),
-            Confirm::Bindings => (
-                "settings-confirm-keys",
-                "恢复默认快捷键？",
-                "移除自定义绑定，重新启用已解除的快捷键。",
-                "恢复",
-            ),
             Confirm::Reset => (
                 "settings-confirm-reset",
                 "恢复默认设置？",
@@ -207,11 +200,6 @@ impl Editor {
                     self.focus_item(Setting::Visual(Visual::Font));
                 }
                 self.persist(next);
-            }
-            Confirm::Bindings => {
-                let mut next = self.shell.preferences.get_untracked();
-                next.shortcuts = Default::default();
-                self.persist_then(next, move || self.message.set("已恢复默认快捷键".into()));
             }
             Confirm::Reset => {
                 let defaults = self.shell.preferences.with_untracked(backup::reset);

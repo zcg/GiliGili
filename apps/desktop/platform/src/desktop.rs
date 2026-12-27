@@ -531,25 +531,23 @@ impl<T: DesktopView> Desktop<T> {
     }
 
     fn promote_retained_to_shown(target: AnyWindowHandle, cx: &mut App) -> bool {
-        let matches_hidden = matches!(
-            cx.global::<Self>().main,
-            MainWindowState::Hidden { backing: HiddenBacking::Retained { handle, .. }, .. }
-                if handle == target
-        );
-        if !matches_hidden {
-            return false;
-        }
-        let previous = Self::set_main_state(MainWindowState::Uninitialized, cx);
-        if let MainWindowState::Hidden {
-            backing: HiddenBacking::Retained { handle, _observers },
-            ..
-        } = previous
-        {
-            Self::set_main_state(MainWindowState::Shown { handle, _observers, pending_hide: None }, cx);
-            true
-        } else {
-            Self::set_main_state(previous, cx);
-            false
+        let previous =
+            std::mem::replace(&mut cx.global_mut::<Self>().main, MainWindowState::Uninitialized);
+        match previous {
+            MainWindowState::Hidden {
+                backing: HiddenBacking::Retained { handle, _observers },
+                ..
+            } if handle == target => {
+                Self::set_main_state(
+                    MainWindowState::Shown { handle, _observers, pending_hide: None },
+                    cx,
+                );
+                true
+            }
+            previous => {
+                cx.global_mut::<Self>().main = previous;
+                false
+            }
         }
     }
 
@@ -849,33 +847,7 @@ impl<T: DesktopView> Desktop<T> {
                 .detach();
                 return;
             }
-            MainWindowState::Uninitialized => {
-                let Some(view) = desktop.view.clone() else {
-                    return;
-                };
-                let screens = Screen::all(cx);
-                cx.global_mut::<Self>().screens = screens;
-                Self::set_main_state(
-                    MainWindowState::Reopening {
-                        intent: HideIntent::QuitWhenIdle,
-                        queued: vec![Box::new(open)],
-                    },
-                    cx,
-                );
-                let opening = Self::attach(cx, false, move |_, _| view);
-                cx.spawn(async move |cx| {
-                    if let Err(error) = opening.await {
-                        cx.update(|cx| {
-                            if matches!(cx.global::<Self>().main, MainWindowState::Reopening { .. }) {
-                                Self::set_main_state(MainWindowState::Uninitialized, cx);
-                            }
-                            eprintln!("无法显示主窗口：{error:#}");
-                        });
-                    }
-                })
-                .detach();
-                return;
-            }
+            MainWindowState::Uninitialized => return,
             MainWindowState::Shown { .. }
             | MainWindowState::Hidden { backing: HiddenBacking::Retained { .. }, .. } => {}
         }

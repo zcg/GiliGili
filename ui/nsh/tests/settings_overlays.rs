@@ -59,13 +59,7 @@ fn settings_overlays_replace_cleanly_and_dismiss_visible_surface_on_back() -> Re
 
     ui.press("id:settings-cat-4")?;
     ui.press("id:settings-keys")?;
-    ui.wait_for("id:settings-key-settings")?;
-    ui.press("id:settings-key-settings")?;
-    ui.wait_for("id:settings-bind")?;
-    key(&mut ui, "back")?;
-    assert!(ui.screen().id("id:settings-bind").is_err());
-    ui.wait_for("id:settings-key-settings")?;
-
+    ui.wait_for("id:settings-shortcuts")?;
     ui.press("id:settings-shortcuts")?;
     ui.wait_for("id:keys-help")?;
     key(&mut ui, "back")?;

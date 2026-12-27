@@ -101,6 +101,7 @@ impl Detail {
             Self::Network => &[
                 ("接口请求", &[Proxy, Http2]),
                 ("网络重试", &[RetryCount, RetryDelay]),
+                ("离线下载", &[WifiOnlyDownload]),
             ],
             Self::Cdn => &[("测速目标", &[CdnVideo, CdnStart])],
             Self::Cache => &[
@@ -127,7 +128,7 @@ impl Detail {
             Self::Discussion => &[
                 ("显示评论区", &[VideoComments, SeriesComments]),
                 ("评论信息", &[Location, Vip, Level, AuthorLiked]),
-                ("阅读", &[FoldLines]),
+                ("阅读", &[FoldLines, FoldDepth]),
             ],
             Self::Comments => &[(
                 "评论过滤规则",

@@ -117,7 +117,7 @@ impl Render for Scene {
                         let layout =
                             data.get_or_insert_with(|| lines(mode, bounds.size, window.scale_factor()));
                         layout.update(time.get(), None, window, cx);
-                        for mut cue in layout.draw_cues(bounds, true) {
+                        for mut cue in layout.draw_cues(bounds) {
                             if mode == Mode::Scroll {
                                 cue.placement.origin.x = px(36.);
                             }

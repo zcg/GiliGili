@@ -184,12 +184,12 @@ impl Chrome {
     }
 
     pub(super) fn uses_bottom(&self, ctx: crate::policy::UiContext) -> bool {
-        ctx.uses_bottom_nav(self.layout, self.primary.len())
+        ctx.uses_bottom_nav()
     }
 
     #[cfg(test)]
     pub(super) fn uses_rail(&self, ctx: crate::policy::UiContext) -> bool {
-        ctx.uses_side_rail(self.layout, self.primary.len())
+        ctx.uses_side_rail()
     }
 
     /// Group side-rail destinations into Primary Browse (top) and System Utilities
@@ -220,23 +220,24 @@ impl Chrome {
         })
     }
 
-    pub(super) fn adjacent(
-        &self,
-        _ctx: crate::policy::UiContext,
-        current: Focus,
-        forward: bool,
-    ) -> Focus {
-        let (browse, utility) = self.side_rail_groups();
-        let slots: Vec<_> = browse.into_iter().chain(utility).map(Focus::Rail).collect();
-        let Some(index) = slots.iter().position(|&slot| slot == current) else {
-            return slots.first().copied().unwrap_or(Focus::Rail(Primary::Home));
+    pub(super) fn adjacent(&self, current: Focus, forward: bool) -> Focus {
+        let Some(index) = self
+            .primary
+            .iter()
+            .position(|&item| Focus::Rail(item) == current)
+        else {
+            return self
+                .primary
+                .first()
+                .copied()
+                .map_or(Focus::Rail(Primary::Home), Focus::Rail);
         };
         let next = if forward {
-            (index + 1).min(slots.len().saturating_sub(1))
+            (index + 1).min(self.primary.len().saturating_sub(1))
         } else {
             index.saturating_sub(1)
         };
-        slots.get(next).copied().unwrap_or(current)
+        self.primary.get(next).copied().map_or(current, Focus::Rail)
     }
 
     pub(super) fn primary_tab(&self, tab: Tab) -> Tab {
@@ -600,11 +601,11 @@ impl Browser {
         match key {
             "back" | "right" => focus.set(None),
             "up" | "down" | "tab" | "shiftTab" => {
-                if let Focus::Rail(next) = self.chrome.get_untracked().adjacent(
-                    self.shell.policy_untracked(),
-                    Focus::Rail(current),
-                    matches!(key, "down" | "tab"),
-                ) {
+                if let Focus::Rail(next) = self
+                    .chrome
+                    .get_untracked()
+                    .adjacent(Focus::Rail(current), matches!(key, "down" | "tab"))
+                {
                     focus.set(Some(next));
                 }
             }
@@ -807,11 +808,11 @@ mod tests {
         );
         let tv = ctx(DeviceKind::AndroidTv, 960., 540., Some(540.));
         assert_eq!(
-            chrome.adjacent(tv, Focus::Rail(Primary::Home), true),
+            chrome.adjacent(Focus::Rail(Primary::Home), true),
             Focus::Rail(Primary::Social)
         );
         assert_eq!(
-            chrome.adjacent(tv, Focus::Rail(Primary::Live), false),
+            chrome.adjacent(Focus::Rail(Primary::Live), false),
             Focus::Rail(Primary::Social)
         );
         assert_eq!(
@@ -883,7 +884,7 @@ mod tests {
             assert_eq!(nav.focus(policy, Primary::Live), Focus::Rail(Primary::Home));
             assert_eq!(nav.focus(policy, Primary::Search), Focus::Tool(SEARCH_TOOL));
             assert_eq!(
-                nav.adjacent(policy, Focus::Rail(Primary::Social), true),
+                nav.adjacent(Focus::Rail(Primary::Social), true),
                 Focus::Rail(Primary::Mine)
             );
         }

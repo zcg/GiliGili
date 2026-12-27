@@ -95,6 +95,20 @@ final class PictureTest {
         }
     }
 
+    static String sampleQuadrants(Bitmap image, int cx, int cy, int dxOff, int dyOff) {
+        StringBuilder colors = new StringBuilder();
+        for (int dy : new int[] { -dyOff, dyOff }) {
+            for (int dx : new int[] { -dxOff, dxOff }) {
+                int px = Math.max(0, Math.min(image.getWidth() - 1, cx + dx));
+                int py = Math.max(0, Math.min(image.getHeight() - 1, cy + dy));
+                int p = image.getPixel(px, py);
+                boolean r = Color.red(p) > 150, g = Color.green(p) > 150, b = Color.blue(p) > 150;
+                colors.append(r && g ? 'Y' : r ? 'R' : g ? 'G' : b ? 'B' : '_');
+            }
+        }
+        return colors.toString();
+    }
+
     private void check(String step, List<Integer> matrix, String expected) {
         long start = SystemClock.uptimeMillis();
         runner.runOnMainSync(() -> video.setProp("pictureTransform", matrix));
@@ -104,13 +118,7 @@ final class PictureTest {
             Bitmap image = screen.takeScreenshot();
             if (image == null) throw new AssertionError("missing synthetic frame");
             try {
-                StringBuilder colors = new StringBuilder();
-                for (int dy : new int[]{-70, 70}) for (int dx : new int[]{-70, 70}) {
-                    int p = image.getPixel(x + dx, y + dy);
-                    boolean r = Color.red(p) > 150, g = Color.green(p) > 150, b = Color.blue(p) > 150;
-                    colors.append(r && g ? 'Y' : r ? 'R' : g ? 'G' : b ? 'B' : '_');
-                }
-                last = colors.toString();
+                last = sampleQuadrants(image, x, y, 70, 70);
             } finally {
                 image.recycle();
             }

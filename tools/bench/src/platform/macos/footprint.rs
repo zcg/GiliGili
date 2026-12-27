@@ -4,27 +4,16 @@ use super::{
 };
 use crate::metrics::{FootprintReading, ProcessIdentity};
 use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeMap, fmt, process::Command, time::Duration};
-
-#[derive(Debug)]
-pub(super) struct ProcessSetChanged;
-
-impl fmt::Display for ProcessSetChanged {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("selected process identities changed during footprint capture")
-    }
-}
-
-impl std::error::Error for ProcessSetChanged {}
+use std::{collections::BTreeMap, process::Command, time::Duration};
 
 pub fn capture(processes: &[ProcessIdentity]) -> Result<FootprintReading> {
     ensure!(!processes.is_empty(), "no PIDs available for footprint");
     let verify = || {
-        if processes.iter().all(|p| identity(p.pid) == Some(*p)) {
-            Ok(())
-        } else {
-            Err(ProcessSetChanged)
-        }
+        ensure!(
+            processes.iter().all(|p| identity(p.pid) == Some(*p)),
+            "selected process identities changed during footprint capture"
+        );
+        Ok(())
     };
     verify()?;
     let pids = processes.iter().map(|p| p.pid).collect::<Vec<_>>();

@@ -179,6 +179,8 @@ impl MainView {
             },
             Route::Favorites { view, .. } => view.read(cx).refreshing(),
             Route::Dynamics { view, .. } => view.read(cx).refresh_feedback(cx).1,
+            Route::Detail { view, .. } => view.read(cx).refreshing(),
+            Route::Live { view, .. } => view.read(cx).refreshing(),
             _ => false,
         }
     }

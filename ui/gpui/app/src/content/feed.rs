@@ -653,11 +653,7 @@ impl HomeFeeds {
     }
 
     pub(crate) fn recommendation_source(&self, prefs: &FeedPrefs) -> Source {
-        Self::source_for(prefs, self.recommendation_account.as_ref())
-    }
-
-    pub(crate) fn source_for(prefs: &FeedPrefs, account: Option<&Account>) -> Source {
-        prefs.source_for(account)
+        prefs.source_for(self.recommendation_account.as_ref())
     }
 
     fn allows(&self, prefs: &FeedPrefs, feed: Feed, card: &Card) -> bool {

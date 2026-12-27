@@ -41,8 +41,12 @@ public final class OverlayTest {
         clock.reset();
         require(clock.project(first, 42_000, 2f) == 42_000, "seek reanchors the clock");
         require(clock.project(first + 30_000_000, 42_000, 2f) == 42_060, "double speed");
-        require(clock.project(first + 1_000_000_000, 42_000, 2f) == 42_300, "stalled clock stops");
-        require(clock.project(first + 1_500_000_000, 43_000, 1f) == 42_300, "resume catches up continuously");
+        double afterAdvance = clock.project(first + 60_000_000, 42_120, 2f);
+        double outOfOrder = clock.project(first + 55_000_000, 42_100, 2f);
+        require(outOfOrder >= afterAdvance && outOfOrder != 42_100,
+                "earlier vsync timestamp must not reset or rewind the smooth clock");
+        require(clock.project(first + 1_000_000_000, 42_120, 2f) == 42_560, "stalled clock stops");
+        require(clock.project(first + 1_500_000_000, 43_000, 1f) == 42_560, "resume catches up continuously");
         require(clock.project(first + 1_600_000_000, 46_000, 1f) == 46_000, "large forward jump reanchors");
     }
 

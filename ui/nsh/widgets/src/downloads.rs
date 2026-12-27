@@ -60,6 +60,7 @@ pub struct Transfer {
     pub total: Option<u64>,
     pub speed: Option<u64>,
     pub playback: Option<(u64, u64)>,
+    pub waiting_for_wifi: bool,
 }
 
 impl Transfer {
@@ -78,6 +79,7 @@ impl Transfer {
 
     pub fn status(self, format: fn(u64) -> String) -> String {
         let label = match self.phase {
+            Phase::Queued if self.waiting_for_wifi => "等待 Wi-Fi",
             Phase::Queued => "等待下载",
             Phase::Downloading => "正在下载",
             Phase::Paused => "已暂停",
@@ -148,7 +150,7 @@ pub fn filters(
 pub fn summary(
     ctx: Memo<impl ControlContext>,
     label: impl IntoReactive<SharedString>,
-    running: impl Fn() -> bool + Copy + 'static,
+    notice: impl Fn() -> Option<&'static str> + Copy + 'static,
     available: impl Fn(QueueAction) -> bool + Copy + 'static,
     press: impl Fn(QueueAction) + Copy + 'static,
 ) -> View {
@@ -170,11 +172,14 @@ pub fn summary(
                         .flex_1()
                         .min_w_0(),
                 )
-                .child(when(running, move || {
-                    text("离开应用会暂停下载")
-                        .text_size(size)
-                        .text_color(tokens::MUTED)
-                        .number_of_lines(1)
+                .child(dynamic(move || {
+                    notice().map(|message| {
+                        text(message)
+                            .test_id("downloads-summary-note")
+                            .text_size(size)
+                            .text_color(tokens::MUTED)
+                            .number_of_lines(1)
+                    })
                 })),
         )
         .child(
@@ -301,35 +306,23 @@ pub fn task_row(
         ))
         .child(when(
             move || !duration.get().is_empty(),
-            move || cover_scrim(28.),
-        ))
-        .child(when(
-            move || !duration.get().is_empty(),
             move || {
                 view()
                     .absolute()
-                    .bottom(px(5.))
-                    .right(px(5.))
-                    .rounded(px(tokens::radius::XS))
-                    .px(px(4.))
-                    .py(px(1.))
-                    .bg(rgb(0x080a0d).opacity(0.68))
-                    .child(
-                        text(move || duration.get())
-                            .text_size(move || px(ctx.get().controls().typography.badge))
-                            .text_color(rgb(0xffffff))
-                            .number_of_lines(1),
-                    )
+                    .inset_0()
+                    .pointer_events(PointerEvents::None)
+                    .child(cover_scrim(28.))
+                    .child(crate::VideoCard::duration(
+                        move || duration.get(),
+                        move || ctx.get().controls().typography.badge / 11.,
+                        rgb(tokens::player::SCRIM).opacity(tokens::player::COVER_SCRIM_ALPHA),
+                        rgb(0xffffff),
+                    ))
             },
         ))
         .child(
-            view()
-                .absolute()
-                .left(px(0.))
-                .bottom(px(0.))
-                .h(move || px(if tv() { 4. } else { 3. }))
-                .w(move || relative(data.with(|r| r.transfer.fraction())))
-                .bg(tokens::ACCENT),
+            crate::VideoCard::progress(move || data.with(|r| r.transfer.fraction()), 3.)
+                .h(move || px(if tv() { 4. } else { 3. })),
         );
     let main_row = focus_chrome(
         view()
@@ -485,5 +478,11 @@ mod tests {
         assert_eq!(task.fraction(), 0.);
         task.playback = Some((20, 80));
         assert_eq!(task.fraction(), 0.25);
+        task.phase = Phase::Queued;
+        task.bytes = 0;
+        task.total = None;
+        assert_eq!(task.status(|n| format!("{n} B")), "等待下载");
+        task.waiting_for_wifi = true;
+        assert_eq!(task.status(|n| format!("{n} B")), "等待 Wi-Fi");
     }
 }

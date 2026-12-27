@@ -23,7 +23,6 @@ use crate::{
 pub enum TrackCommand {
     System(Command),
     Menu(MenuAction),
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     OutputDisconnected,
 }
 
@@ -31,8 +30,11 @@ pub enum TrackCommand {
 pub struct MenuControls {
     pub muted: bool,
     pub pip: Option<bool>,
+    #[cfg(target_os = "macos")]
     pub danmaku: Option<bool>,
+    #[cfg(target_os = "macos")]
     pub captions: Option<bool>,
+    #[cfg(target_os = "macos")]
     pub rate: Option<u16>,
     #[cfg(target_os = "macos")]
     pub pinned: bool,
@@ -166,7 +168,6 @@ impl Tracks {
         Some(snapshot)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn output_disconnected(&self) {
         if !self.preferences.pause_on_disconnect {
             return;
@@ -211,7 +212,6 @@ struct Shared {
     tracks: Arc<Mutex<Tracks>>,
     changed: Sender<()>,
     menu_changed: Sender<()>,
-    #[cfg(any(target_os = "macos", windows))]
     output_changed: Sender<()>,
     #[cfg(target_os = "macos")]
     api: app_core::Application,
@@ -246,7 +246,6 @@ impl Shared {
             foreground
         };
         if foreground {
-            #[cfg(any(target_os = "macos", windows))]
             let _ = self.output_changed.try_send(());
             ensure_backend(window, cx);
             let _ = self.changed.try_send(());
@@ -260,7 +259,6 @@ impl Shared {
         let track = tracks.by_focus.remove(index);
         track.audio.set_muted(true);
         tracks.sync_audio();
-        #[cfg(any(target_os = "macos", windows))]
         let _ = self.output_changed.try_send(());
         let _ = self.changed.try_send(());
         if before != tracks.menu_playback() {
@@ -322,7 +320,6 @@ struct Session {
     menu_changes: Receiver<()>,
     last_id: u64,
     backend: Option<(Option<AnyWindowHandle>, Task<()>)>,
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     _output_monitor: Task<()>,
 }
 
@@ -331,7 +328,6 @@ impl Global for Session {}
 pub fn init(preferences: SystemMedia, cx: &mut App) {
     let (changed, changes) = async_channel::bounded(1);
     let (menu_changed, menu_changes) = async_channel::bounded(1);
-    #[cfg(any(target_os = "macos", windows))]
     let (output_changed, output_changes) = async_channel::bounded(1);
     #[cfg(target_os = "macos")]
     let api = crate::services::application(cx);
@@ -340,7 +336,6 @@ pub fn init(preferences: SystemMedia, cx: &mut App) {
             tracks: Arc::new(Mutex::new(Tracks { preferences, ..Tracks::default() })),
             changed,
             menu_changed,
-            #[cfg(any(target_os = "macos", windows))]
             output_changed,
             #[cfg(target_os = "macos")]
             api,
@@ -349,7 +344,6 @@ pub fn init(preferences: SystemMedia, cx: &mut App) {
         menu_changes,
         last_id: 0,
         backend: None,
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
         _output_monitor: cx.spawn(async move |cx| {
             let mut monitor = None;
             while output_changes.recv().await.is_ok() {
@@ -397,7 +391,6 @@ pub fn set_preferences(preferences: SystemMedia, cx: &mut App) {
     let shared = &cx.global::<Session>().shared;
     shared.lock_tracks().preferences = preferences;
     let _ = shared.changed.try_send(());
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     let _ = shared.output_changed.try_send(());
 }
 
@@ -545,7 +538,6 @@ impl Track {
                         TrackCommand::System(_) => {
                             tracks.system_track().is_some_and(|(track, _)| track.id == id)
                         }
-                        #[cfg(any(target_os = "macos", target_os = "windows"))]
                         TrackCommand::OutputDisconnected => {
                             tracks.preferences.pause_on_disconnect
                                 && tracks.by_focus.iter().any(|track| track.id == id)
@@ -638,7 +630,6 @@ impl Track {
             }
         }
         ensure_backend(window, cx);
-        #[cfg(any(target_os = "macos", windows))]
         let _ = self.shared.output_changed.try_send(());
         let _ = self.shared.changed.try_send(());
     }
@@ -681,7 +672,6 @@ impl Track {
                 (duration, position, revision)
             }
         };
-        #[cfg(any(target_os = "macos", windows))]
         if focused
             && active
                 .snapshot
@@ -800,7 +790,6 @@ mod tests {
                 tracks: Arc::new(Mutex::new(tracks)),
                 changed,
                 menu_changed,
-                #[cfg(windows)]
                 output_changed: async_channel::bounded(1).0,
             },
             changes,
@@ -923,7 +912,6 @@ mod tests {
         assert!(tracks.menu_playback().is_some());
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     fn output_pause_is_independent_and_only_targets_ungated_tracks() {
         let mut tracks = Tracks { by_focus: Vec::new(), ..Tracks::default() };

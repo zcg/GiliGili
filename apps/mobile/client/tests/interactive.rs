@@ -50,7 +50,7 @@ fn public_story() -> Result<(), &'static str> {
     eprintln!(
         "root options={} next video tracks={}",
         buttons.len(),
-        next.quality_count()
+        next.qualities().len()
     );
     Ok(())
 }

@@ -21,15 +21,14 @@ use http::{HeaderValue, header};
 use serde::de::DeserializeOwned;
 
 use super::{
-    API, Api, Envelope, RequestError, SITE,
+    ANDROID_USER_AGENT, API, Api, Envelope, RequestError, SITE,
     accounts::{Buvid, Session},
-    api_error, http_error,
+    http_error,
     signing::sign_app_query,
 };
 use crate::bilibili::network::ResponseRead;
 
 const SPACE: &str = "https://space.bilibili.com";
-const APP_USER_AGENT: &str = "Mozilla/5.0 BiliDroid/8.43.0 (bbcallen@gmail.com) os/android model/android mobi_app/android build/8430300 channel/master innerVer/8430300 osVer/15 network/2";
 
 #[derive(Clone)]
 pub struct SpaceClient {
@@ -80,8 +79,8 @@ impl SpaceClient {
         referer: &str,
         query: &[(&str, &str)],
     ) -> Result<T, RequestError> {
-        let response = self.get_response(endpoint, referer, query, false)?;
-        response_data(response)
+        self.get_response::<Envelope<T>>(endpoint, referer, query, false)?
+            .into_data()
     }
 
     fn get_app<T: DeserializeOwned>(
@@ -89,8 +88,8 @@ impl SpaceClient {
         endpoint: &str,
         query: &[(&str, &str)],
     ) -> Result<T, RequestError> {
-        let response = self.get_response(endpoint, SITE, query, true)?;
-        response_data(response)
+        self.get_response::<Envelope<T>>(endpoint, SITE, query, true)?
+            .into_data()
     }
 
     fn get_response<T: DeserializeOwned>(
@@ -122,7 +121,7 @@ impl SpaceClient {
                 .header("env", "prod")
                 .header("app-key", "android64")
                 .header("x-bili-aurora-zone", "sh001")
-                .header(header::USER_AGENT, APP_USER_AGENT);
+                .header(header::USER_AGENT, ANDROID_USER_AGENT);
         } else if referer.starts_with(SPACE) {
             request = request.header(header::ORIGIN, SPACE);
         }
@@ -150,18 +149,6 @@ fn endpoint_url(endpoint: &str) -> String {
     } else {
         endpoint.into()
     }
-}
-
-fn checked<T>(response: Envelope<T>) -> Result<Option<T>, RequestError> {
-    if response.code == 0 {
-        Ok(response.data)
-    } else {
-        Err(api_error(response.code, response.message))
-    }
-}
-
-fn response_data<T>(response: Envelope<T>) -> Result<T, RequestError> {
-    response.into_data()
 }
 
 impl SpaceSession for SpaceClient {

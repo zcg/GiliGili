@@ -285,7 +285,7 @@ impl RelationsView {
                 .when(relation.state == FollowState::Quiet, |card| {
                     card.badge(self.connection_badge("悄悄关注", false))
                 })
-                .when(relation.special(), |card| card.badge(self.connection_badge("★ 特别", true)))
+                .when(relation.special, |card| card.badge(self.connection_badge("★ 特别", true)))
         };
         if self.selection.is_active() {
             return card
@@ -463,12 +463,12 @@ impl RelationsView {
         let uid = user.uid;
         let relation = &user.relationship;
         let groups: BTreeSet<_> = relation
-            .groups()
+            .groups
             .iter()
             .copied()
             .filter(|group| group.is_custom())
             .collect();
-        let special = relation.special();
+        let special = relation.special;
         let busy = self.edit.is_editing();
         let divider = || div().border_t_1().border_color(self.palette.panel_border());
         let group_picker = match &self.groups {

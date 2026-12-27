@@ -24,10 +24,6 @@ pub enum ConversationId {
 }
 
 impl ConversationId {
-    pub fn direct(uid: NonZeroU64) -> Self {
-        Self::Direct(uid)
-    }
-
     pub fn uid(self) -> NonZeroU64 {
         match self {
             Self::Direct(uid) | Self::Group(uid) => uid,

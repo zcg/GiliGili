@@ -1047,10 +1047,7 @@ impl DetailView {
     }
 
     fn danmaku_row_action(&mut self, id: Id, action: Action, window: &Window, cx: &mut Context<Self>) {
-        let Some(account) = self.danmaku_writer(cx) else {
-            return;
-        };
-        let Some(session) = account.session else {
+        let Some((session, buvid)) = self.danmaku_writer(cx) else {
             return;
         };
         let Some(video) = self.danmaku.video().cloned() else {
@@ -1074,7 +1071,7 @@ impl DetailView {
                         id,
                         action,
                         &session,
-                        account.buvid.as_ref(),
+                        buvid.as_ref(),
                     )
                 })
                 .await;

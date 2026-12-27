@@ -431,8 +431,22 @@ pub fn icon_button(
     label: impl Into<SharedString>,
     cx: &App,
 ) -> Button {
+    icon_button_with(id, control_glyph(icon), label, cx)
+}
+
+pub(crate) fn icon_button_with(
+    id: impl Into<ElementId>,
+    icon: impl Into<Icon>,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> Button {
     let label = label.into();
-    icon_control(id, icon, label.clone(), cx).tooltip(label)
+    control(id, CONTROL_SIZE, cx)
+        .w(rem(CONTROL_SIZE))
+        .px_0()
+        .icon(icon)
+        .accessibility_label(label.clone())
+        .tooltip(label)
 }
 
 pub fn icon_control(
@@ -448,7 +462,7 @@ pub fn icon_control(
         .accessibility_label(label)
 }
 
-fn control_glyph(icon: &'static str) -> Icon {
+pub(crate) fn control_glyph(icon: &'static str) -> Icon {
     Icon::empty().path(format!("iconoir/{icon}.svg")).size(rem(16.))
 }
 

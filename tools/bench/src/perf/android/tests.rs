@@ -241,7 +241,9 @@ fn only_test_devices_and_sanctioned_playback_links_are_accepted() {
     let emulator = Device::new(&target(Some("emulator-5588"), false)).unwrap();
     assert!(emulator.command().get_args().any(|s| s == "-s"));
     assert!(emulator.command().get_envs().any(|(k, v)| k == "ANDROID_USER_HOME"
-        && v.is_some_and(|path| std::path::Path::new(path).ends_with(".mobile/runtime/android"))));
+        && v.is_some_and(|path| {
+            std::path::Path::new(path).ends_with("outputs/mobile/runtime/android")
+        })));
     assert!(adb::allowed_url("https://www.bilibili.com/video/BV1GJ411x7h7"));
     for url in [
         "http://127.0.0.1:8080/video.mp4",
@@ -308,6 +310,7 @@ case "$*" in
     'shell am start '*)
         touch running
         if test -f replace; then echo 200 > start_ticks; fi
+        if test -f next_media_logs; then cat next_media_logs >> media_logs && rm next_media_logs; fi
         echo 'Status: ok'
         cat launch
         echo 'TotalTime: 185' ;;
@@ -317,6 +320,7 @@ case "$*" in
     'shell dumpsys thermalservice') echo 'Thermal Status: 2' ;;
     'shell dumpsys meminfo '*) echo 'TOTAL PSS: 100,000' ;;
     'shell getconf CLK_TCK') echo 100 ;;
+    'logcat '*'GiliGiliMedia:I '* ) test -f media_logs && cat media_logs ;;
     'logcat '*'GiliGiliLaunch:I '* ) cat home ;;
 esac
 exit 0
@@ -395,5 +399,72 @@ fn passive_sampling_skips_window_and_remote_heap_queries() -> Result<()> {
         assert_eq!(calls.contains("gfxinfo"), mode != "passive");
         assert_eq!(calls.contains("meminfo --local"), mode != "objects");
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn playback_ignores_stale_state_across_rounds_and_scenes() -> Result<()> {
+    let (dir, device) = fake_adb()?;
+    let root = dir.path();
+    let options = |playback_url: Option<&str>| Options {
+        action: None,
+        target: Target {
+            serial: Some("emulator-5588".into()),
+            ace3: false,
+            adb_port: Some(5097),
+        },
+        perf: mobile::Options {
+            out: Some(PathBuf::from("-")),
+            ..Default::default()
+        },
+        engine: "exo".into(),
+        apk: None,
+        max_thermal: 0,
+        thermal_wait: 0.0,
+        cooldown: 0.0,
+        settle: 0.0,
+        interval: 1.0,
+        wait_playback: 0.05,
+        playback_url: playback_url.map(str::to_owned),
+    };
+    let stale_ready = "1790000000.125 1 2 I nsh: ui_nsh::features::player::session: media id=1 ready playing=true position=900 duration=123456 dropped=0 released=false\n";
+    let stale_first = "1790000000.200 1 2 I nsh: ui_nsh::features::player::session: first frame id=1 ms=350 size=1920x1080 decoder=c2.android.avc.decoder candidate=0\n";
+    std::fs::write(root.join("running"), "")?;
+    std::fs::write(root.join("media_logs"), format!("{stale_ready}{stale_first}"))?;
+
+    assert!(playback(&device, &options(None), "http://127.0.0.1:18901/video.mp4", false).is_err());
+    let calls = std::fs::read_to_string(root.join("calls"))?;
+    assert!(calls.contains("shell am force-stop"));
+
+    std::fs::write(root.join("calls"), "")?;
+    std::fs::write(root.join("running"), "")?;
+    std::fs::write(
+        root.join("next_media_logs"),
+        "1790000010.000 1 2 I nsh: ui_nsh::features::player::session: media id=2 ready playing=true position=0 duration=30000 dropped=0 released=false\n",
+    )?;
+    assert_eq!(
+        playback(&device, &options(None), "http://127.0.0.1:18902/video.mp4", false)?,
+        None
+    );
+
+    let url = "https://www.bilibili.com/video/BV1GJ411x7h7";
+    std::fs::write(root.join("calls"), "")?;
+    std::fs::write(root.join("running"), "")?;
+    assert!(playback(&device, &options(Some(url)), "http://127.0.0.1:18902/video.mp4", false).is_err());
+    let calls = std::fs::read_to_string(root.join("calls"))?;
+    let stop_pos = calls.find("shell am force-stop").context("missing force-stop")?;
+    let start_pos = calls.find("shell am start").context("missing start")?;
+    assert!(stop_pos < start_pos);
+
+    std::fs::write(root.join("running"), "")?;
+    std::fs::write(
+        root.join("next_media_logs"),
+        "1790000020.000 1 2 I nsh: ui_nsh::features::player::session: first frame id=3 ms=420 size=3840x2160 decoder=c2.android.avc.decoder candidate=0\n",
+    )?;
+    assert_eq!(
+        playback(&device, &options(Some(url)), "http://127.0.0.1:18902/video.mp4", false)?,
+        None
+    );
     Ok(())
 }

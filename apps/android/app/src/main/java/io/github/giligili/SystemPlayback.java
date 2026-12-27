@@ -68,14 +68,14 @@ final class SystemPlayback {
     }
 
     void update(Player player, String nextTitle, long nextDuration, boolean live,
-                boolean canGoBack, boolean canAdvance, boolean failed, boolean force) {
+                boolean canGoBack, boolean canAdvance, boolean force) {
         if (!Objects.equals(title, nextTitle) || duration != nextDuration) {
             title = nextTitle;
             duration = nextDuration;
             session.setMetadata(new MediaMetadata.Builder().putString(MediaMetadata.METADATA_KEY_TITLE, title)
                     .putLong(MediaMetadata.METADATA_KEY_DURATION, duration).build());
         }
-        int nextState = failed ? PlaybackState.STATE_ERROR : switch (player.getPlaybackState()) {
+        int nextState = switch (player.getPlaybackState()) {
             case Player.STATE_ENDED -> PlaybackState.STATE_STOPPED;
             case Player.STATE_BUFFERING -> PlaybackState.STATE_BUFFERING;
             case Player.STATE_READY -> player.isPlaying() ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED;

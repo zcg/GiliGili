@@ -254,22 +254,7 @@ pub fn size(text: &str) -> Option<(u32, u32)> {
 }
 
 pub fn labeled_size(rows: &[(CGRect, String)], label: &str) -> Option<(u32, u32)> {
-    for (rect, text) in rows.iter().filter(|(_, text)| text.contains(label)) {
-        if let Some(dim) = size(text) {
-            return Some(dim);
-        }
-        for (next, value) in rows {
-            let dx = next.origin.x - rect.max().x;
-            if (next.mid().y - rect.mid().y).abs() <= next.size.height.max(rect.size.height) * 0.55
-                && dx >= -rect.size.height * 0.3
-                && dx < rect.size.height * 12.
-                && let Some(dim) = size(value)
-            {
-                return Some(dim);
-            }
-        }
-    }
-    None
+    labeled_row(rows, label)?.1.into_iter().find_map(size)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -278,8 +263,8 @@ enum StreamProbe {
     NonAvc { width: u32, height: u32, text: String },
 }
 
-fn video_stream_row(rows: &Rows) -> Option<(&CGRect, Vec<&str>)> {
-    for (rect, text) in rows.iter().filter(|(_, text)| text.contains("视频流")) {
+fn labeled_row<'a>(rows: &'a [(CGRect, String)], label: &str) -> Option<(&'a CGRect, Vec<&'a str>)> {
+    for (rect, text) in rows.iter().filter(|(_, text)| text.contains(label)) {
         if size(text).is_some() {
             return Some((rect, vec![text.as_str()]));
         }
@@ -301,7 +286,7 @@ fn video_stream_row(rows: &Rows) -> Option<(&CGRect, Vec<&str>)> {
 }
 
 fn video_stream(rows: &Rows, require_avc: bool) -> Option<StreamProbe> {
-    let (label, values) = video_stream_row(rows)?;
+    let (label, values) = labeled_row(rows, "视频流")?;
     let (width, height) = values.iter().find_map(|value| size(value))?;
     if !require_avc {
         return Some(StreamProbe::Matched(width, height));

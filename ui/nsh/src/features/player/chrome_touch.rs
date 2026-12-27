@@ -1,7 +1,7 @@
 use super::*;
 use crate::kit::player_chrome::{
-    floating_back_button, floating_pill_button, hud_bar_container, hud_icon_button, status_overlay,
-    top_scrim,
+    floating_back_button, floating_pill_button, hud_bar_container, hud_icon_button,
+    orientation_lock_button, status_overlay, top_scrim,
 };
 use crate::tokens::TypeScale;
 
@@ -151,16 +151,24 @@ impl Player {
                         && !self.audio_only()
                 },
                 move || {
-                    stage_side(false).child(
-                        floating_pill_button(
-                            ctx,
-                            ROTATE,
-                            "旋转屏幕",
-                            move || focused(Tool::Rotate),
-                            move || touch(Tool::Rotate),
+                    stage_side(false)
+                        .gap(px(tokens::space::SM))
+                        .child(
+                            floating_pill_button(
+                                ctx,
+                                ROTATE,
+                                "切换横竖屏",
+                                move || focused(Tool::Rotate),
+                                move || touch(Tool::Rotate),
+                            )
+                            .test_id("rotate-screen"),
                         )
-                        .test_id("rotate-screen"),
-                    )
+                        .child(orientation_lock_button(
+                            ctx,
+                            move || focused(Tool::OrientationLock),
+                            move || self.shell.orientation_locked(),
+                            move || touch(Tool::OrientationLock),
+                        ))
                 },
             ))
             .child(dynamic(move || {

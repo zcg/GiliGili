@@ -1,12 +1,3 @@
-//! 10-foot TV player chrome (Android TV + Apple TV).
-//!
-//! - Fullscreen-first with overscan-safe HUD insets (`ctx.fullscreen_hud_insets()`).
-//! - Inline Detail preview: minimalist 16:9 canvas with razor-thin progress hairline
-//!   and subtle `按确认全屏` badge when focused (zero bloated inline HUD!).
-//! - Fullscreen: clean Title + subtitle over deep smooth top scrim (NO mouse `<` arrow!),
-//!   unified borderless translucent pills, subtle heatmap, and automatic hiding of BOTH
-//!   top title bar AND bottom HUD whenever ANY right drawer or modal overlay is open.
-
 use super::*;
 use crate::kit::player_chrome::{hud_bar_container, status_overlay, top_scrim};
 use crate::tokens::TypeScale;
@@ -66,13 +57,12 @@ impl Player {
                 move || !is_full() && !self.has_error(),
                 move || self.tv_inline_preview_chrome(),
             ))
-            // Fullscreen: hide BOTH top title bar AND bottom HUD whenever ANY drawer/overlay is open.
             .child(when(
-                move || is_full() && tv_overlay_visible(visible(), overlay_open()),
+                move || is_full() && visible() && !overlay_open(),
                 move || self.tv_top_bar(),
             ))
             .child(when(
-                move || is_full() && tv_overlay_visible(visible(), overlay_open()),
+                move || is_full() && visible() && !overlay_open(),
                 move || self.large_controls(),
             ))
             .child(self.skip_button())
@@ -80,7 +70,7 @@ impl Player {
                 let PlaybackAccess::Partial { available, total } = self.access.get() else {
                     return None;
                 };
-                (is_full() && tv_overlay_visible(visible(), overlay_open())).then(|| {
+                (is_full() && visible() && !overlay_open()).then(|| {
                     view()
                         .test_id("partial-source")
                         .absolute()

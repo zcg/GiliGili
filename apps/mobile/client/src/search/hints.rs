@@ -120,7 +120,7 @@ fn words(candidates: Vec<String>, maximum: usize) -> Vec<String> {
         if text.is_empty()
             || text.chars().count() > 100
             || text.contains(char::is_control)
-            || super::looks_like_url(text)
+            || app_core::search::looks_like_url(text)
             || super::page_target(text).is_some()
             || LinkTarget::parse(text).is_some()
             || out.iter().any(|s| s == text)

@@ -182,10 +182,4 @@ pub trait VideoActions {
         add: &[NonZeroU64],
         remove: &[NonZeroU64],
     ) -> Result<(), RequestError>;
-
-    fn watch_video_later(
-        &self,
-        target: &VideoTarget,
-        account: &VideoAccount<'_>,
-    ) -> Result<(), RequestError>;
 }

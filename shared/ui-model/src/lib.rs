@@ -3,6 +3,7 @@
 pub mod comments;
 pub mod content_links;
 pub mod design;
+pub mod detail;
 pub mod export;
 pub mod format;
 pub mod gallery;
@@ -19,3 +20,4 @@ pub mod shortcuts;
 pub mod shutdown;
 pub mod space;
 pub mod statistics;
+pub mod weekly;

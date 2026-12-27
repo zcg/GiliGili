@@ -1,6 +1,5 @@
 use super::*;
 use actions::Button;
-use actions::Caption;
 use kit::focus::focus_chrome;
 use ui_model::design::{self, ActionLeading, VideoActionLayout};
 
@@ -627,30 +626,26 @@ impl Details {
                     )
             },
         ));
-        let summary =
-            self.summary_frame()
-                .child(if !self.tablet_upload() && self.comments_enabled() {
-                    view().flex_1().items_center().child(
-                        view()
-                            .flex_1()
-                            .w_full()
-                            .max_w(move || px(ctx.get().comment_width()))
-                            .child(self.main_conversation(byline)),
-                    )
-                } else {
-                    view().flex_1().child(
-                        scroll()
-                            .element_ref(&self.main_comments)
-                            .on_scroll_drag_start(move |_: &Point<Points>| {
-                                self.shell.note_touch_input()
-                            })
-                            .flex_1()
-                            .on_scroll(move |e: &ScrollEvent| {
-                                self.main_offset.replace(e.offset.y.0);
-                            })
-                            .child(byline),
-                    )
-                });
+        let summary = self.summary_frame().child(if self.comments_enabled() {
+            view().flex_1().items_center().child(
+                view()
+                    .flex_1()
+                    .w_full()
+                    .max_w(move || px(ctx.get().comment_width()))
+                    .child(self.main_conversation(byline)),
+            )
+        } else {
+            view().flex_1().child(
+                scroll()
+                    .element_ref(&self.main_comments)
+                    .on_scroll_drag_start(move |_: &Point<Points>| self.shell.note_touch_input())
+                    .flex_1()
+                    .on_scroll(move |e: &ScrollEvent| {
+                        self.main_offset.replace(e.offset.y.0);
+                    })
+                    .child(byline),
+            )
+        });
         chrome.child(summary)
     }
 
@@ -757,7 +752,7 @@ impl Details {
                 if show_count =>
             {
                 let count = panel.map_or_else(
-                    || button.caption(video.stats.as_ref()),
+                    || name.to_owned(),
                     |p| p.adjusted_count(button, video.stats.as_ref()),
                 );
                 Some(if show_name && count != name {

@@ -6,8 +6,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use app_core::danmaku::{
-    Danmaku, Draft, Mode, SendColor, SendMode, SendSize, SentDanmaku, UserHash, segment_index,
+use app_core::{
+    accounts::{Buvid, Session},
+    danmaku::{
+        Danmaku, Draft, Mode, SendColor, SendMode, SendSize, SentDanmaku, UserHash, segment_index,
+    },
 };
 use gpui_kit::{
     Context, Div, Entity, FocusHandle, Focusable, IntoElement, Stateful, Subscription, Window,
@@ -669,7 +672,7 @@ impl DetailView {
             .on_click(cx.listener(move |view, _, window, cx| view.choose_expression(&label, window, cx)))
     }
 
-    pub(super) fn danmaku_writer(&mut self, cx: &mut Context<Self>) -> Option<Account> {
+    pub(super) fn danmaku_writer(&mut self, cx: &mut Context<Self>) -> Option<(Session, Option<Buvid>)> {
         if self.danmaku.write.is_some() {
             return None;
         }
@@ -680,15 +683,16 @@ impl DetailView {
             }
         } else {
             match self.danmaku.account() {
-                Some(Ok(account))
-                    if account.session.as_ref().is_some_and(|session| session.csrf().is_some()) =>
-                {
-                    return Some(account.clone());
-                }
-                Some(Ok(account)) if account.session.is_some() => {
-                    self.danmaku.notice = Some("当前账号缺少发送凭据，请重新登录。".into())
-                }
-                Some(Ok(_)) | None => self.danmaku.notice = Some("请登录主账号。".into()),
+                Some(Ok(account)) => match account.session.as_ref() {
+                    Some(session) if session.csrf().is_some() => {
+                        return Some((session.clone(), account.buvid.clone()));
+                    }
+                    Some(_) => {
+                        self.danmaku.notice = Some("当前账号缺少发送凭据，请重新登录。".into());
+                    }
+                    None => self.danmaku.notice = Some("请登录主账号。".into()),
+                },
+                None => self.danmaku.notice = Some("请登录主账号。".into()),
                 Some(Err(error)) => self.danmaku.notice = Some(error.clone()),
             }
         }
@@ -722,10 +726,7 @@ impl DetailView {
             size: composer.size,
             color: composer.color(),
         };
-        let Some(account) = self.danmaku_writer(cx) else {
-            return;
-        };
-        let Some(session) = account.session else {
+        let Some((session, buvid)) = self.danmaku_writer(cx) else {
             return;
         };
         let Some(video) = self.danmaku.video().cloned() else {
@@ -748,7 +749,7 @@ impl DetailView {
                         video.cid,
                         &draft,
                         &session,
-                        account.buvid.as_ref(),
+                        buvid.as_ref(),
                     );
                     (draft, result)
                 })

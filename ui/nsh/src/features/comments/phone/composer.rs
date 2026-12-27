@@ -217,7 +217,7 @@ impl Discussion {
         });
     }
 
-    pub(super) fn changed(self, change: &Change) {
+    pub(in crate::features::comments) fn changed(self, change: &Change) {
         if let Change::Posted { row, root } = change {
             let Some(row) = row else {
                 self.phone.message.set("已提交，稍后刷新查看".into());

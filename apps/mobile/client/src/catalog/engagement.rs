@@ -18,10 +18,6 @@ pub struct Status {
     pub favorited: bool,
 }
 
-pub fn status(app: &Application, target: &VideoTarget) -> Result<Status, RequestError> {
-    relation(app, target, None)
-}
-
 pub fn relation(
     app: &Application,
     target: &VideoTarget,
@@ -384,6 +380,16 @@ pub fn add_watch_later(
     app.verify_reader(Purpose::Main, Identity::Saved(expected))
 }
 
+pub fn remove_watch_later(
+    app: &Application,
+    id: &app_core::links::VideoId,
+    expected: NonZeroU64,
+) -> Result<(), RequestError> {
+    let user = actor(app, expected)?;
+    app.set_watch_later(id, None, &user.account(), false)?;
+    app.verify_reader(Purpose::Main, Identity::Saved(expected))
+}
+
 pub fn save_folder(
     app: &Application,
     uid: NonZeroU64,
@@ -445,4 +451,40 @@ pub fn change_favorites(
         }
     }
     app.verify_reader(Purpose::Main, Identity::Saved(uid))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use app_core::links::VideoId;
+    use futures_executor::block_on;
+
+    #[test]
+    fn watch_later_mutations_require_an_authenticated_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = block_on(crate::Client::open(
+            dir.path().join("files"),
+            dir.path().join("cache"),
+            false,
+        ))
+        .unwrap();
+        let id = VideoId::Av(NonZeroU64::MIN);
+        let target = VideoTarget {
+            bvid: Bvid::parse("BV17x411w7KC").unwrap(),
+            aid: NonZeroU64::MIN,
+        };
+        let uid = NonZeroU64::MIN;
+
+        let remove = block_on(client.write({
+            let id = id.clone();
+            move |app| remove_watch_later(app, &id, uid)
+        }));
+        assert!(matches!(remove, Err(RequestError::SignIn(_))));
+
+        let add = block_on(client.write(move |app| add_watch_later(app, &id, uid)));
+        assert!(matches!(add, Err(RequestError::SignIn(_))));
+
+        let toggle = block_on(client.write(move |app| toggle_watch_later(app, &target, uid)));
+        assert!(matches!(toggle, Err(RequestError::SignIn(_))));
+    }
 }

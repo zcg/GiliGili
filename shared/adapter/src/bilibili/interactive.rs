@@ -201,7 +201,7 @@ mod tests {
         root.load_variables(&mut variables);
         let first = &root.questions()[0].choices[0];
         assert_eq!(first.label, "捡起钥匙");
-        assert_eq!(first.destination().unwrap().cid.get(), 20);
+        assert_eq!(first.destination.unwrap().cid.get(), 20);
 
         let branch: Node = from_value::<WireNode>(json!({
             "edge_id": 2,

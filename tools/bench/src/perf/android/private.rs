@@ -49,8 +49,8 @@ pub(super) struct Sampling {
 #[cfg(unix)]
 fn directory(root: &Path, id: &str) -> Result<PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    let base = root.join(".mobile/tmp/measurements");
-    for path in [root.join(".mobile"), root.join(".mobile/tmp"), base.clone()] {
+    let base = root.join("outputs/mobile/tmp/measurements");
+    for path in base.ancestors().take_while(|path| *path != root) {
         anyhow::ensure!(!path.is_symlink(), "采样目录不能是符号链接");
     }
     let mut builder = fs::DirBuilder::new();
@@ -279,8 +279,11 @@ fn journal_is_private_and_rejects_symlinks() -> Result<()> {
     assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
     assert!(private_file(&path).is_err());
     let temp = tempfile::tempdir()?;
-    fs::create_dir(temp.path().join(".mobile"))?;
-    symlink(temp.path(), temp.path().join(".mobile/tmp"))?;
+    symlink(temp.path(), temp.path().join("outputs"))?;
+    assert!(directory(temp.path(), "entry").is_err());
+    let temp = tempfile::tempdir()?;
+    fs::create_dir_all(temp.path().join("outputs/mobile"))?;
+    symlink(temp.path(), temp.path().join("outputs/mobile/tmp"))?;
     assert!(directory(temp.path(), "entry").is_err());
     Ok(())
 }

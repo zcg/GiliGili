@@ -1,6 +1,9 @@
 use std::num::NonZeroU64;
 
-use app_core::live_interaction::{FanMedal, MedalDisplayOption, RankPeriod, ShieldEdit, ShieldUser};
+use app_core::{
+    RequestError,
+    live_interaction::{FanMedal, MedalDisplayOption, RankPeriod, ShieldEdit, ShieldUser},
+};
 use gpui_kit::{Context, Focusable, Window, component::WindowExt};
 
 use super::{LiveView, Load, MedalList, Pane, Selection};
@@ -207,7 +210,8 @@ impl LiveView {
             return;
         };
         let Some(anchor) = self.info.as_ref().and_then(|info| info.anchor) else {
-            self.chat.session.rank = Load::Failed("平台未提供主播 UID。".into());
+            self.chat.session.rank =
+                Load::Failed(RequestError::Unavailable("平台未提供主播 UID。".into()));
             return;
         };
         self.chat.session.period = period;

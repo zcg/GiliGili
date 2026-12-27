@@ -8,7 +8,7 @@ use prost::Message;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::{Api, Request, RequestError, SITE, http_error, image_url, links::Bvid};
+use super::{Api, Request, RequestError, SITE, grpc, http_error, image_url, links::Bvid};
 use crate::bilibili::network::ResponseRead;
 
 const DM_VIEW: &str = "https://app.bilibili.com/bilibili.community.service.dm.v1.DM/DmView";
@@ -102,30 +102,19 @@ impl Api {
         referer: &str,
     ) -> Result<Vec<OnlineTrack>, RequestError> {
         let request = DmViewRequest { aid: aid.get(), cid: cid.get(), video_type: 1 };
-        let encode_error = || RequestError::Unavailable("无法在游客模式下构造字幕请求。".into());
-        let length = u32::try_from(request.encoded_len()).map_err(|_| encode_error())?;
-        let mut frame = vec![0];
-        frame.extend_from_slice(&length.to_be_bytes());
-        request.encode(&mut frame).map_err(|error| {
-            eprintln!("Bilibili guest subtitle request encoding: {error}");
-            encode_error()
-        })?;
+        let frame = grpc::frame_bytes(request.encode_to_vec(), false)
+            .map_err(|_| RequestError::Unavailable("无法在游客模式下构造字幕请求。".into()))?;
         let mut response = self
             .transport
             .grpc_post(DM_VIEW)
             .header(header::REFERER, referer)
             .send(frame)
             .map_err(http_error)?;
-        if response.headers().get("grpc-status").is_none_or(|status| status != "0") {
-            return Err(RequestError::Retryable("无法在游客模式下获取哔哩哔哩字幕。".into()));
-        }
+        grpc::check_status(response.headers())
+            .map_err(|_| RequestError::Retryable("无法在游客模式下获取哔哩哔哩字幕。".into()))?;
         let body = response.read_bytes(BODY_LIMIT).map_err(http_error)?;
-        let invalid = || RequestError::InvalidResponse("哔哩哔哩返回的字幕列表格式无效。".into());
-        let ([compression, length @ ..], payload) = body.split_first_chunk::<5>().ok_or_else(invalid)?;
-        if *compression != 0 || u32::from_be_bytes(*length) as usize != payload.len() {
-            return Err(invalid());
-        }
-        let info = DmViewResponse::decode(payload).map_err(|_| invalid())?;
+        let info: DmViewResponse = grpc::decode_frame(&body, BODY_LIMIT)
+            .ok_or_else(|| RequestError::InvalidResponse("哔哩哔哩返回的字幕列表格式无效。".into()))?;
         Ok(info
             .subtitle
             .into_iter()

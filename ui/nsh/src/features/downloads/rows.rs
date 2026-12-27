@@ -14,19 +14,20 @@ pub(super) fn phase(state: &State) -> Phase {
     }
 }
 
-fn transfer(row: &Row, remember: bool) -> Transfer {
+fn transfer(row: &Row, remember: bool, waiting_for_wifi: bool) -> Transfer {
     Transfer {
         phase: phase(&row.state),
         bytes: row.progress.bytes,
         total: row.progress.total,
         speed: None,
         playback: remember.then_some((row.position_ms, row.duration_ms)),
+        waiting_for_wifi,
     }
 }
 
 #[cfg(test)]
 pub(super) fn fraction(row: &Row, remember: bool) -> f32 {
-    transfer(row, remember).fraction()
+    transfer(row, remember, false).fraction()
 }
 
 impl Manager {
@@ -36,6 +37,15 @@ impl Manager {
                 rows.iter()
                     .any(|row| matches!(row.state, State::Queued | State::Downloading))
             })
+        };
+        let notice = move || {
+            if self.waiting_for_wifi.get() {
+                Some("仅 Wi-Fi 下载已开启，等待 Wi-Fi 连接")
+            } else if running() {
+                Some("离开应用会暂停下载")
+            } else {
+                None
+            }
         };
         downloads::summary(
             self.shell.ui_ctx,
@@ -55,7 +65,7 @@ impl Manager {
                     }
                 })
             },
-            running,
+            notice,
             move |action| {
                 if self.filtered() || self.shell.family == UiFamily::LargeScreen {
                     return false;
@@ -130,8 +140,11 @@ impl Manager {
                         if let Some(q) = row.quality {
                             badges.push(q.label().into());
                         }
-                        let mut transfer =
-                            transfer(row, self.shell.preferences.with(|prefs| prefs.remember()));
+                        let mut transfer = transfer(
+                            row,
+                            self.shell.preferences.with(|prefs| prefs.remember()),
+                            self.waiting_for_wifi.get(),
+                        );
                         transfer.speed = self
                             .speed
                             .with(|s| s.as_ref().filter(|(k, _)| k == &row.key).map(|(_, v)| *v));

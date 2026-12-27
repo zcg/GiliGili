@@ -39,43 +39,23 @@ impl Player {
     }
 
     pub(super) fn choose_comment(self, control: Option<Control>, index: usize) {
-        let mut settings = self.danmaku.get_untracked();
-        let was_on = settings.enabled();
-        let avoiding = settings.avoid_subjects();
         if let Some(c) = control {
-            c.apply(&mut settings, index);
+            self.edit_comment(|settings| c.apply(settings, index));
+            self.menu_back(Menu::Comments(control));
         } else if let Some(c) = Control::ALL.get(index) {
             self.item.set(index);
             if !c.toggle() {
                 self.show_menu(Menu::Comments(Some(*c)));
                 return;
             }
-            let next = 1 - c.selected(&settings);
-            c.apply(&mut settings, next);
+            self.edit_comment(|settings| {
+                let next = 1 - c.selected(settings);
+                c.apply(settings, next);
+            });
         } else if index == Control::ALL.len() {
-            settings = self.shell.preferences.get_untracked().danmaku;
+            let defaults = self.shell.preferences.get_untracked().danmaku;
             self.item.set(index);
-        } else {
-            return;
-        }
-        let enabled = settings.enabled();
-        let changed_mask = settings.avoid_subjects() != avoiding;
-        self.danmaku.set(settings);
-        if enabled != was_on {
-            self.comments_changed();
-        } else if enabled {
-            if changed_mask {
-                self.check_subjects(self.position());
-                if index < Control::ALL.len() {
-                    return;
-                }
-            }
-            // The cached window includes unfiltered candidates. Do not
-            // interrupt an outstanding segment download to change a style.
-            self.draw_layers(self.position());
-        }
-        if control.is_some() {
-            self.menu_back(Menu::Comments(control));
+            self.edit_comment(|settings| *settings = defaults);
         }
     }
 }

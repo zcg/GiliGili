@@ -7,7 +7,6 @@ use crate::{
     install,
     online::Video,
     path_override,
-    platform::EnvironmentProbe,
 };
 use anyhow::{Context, Result, ensure};
 use clap::Args;

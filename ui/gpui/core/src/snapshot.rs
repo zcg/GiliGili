@@ -171,6 +171,20 @@ pub enum Read<T> {
     Failed(RequestError),
 }
 
+impl<T> Read<T> {
+    pub fn ready(&self) -> Option<&T> {
+        if let Self::Ready(value) = self {
+            Some(value)
+        } else {
+            None
+        }
+    }
+
+    pub fn needs_load(&self) -> bool {
+        matches!(self, Self::Idle | Self::Failed(_))
+    }
+}
+
 impl<T> From<Result<T, RequestError>> for Read<T> {
     fn from(result: Result<T, RequestError>) -> Self {
         match result {

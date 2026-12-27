@@ -1,6 +1,6 @@
 use super::{Benchmark, CLIENTS, Client, HOME_SETTLE_SECS, PlaybackTiming, Usage, median};
 use crate::{
-    adapters::{TargetName, presets::TargetAdapter},
+    adapters::TargetName,
     platform::macos::{
         Macos,
         commands::{bounded, status_detail},

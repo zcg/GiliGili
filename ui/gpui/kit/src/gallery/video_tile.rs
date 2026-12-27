@@ -44,12 +44,8 @@ impl VideoTile {
         Self::feed_metrics(width, scale, |value| window.pixel_snap(px(value)))
     }
 
-    pub(crate) fn feed_scales(width: f32, scale: f32) -> (f32, f32) {
-        design::feed_scales(width, scale)
-    }
-
     fn feed_metrics(width: f32, scale: f32, snap: impl Fn(f32) -> Pixels) -> Self {
-        let (metrics, title) = Self::feed_scales(width, scale);
+        let (metrics, title) = design::feed_scales(width, scale);
         Self::measure(width, metrics, title, snap)
     }
 

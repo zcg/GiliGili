@@ -3,7 +3,6 @@ mod player;
 #[cfg(target_os = "macos")]
 pub mod playback;
 
-use crate::local::{Power, PowerBackend, Resources};
 #[cfg(any(target_os = "macos", test))]
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -59,109 +58,6 @@ impl Video {
         }
         url
     }
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-pub struct Config {
-    pub video: Video,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub danmaku_mask: Option<crate::danmaku_mask::Config>,
-    pub play_secs: u64,
-    pub guided: bool,
-    #[serde(default)]
-    pub chrome_login_source: crate::adapters::ChromeLoginSource,
-    #[serde(default = "default_window_size")]
-    pub window_size: crate::local::WindowSize,
-    pub power_backend: PowerBackend,
-}
-
-fn default_window_size() -> crate::local::WindowSize {
-    crate::local::WindowSize::DEFAULT
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum OpenMethod {
-    ChromeBilibiliNavigation,
-    GiligiliBilibiliDeepLink,
-    BilibiliGuided,
-    BilibiliAxSearch,
-    BilibiliDesktopSearch,
-    PiliplusAxSearch,
-    PiliplusGuided,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-pub struct Playback {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub viewport: Option<crate::viewport::Evidence>,
-    pub open_method: OpenMethod,
-    pub target_pid: Option<i32>,
-    pub t0_host_ns: Option<u64>,
-    pub steady_start_host_ns: Option<u64>,
-    pub steady_end_host_ns: Option<u64>,
-    pub confirmed_by_operator: bool,
-    #[serde(default)]
-    pub attempts: u32,
-    pub video_advanced_secs: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fullscreen_clock_observation_secs: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub video_start_secs: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub video_end_secs: Option<f64>,
-    #[serde(default)]
-    pub initial_progress_confirmed: bool,
-    #[serde(default)]
-    pub video_width: Option<u32>,
-    #[serde(default)]
-    pub video_height: Option<u32>,
-    #[serde(default)]
-    pub player_paused: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chrome_quality: Option<PlayerQuality>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub desktop_quality: Option<PlayerQuality>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_quality: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_quality_unavailable_reason: Option<String>,
-    #[serde(default)]
-    pub progress_evidence: Option<ProgressEvidence>,
-    #[serde(default)]
-    pub window: Option<crate::local::WindowBounds>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub danmaku_mask: Option<crate::danmaku_mask::Evidence>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub xctrace: Option<crate::local::Trace>,
-    pub resources: Resources,
-    pub power: Power,
-    pub failure: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize, Serialize)]
-pub struct PlayerQuality {
-    pub offered: Vec<u16>,
-    pub eligible: Vec<u16>,
-    pub attempted: Vec<u16>,
-    pub selected: Option<u16>,
-    pub checked_samples: u32,
-    pub minimum_width: Option<u32>,
-    pub minimum_height: Option<u32>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProgressEvidence {
-    #[serde(rename = "browser_media_clock")]
-    Browser,
-    #[serde(rename = "desktop_media_clock")]
-    Desktop,
-    #[serde(rename = "accessibility_media_clock")]
-    Accessibility,
-    #[serde(rename = "visual_media_clock")]
-    Screen,
-    ScreenMotion,
 }
 
 #[cfg(target_os = "macos")]

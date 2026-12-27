@@ -10,6 +10,7 @@ use std::{
 use app_core::live_events::{
     DanmakuMedal, DanmakuReport, DanmakuSender, Events, LiveDanmaku, LiveEvent, LiveEvents, SuperChat,
 };
+use app_core::network::{Priority, ReadScope};
 use async_channel::{Receiver, Sender};
 use flate2::read::ZlibDecoder;
 use futures_util::{SinkExt, StreamExt};
@@ -27,7 +28,11 @@ use tokio_tungstenite::{
 };
 use url::Host;
 
-use super::{Api, LIVE_API, LIVE_SITE, RequestError, USER_AGENT, danmaku::picture_url};
+use super::{
+    Api, LIVE_API, LIVE_SITE, RequestError, USER_AGENT,
+    danmaku::picture_url,
+    dynamics::read::response::{ident as positive, number, text as nonempty},
+};
 
 const AUTH: u32 = 7;
 const AUTH_REPLY: u32 = 8;
@@ -57,6 +62,7 @@ impl LiveEvents for Api {
             user,
             cookie,
             sender: sender.clone(),
+            reads: ReadScope::default(),
         };
         let started = thread::Builder::new()
             .name("bilibili-live-events".into())
@@ -86,6 +92,7 @@ struct EventStream {
     user: Option<NonZeroU64>,
     cookie: Option<HeaderValue>,
     sender: Sender<Events>,
+    reads: ReadScope,
 }
 
 impl EventStream {
@@ -93,14 +100,17 @@ impl EventStream {
         let api = self.api.clone();
         let room = self.room.to_string();
         let cookie = self.cookie.clone();
+        let context = self.reads.context(Priority::Interactive);
         let list = tokio::task::spawn_blocking(move || {
-            api.authenticated_get::<SuperChatList>(
-                LIVE_API,
-                "/av/v1/SuperChat/getMessageList",
-                &format!("{LIVE_SITE}/{room}"),
-                &[("room_id", &room)],
-                cookie.as_ref(),
-            )
+            context.run(|| {
+                api.authenticated_get::<SuperChatList>(
+                    LIVE_API,
+                    "/av/v1/SuperChat/getMessageList",
+                    &format!("{LIVE_SITE}/{room}"),
+                    &[("room_id", &room)],
+                    cookie.as_ref(),
+                )
+            })
         })
         .await;
         let Ok(Ok(list)) = list else { return };
@@ -141,19 +151,22 @@ impl EventStream {
         let api = self.api.clone();
         let room = self.room;
         let cookie = self.cookie.clone();
+        let context = self.reads.context(Priority::Interactive);
         let info = tokio::task::spawn_blocking(move || {
             let signed = api.sign_wbi_query(
                 [("id", room.to_string()), ("web_location", "444.8".into())],
                 cookie.as_ref(),
             )?;
             let query: Vec<_> = signed.iter().map(|(key, value)| (*key, value.as_str())).collect();
-            api.authenticated_get::<EventInfo>(
-                LIVE_API,
-                "/xlive/web-room/v1/index/getDanmuInfo",
-                &format!("{LIVE_SITE}/{room}"),
-                &query,
-                cookie.as_ref(),
-            )
+            context.run(|| {
+                api.authenticated_get::<EventInfo>(
+                    LIVE_API,
+                    "/xlive/web-room/v1/index/getDanmuInfo",
+                    &format!("{LIVE_SITE}/{room}"),
+                    &query,
+                    cookie.as_ref(),
+                )
+            })
         })
         .await
         .map_err(|_| unavailable_worker())??;
@@ -454,18 +467,6 @@ fn danmaku(info: &[&RawValue]) -> Option<LiveDanmaku> {
         reply_to,
         report,
     })
-}
-
-fn number(value: &Value) -> Option<u64> {
-    value.as_u64().or_else(|| value.as_str()?.parse().ok())
-}
-
-fn positive(value: &Value) -> Option<NonZeroU64> {
-    NonZeroU64::new(number(value)?)
-}
-
-fn nonempty(value: &Value) -> Option<&str> {
-    value.as_str().filter(|text| !text.trim().is_empty())
 }
 
 fn packet(operation: u32, body: &[u8]) -> Message {

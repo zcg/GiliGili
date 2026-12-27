@@ -50,10 +50,10 @@ impl Directory {
                 d.folders.iter().find(|f| Some(f.id) == id).cloned(),
             )
         });
-        let fixed = folder.as_ref().is_some_and(Folder::is_default);
+        let fixed = folder.as_ref().is_some_and(|folder| folder.default_folder);
         let title = signal(folder.as_ref().map(|f| f.title.clone()).unwrap_or_default());
         let intro = signal(folder.as_ref().map(|f| f.intro.clone()).unwrap_or_default());
-        let public = signal(folder.as_ref().is_none_or(Folder::is_public));
+        let public = signal(folder.as_ref().is_none_or(|folder| folder.public));
         let error = signal(String::new());
         let busy = signal(false);
         let folder = stored(folder);

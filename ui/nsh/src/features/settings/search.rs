@@ -34,6 +34,7 @@ impl Hit {
             Setting::More(Detail::Cdn) => "播放线路 CDN 网络 速度 节点 延迟 速率",
             Setting::CacheUsage => "缓存用量 占用 大小 空间",
             Setting::OfflineMedia => "离线缓存 占用 大小 空间 下载管理 清空播放进度",
+            Setting::WifiOnlyDownload => "无线 流量 移动网络 蜂窝 离线下载 WiFi 仅Wi-Fi",
             Setting::LocalHistory => "管理 清空观看记录 历史 续播进度",
             Setting::ClearSearch => "清空搜索历史 删除记录",
             Setting::Remember => "启动 开启 无痕模式 隐私 本次不记 始终不记",
@@ -72,6 +73,7 @@ impl Hit {
             Setting::AccentColor => "主题色 颜色 配色",
             Setting::FontSize => "字号 缩放 字体",
             Setting::CardWidth(_) => "自定义 密度 列数 布局 网格",
+            Setting::Shortcuts => "快捷键 速查 键盘 键位 帮助",
             _ => "",
         };
         let keys = format!(
@@ -117,6 +119,7 @@ impl Search {
 impl Editor {
     fn find(self, term: &str) {
         let q = term.trim().to_lowercase();
+        let ctx = self.shell.policy_untracked();
         let mut hits = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut pages = Vec::new();
@@ -134,7 +137,7 @@ impl Editor {
             if page == Category::Accounts && !self.shell.secure_storage {
                 continue;
             }
-            for &(group, settings) in page.groups(self.shell.policy_untracked().experience) {
+            for &(group, settings) in page.groups(ctx.experience) {
                 for &setting in settings {
                     if !matches!(setting, Setting::Message(_)) && !self.available(setting) {
                         continue;
@@ -149,9 +152,7 @@ impl Editor {
                         group,
                         setting,
                     };
-                    if (q.is_empty() || hit.matches(&q, self.shell.policy_untracked().input))
-                        && seen.insert(setting.id())
-                    {
+                    if (q.is_empty() || hit.matches(&q, ctx.input)) && seen.insert(setting.id()) {
                         hits.push(hit);
                     }
                 }

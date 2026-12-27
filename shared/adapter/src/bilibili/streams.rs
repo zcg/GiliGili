@@ -16,8 +16,7 @@ use serde::Deserialize;
 use super::{
     Api, LIVE_API, LIVE_SITE, RequestError,
     download::{
-        Playback, PlaybackFormat, PlaybackId, WireQuality, audio_label, playback_referer,
-        public_https_url, video_label,
+        Playback, PlaybackFormat, PlaybackId, WireQuality, audio_label, playback_referer, video_label,
     },
     http_error, image_url,
     links::Bvid,
@@ -601,7 +600,7 @@ impl LivePlayback {
                 .url_info
                 .into_iter()
                 .filter_map(|info| {
-                    public_https_url(&format!("{}{}{}", info.host, codec.base_url, info.extra))
+                    image_url(&format!("{}{}{}", info.host, codec.base_url, info.extra))
                         .map(String::from)
                 })
                 .collect();

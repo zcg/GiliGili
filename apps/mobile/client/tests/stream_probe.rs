@@ -40,7 +40,7 @@ fn stream_shape() -> Result<(), &'static str> {
             .sum::<u64>(),
         detail.video.interactive,
         source.access,
-        media.quality_count(),
+        media.qualities().len(),
         media.audio_tracks().len(),
         source.video.len(),
         source.audio.len(),

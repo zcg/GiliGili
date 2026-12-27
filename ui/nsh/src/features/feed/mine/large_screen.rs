@@ -219,40 +219,17 @@ impl Browser {
     }
 
     pub(super) fn media_lines(self) -> Vec<Vec<Entry>> {
-        let state = self.mine_state;
-        let signed = state.user.with_untracked(|u| u.id.is_some());
+        let signed = self.mine_state.user.with_untracked(|u| u.id.is_some());
         let mut lines = vec![sections(self.shell.secure_storage).to_vec()];
         if self.shell.secure_storage {
             lines.push(vec![Account]);
         }
-        for rail in ui_nsh_widgets::mine::strips(
+        self.append_media_lines(
+            &mut lines,
             self.shell.secure_storage && (signed || !self.shell.policy_untracked().is_tv()),
-            Some(state.reaction.get_untracked()),
-            self.shell.offline,
-        ) {
-            let count = state.rows[rail as usize].with_untracked(|v| v.len());
-            let mut heading = match rail {
-                Rail::History if signed => vec![Cloud],
-                Rail::Later if state.playable() => vec![PlayLater],
-                Rail::Coins | Rail::Likes if count == 0 => continue,
-                Rail::Coins | Rail::Likes => [Rail::Coins, Rail::Likes]
-                    .into_iter()
-                    .filter(|r| state.rows[*r as usize].with_untracked(|v| !v.is_empty()))
-                    .map(Section)
-                    .collect(),
-                _ => vec![],
-            };
-            heading.push(if matches!(rail, Rail::Coins | Rail::Likes) {
-                AllReactions
-            } else {
-                Section(rail)
-            });
-            lines.push(heading);
-            if count > 0 {
-                lines.push((0..count).map(|i| Video(rail, i)).collect());
-            }
-        }
-        lines.extend(state.preview.with_untracked(|p| p.lines()));
+            signed,
+            true,
+        );
         lines
     }
 }

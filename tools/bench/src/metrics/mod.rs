@@ -36,38 +36,11 @@ pub struct Sample {
     pub processes: Vec<ProcessSample>,
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct FootprintReading {
     pub dedup_bytes: u64,
     pub auxiliary_phys_footprint_bytes: Option<u64>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct FootprintCheck {
-    pub sample_elapsed_ms: f64,
-    pub measured_elapsed_ms: f64,
-    pub processes: Vec<ProcessIdentity>,
-    pub sampled_footprint_bytes: Option<u64>,
-    pub difference_percent: Option<f64>,
-    pub reading: Option<FootprintReading>,
-    pub unavailable_reason: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Summary {
-    pub time_to_process_ms: Option<f64>,
-    pub time_to_window_ms: Option<f64>,
-    pub peak_footprint_mb: Option<f64>,
-    pub idle_steady_footprint_mb: Option<f64>,
-    pub footprint_dedup_mb: Option<f64>,
-    pub peak_rss_mb: Option<f64>,
-    pub idle_steady_rss_mb: Option<f64>,
-    pub idle_cpu_median_percent: Option<f64>,
-    pub idle_cpu_peak_percent: Option<f64>,
-    pub peak_process_count: usize,
-    pub peak_thread_count: Option<u64>,
-    pub complete_footprint_samples: usize,
-    pub steady_cpu_samples: usize,
 }
 
 mod sampling;

@@ -21,10 +21,6 @@ impl DetailView {
         }))
     }
 
-    pub(super) fn take_screenshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_screenshot(window, cx);
-    }
-
     pub(super) fn save_screenshot(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(frame) = self.frame.read(cx).current.clone() else {
             self.player_hint("截图失败，当前画面尚未就绪。", window, cx);

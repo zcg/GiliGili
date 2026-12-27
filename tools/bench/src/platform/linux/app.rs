@@ -5,14 +5,13 @@ use super::{
 use crate::{
     adapters::{AppTarget, TargetKind, TargetName},
     metrics::ProcessIdentity,
-    platform::{AppController, ProcessTreeSampler, Shutdown, WindowObserver},
+    platform::{ProcessTreeSampler, Shutdown},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::BTreeSet,
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    os::unix::fs::PermissionsExt,
     path::Path,
-    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -22,24 +21,8 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const QUIET_PERIOD: Duration = Duration::from_millis(100);
 const SHUTDOWN_POLL: Duration = Duration::from_millis(25);
 
-impl WindowObserver for Linux {
-    fn verify_window_session(&self) -> Result<()> {
-        ensure!(
-            super::detect_native_display().is_some(),
-            "未检测到可用的 Wayland/X11 图形会话，请改用 --display weston"
-        );
-        Ok(())
-    }
-
-    fn has_main_window(&self, members: &[ProcessIdentity]) -> Result<bool> {
-        Ok(!members.is_empty())
-    }
-}
-
-impl AppController for Linux {
-    type Session = Session;
-
-    fn inspect_target(
+impl Linux {
+    pub fn inspect_target(
         &self,
         name: TargetName,
         path: &Path,
@@ -66,29 +49,11 @@ impl AppController for Linux {
         })
     }
 
-    fn session(&self, target: &AppTarget) -> Session {
+    pub fn session(&self, target: &AppTarget) -> Session {
         Session::new(target.clone())
     }
 
-    fn launch(&self, session: &mut Self::Session) -> Result<Instant> {
-        let mut command = Command::new(&session.target.executable);
-        command
-            .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let t0 = Instant::now();
-        let child = command
-            .spawn()
-            .with_context(|| format!("launch {}", session.target.path.display()))?;
-        let pid = i32::try_from(child.id())?;
-        session.group = Some(pid);
-        session.launched_root = identity(pid);
-        session.launcher = Some(child);
-        Ok(t0)
-    }
-
-    fn ensure_stopped(&self, session: &mut Session) -> Result<Shutdown> {
+    pub fn ensure_stopped(&self, session: &mut Session) -> Result<Shutdown> {
         let started = Instant::now();
         let mut quiet_since = None;
         let mut signaled = BTreeSet::<ProcessIdentity>::new();

@@ -99,6 +99,9 @@ fn compile(build: &Path) -> Result<()> {
     } else {
         Command::new("bash")
     };
+    if cfg!(target_os = "macos") && cfg!(target_arch = "x86_64") {
+        shell.env("GILIGILI_MPV_ARCH", "x86_64");
+    }
     execute(
         shell
             .current_dir(staging.path())
@@ -134,16 +137,25 @@ pub fn configured_library() -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
-pub fn cached_library() -> Result<PathBuf> {
-    let home = env::home_dir().context("无法定位用户缓存目录")?;
+pub fn cache_root() -> Result<PathBuf> {
     let root = match env::consts::OS {
-        "macos" => home.join("Library/Caches"),
-        "windows" => env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or(home),
-        _ => env::var_os("XDG_CACHE_HOME")
+        "macos" => env::home_dir().context("无法定位用户缓存目录")?.join("Library/Caches"),
+        "windows" => match env::var_os("LOCALAPPDATA").filter(|dir| !dir.is_empty()) {
+            Some(dir) => PathBuf::from(dir),
+            None => env::home_dir().context("无法定位用户缓存目录")?,
+        },
+        _ => match env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .unwrap_or_else(|| home.join(".cache")),
+            .filter(|path| path.is_absolute())
+        {
+            Some(dir) => dir,
+            None => env::home_dir().context("无法定位用户缓存目录")?.join(".cache"),
+        },
     };
+    Ok(root.join("GiliGili"))
+}
+
+pub fn cached_library() -> Result<PathBuf> {
     let mut digest = Sha256::new();
     digest.update(include_bytes!("mpv.rs"));
     digest.update(fs::read(build_script())?);
@@ -158,7 +170,7 @@ pub fn cached_library() -> Result<PathBuf> {
         }
     }
     let key = format!("{}-{}-{:x}", env::consts::OS, env::consts::ARCH, digest.finalize());
-    let parent = root.join("GiliGili/libmpv");
+    let parent = cache_root()?.join("libmpv");
     let directory = parent.join(key);
     let library = directory.join(LIBRARY);
     fs::create_dir_all(parent)?;

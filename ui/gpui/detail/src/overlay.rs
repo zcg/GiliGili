@@ -13,6 +13,7 @@ use ui_core::preferences::media::PlayerSidebarWidth;
 use ui_kit::ui::player::{
     self,
     overlay::{ControlPolicy, ExpandedSidebar, ControlsOverlay, PlayerControls, bottom_scrim},
+    shell::FULLSCREEN_SURFACE,
 };
 
 use super::{DetailView, PlaybackSurface, Progress, video::ActionSite};
@@ -20,7 +21,6 @@ use super::{DetailView, PlaybackSurface, Progress, video::ActionSite};
 const SCRIM_HEIGHT: f32 = 96.;
 const DOCK_MAX_WIDTH: f32 = 960.;
 const DOCK_RADIUS: Pixels = px(6.);
-pub(super) const FULLSCREEN_SURFACE: u32 = 0x16181deb;
 pub(super) const DOCK_SIDE_INSET: f32 = 24.;
 pub(super) const DOCK_BOTTOM: f32 = 8.;
 
@@ -77,7 +77,8 @@ pub(super) struct ExpandedLayout {
 #[derive(Clone, Copy)]
 pub(super) struct SidebarLayout {
     pub(super) width: f32,
-    geometry: ExpandedSidebar,
+    pub(super) height: f32,
+    pub(super) geometry: ExpandedSidebar,
     bottom_inset: f32,
 }
 
@@ -109,6 +110,7 @@ impl ExpandedLayout {
                 ExpandedSidebar::new(width, preferred.fits(width / scale), reveal, theater, scale);
             SidebarLayout {
                 width: geometry.width,
+                height: f32::from(viewport.height),
                 geometry,
                 bottom_inset: if theater && !geometry.pushes_stage() {
                     player::vod_strip_height(scale)
@@ -180,12 +182,18 @@ impl PlayerControls for DetailView {
         let held = !playing
             || self.media.audio_only
             || self.controls_focus.contains_focused(window, cx)
-            || self.player_sidebar_open()
-            || fullscreen && !self.focus.is_focused(window) && self.focus.contains_focused(window, cx)
+            || fullscreen && player::input::editing_input(window)
+            || (!fullscreen && self.player_sidebar_open())
+            || fullscreen
+                && !self.focus.is_focused(window)
+                && self.focus.contains_focused(window, cx)
+                && !self.player_sidebar_focus.contains_focused(window, cx)
             || self.control_menu.active().is_some()
             || self.tools.panel_open()
-            || self.subtitles.dragging();
-        let hide_cursor = (fullscreen || self.is_theater(window)) && self.shortcut_hints.is_empty();
+            || self.subtitle_dragging(cx);
+        let hide_cursor = (fullscreen || self.is_theater(window))
+            && !self.player_sidebar_open()
+            && self.shortcut_hints.is_empty();
         Some(ControlPolicy { held, hide_cursor })
     }
 }
@@ -274,12 +282,13 @@ impl DetailView {
             window,
             cx,
         );
+        self.sync_subtitle_overlay_for_render(window, cx);
         let footer = div()
             .absolute()
             .bottom_0()
             .left_0()
             .right_0()
-            .children(active.and_then(|status| self.subtitle_overlay(status, window, cx)));
+            .child(self.subtitle_overlay.clone());
         if transitioning {
             return footer;
         }
@@ -287,8 +296,14 @@ impl DetailView {
             let width = self.controls.read(cx).width;
             let scale = player::control_scale(ui_kit::ui::scale(window), width, 336.);
             let height = player::vod_strip_height(scale);
+            self.sync_timeline_preview_for_render(
+                active.map(AsRef::as_ref),
+                layout.fullscreen().is_some(),
+                cx,
+            );
             let controls = div()
                 .id(("vod-controls", usize::from(layout.fullscreen().is_some())))
+                .relative()
                 .track_focus(&self.controls_focus)
                 .block_mouse_except_scroll()
                 .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
@@ -296,10 +311,10 @@ impl DetailView {
                     view.overlay.strip_hovered = *hovered;
                     view.refresh_controls(window, cx);
                 }))
-                .child(ui_kit::ui::page::scaled_content(scale, self.control_strip(height)));
+                .child(ui_kit::ui::page::scaled_content(scale, self.control_strip(height)))
+                .child(ui_kit::ui::page::scaled_content(scale, self.timeline_preview.clone()));
             if let Some(layout) = layout.fullscreen() {
                 let dock = controls
-                    .relative()
                     .w(px(width))
                     .h(px(height))
                     .rounded(DOCK_RADIUS)

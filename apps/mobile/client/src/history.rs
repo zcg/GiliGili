@@ -157,10 +157,6 @@ pub fn prepare(
     ))
 }
 
-pub fn resume(app: &Application, video: &VideoDetail) -> Result<Option<ResumePoint>, RequestError> {
-    Ok(prepare(app, video, true)?.1)
-}
-
 pub fn save_progress(
     app: &Application,
     expected: Session,

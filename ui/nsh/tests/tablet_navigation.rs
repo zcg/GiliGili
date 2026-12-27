@@ -1,18 +1,11 @@
 mod common;
+#[path = "common/navigation.rs"]
+mod navigation;
 use common::*;
+use navigation::{position, selected};
 use nsh_core::prelude::{Size, point, px};
 use nsh_testing::{DragOptions, Screen};
 use serde_json::json;
-
-fn selected(screen: &Screen, id: &str) -> bool {
-    screen.accessibility_state(id).is_ok_and(|a| a.selected)
-}
-
-fn position(screen: &Screen, id: &str) -> Option<(f32, f32)> {
-    let item = screen.layout(id).ok()??;
-    let at = item.bounds.origin;
-    (!item.hidden && !item.clipped).then_some((at.x.0, at.y.0))
-}
 
 #[test]
 fn tablet_workspace_keeps_grouped_navigation_in_narrow_windows() -> Result<(), String> {

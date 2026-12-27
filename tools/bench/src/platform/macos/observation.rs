@@ -1,48 +1,5 @@
-use super::{interrupted, native::host_clock_ns};
-use crate::{
-    metrics::{self, Phase, Sample},
-    platform::{ProcessTree, ProcessTreeSampler},
-};
+use crate::platform::check_interrupted;
 use anyhow::{Context, Result, ensure};
-use std::{
-    thread,
-    time::{Duration, Instant},
-};
-
-pub fn take_sample(
-    session: &mut impl ProcessTreeSampler,
-    samples: &mut Vec<Sample>,
-    start_ns: u64,
-    phase: Phase,
-) -> Result<ProcessTree> {
-    let tree = session.observe()?;
-    ensure!(!tree.members.is_empty(), "target exited during sampling");
-    samples.push(metrics::sample(
-        Duration::from_nanos(host_clock_ns() - start_ns),
-        metrics::unix_micros(),
-        phase,
-        session.sample(&tree),
-        samples.last(),
-    ));
-    Ok(tree)
-}
-
-pub fn check_interrupted() -> Result<()> {
-    ensure!(!interrupted(), "benchmark interrupted");
-    Ok(())
-}
-
-pub fn wait_until(deadline: Instant) -> Result<()> {
-    while Instant::now() < deadline {
-        check_interrupted()?;
-        thread::sleep(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(50)),
-        );
-    }
-    Ok(())
-}
 
 pub fn confirm() -> Result<()> {
     use std::io;

@@ -55,21 +55,8 @@ pub enum PageRequest {
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum CardTarget {
     Video(VideoId),
-    Season(#[serde(with = "target_url")] Url),
-    Dynamic(#[serde(with = "target_url")] Url),
-}
-
-mod target_url {
-    use serde::{Deserialize, Deserializer, Serializer, de::Error};
-    use url::Url;
-
-    pub(super) fn serialize<S: Serializer>(url: &Url, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(url)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Url, D::Error> {
-        Url::parse(&String::deserialize(deserializer)?).map_err(D::Error::custom)
-    }
+    Season(Url),
+    Dynamic(Url),
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

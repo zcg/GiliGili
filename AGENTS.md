@@ -17,9 +17,9 @@ GiliGili is a Bilibili client built with Rust. Desktop uses GPUI. Android, Andro
 * Keep application rules in `app-core`, playback rules in `media-core`, danmaku rules in `danmaku-core`, and shared presentation logic in `ui-model`. Keep all four independent of GPUI and NSH. Let playback, downloads, and accounts own their state transitions.
 * On desktop, wire concrete services, storage, playback backends, and UI in `giligili`. Compose features and app-wide navigation in `app-ui`. Keep feature views and GPUI tasks in their owning UI crates. Put shared UI state and services in `ui-core` and reusable controls in `ui-kit`. Keep both independent of feature crates and `app-ui`.
 * On mobile, compose services and background work in `apps/mobile/client`, native overlay routines in `apps/mobile/overlay`, and NSH views in `ui/nsh`. Let the Android host (`apps/android`) and the shared Apple host for iOS and tvOS (`apps/tvos`) handle platform input, lifecycle, media playback, and presentation.
-* Keep workspace dependency resolution independent across the root desktop workspace, `apps/mobile`, `apps/mobile/mpv`, and `ui/nsh/widgets` while sharing source in `shared/`. Desktop builds should not require NSH or mobile SDKs. Keep GPUI out of mobile builds and keep `libmpv` out of `apps/mobile`; share the `media-mpv` engine between `apps/desktop/media-mpv` and the separate `apps/mobile/mpv` workspace. Keep native video output in the platform hosts.
+* Keep workspace dependency resolution independent across the root desktop workspace, `apps/mobile`, `apps/mobile/mpv`, `ui/nsh/widgets`, and `tools/ci`. Keep desktop builds independent of NSH and mobile SDKs. Keep GPUI out of mobile builds and `libmpv` out of the main mobile workspace. Share the engine in `shared/media-mpv` between `apps/desktop/media-mpv` and the separate `apps/mobile/mpv` workspace. Keep native video output in the platform hosts.
 * All UI crates call application interfaces for business operations. Keep network requests and SQL out of views. Map external API DTOs in `adapter` and keep them out of application and domain models. Put persistence in `storage`.
-* Check the pinned NSH implementation, tests, and examples before working around framework behavior. Prefer public extension points. Reproduce framework defects independently and keep any necessary patches small and testable.
+* Check the NSH implementation pinned by `scripts/mobile/nsh.rev` and its tests and examples before working around framework behavior. Prefer public extension points. Reproduce framework defects independently and keep any necessary patches small and testable.
 
 ## State and Data Integrity
 
@@ -51,10 +51,6 @@ GiliGili is a Bilibili client built with Rust. Desktop uses GPUI. Android, Andro
 * Cover representative states, transitions, and failure modes. For regressions, verify that the test fails before the fix and passes afterward under the same conditions whenever possible.
 * Trace affected settings and account options through persistence and application decisions to the actual request, playback operation, or rendered result. Check default values and any existing user overrides.
 * For complex visual or interaction changes, run the application where possible. Exercise the affected input methods and inspect screenshots of representative states. Check relevant edge cases such as long text, empty results, narrow windows, and focus restoration.
-* Check affected callers across all relevant workspaces (desktop, `apps/mobile`, `apps/mobile/mpv`, and `ui/nsh/widgets`) when changing shared behavior. For playback lifecycle changes, exercise the relevant transitions, including focus loss, backgrounding, surface recreation, and exit.
+* When changing shared behavior, check affected callers in each workspace.
+* For playback lifecycle changes, exercise the relevant transitions, including focus loss, backgrounding, surface recreation, and exit.
 * Identify the bottleneck before optimizing. Compare measurements under the same conditions. Distinguish builds, simulator observations, and physical device results. Verify zero-copy claims across decoding, buffer sharing, and composition on hardware.
-
-## Local Development
-
-* Use `scripts/mobile/dev` (Linux x86_64 host, covering Android and mobile host checks) and `scripts/mobile/tvos` (Apple Silicon macOS host, covering tvOS and iOS via `GILIGILI_APPLE_PLATFORM=ios|tvos`) with the isolated `.mobile/` toolchain, app IDs, and data directories.
-* Commit source and all affected lockfiles (`Cargo.lock`, `apps/mobile/Cargo.lock`, `apps/mobile/mpv/Cargo.lock`). Exclude secrets, signed URLs, response bodies, user data, and build artifacts. Do not push or publish.

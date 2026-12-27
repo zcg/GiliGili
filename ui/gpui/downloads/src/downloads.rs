@@ -262,7 +262,7 @@ impl Downloads {
     }
 
     pub fn remove(&mut self, keys: Vec<Key>, cx: &mut Context<Self>) {
-        if self.refresh.is_some() {
+        if self.refreshing() {
             return;
         }
         let Ok(queue) = self.queue.as_mut() else {
@@ -618,5 +618,109 @@ mod tests {
             downloads.transfer_event(&key, TransferEvent::Finished(Ok(1)), cx);
         });
         assert_eq!((progress.get(), changes.get()), (3, 1));
+    }
+
+    #[test]
+    fn remove_is_blocked_only_while_refresh_is_running() {
+        use std::{num::NonZeroU32, path::Path};
+
+        use app_core::offline::Progress;
+        use gpui_kit::{TestAppContext, TestDispatcher};
+
+        struct MemoryQueue {
+            entries: Vec<Entry>,
+            removed: Vec<Key>,
+        }
+
+        impl QueueStore for MemoryQueue {
+            fn entries(&self) -> &[Entry] {
+                &self.entries
+            }
+
+            fn enqueue(
+                &mut self,
+                _: Vec<Episode>,
+                _: Options,
+                _: Identity,
+                _: &Path,
+            ) -> Result<usize, String> {
+                unreachable!()
+            }
+
+            fn replace(&mut self, entry: Entry) -> Result<(), String> {
+                let key = entry.key();
+                if let Some(slot) = self.entries.iter_mut().find(|item| item.key() == key) {
+                    *slot = entry;
+                }
+                Ok(())
+            }
+
+            fn update_entries(&mut self, _: fn(&Entry) -> Option<Entry>) -> Result<(), String> {
+                unreachable!()
+            }
+
+            fn progress(&mut self, _: &Key, _: Progress) {}
+            fn refresh_progress(&mut self, _: &Key) {}
+
+            fn finish_removal(&mut self, key: &Key) -> Result<(), String> {
+                self.entries.retain(|item| &item.key() != key);
+                self.removed.push(key.clone());
+                Ok(())
+            }
+        }
+
+        let episode = Episode {
+            bvid: Bvid::parse("BV1xx411c7mD").unwrap(),
+            aid: None,
+            cid: NonZeroU64::MIN,
+            part: NonZeroU32::MIN,
+            episode_id: None,
+            video_title: "title".into(),
+            title: "part".into(),
+            cover: None,
+            duration_ms: 1000,
+            group: None,
+        };
+        let mut entry = Entry::new(
+            episode,
+            Options::Audio { audio_quality: 30280 },
+            Identity::Guest,
+            PathBuf::new(),
+        );
+        entry.state = State::Complete;
+        let key = entry.key();
+
+        let mut cx = TestAppContext::build(TestDispatcher::new(0), None);
+        let entity = cx.new(|_| {
+            let mut state = downloads(Queue::Ready(Box::new(MemoryQueue {
+                entries: vec![entry],
+                removed: Vec::new(),
+            })));
+            state
+                .media
+                .insert(key.clone(), MediaAvailability::Available { bytes: 1024 });
+            state.refresh = Some(Refresh {
+                source: RefreshSource::CachePage,
+                notice: "正在更新缓存资料 · 0 / 1".into(),
+                task: Some(Task::ready(())),
+            });
+            state
+        });
+
+        entity.update(&mut cx, |downloads, cx| {
+            assert!(downloads.refreshing());
+            downloads.remove(vec![key.clone()], cx);
+            assert!(downloads.get(&key).is_some());
+            assert_eq!(
+                downloads.media_availability(&key),
+                Some(MediaAvailability::Available { bytes: 1024 })
+            );
+
+            downloads.refresh.as_mut().unwrap().task = None;
+            assert!(!downloads.refreshing());
+            downloads.remove(vec![key.clone()], cx);
+            assert!(downloads.get(&key).is_none());
+            assert_eq!(downloads.media_availability(&key), None);
+        });
     }
 }

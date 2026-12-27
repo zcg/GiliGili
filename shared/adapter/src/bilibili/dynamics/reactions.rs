@@ -1,15 +1,12 @@
 use std::num::NonZeroU64;
 
 use app_core::dynamics::DynamicReactions;
-use http::header;
 use prost::Message;
 
 use super::{DynamicId, Page, Person, Reaction};
-use crate::bilibili::network::ResponseRead;
-use crate::bilibili::{Api, RequestError, api_error, http_error, image_url};
+use crate::bilibili::{Api, RequestError, grpc, image_url};
 
 const APP_RPC: &str = "https://app.bilibili.com/bilibili.app.dynamic.v2.Dynamic";
-const APP_USER_AGENT: &str = "Mozilla/5.0 BiliDroid/8.43.0 (bbcallen@gmail.com) os/android model/android mobi_app/android build/8430300 channel/master innerVer/8430300 osVer/15 network/2";
 
 impl Api {
     fn dynamic_reaction_rpc<T: Message + Default>(
@@ -18,40 +15,15 @@ impl Api {
         payload: impl Message,
         access_key: Option<&str>,
     ) -> Result<T, RequestError> {
-        let body = payload.encode_to_vec();
-        let size = u32::try_from(body.len()).map_err(|_| invalid_response())?;
-        let mut frame = Vec::with_capacity(5 + body.len());
-        frame.push(0);
-        frame.extend_from_slice(&size.to_be_bytes());
-        frame.extend_from_slice(&body);
-        let mut request = self
-            .transport
-            .grpc_post(format!("{APP_RPC}/{method}"))
-            .header(header::USER_AGENT, APP_USER_AGENT)
-            .header("te", "trailers")
-            .header("env", "prod")
-            .header("app-key", "android64")
-            .header("x-bili-aurora-zone", "sh001");
-        if let Some(access_key) = access_key {
-            request = request.header(header::AUTHORIZATION, format!("identify_v1 {access_key}"));
-        }
-        let mut response = request.send(frame).map_err(http_error)?;
-        let response_header = |name| response.headers().get(name).and_then(|value| value.to_str().ok());
-        if response_header("grpc-status") != Some("0") {
-            if let Some(code) = response_header("bili-status-code")
-                .and_then(|value| value.parse().ok())
-                .filter(|code| *code != 0)
-            {
-                return Err(api_error(code, None));
-            }
-            return Err(invalid_response());
-        }
-        let body = response.read_bytes(2 * 1024 * 1024).map_err(http_error)?;
-        let ([flag, size @ ..], payload) = body.split_first_chunk::<5>().ok_or_else(invalid_response)?;
-        if *flag != 0 || u32::from_be_bytes(*size) as usize != payload.len() {
-            return Err(invalid_response());
-        }
-        T::decode(payload).map_err(|_| invalid_response())
+        grpc::android_rpc(
+            &self.transport,
+            format!("{APP_RPC}/{method}"),
+            &payload,
+            access_key,
+            2 * 1024 * 1024,
+            invalid_response,
+            invalid_response,
+        )
     }
 }
 

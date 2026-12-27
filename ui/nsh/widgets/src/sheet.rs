@@ -12,12 +12,6 @@ pub enum SheetPresentation {
     RightDrawer,
 }
 
-impl SheetPresentation {
-    pub fn from_context(ctx: impl Into<Self>) -> Self {
-        ctx.into()
-    }
-}
-
 /// Visual and semantic configuration for [`sheet`].
 #[derive(Clone, Debug)]
 pub struct SheetConfig {

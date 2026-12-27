@@ -15,8 +15,6 @@ use super::Palette;
 
 pub enum TickSliderEvent {
     Change(u16),
-    Release,
-    Cancel,
 }
 
 type OnEvent = dyn Fn(TickSliderEvent, &mut Window, &mut App);
@@ -52,13 +50,8 @@ impl TickSliderState {
                 SliderEvent::Release(value) => (value, false),
             };
             state.adjusting = adjusting;
-            if let Some(&stop) = state.stops.get(value.end() as usize) {
-                let event = if adjusting {
-                    TickSliderEvent::Change(stop)
-                } else {
-                    TickSliderEvent::Release
-                };
-                (state.on_event)(event, window, cx);
+            if adjusting && let Some(&stop) = state.stops.get(value.end() as usize) {
+                (state.on_event)(TickSliderEvent::Change(stop), window, cx);
             }
             cx.notify();
         })
@@ -74,7 +67,6 @@ impl TickSliderState {
         let slider = SliderState::new().max(slider.max_value()).default_value(slider.value());
         self.slider = cx.new(|_| slider);
         self.slider_events = Self::subscribe(&self.slider, window, cx);
-        (self.on_event)(TickSliderEvent::Cancel, window, cx);
         cx.notify();
     }
 }

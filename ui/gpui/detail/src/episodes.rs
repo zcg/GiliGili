@@ -187,20 +187,28 @@ pub(super) enum EpisodeListLayout<'a> {
         frame: &'a ScrollFrame<ElementId>,
         tab: SidebarTab,
     },
-    PlayerSidebar,
+    PlayerSidebar(usize),
     Popover(&'a gpui_kit::UniformListScrollHandle),
 }
 
 impl EpisodeListLayout<'_> {
-    pub(super) fn palette(self, page: Palette) -> Palette {
+    pub(super) fn palette(self, view: &DetailView) -> Palette {
         match self {
-            Self::PlayerSidebar | Self::Popover(_) => page.player(),
-            _ => page,
+            Self::PlayerSidebar(_) => view.sidebar_palette(),
+            Self::Popover(_) => view.palette.player(),
+            _ => view.palette,
         }
     }
 
     pub(super) fn in_player_sidebar(self) -> bool {
-        matches!(self, Self::PlayerSidebar | Self::Popover(_))
+        matches!(self, Self::PlayerSidebar(_) | Self::Popover(_))
+    }
+
+    pub(super) fn columns(self) -> usize {
+        match self {
+            Self::PlayerSidebar(columns) => columns,
+            _ => 1,
+        }
     }
 
     pub(super) fn rows(
@@ -222,7 +230,7 @@ impl EpisodeListLayout<'_> {
                     rows.h(px(content_height.min(height))),
                 )
                 .into_any_element(),
-            Self::PlayerSidebar | Self::Popover(_) => rows
+            Self::PlayerSidebar(_) | Self::Popover(_) => rows
                 .min_h_0()
                 .flex_1()
                 .on_scroll(ui::stop_vertical_scroll_propagation)
@@ -365,6 +373,26 @@ impl QueueRows {
             QueueSource::Online(source) => view.select_episode(source, index, window, cx),
             QueueSource::Offline => view.select_cached(index, window, cx),
         }
+    }
+}
+
+struct EpisodeContext<'a> {
+    title: &'a str,
+    position: Option<usize>,
+    len: usize,
+    queue: Option<QueueRows>,
+}
+
+impl EpisodeContext<'_> {
+    fn progress(&self) -> String {
+        match self.position {
+            Some(index) => format!("{}/{}", index + 1, self.len),
+            None => format!("共 {} 集", self.len),
+        }
+    }
+
+    fn visible_rows(&self) -> usize {
+        self.len.min(SEASON_VISIBLE_ROWS)
     }
 }
 
@@ -692,7 +720,7 @@ impl DetailView {
             sync_playlist(list, detail, number);
         } else {
             queue.history.parts = EpisodeHistory::default();
-            let parts = detail.parts();
+            let parts = &detail.parts;
             let index = parts.iter().position(|part| part.number == number).unwrap_or(0);
             let entries = parts
                 .iter()
@@ -741,7 +769,7 @@ impl DetailView {
     }
 
     pub(super) fn episode_progress(&self, cx: &gpui_kit::App) -> Option<Progress> {
-        if self.private_playback
+        if self.watch.is_private()
             || cx.global::<Incognito>().is_enabled()
             || self.media.access().is_limited()
         {
@@ -876,7 +904,7 @@ impl DetailView {
         let same_video = self.same_video(&link);
         let changing_episode = !self.is_current_episode(&link);
         let start = match &self.detail {
-            Load::Ready(video) if same_video && changing_episode && !self.private_playback => {
+            Load::Ready(video) if same_video && changing_episode && !self.watch.is_private() => {
                 Some(video.start_for(&link))
             }
             _ => None,
@@ -1161,7 +1189,7 @@ impl DetailView {
         let remaining = status.duration - status.position;
         if !(0. ..=15.).contains(&remaining)
             || status.duration <= 0.
-            || self.private_playback
+            || self.watch.is_private()
             || cx.global::<Incognito>().is_enabled()
             || ui_core::services::CachePolicy::constrained(cx)
             || self.timer.read(cx).waiting_for_end()
@@ -1333,7 +1361,10 @@ impl DetailView {
                 .filter(|episode| episode.bvid.is_some())
                 .take(2)
                 .count();
-            return (episodes > 1).then_some((SidebarTab::Season, "选集"));
+            return (episodes > 1
+                || season.work.seasons.len() > 1
+                || season.work.kind != app_core::pgc::SeasonKind::Film)
+                .then_some((SidebarTab::Season, "选集"));
         }
         self.current_episode_list()
             .into_iter()
@@ -1341,7 +1372,7 @@ impl DetailView {
             .find(|&source| {
                 self.episode_queue
                     .list(source)
-                    .is_some_and(|list| list.entries().len() > 1)
+                    .is_some_and(|list| source == EpisodeList::Collection || list.entries().len() > 1)
             })
             .map(|source| {
                 let label = if source == EpisodeList::Collection {
@@ -1351,6 +1382,175 @@ impl DetailView {
                 };
                 (SidebarTab::Episodes(source), label)
             })
+    }
+
+    fn episode_context(&self) -> Option<EpisodeContext<'_>> {
+        let (tab, label) = self.player_sidebar_episode_tab()?;
+        if let Some(season) = self.mode.season() {
+            let section = &season.work.sections[season.section];
+            let len = section.episodes.len();
+            let title = if section.title.is_empty() {
+                &season.work.title
+            } else {
+                &section.title
+            };
+            return Some(EpisodeContext {
+                title,
+                position: Some(playback_position(*season.queue.current(), len, season.queue.order())),
+                len,
+                queue: None,
+            });
+        }
+        let SidebarTab::Episodes(source) = tab else {
+            return None;
+        };
+        let (queue, index) = if let Some(cached) = self.mode.cached() {
+            (QueueRows::offline(cached), cached.current_row())
+        } else {
+            let list = self.episode_queue.list(source)?;
+            let queue = QueueRows::online(source, list, self.is_current_episode(&list.current().link));
+            (queue, queue.current)
+        };
+        let title = match source {
+            EpisodeList::Collection => self
+                .episode_queue
+                .collection
+                .as_ref()
+                .map(|collection| collection.title.as_str()),
+            EpisodeList::Parts => Some("分 P 选集"),
+            EpisodeList::Playlist => Some("播放列表"),
+        }
+        .filter(|title| !title.is_empty())
+        .unwrap_or(label);
+        Some(EpisodeContext {
+            title,
+            position: index.map(|index| playback_position(index, queue.len, queue.order)),
+            len: queue.len,
+            queue: Some(queue),
+        })
+    }
+
+    pub(super) fn episode_summary(&self) -> Option<String> {
+        let context = self.episode_context()?;
+        Some(format!("{} · {}", context.progress(), context.title))
+    }
+
+    pub(super) fn episode_card(
+        &self,
+        frame: &ScrollFrame<ElementId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let context = self.episode_context()?;
+        let palette = self.sidebar_palette();
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .pl_2()
+            .min_w_0()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(context.title.to_owned()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(rgb(palette.muted))
+                    .child(context.progress()),
+            )
+            .child(
+                ui::page::icon_button(
+                    "expand-episodes",
+                    gpui_kit::assets::IconName::Maximize,
+                    "展开全部",
+                )
+                .flex_none()
+                .on_click(cx.listener(|view, _, window, cx| view.open_player_episodes(window, cx))),
+            );
+        let position = context.position;
+        let scroll =
+            window.use_keyed_state(("compact-episodes", position.unwrap_or_default()), cx, |_, _| {
+                let handle = gpui_kit::UniformListScrollHandle::new();
+                handle.scroll_to_item_strict(position.unwrap_or_default(), ScrollStrategy::Center);
+                handle
+            });
+        let scroll = scroll.read(cx).clone();
+        let weak = cx.weak_entity();
+        let rows = uniform_list("compact-episodes-list", context.len, move |range, window, cx| {
+            let Some(owner) = weak.upgrade() else {
+                return Vec::new();
+            };
+            let view = owner.read(cx);
+            let Some(context) = view.episode_context() else {
+                return Vec::new();
+            };
+            range
+                .filter_map(|position| {
+                    let selected = context.position == Some(position);
+                    let button = |row| {
+                        Self::episode_button_styled(
+                            palette,
+                            ("compact-episode", position),
+                            row,
+                            selected,
+                            RowStyle::Text,
+                            window,
+                        )
+                    };
+                    let owner = weak.clone();
+                    let choice = if let Some(queue) = context.queue {
+                        let (index, row) = queue.row(view, position)?;
+                        button(row).on_click(move |_, window, cx| {
+                            let _ = owner.update(cx, |view, cx| queue.choose(view, index, window, cx));
+                        })
+                    } else {
+                        let season = view.mode.season()?;
+                        let group = season.section;
+                        let index = playback_position(position, context.len, season.queue.order());
+                        let item = season.work.sections[group].episodes.get(index)?;
+                        button(EpisodeRow {
+                            cover: None,
+                            number: format!("{:02}", position + 1),
+                            title: item.title.clone(),
+                            duration: (item.duration_ms > 0)
+                                .then(|| Duration::from_millis(item.duration_ms)),
+                            watch: RowWatch::default(),
+                        })
+                        .disabled(item.bvid.is_none())
+                        .on_click(move |_, window, cx| {
+                            let _ = owner.update(cx, |view, cx| {
+                                view.pick_season_episode(group, index, window, cx)
+                            });
+                        })
+                    };
+                    Some(div().w_full().child(choice))
+                })
+                .collect()
+        })
+        .w_full()
+        .h(ui::rem(context.visible_rows() as f32 * RowStyle::Text.height()))
+        .track_scroll(&scroll);
+        let rows =
+            frame.chain_vertical_scroll("compact-episodes".into(), &scroll.0.borrow().base_handle, rows);
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .p_1()
+                .rounded_md()
+                .bg(rgb(palette.ink).opacity(0.045))
+                .child(self.split_source(super::player_sidebar::Pane::Episodes, header, cx))
+                .child(rows),
+        )
     }
 
     pub(super) fn audio_episode_label(&self) -> Option<&'static str> {
@@ -1399,9 +1599,14 @@ impl DetailView {
             }
             PlaybackMode::LocalFile { .. } => return,
         };
+        let columns = if popup.is_none() && self.player_episodes_visible() {
+            self.player_sidebar.episode_columns
+        } else {
+            1
+        };
         popup
             .unwrap_or(scroll)
-            .scroll_to_item(position, ScrollStrategy::Nearest);
+            .scroll_to_item(position / columns, ScrollStrategy::Nearest);
     }
 
     pub(super) fn player_episode_list(
@@ -2250,7 +2455,7 @@ impl DetailView {
         keyboard_row: Option<&SidebarRow>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let palette = layout.palette(self.palette);
+        let palette = layout.palette(self);
         let current = self.is_current_episode(&list.current().link);
         let previous = list.previous_index();
         let next = list.next_index();
@@ -2277,6 +2482,7 @@ impl DetailView {
                 ScrollStrategy::Nearest,
             );
         }
+        let columns = layout.columns();
         let history = self.episode_queue.history(source);
         let last_watched = history.latest().map(|index| {
             let label = match history.status(index) {
@@ -2401,7 +2607,7 @@ impl DetailView {
                         sidebar_tool_button("last-watched", "clock", "定位到上次观看")
                             .tooltip(label)
                             .on_click(cx.listener(move |_, _, _, cx| {
-                                scroll.scroll_to_item(position, ScrollStrategy::Nearest);
+                                scroll.scroll_to_item(position / columns, ScrollStrategy::Nearest);
                                 cx.notify();
                             }))
                     }))
@@ -2412,7 +2618,7 @@ impl DetailView {
                             }),
                         )
                     }))
-                    .when(self.episode_queue.has_covers(source), |actions| {
+                    .when(columns == 1 && self.episode_queue.has_covers(source), |actions| {
                         let show = self.media_prefs.playlist_covers;
                         let (icon, label) = if show {
                             ("menu", "切换为纯文字列表")
@@ -2452,6 +2658,73 @@ impl DetailView {
             ))
     }
 
+    pub(super) fn episode_grid(
+        &self,
+        columns: usize,
+        len: usize,
+        queue: Option<QueueRows>,
+        cx: &Context<Self>,
+    ) -> gpui_kit::UniformList {
+        let palette = self.sidebar_palette();
+        let owner = cx.weak_entity();
+        uniform_list("episode-grid", len.div_ceil(columns), move |range, _, cx| {
+            let Some(view) = owner.upgrade() else {
+                return Vec::new();
+            };
+            let view = view.read(cx);
+            let cell = |position: usize| {
+                let owner = owner.clone();
+                if let Some(queue) = queue {
+                    let (index, row) = queue.row(view, position)?;
+                    return Some(
+                        ui::chip(
+                            ("grid-episode", position),
+                            row.number,
+                            queue.current == Some(index),
+                            palette,
+                        )
+                        .tooltip(row.title)
+                        .on_click(move |_, window, cx| {
+                            let _ = owner.update(cx, |view, cx| queue.choose(view, index, window, cx));
+                        }),
+                    );
+                }
+                let season = view.mode.season()?;
+                let group = season.shown_section;
+                let index = playback_position(position, len, season.queue.order());
+                let item = season.work.sections[group].episodes.get(index)?;
+                let selected = group == season.section && *season.queue.current() == index;
+                Some(
+                    ui::chip(
+                        ("grid-episode", position),
+                        format!("{:02}", position + 1),
+                        selected,
+                        palette,
+                    )
+                    .tooltip(item.title.clone())
+                    .disabled(item.bvid.is_none())
+                    .on_click(move |_, window, cx| {
+                        let _ = owner
+                            .update(cx, |view, cx| view.pick_season_episode(group, index, window, cx));
+                    }),
+                )
+            };
+            range
+                .map(|row| {
+                    div().flex().w_full().gap_1().pb_1().children((0..columns).map(|col| {
+                        let position = row * columns + col;
+                        div().flex_1().min_w_0().children(
+                            (position < len)
+                                .then(|| cell(position))
+                                .flatten()
+                                .map(|button| button.w_full().px_0().h(ui::rem(SIDEBAR_ROW_HEIGHT))),
+                        )
+                    }))
+                })
+                .collect()
+        })
+    }
+
     pub(super) fn episode_choices(
         &self,
         queue: QueueRows,
@@ -2459,7 +2732,11 @@ impl DetailView {
         keyboard_row: Option<&SidebarRow>,
         cx: &Context<Self>,
     ) -> gpui_kit::AnyElement {
-        let palette = layout.palette(self.palette);
+        let palette = layout.palette(self);
+        if layout.columns() > 1 {
+            let rows = self.episode_grid(layout.columns(), queue.len, Some(queue), cx);
+            return layout.rows(rows, &self.episode_scroll, 0.);
+        }
         let style = self.row_style(queue.source, layout.in_player_sidebar());
         let popup = matches!(layout, EpisodeListLayout::Popover(_));
         let selected = queue.current;
@@ -2687,6 +2964,14 @@ fn episode_index(episodes: &[Episode], detail: &VideoDetail, number: NonZeroU32)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_episode_height_caps_at_five_without_truncating_progress() {
+        let context = |index, len| EpisodeContext { title: "", position: Some(index), len, queue: None };
+        assert_eq!(context(1, 3).visible_rows(), 3);
+        assert_eq!(context(7, 8).visible_rows(), 5);
+        assert_eq!(context(7, 8).progress(), "8/8");
+    }
 
     #[test]
     fn episode_rows_distinguish_resume_time_from_duration_and_completion() {

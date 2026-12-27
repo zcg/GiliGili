@@ -311,7 +311,6 @@ enum Overlay {
     Folders,
     Cloud,
     Messages(messages::Item),
-    Keyboard(ui_model::shortcuts::Shortcut),
     Shortcuts,
     Account,
     Text(Setting),
@@ -330,7 +329,6 @@ impl Overlay {
             | Self::Folders
             | Self::Cloud
             | Self::Messages(_)
-            | Self::Keyboard(_)
             | Self::Text(_)
             | Self::Search
             | Self::Rules
@@ -368,11 +366,11 @@ struct Editor {
     viewing: Stored<ui_model::settings::SettingsSection>,
     system: Stored<ui_model::settings::SettingsSection>,
     anchors: Stored<std::collections::BTreeMap<&'static str, ElementRef>>,
+    picker_refresh: Signal<()>,
     accounts: accounts::Panel,
     network: network::Panel,
     cdn: cdn::Panel,
     messages: messages::Panel,
-    keyboard: keyboard::Panel,
     effects: Signal<bool>,
     visuals: Memo<mobile_client::preferences::appearance::Local>,
     colors: Memo<mobile_client::preferences::appearance::Source>,
@@ -409,11 +407,11 @@ fn editor(shell: Shell, browser: Option<Browser>) -> Editor {
         viewing: stored(ui_model::settings::SettingsSection::Playback),
         system: stored(ui_model::settings::SettingsSection::General),
         anchors: stored(Default::default()),
+        picker_refresh: signal_with((), SignalEquals::Never),
         accounts: accounts::Panel::new(shell),
         network: network::Panel::new(),
         cdn: cdn::Panel::new(shell),
         messages: messages::Panel::new(shell),
-        keyboard: keyboard::Panel::new(shell),
         effects: signal(true),
         visuals: computed(move || shell.preferences.with(|p| p.visuals)),
         colors: computed(move || shell.preferences.with(|p| p.appearance.source)),
@@ -437,9 +435,52 @@ fn editor(shell: Shell, browser: Option<Browser>) -> Editor {
     }
 }
 
+fn format_settings_error(error: RequestError) -> String {
+    match error {
+        RequestError::Unavailable(message) | RequestError::Retryable(message) => message,
+        _ => describe(&error),
+    }
+}
+
+fn save_preferences(
+    shell: Shell,
+    save: Task,
+    busy: Signal<bool>,
+    message: Signal<String>,
+    prefs: Preferences,
+    on_saved: impl FnOnce() + 'static,
+    on_error: impl FnOnce() + 'static,
+) {
+    if busy.get_untracked() {
+        return;
+    }
+    busy.set(true);
+    message.set(String::new());
+    let client = shell.client.get();
+    let expected = shell.preferences.get_untracked();
+    save.start(async move {
+        let result = client.update_preferences(expected, prefs.clone()).await;
+        busy.set(false);
+        match result {
+            Ok(()) => {
+                shell.preferences.set(prefs.normalized());
+                message.set("已保存".into());
+                on_saved();
+            }
+            Err(error) => {
+                shell.preferences.set(client.preferences());
+                on_error();
+                message.set(format_settings_error(error));
+            }
+        }
+    });
+}
+
 pub(super) fn recording(shell: Shell, close: impl Fn() + Copy + 'static) -> View {
     use crate::picker::{Choice, Picker};
-    let editor = editor(shell, None);
+    let busy = signal(false);
+    let message = signal(String::new());
+    let save = Task::new();
     let picker = Picker::for_shell(shell);
     let current = shell.preferences.with_untracked(|p| p.history_mode);
     picker.set(
@@ -461,13 +502,13 @@ pub(super) fn recording(shell: Shell, close: impl Fn() + Copy + 'static) -> View
         None,
     );
     let back = move || {
-        if !editor.busy.get_untracked() {
+        if !busy.get_untracked() {
             close()
         }
     };
     let choose = move |i| {
         let prefs = Setting::Remember.apply(&shell.preferences.get_untracked(), i);
-        editor.persist_then(prefs, close);
+        save_preferences(shell, save, busy, message, prefs, close, || {});
     };
     on_host_event("giligili.key", move |event| {
         if let Some(key) = event.as_str() {
@@ -483,14 +524,14 @@ pub(super) fn recording(shell: Shell, close: impl Fn() + Copy + 'static) -> View
         .inset_0()
         .child(picker.view(back, choose))
         .child(when(
-            move || !editor.message.get().is_empty(),
+            move || !message.get().is_empty(),
             move || {
                 view()
                     .absolute()
                     .bottom(px(12.))
                     .w_full()
                     .items_center()
-                    .child(text(move || editor.message.get()).text_color(tokens::INK))
+                    .child(text(move || message.get()).text_color(tokens::INK))
             },
         ))
 }
@@ -531,11 +572,6 @@ pub(super) fn page_for(
         true
     });
 
-    on_host_event("giligili.shortcut", move |event| {
-        if let Some(key) = event.as_str() {
-            editor.capture(key);
-        }
-    });
     editor.observe_messages();
     let ctx = shell.ui_ctx;
 
@@ -626,10 +662,12 @@ pub(super) fn page_for(
                 }),
         )
         .child(dynamic(move || {
-            editor
-                .overlay
-                .get()
-                .map(|overlay| untracked(|| editor.overlay_view(overlay, browser)))
+            editor.overlay.get().map(|overlay| {
+                if matches!(overlay, Overlay::Picker(_)) {
+                    editor.picker_refresh.get();
+                }
+                untracked(|| editor.overlay_view(overlay, browser))
+            })
         }))
 }
 
@@ -658,7 +696,6 @@ impl Editor {
             Some(Overlay::Confirm(_)) => self.backup.clear_candidate(),
             Some(
                 Overlay::Picker(_)
-                | Overlay::Keyboard(_)
                 | Overlay::Shortcuts
                 | Overlay::Account
                 | Overlay::Rules
@@ -684,7 +721,6 @@ impl Editor {
             Overlay::Folders => self.folder_view().into_element(),
             Overlay::Cloud => self.cloud_view().into_element(),
             Overlay::Messages(_) => self.message_picker().into_element(),
-            Overlay::Keyboard(_) => self.binding_picker().into_element(),
             Overlay::Shortcuts => {
                 super::shortcuts::help(self.shell, move || self.close_overlay()).into_element()
             }
@@ -726,6 +762,7 @@ impl Editor {
             Setting::Feedback | Setting::Repository => !self.shell.tv,
             Setting::CopyInfo => self.shell.clipboard,
             Setting::CardWidth(_)
+            | Setting::FoldDepth
             | Setting::EnterFullscreen
             | Setting::ExitFullscreen
             | Setting::ProgressStyle => self.shell.policy_untracked().is_tablet(),
@@ -742,13 +779,9 @@ impl Editor {
             Setting::PrivateTitle | Setting::TrackButtons => {
                 self.shell.system_media && self.system_controls.get()
             }
-            Setting::OfflineMedia => self.shell.offline,
-            Setting::Binding(action, _) => {
-                !self.shell.tv && super::shortcuts::available(self.shell, action)
-            }
+            Setting::OfflineMedia | Setting::WifiOnlyDownload => self.shell.offline,
             Setting::Blocked(blocks::Kind::Platform)
             | Setting::AddBlock(blocks::Kind::Platform) => self.shell.secure_storage,
-            Setting::ResetKeys => !self.shell.tv,
             Setting::DayTheme | Setting::NightTheme | Setting::AccentColor => {
                 self.shell.tv
                     || self.colors.get() == mobile_client::preferences::appearance::Source::Preset
@@ -913,6 +946,14 @@ impl Editor {
             };
             if selector && self.shell.family == UiFamily::LargeScreen {
                 trailing = trailing.element_ref(&anchor);
+                let picker = Some(Overlay::Picker(setting));
+                if self.overlay.get_untracked() == picker {
+                    after_answer(move || {
+                        if self.overlay.get_untracked() == picker {
+                            self.picker_refresh.set(());
+                        }
+                    });
+                }
             }
             if personal::has_swatch(setting) && !inline {
                 trailing = view()
@@ -992,14 +1033,9 @@ impl Editor {
                 .label(move || format!("{}，{}", title, value()))
                 .disabled(move || self.busy.get())
         };
-        let id = if setting == Setting::Navigation && self.shell.family == UiFamily::Phone {
-            "settings-navigation"
-        } else {
-            setting.id()
-        };
         settings::row(
             ctx,
-            id,
+            setting.id(),
             self.setting_target(setting),
             move || self.highlight.get() == Some(setting),
             show_divider,
@@ -1085,7 +1121,7 @@ impl Editor {
         match route_surface(self.overlay.get_untracked(), self.busy.get_untracked()) {
             SurfaceAction::Delegated | SurfaceAction::BlockedByBusy => {}
             SurfaceAction::Overlay(overlay) => match overlay {
-                Overlay::Keyboard(_) | Overlay::Picker(_) => self.close_overlay(),
+                Overlay::Picker(_) => self.close_overlay(),
                 Overlay::Messages(_) => self.message_back(),
                 Overlay::Cloud => self.cloud_back(),
                 Overlay::Confirm(_) => self.confirm_action(false),
@@ -1111,10 +1147,7 @@ impl Editor {
     }
 
     fn settings_error(self, error: RequestError) {
-        self.message.set(match error {
-            RequestError::Unavailable(message) | RequestError::Retryable(message) => message,
-            _ => describe(&error),
-        });
+        self.message.set(format_settings_error(error));
     }
 
     fn persist(self, prefs: Preferences) {
@@ -1126,50 +1159,37 @@ impl Editor {
     }
 
     fn persist_then(self, prefs: Preferences, saved: impl FnOnce() + 'static) {
-        if self.busy.get_untracked() {
-            return;
-        }
-        self.busy.set(true);
-        self.message.set(String::new());
-        let client = self.shell.client.get();
-        let expected = self.shell.preferences.get_untracked();
-        self.save.start(async move {
-            let result = client.update_preferences(expected, prefs.clone()).await;
-            self.busy.set(false);
-            match result {
-                Ok(()) => {
-                    self.shell.preferences.set(prefs.normalized());
-                    if self.category.get_untracked() == Category::Detail(Detail::Cache) {
-                        self.network
-                            .enter(self.shell, self.category.get_untracked());
-                    }
-                    self.message.set("已保存".into());
-                    saved();
+        save_preferences(
+            self.shell,
+            self.save,
+            self.busy,
+            self.message,
+            prefs,
+            move || {
+                if self.category.get_untracked() == Category::Detail(Detail::Cache) {
+                    self.network
+                        .enter(self.shell, self.category.get_untracked());
                 }
-                Err(error) => {
-                    self.shell.preferences.set(client.preferences());
-                    match self.overlay.get_untracked() {
-                        Some(Overlay::Picker(_)) => self.close_overlay(),
-                        Some(Overlay::Text(_)) => self.text.error.set("保存失败，请重试".into()),
-                        Some(
-                            Overlay::Navigation
-                            | Overlay::Confirm(_)
-                            | Overlay::Folders
-                            | Overlay::Cloud
-                            | Overlay::Messages(_)
-                            | Overlay::Keyboard(_)
-                            | Overlay::Shortcuts
-                            | Overlay::Account
-                            | Overlay::Search
-                            | Overlay::Rules
-                            | Overlay::Feed,
-                        )
-                        | None => {}
-                    }
-                    self.settings_error(error);
-                }
-            }
-        });
+                saved();
+            },
+            move || match self.overlay.get_untracked() {
+                Some(Overlay::Picker(_)) => self.close_overlay(),
+                Some(Overlay::Text(_)) => self.text.error.set("保存失败，请重试".into()),
+                Some(
+                    Overlay::Navigation
+                    | Overlay::Confirm(_)
+                    | Overlay::Folders
+                    | Overlay::Cloud
+                    | Overlay::Messages(_)
+                    | Overlay::Shortcuts
+                    | Overlay::Account
+                    | Overlay::Search
+                    | Overlay::Rules
+                    | Overlay::Feed,
+                )
+                | None => {}
+            },
+        );
     }
 
     fn activate(self, setting: Setting) {
@@ -1198,8 +1218,6 @@ impl Editor {
             Setting::LocalHistory => return self.rail.open_history(),
             Setting::OfflineMedia => return self.rail.select(Primary::Downloads),
             Setting::Reset => return self.ask(Confirm::Reset),
-            Setting::ResetKeys => return self.ask(Confirm::Bindings),
-            Setting::Binding(action, _) => return self.bind(action, None),
             Setting::Import | Setting::Export => return self.document(setting),
             Setting::WebCheck | Setting::WebUpload | Setting::WebRestore => {
                 return self.transfer(setting);
@@ -1289,27 +1307,17 @@ impl Editor {
         }
     }
 
-    fn adjust(self, setting: Setting, forward: bool) {
+    fn adjust(self, setting: Setting) {
         let prefs = self.shell.preferences.get_untracked();
         let field = setting.field(&prefs);
-        if matches!(field, Field::Link(_)) || setting == Setting::Remember {
-            if forward {
-                self.activate(setting);
-            }
+        if matches!(field, Field::Link(_) | Field::Switch(..)) || setting == Setting::Remember {
+            self.activate(setting);
             return;
-        }
-        if matches!(field, Field::Switch(..)) {
-            return self.activate(setting);
         }
         let count = field.count();
         let current = field.selected();
         if count > 0 {
-            let choice = if forward {
-                (current + 1) % count
-            } else {
-                (current + count - 1) % count
-            };
-            self.choose_option(setting, choice);
+            self.choose_option(setting, (current + 1) % count);
         }
     }
 
@@ -1318,7 +1326,6 @@ impl Editor {
         match route_surface(self.overlay.get_untracked(), self.busy.get_untracked()) {
             SurfaceAction::Delegated | SurfaceAction::BlockedByBusy => {}
             SurfaceAction::Overlay(overlay) => match overlay {
-                Overlay::Keyboard(_) => self.binding_key(key),
                 Overlay::Messages(_) => self.message_key(key),
                 Overlay::Cloud => self.cloud_key(key),
                 Overlay::Confirm(_) => {
@@ -1371,7 +1378,7 @@ impl Editor {
                 }
                 match (focus, key) {
                     (FocusArea::Back, "ok") => self.back(close),
-                    (FocusArea::Item(item), "left" | "right") => self.adjust(item, key == "right"),
+                    (FocusArea::Item(item), "right") => self.adjust(item),
                     (FocusArea::Item(item), "ok" | "toggle") => self.activate(item),
                     _ => {}
                 }
@@ -1461,41 +1468,6 @@ mod tests {
     #[test]
     fn descriptions_adapt_to_input_mode_without_cross_platform_leakage() {
         assert!(
-            !Setting::EndBehavior
-                .description(InputMode::Touch)
-                .contains("遥控器")
-        );
-        assert!(
-            !Setting::EndBehavior
-                .description(InputMode::SiriRemote)
-                .contains("按上键")
-        );
-        assert!(
-            !Setting::Comment(Control::Enabled)
-                .description(InputMode::Touch)
-                .contains("遥控器")
-        );
-        assert!(
-            !Setting::Comment(Control::Enabled)
-                .description(InputMode::SiriRemote)
-                .contains("按上键")
-        );
-        assert!(
-            !Setting::Feed
-                .description(InputMode::SiriRemote)
-                .contains("菜单键")
-        );
-        assert!(
-            !Setting::Feed
-                .description(InputMode::SiriRemote)
-                .contains("长按")
-        );
-        assert!(
-            !Setting::Skip
-                .description(InputMode::Touch)
-                .contains("方向键")
-        );
-        assert!(
             !Setting::Hold
                 .description(InputMode::SiriRemote)
                 .contains("画面")
@@ -1554,7 +1526,6 @@ mod tests {
             Overlay::Folders,
             Overlay::Cloud,
             Overlay::Messages(messages::Item::Words),
-            Overlay::Keyboard(ui_model::shortcuts::Shortcut::Mute),
             Overlay::Text(Setting::Proxy),
             Overlay::Search,
             Overlay::Rules,

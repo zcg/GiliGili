@@ -77,7 +77,7 @@ mod tests {
     fn stage_reuses_only_equal_files_and_drops_deleted_inputs() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
-        let work = root.join(".mobile/build/tvos/project");
+        let work = root.join("outputs/mobile/build/tvos/project");
         fs::create_dir_all(&work)?;
         for tree in TREES {
             fs::create_dir_all(root.join(tree))?;

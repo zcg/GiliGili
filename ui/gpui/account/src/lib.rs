@@ -455,7 +455,7 @@ pub struct AccountView {
     palette: Palette,
     row_notice: Option<(NonZeroU64, String, bool)>,
     device_input: Entity<InputState>,
-    device: Option<Identity>,
+    device: Option<NonZeroU64>,
     pending: Option<(&'static str, Task<()>)>,
     notice: Option<String>,
     _account_events: Subscription,
@@ -575,10 +575,7 @@ impl AccountView {
         };
         self.profiles
             .retain(|uid, _| saved.accounts.iter().any(|account| account.mid == *uid));
-        if self.device.is_some_and(|identity| match identity {
-            Identity::Saved(uid) => !self.profiles.contains_key(&uid),
-            Identity::Guest => false,
-        }) {
+        if self.device.is_some_and(|uid| !self.profiles.contains_key(&uid)) {
             self.device = None;
         }
         let now = Instant::now();
@@ -669,7 +666,7 @@ impl AccountView {
                     let message = match result {
                         Ok(true) => {
                             AccountChanges::notify(cx, None);
-                            if this.device == Some(Identity::Saved(account.mid)) {
+                            if this.device == Some(account.mid) {
                                 this.device = None;
                             }
                             format!("已退出并移除 {}", account.name)
@@ -775,7 +772,7 @@ impl AccountView {
         match result {
             Ok(()) => {
                 AccountChanges::notify(cx, None);
-                if self.device == Some(Identity::Saved(account.mid)) {
+                if self.device == Some(account.mid) {
                     self.device = None;
                 }
                 self.notice = None;
@@ -785,10 +782,10 @@ impl AccountView {
         }
     }
 
-    fn edit_device(&mut self, identity: Identity, window: &mut Window, cx: &mut Context<Self>) {
-        match Self::with_accounts(cx, |store| store.buvid(identity)) {
+    fn edit_device(&mut self, uid: NonZeroU64, window: &mut Window, cx: &mut Context<Self>) {
+        match Self::with_accounts(cx, |store| store.buvid(Identity::Saved(uid))) {
             Ok(value) => {
-                self.device = (self.device != Some(identity)).then_some(identity);
+                self.device = (self.device != Some(uid)).then_some(uid);
                 self.device_input.update(cx, |input, cx| {
                     input.set_value(value.as_ref().map_or("", Buvid::as_str), window, cx);
                 });
@@ -798,7 +795,8 @@ impl AccountView {
         cx.notify();
     }
 
-    fn save_device(&mut self, identity: Identity, cx: &mut Context<Self>) {
+    fn save_device(&mut self, uid: NonZeroU64, cx: &mut Context<Self>) {
+        let identity = Identity::Saved(uid);
         let input = self.device_input.read(cx).value();
         let result = match input.trim() {
             "" => Self::with_accounts(cx, |store| store.set_buvid(identity, None)),
@@ -816,25 +814,6 @@ impl AccountView {
     }
 
     fn random_device(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.device == Some(Identity::Guest) {
-            self.request(
-                "正在重置游客会话…",
-                window,
-                cx,
-                |api| {
-                    let id = api.authentication().random_buvid().map_err(|e| e.to_string())?;
-                    api.accounts()?.set_buvid(Identity::Guest, Some(&id))
-                },
-                |this, result, _, cx| {
-                    this.notice = result.err();
-                    if this.notice.is_none() {
-                        this.device = None;
-                    }
-                    cx.notify();
-                },
-            );
-            return;
-        }
         self.request(
             "正在生成设备标识…",
             window,
@@ -872,9 +851,10 @@ impl AccountView {
                 let account = account.clone();
                 move |menu, _, _| {
                     let device = weak.clone();
+                    let uid = account.mid;
                     let menu =
                         menu.item(PopupMenuItem::new("设备标识").on_click(move |_, window, cx| {
-                            let _ = device.update(cx, |view, cx| view.edit_device(identity, window, cx));
+                            let _ = device.update(cx, |view, cx| view.edit_device(uid, window, cx));
                         }));
                     let menu = if main != identity {
                         let promote = weak.clone();
@@ -948,7 +928,8 @@ impl AccountView {
                     )
                 },
             ))
-            .when(self.device == Some(identity), |row| {
+            .when(self.device == Some(account.mid), |row| {
+                let uid = account.mid;
                 row.child(
                     div()
                         .flex()
@@ -962,21 +943,14 @@ impl AccountView {
                                 .child(Input::new(&self.device_input).disabled(busy)),
                         )
                         .child(
-                            button(
-                                "generate-buvid",
-                                if identity == Identity::Guest {
-                                    "重置游客会话"
-                                } else {
-                                    "随机生成"
-                                },
-                                false,
-                                busy,
-                            )
-                            .on_click(cx.listener(|this, _, window, cx| this.random_device(window, cx))),
+                            button("generate-buvid", "随机生成", false, busy).on_click(
+                                cx.listener(|this, _, window, cx| this.random_device(window, cx)),
+                            ),
                         )
-                        .child(button("save-buvid", "保存", true, busy).on_click(
-                            cx.listener(move |this, _, _, cx| this.save_device(identity, cx)),
-                        )),
+                        .child(
+                            button("save-buvid", "保存", true, busy)
+                                .on_click(cx.listener(move |this, _, _, cx| this.save_device(uid, cx))),
+                        ),
                 )
             })
     }

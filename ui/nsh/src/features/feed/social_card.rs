@@ -8,8 +8,6 @@ use mobile_client::{
     social::{PostMedia, PostPreview},
 };
 
-mod large_screen;
-
 #[cfg(test)]
 mod tests;
 
@@ -60,7 +58,7 @@ impl Browser {
                                 self.focus.set(Focus::Card(index));
                                 self.sheet.set(Some(Sheet::Post(index)));
                             })
-                            .child(post_view(ctx, &index.to_string(), post, false, activate)),
+                            .child(post_view(ctx, &index.to_string(), post, activate)),
                         true => {
                             let grid = geometry.columns > 1;
                             base.when(grid, |v| {
@@ -69,12 +67,11 @@ impl Browser {
                                     .bg(tokens::SURFACE)
                                     .rounded(px(tokens::radius::SM))
                             })
-                            .child(large_screen::post(
+                            .child(large_post(
                                 &index.to_string(),
                                 post,
                                 ctx,
                                 geometry.width,
-                                grid,
                                 activate,
                             ))
                         }
@@ -111,17 +108,35 @@ fn post_view(
     ctx: Memo<UiContext>,
     id: &str,
     post: &PostPreview,
-    embedded: bool,
     activate: impl Fn(Action) + Copy + 'static,
 ) -> View {
     let c = ctx.get_untracked();
-    let width = c.content_width().min(748.) - if embedded { 64. } else { 36. };
+    let width = c.content_width().min(748.) - 36.;
     model(post).render(
         id,
         d::Layout {
             width,
             horizontal: c.is_tablet() && width >= 524.,
             ..Default::default()
+        },
+        activate,
+    )
+}
+
+fn large_post(
+    id: &str,
+    post: &PostPreview,
+    ctx: Memo<UiContext>,
+    width: f32,
+    activate: impl Fn(Action) + Copy + 'static,
+) -> View {
+    let scale = TypeScale::for_distance(ctx.get_untracked().distance);
+    model(post).render(
+        id,
+        d::Layout {
+            width,
+            horizontal: true,
+            font: scale.body,
         },
         activate,
     )

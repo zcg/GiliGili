@@ -423,7 +423,7 @@ pub fn load(
         let next =
             match stream {
                 Stream::Topics(keyword) => {
-                    if keyword.chars().count() > 64 || crate::search::looks_like_url(keyword) {
+                    if keyword.chars().count() > 64 || app_core::search::looks_like_url(keyword) {
                         return Err(RequestError::Unavailable("请输入话题关键词。".into()));
                     }
                     let topics =

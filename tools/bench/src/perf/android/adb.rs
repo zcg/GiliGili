@@ -92,7 +92,7 @@ impl Device {
             },
         };
         ensure!(port > 0, "无效的 ADB 端口");
-        let adb = PathBuf::from(".mobile/toolchains/sdk/platform-tools/adb");
+        let adb = PathBuf::from("outputs/mobile/toolchains/sdk/platform-tools/adb");
         Ok(Self {
             adb: if adb.is_file() { adb } else { "adb".into() },
             port,
@@ -107,8 +107,8 @@ impl Device {
         let mut cmd = Command::new(&self.adb);
         cmd.arg("-P").arg(self.port.to_string()).env_remove("ADB_SERVER_SOCKET");
         if let Some(serial) = &self.serial {
-            let runtime =
-                std::path::absolute(".mobile/runtime").unwrap_or_else(|_| ".mobile/runtime".into());
+            let runtime = std::path::absolute("outputs/mobile/runtime")
+                .unwrap_or_else(|_| "outputs/mobile/runtime".into());
             cmd.args(["-s", serial])
                 .env("HOME", runtime.join("home"))
                 .env("ANDROID_USER_HOME", runtime.join("android"));

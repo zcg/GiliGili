@@ -62,6 +62,24 @@ pub enum VideoDuration {
     OverSixtyMinutes,
 }
 
+impl VideoDuration {
+    pub const ALL: [Self; 4] = [
+        Self::UnderTenMinutes,
+        Self::TenToThirtyMinutes,
+        Self::ThirtyToSixtyMinutes,
+        Self::OverSixtyMinutes,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::UnderTenMinutes => "0–10 分钟",
+            Self::TenToThirtyMinutes => "10–30 分钟",
+            Self::ThirtyToSixtyMinutes => "30–60 分钟",
+            Self::OverSixtyMinutes => "60 分钟以上",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoRegion {
     Animation,
@@ -87,6 +105,58 @@ pub enum VideoRegion {
     Series,
 }
 
+impl VideoRegion {
+    pub const ALL: [Self; 21] = [
+        Self::Animation,
+        Self::Bangumi,
+        Self::ChineseAnimation,
+        Self::Music,
+        Self::Dance,
+        Self::Games,
+        Self::Knowledge,
+        Self::Technology,
+        Self::Sports,
+        Self::Cars,
+        Self::Life,
+        Self::Food,
+        Self::Animals,
+        Self::Kichiku,
+        Self::Fashion,
+        Self::News,
+        Self::Entertainment,
+        Self::Film,
+        Self::Documentaries,
+        Self::Movies,
+        Self::Series,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Animation => "动画",
+            Self::Bangumi => "番剧",
+            Self::ChineseAnimation => "国创",
+            Self::Music => "音乐",
+            Self::Dance => "舞蹈",
+            Self::Games => "游戏",
+            Self::Knowledge => "知识",
+            Self::Technology => "科技",
+            Self::Sports => "运动",
+            Self::Cars => "汽车",
+            Self::Life => "生活",
+            Self::Food => "美食",
+            Self::Animals => "动物",
+            Self::Kichiku => "鬼畜",
+            Self::Fashion => "时尚",
+            Self::News => "资讯",
+            Self::Entertainment => "娱乐",
+            Self::Film => "影视",
+            Self::Documentaries => "纪录片",
+            Self::Movies => "电影",
+            Self::Series => "电视剧",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArticleRegion {
     Animation,
@@ -99,11 +169,49 @@ pub enum ArticleRegion {
     Notes,
 }
 
+impl ArticleRegion {
+    pub const ALL: [Self; 8] = [
+        Self::Animation,
+        Self::Games,
+        Self::Film,
+        Self::Life,
+        Self::Interests,
+        Self::LightNovels,
+        Self::Technology,
+        Self::Notes,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Animation => "动画",
+            Self::Games => "游戏",
+            Self::Film => "影视",
+            Self::Life => "生活",
+            Self::Interests => "兴趣",
+            Self::LightNovels => "轻小说",
+            Self::Technology => "科技",
+            Self::Notes => "笔记",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UserKind {
     Creator,
     Regular,
     Verified,
+}
+
+impl UserKind {
+    pub const ALL: [Self; 3] = [Self::Creator, Self::Regular, Self::Verified];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Creator => "UP 主",
+            Self::Regular => "普通用户",
+            Self::Verified => "认证用户",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +220,44 @@ pub enum UserSort {
     FewestFollowers,
     HighestLevel,
     LowestLevel,
+}
+
+impl UserSort {
+    pub const ALL: [Self; 4] = [
+        Self::MostFollowers,
+        Self::FewestFollowers,
+        Self::HighestLevel,
+        Self::LowestLevel,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MostFollowers => "粉丝数从高到低",
+            Self::FewestFollowers => "粉丝数从低到高",
+            Self::HighestLevel => "等级从高到低",
+            Self::LowestLevel => "等级从低到高",
+        }
+    }
+}
+
+pub fn looks_like_url(value: &str) -> bool {
+    value.contains("://")
+        || value.split_whitespace().any(|part| {
+            let part = part.to_ascii_lowercase();
+            part.starts_with("//")
+                || part.starts_with("www.")
+                || part.starts_with("b23.tv/")
+                || part.contains("bilibili.com/")
+                || part.split_once('/').is_some_and(|(host, _)| {
+                    host.parse::<std::net::Ipv4Addr>().is_ok()
+                        || host
+                            .rsplit_once('.')
+                            .is_some_and(|(_, suffix)| suffix.bytes().any(|b| b.is_ascii_alphabetic()))
+                            && host
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+                })
+        })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -307,5 +453,31 @@ mod tests {
         assert!(PublishedRange::for_local_dates(day.succ_opt().unwrap(), day, &timezone).is_none());
         let epoch_day = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
         assert!(PublishedRange::for_local_dates(epoch_day, day, &timezone).is_none());
+    }
+
+    #[test]
+    fn url_like_inputs_are_rejected_as_keywords() {
+        for value in [
+            "https://example.invalid/signed?a=private",
+            "copy https://example.invalid",
+            "WWW.example.invalid",
+            "//example.invalid",
+            "b23.tv/abc123",
+            "bilibili.com/video/BV1xx411c7mD",
+            "example.invalid/a?b=c",
+            "127.0.0.1/video",
+        ] {
+            assert!(looks_like_url(value), "{value}");
+        }
+        for keyword in [
+            "rust",
+            "2.5 周年",
+            "c++ 教程",
+            "foo/bar",
+            "H.264/H.265 对比",
+            "USB 3.0/3.1",
+        ] {
+            assert!(!looks_like_url(keyword), "{keyword}");
+        }
     }
 }

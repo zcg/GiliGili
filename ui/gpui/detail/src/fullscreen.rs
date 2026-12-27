@@ -336,17 +336,21 @@ impl DetailView {
     }
 
     pub(super) fn reload_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let resume = match &self.playback {
+            PlaybackSession::Resolving { start, .. } => *start,
+            _ => self.selection_start().unwrap_or_default(),
+        };
         let current = match (self.playback.active(), &self.detail) {
-            (Some(active), super::Load::Ready(video)) => {
+            (Some(_), super::Load::Ready(video)) => {
                 video.start.as_ref().ok().copied().map(|mut start| {
-                    let position = active.checkpoint.position().or_else(|| start.position.time());
+                    let position = resume.position.or_else(|| start.position.time());
                     start.position = StartPosition::Resume(position.unwrap_or_default());
                     start
                 })
             }
             _ => None,
         };
-        let private = self.private_playback;
+        let private = self.watch.is_private() || self.restart_is_private();
         let super_resolution = self.media.super_resolution;
         self.stop_for_restart(Some(window), cx);
         self.media.super_resolution = super_resolution;
@@ -358,7 +362,6 @@ impl DetailView {
                 self.update_lists(cx);
             }
         }
-        self.play(window, cx);
-        self.private_playback |= private;
+        self.play_from(resume, false, private, window, cx);
     }
 }

@@ -43,9 +43,7 @@ impl DetailView {
         self.detach_player_surface(Some(window), cx);
         self.danmaku.clear_overlay(cx);
         self.frame.update(cx, |frame, cx| frame.clear(Some(window), cx));
-        if let Some(watch) = &mut self.watch {
-            watch.flush(cx);
-        }
+        self.watch.flush(cx);
         if let Some(position) = position
             && let Some(error) = self.save_position(position, cx)
         {
@@ -70,9 +68,15 @@ impl DetailView {
         else {
             return;
         };
+        if restart.private {
+            self.watch.mark_private();
+        }
         active.media_track.resume(window, cx);
         active.player.send(Command::Resume { paused: restart.start.paused });
         self.playback = PlaybackSession::Active { active, visibility: ActiveVisibility::Normal };
         self.surface = PlaybackSurface::Page;
+        if self.layout.is_theater() {
+            self.player_sidebar.request_theater_restore();
+        }
     }
 }

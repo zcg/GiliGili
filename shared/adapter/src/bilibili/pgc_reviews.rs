@@ -7,9 +7,7 @@ use http::{HeaderValue, header};
 
 use app_core::article::ArticleSource;
 
-use crate::bilibili::network::ResponseRead;
-
-use super::{API, Api, Envelope, Flag, RequestError, WEB_ORIGIN, api_error, http_error};
+use super::{API, Api, Envelope, Flag, RequestError, WEB_ORIGIN, http_error};
 
 impl Reviews for Api {
     fn pgc_reviews(
@@ -66,22 +64,14 @@ impl Reviews for Api {
         media_id: NonZeroU64,
         cookie: &HeaderValue,
     ) -> Result<Option<OwnShortReview>, RequestError> {
-        let response: UserReviewResponse = self
-            .transport
-            .get(format!("{API}/pgc/review/user"))
-            .no_redirect()
-            .header(header::ACCEPT, "application/json")
-            .header(header::COOKIE, cookie)
-            .header(header::REFERER, media_url(media_id))
-            .query("media_id", media_id.to_string())
-            .call()
-            .map_err(http_error)?
-            .read_json()
-            .map_err(http_error)?;
-        if response.code != 0 {
-            return Err(api_error(response.code, response.message));
-        }
-        let review = response.result.and_then(|result| result.review).ok_or_else(|| {
+        let result: UserReviewResult = self.authenticated_get(
+            API,
+            "/pgc/review/user",
+            &media_url(media_id),
+            &[("media_id", &media_id.to_string())],
+            Some(cookie),
+        )?;
+        let review = result.review.ok_or_else(|| {
             RequestError::Unavailable("哔哩哔哩未返回主账号的评分信息，请检查登录状态。".into())
         })?;
         Ok(review.short_review.and_then(|short| {
@@ -232,13 +222,6 @@ struct ReviewAuthor {
 #[derive(Deserialize)]
 struct ReviewStat {
     likes: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct UserReviewResponse {
-    code: i32,
-    message: Option<String>,
-    result: Option<UserReviewResult>,
 }
 
 #[derive(Deserialize)]

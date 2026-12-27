@@ -154,9 +154,8 @@ impl DetailView {
                             (endpoint || rate == NORMAL_RATE || rate == 200).then(|| rate_label(rate))
                         }),
                         on_event: Box::new(move |event, _, cx| {
-                            if let TickSliderEvent::Change(rate) = event {
-                                let _ = owner.update(cx, |view, cx| view.set_shortcut_rate(rate, cx));
-                            }
+                            let TickSliderEvent::Change(rate) = event;
+                            let _ = owner.update(cx, |view, cx| view.set_shortcut_rate(rate, cx));
                         }),
                     }),
             )

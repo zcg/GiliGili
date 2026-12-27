@@ -7,7 +7,6 @@ use crate::{
 };
 use app_core::space::content::{ContentKind, SpaceTab};
 use mobile_client::creator::{self, Query, Section as AccountSection, Shelf};
-use nsh_core::element::{ClipboardWrite, set_clipboard_text};
 
 pub(in crate::features::feed) fn own(route: &Browse) -> bool {
     matches!(route, Browse::Creator(q) if q.mine)
@@ -134,67 +133,6 @@ impl Info {
         }
         result
     }
-}
-
-pub(in crate::features::feed) fn copy(b: Browser, value: String) {
-    let result = set_clipboard_text(value);
-    spawn(async move {
-        b.notify(match result.await {
-            ClipboardWrite::Written => "已复制",
-            ClipboardWrite::Requested => "已请求复制",
-            ClipboardWrite::Failed => "无法复制",
-        });
-    });
-}
-
-pub(in crate::features::feed) fn profile_banner(
-    ctx: Memo<UiContext>,
-    banner: Option<String>,
-    row: View,
-    metrics: View,
-) -> View {
-    let narrow = move || ctx.get().content_width() - ctx.get().rail_width() < 650.;
-    view()
-        .w_full()
-        .rounded(px(tokens::radius::MD))
-        .overflow_hidden()
-        .bg(tokens::CHROME)
-        .h(move || {
-            px(if ctx.get().content_height() < 460. {
-                if narrow() { 118. } else { 86. }
-            } else {
-                150.
-            })
-        })
-        .justify_end()
-        .child(banner.map(|url| {
-            image(ImageSrc::from(url))
-                .absolute()
-                .inset_0()
-                .size_full()
-                .object_fit(ResizeMode::Cover)
-        }))
-        .child(
-            view()
-                .absolute()
-                .inset_0()
-                .bg_linear_to_t()
-                .gradient_from(rgb(tokens::player::SCRIM).opacity(tokens::player::HUD_BAR_ALPHA))
-                .gradient_via(rgb(tokens::player::SCRIM).opacity(0.5))
-                .gradient_via_position(Percentage(if narrow() { 0.6 } else { 0.35 }))
-                .gradient_to(tokens::transparent())
-                .pointer_events(PointerEvents::None),
-        )
-        .child(
-            view()
-                .w_full()
-                .px(px(16.))
-                .pb(px(12.))
-                .gap(px(4.))
-                .when(!narrow(), |v| v.flex_row().items_center())
-                .child(row.when(!narrow(), |v| v.flex_1()))
-                .child(metrics),
-        )
 }
 
 impl Space {
@@ -368,7 +306,7 @@ impl Space {
         };
         match action {
             Action::Switch => b.sheet.set(Some(Sheet::Account)),
-            Action::Uid => copy(b, q.at.uid.to_string()),
+            Action::Uid => b.copy(q.at.uid.to_string()),
             Action::More => b.sheet.set(Some(Sheet::Space)),
             Action::Metric(s) | Action::Tab(s) => self.visit(b, &q, s, false),
             Action::Filter(Shelf::List(_)) => {
@@ -425,7 +363,7 @@ impl Space {
             if let Some(s) = sections.with(|v| v.get(index).copied()) {
                 self.visit(b, &Query::mine(uid, q.at.shelf), s, false);
             } else if b.shell.clipboard {
-                copy(b, app_core::links::LinkTarget::user_home(uid).into());
+                b.copy(app_core::links::LinkTarget::user_home(uid).into());
             }
         };
         on_back_press(move || {
@@ -634,7 +572,17 @@ impl Space {
             .min_w_0()
             .child(crate::kit::media::avatar(user.avatar.as_deref(), 56.))
             .child(identity);
-        let hero = profile_banner(ctx, info.banner, row, metrics);
+        let policy = ctx.get();
+        let narrow = policy.content_width() - policy.rail_width() < 650.;
+        let height = if policy.content_height() < 460. {
+            if narrow { 118. } else { 86. }
+        } else {
+            150.
+        };
+        let hero = ui_nsh_widgets::space::banner(info.banner, narrow, row, metrics)
+            .bg(tokens::CHROME)
+            .min_h(px(height))
+            .h(px(height));
         let margin = move || ctx.get().grid_margin();
         view()
             .w_full()

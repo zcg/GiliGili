@@ -234,10 +234,6 @@ impl Application {
         self.backup.as_ref()
     }
 
-    pub fn check_webdav(&self, prefs: &WebDavPrefs) -> Result<(), String> {
-        self.backup.check(prefs)
-    }
-
     pub fn upload_settings_backup<S>(
         &self,
         local: &dyn LocalData<S>,

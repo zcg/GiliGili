@@ -1,7 +1,10 @@
-use crate::{live::*, rich_text::Run, tokens::ControlStyle};
-use nsh_core::{
-    ApproxTextEngine, Core, EventKind, EventPayload, MountItem, element::Root, prelude::*,
+use crate::{
+    live::*,
+    rich_text::Run,
+    test_support::{has_text, node},
+    tokens::ControlStyle,
 };
+use nsh_core::{ApproxTextEngine, Core, EventKind, EventPayload, element::Root, prelude::*};
 
 #[component]
 fn Fixture() -> impl IntoElement {
@@ -35,26 +38,9 @@ fn follow_press_updates_anchor() -> Result<(), &'static str> {
     );
     core.mount_root(&Root::of::<Fixture>());
     let batch = core.commit().ok_or("initial render")?;
-    let id = batch
-        .items
-        .iter()
-        .find_map(|item| match item {
-            MountItem::ViewProps { id, props }
-                if props.accessibility.label.as_deref() == Some("＋ 关注") =>
-            {
-                Some(*id)
-            }
-            _ => None,
-        })
-        .ok_or("follow")?;
+    let id = node(&batch, "＋ 关注").ok_or("follow")?;
     core.component_event(id, EventKind::Press, &EventPayload::None);
-    assert!(
-        core.commit()
-            .ok_or("update")?
-            .items
-            .iter()
-            .any(|item| matches!(item,MountItem::Text{text,..} if text.text=="已关注"))
-    );
+    assert!(has_text(&core.commit().ok_or("update")?, "已关注"));
     Ok(())
 }
 
@@ -195,22 +181,6 @@ fn ChatFixture() -> impl IntoElement {
         ))
 }
 
-fn control(batch: &nsh_core::MountBatch, label: &'static str) -> Result<u32, &'static str> {
-    batch
-        .items
-        .iter()
-        .find_map(|item| match item {
-            MountItem::ViewProps { id, props }
-                if props.test_id.as_deref() == Some(label)
-                    || props.accessibility.label.as_deref() == Some(label) =>
-            {
-                Some(*id)
-            }
-            _ => None,
-        })
-        .ok_or(label)
-}
-
 #[test]
 fn mounted_chat_expands_highlight_and_sends_emote_draft() -> Result<(), &'static str> {
     let mut core = Core::new(
@@ -222,21 +192,16 @@ fn mounted_chat_expands_highlight_and_sends_emote_draft() -> Result<(), &'static
     );
     core.mount_root(&Root::of::<ChatFixture>());
     let batch = core.commit().ok_or("initial render")?;
-    let has = |b: &nsh_core::MountBatch, s: &str| {
-        b.items
-            .iter()
-            .any(|i| matches!(i,MountItem::Text{text,..} if text.text==s))
-    };
-    assert!(has(&batch, "星 7"));
-    control(&batch, "[花]")?;
+    assert!(has_text(&batch, "星 7"));
+    node(&batch, "[花]").ok_or("[花]")?;
     core.component_event(
-        control(&batch, "live-super-chat")?,
+        node(&batch, "live-super-chat").ok_or("live-super-chat")?,
         EventKind::Press,
         &EventPayload::None,
     );
-    assert!(has(&core.commit().ok_or("expand")?, "醒目留言正文"));
+    assert!(has_text(&core.commit().ok_or("expand")?, "醒目留言正文"));
     core.component_event(
-        control(&batch, "live-input")?,
+        node(&batch, "live-input").ok_or("live-input")?,
         EventKind::ChangeText,
         &EventPayload::Text {
             text: "你好".into(),
@@ -245,25 +210,25 @@ fn mounted_chat_expands_highlight_and_sends_emote_draft() -> Result<(), &'static
     );
     let _ = core.commit();
     core.component_event(
-        control(&batch, "live-emotes")?,
+        node(&batch, "live-emotes").ok_or("live-emotes")?,
         EventKind::Press,
         &EventPayload::None,
     );
     let picker = core.commit().ok_or("picker")?;
     core.component_event(
-        control(&picker, "[花]")?,
+        node(&picker, "[花]").ok_or("[花]")?,
         EventKind::Press,
         &EventPayload::None,
     );
     let _ = core.commit();
     core.component_event(
-        control(&batch, "live-send")?,
+        node(&batch, "live-send").ok_or("live-send")?,
         EventKind::Press,
         &EventPayload::None,
     );
     let posted = core.commit().ok_or("send")?;
-    assert!(has(&posted, "你好[花]"));
-    assert!(has(&posted, "已发送"));
+    assert!(has_text(&posted, "你好[花]"));
+    assert!(has_text(&posted, "已发送"));
     Ok(())
 }
 
@@ -286,21 +251,16 @@ fn scroll_away_freezes_rows_until_latest_is_pressed() -> Result<(), &'static str
         })
     };
     core.component_event(
-        control(&batch, "live-feed")?,
+        node(&batch, "live-feed").ok_or("live-feed")?,
         EventKind::Scroll,
         &EventPayload::Map(vec![("size", size(420.)), ("contentSize", size(880.))]),
     );
     let paused = core.commit().ok_or("paused")?;
-    let jump = control(&paused, "live-latest")?;
-    let received = |b: &nsh_core::MountBatch| {
-        b.items
-            .iter()
-            .any(|i| matches!(i,MountItem::Text{text,..} if text.text=="新消息"))
-    };
+    let jump = node(&paused, "live-latest").ok_or("live-latest")?;
     core.host_event("incoming", &nsh_core::JsonValue::Null);
-    assert!(core.commit().is_none_or(|b| !received(&b)));
+    assert!(core.commit().is_none_or(|b| !has_text(&b, "新消息")));
     core.component_event(jump, EventKind::Press, &EventPayload::None);
-    assert!(received(&core.commit().ok_or("resumed")?));
+    assert!(has_text(&core.commit().ok_or("resumed")?, "新消息"));
     Ok(())
 }
 
@@ -316,14 +276,14 @@ fn short_chat_rests_above_the_composer() -> Result<(), &'static str> {
     core.mount_root(&Root::of::<ChatFixture>());
     let batch = core.commit().ok_or("chat")?;
     let message = core
-        .measure(control(&batch, "live-message")?)
+        .measure(node(&batch, "live-message").ok_or("live-message")?)
         .ok_or("message")?;
     let input = core
-        .measure(control(&batch, "live-input")?)
+        .measure(node(&batch, "live-input").ok_or("live-input")?)
         .ok_or("composer")?;
     let gap = (input.page.y - message.page.y - message.frame.size.height).0;
     assert!((0.0..40.).contains(&gap), "gap {gap}");
-    control(&batch, "在线")?;
-    control(&batch, "公告")?;
+    node(&batch, "在线").ok_or("在线")?;
+    node(&batch, "公告").ok_or("公告")?;
     Ok(())
 }

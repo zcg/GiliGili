@@ -462,7 +462,7 @@ impl Favorites for Api {
         draft: FolderDraft,
     ) -> Result<Folder, RequestError> {
         let mut fields = Vec::new();
-        let (title, intro, cover) = if let Some(folder) = folder.filter(|folder| folder.is_default()) {
+        let (title, intro, cover) = if let Some(folder) = folder.filter(|folder| folder.default_folder) {
             (folder.title.clone(), folder.intro.clone(), folder.cover.clone())
         } else {
             (draft.title, draft.intro, draft.cover)

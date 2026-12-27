@@ -368,10 +368,7 @@ impl Details {
             if self.workspace.actions().is_some_and(|p| p.visible()) {
                 return;
             }
-            let app_action = self
-                .shell
-                .preferences
-                .with_untracked(|p| p.shortcuts.resolve_app(key));
+            let app_action = mobile_client::preferences::keyboard::resolve_app(key);
             if app_action == Some(Shortcut::ToggleSidebar)
                 && self.shell.policy_untracked().is_tablet()
                 && !untracked(|| {
@@ -388,10 +385,7 @@ impl Details {
                 self.shell.sidebars.toggle_navigation(self.shell);
                 return;
             }
-            let player_action = self
-                .shell
-                .preferences
-                .with_untracked(|p| p.shortcuts.resolve(key));
+            let player_action = mobile_client::preferences::keyboard::resolve(key);
             if player_action == Some(Shortcut::PlayerSidebar)
                 && self.player.is_fullscreen_untracked()
                 && self.player.drawer_tab_untracked().is_some()
@@ -502,7 +496,7 @@ impl Details {
                     .then(|| actions::Panel::new(shell)),
             ),
             UiFamily::LargeScreen => Workspace::LargeScreen(
-                (data.get().is_upload() && data.get().video.aid().is_some())
+                (data.get().is_upload() && data.get().video.aid.is_some())
                     .then(|| notes::Panel::new(shell)),
                 (data.get().is_upload()
                     || shell.policy_untracked().is_tablet() && data.get().series().is_some())
@@ -529,6 +523,14 @@ impl Details {
             links,
         )
         .with_video(&data.get().video);
+        let focus = signal(Focus::Player);
+        let discussion = if data.get().is_upload() {
+            discussion.with_sharing(&data.get().video, player.part, move |i| {
+                focus.set(Focus::Row(i))
+            })
+        } else {
+            discussion
+        };
         let read_comments = signal(false);
         let about_expanded = signal(false);
         let tablet_upload = shell.policy_untracked().is_tablet() && data.get().is_upload();
@@ -726,7 +728,7 @@ impl Details {
             before_notes: stored(initial_tab),
             about_expanded,
             timeline_open: signal(resume.as_ref().is_some_and(|b| b.timeline_open)),
-            focus: signal(Focus::Player),
+            focus,
             drawer_focus: std::array::from_fn(|_| signal(0)),
             drawer_panel: element_ref(),
             drawer_tool: signal(None),
@@ -773,9 +775,7 @@ impl Details {
         if nav.playlist.queued() {
             this.observe_order();
         }
-        // Register departure cleanup unconditionally (fixes tvOS / non-incoming leak).
         this.bind_departure();
-        // Auto-hide TV inline player HUD when focus moves off the Player onto tabs/content.
         effect(move || {
             if this.focus.get() == Focus::Player {
                 this.player.on_focus_inline();
@@ -900,7 +900,7 @@ impl Details {
                 .collection
                 .as_ref()
                 .is_some_and(|c| c.episodes.len() > 1);
-        let has_notes = detail.is_upload() && detail.video.aid().is_some();
+        let has_notes = detail.is_upload() && detail.video.aid.is_some();
         Self::remote_tabs(
             is_series,
             has_seasons,
@@ -1420,6 +1420,13 @@ impl Details {
         if let Some(panel) = self.workspace.actions()
             && (self.workspace.phone().is_some() || self.tablet_upload())
             && self.phone_key(panel, step_key(key, false))
+        {
+            return;
+        }
+        if key == "menu"
+            && self.tab.get_untracked() == Tab::Comments
+            && let Focus::Row(i) = self.focus.get_untracked()
+            && self.discussion.more_at(i, move || self.choose(i))
         {
             return;
         }
@@ -2167,8 +2174,6 @@ impl Details {
             ))
     }
 
-    /// Non-intrusive in-fullscreen Right Drawer on TV (`AdaptiveSheet`) with switchable
-    /// Episodes / Related / Comments tabs — 100% Siri Remote navigable over playing video!
     fn fullscreen_drawer_layer(self) -> impl IntoElement {
         let ctx = self.shell.ui_ctx;
         dynamic(move || {
@@ -2422,8 +2427,6 @@ impl Details {
             })
     }
 
-    /// Focusable list row helper — strictly guards focus ring via `ctx.shows_focus_ring()`
-    /// so touch taps never leave a stuck blue focus border (`detail.rs:1058` fix).
     fn row(self, at: Position) -> View {
         let ctx = self.shell.ui_ctx;
         let base = view()

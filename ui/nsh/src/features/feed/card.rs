@@ -19,47 +19,10 @@ impl Browser {
         {
             return view().child(dynamic(move || {
                 let card = read()?;
-                let scale = TypeScale::for_distance(ctx.get().distance);
-                let bio = card
-                    .owner_id
-                    .and_then(|uid| self.rows.with(|r| r.bios.get(&uid).cloned()));
-                let style = ui_nsh_widgets::UserCard {
-                    gap: 10.,
-                    line_gap: 3.,
-                    name_weight: FontWeight::MEDIUM,
-                    name_color: tokens::ACCENT,
-                    ..ui_nsh_widgets::UserCard::new(46., scale.body, scale.meta)
-                };
-                let identity = style
-                    .identity(
-                        rich::avatar(card.cover.as_deref(), 46.),
-                        card.title.clone(),
-                        Some(text(card.owner.clone())),
-                        bio.map(text),
-                        None::<View>,
-                    )
-                    .flex_1()
-                    .accessibility_state(move || selection(focused()))
-                    .on_press(move || {
-                        self.shell.note_touch_input();
-                        self.show(at.index())
-                    });
-                let row = crate::kit::focus::focus_chrome(
-                    view()
-                        .flex_row()
-                        .w_full()
-                        .items_center()
-                        .gap(px(6.))
-                        .p(px(10.))
-                        .bg(tokens::SURFACE)
-                        .child(identity)
-                        .children(card.owner_id.map(|uid| self.follows.button(self, uid))),
-                    ctx,
-                    focused,
-                    || false,
-                    6.,
-                );
-                Some(row.bind_test_id(move || format!("video-card-{}", at.index())))
+                Some(
+                    filters::user_card(self, card, focused, move || self.show(at.index()))
+                        .bind_test_id(move || format!("video-card-{}", at.index())),
+                )
             }));
         }
         if directory {
@@ -221,6 +184,44 @@ impl Browser {
                 )
             }),
         );
+        let card = card.child(when(
+            move || {
+                !ctx.get().is_tv()
+                    && self.shell.secure_storage
+                    && self.route.with(library::watch_later)
+                    && read().is_some_and(|c| matches!(c.target, Target::Online(_)))
+            },
+            move || {
+                let pending = move || {
+                    read().is_some_and(|c| {
+                        let key = c.target.key();
+                        self.watch_later_removing.with(|keys| keys.contains(&key))
+                    })
+                };
+                view()
+                    .absolute()
+                    .top(px(8.))
+                    .right(px(8.))
+                    .size(px(28.))
+                    .rounded_full()
+                    .items_center()
+                    .justify_center()
+                    .bg(move || rgb(tokens::player::COVER_BADGE).opacity(0.76))
+                    .hover(|s| s.bg(tokens::status::DANGER))
+                    .active(|s| s.opacity(0.75))
+                    .opacity(move || if pending() { 0.45_f32 } else { 1_f32 })
+                    .disabled(pending)
+                    .role(AccessibilityRole::Button)
+                    .label("移出稍后再看")
+                    .tooltip(crate::kit::controls::icon_hint("移出稍后再看"))
+                    .bind_test_id(move || format!("watch-later-remove-{}", at.index()))
+                    .on_press(move || {
+                        self.shell.note_touch_input();
+                        self.remove_watch_later(at.index());
+                    })
+                    .child(icon(CLOSE, 15., || rgb(tokens::player::INK)))
+            },
+        ));
         if !ctx.get_untracked().is_tablet() {
             return card;
         }

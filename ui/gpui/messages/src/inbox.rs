@@ -180,7 +180,7 @@ pub(super) struct Peer {
 
 impl Peer {
     pub(super) fn direct(uid: NonZeroU64, name: String, avatar: Option<String>) -> Self {
-        Self { id: ConversationId::direct(uid), name, avatar }
+        Self { id: ConversationId::Direct(uid), name, avatar }
     }
 
     pub(super) fn id(&self) -> ConversationId {

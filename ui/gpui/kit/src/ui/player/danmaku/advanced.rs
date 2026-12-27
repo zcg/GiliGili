@@ -347,7 +347,7 @@ mod tests {
                 move |bounds, _, window, cx| {
                     let mut layout = fan.borrow_mut();
                     layout.update(100.5, None, window, cx);
-                    for cue in layout.draw_cues(bounds, false) {
+                    for cue in layout.draw_cues(bounds) {
                         cue.paint(bounds, None, None, window, cx);
                     }
                 },

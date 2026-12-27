@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 
-use app_core::{comments::NewComment, dynamics::Segment};
+use app_core::{
+    comments::NewComment,
+    dynamics::{Segment, segment_text},
+};
 use gpui_kit::{
     AppContext, Context, Entity, Window,
     base::input::{InlineToken, InlineTokenError, InputContent, TextareaState},
@@ -25,7 +28,7 @@ impl RichText {
         let mut spans = Vec::new();
         for segment in body {
             let start = text.len();
-            text.push_str(&display_text(segment));
+            text.push_str(&segment_text(segment));
             if !matches!(segment, Segment::Text(_)) {
                 let range = start..text.len();
                 let token = InlineToken::new(tokens.len().to_string(), &text[range.clone()]);
@@ -61,7 +64,7 @@ impl RichText {
         window: &mut Window,
         cx: &mut Context<ComposerView>,
     ) -> Result<(), InlineTokenError> {
-        let token = InlineToken::new(self.tokens.len().to_string(), display_text(&segment));
+        let token = InlineToken::new(self.tokens.len().to_string(), segment_text(&segment));
         let space = matches!(segment, Segment::Mention(_));
         self.input.update(cx, |input, cx| {
             input.replace_with_token(token, window, cx)?;
@@ -123,16 +126,5 @@ pub(super) fn as_comment(body: &[Segment]) -> Result<NewComment, String> {
 }
 
 pub(super) fn plain_text(body: &[Segment]) -> String {
-    body.iter().map(display_text).collect()
-}
-
-fn display_text(segment: &Segment) -> String {
-    match segment {
-        Segment::Text(text)
-        | Segment::Emoji { token: text, .. }
-        | Segment::Link { label: text, .. }
-        | Segment::Lottery { label: text, .. } => text.clone(),
-        Segment::Mention(person) => format!("@{}", person.name),
-        Segment::Topic(topic) => format!("#{}#", topic.name),
-    }
+    body.iter().map(segment_text).collect()
 }

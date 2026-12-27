@@ -182,8 +182,18 @@ impl Player {
         shell.sleep.bind(move |wait| p.on_alarm(wait));
         p.listen_for_release();
         effect(move || {
-            if !shell.can_rotate.get() && p.tool.get_untracked() == Some(Tool::Rotate) {
+            if !shell.can_rotate.get()
+                && matches!(
+                    p.tool.get_untracked(),
+                    Some(Tool::Rotate | Tool::OrientationLock)
+                )
+            {
                 p.tool.set(None);
+            }
+        });
+        effect(move || {
+            if p.audio_only() && p.shell.orientation_locked_untracked() {
+                untracked(|| p.shell.release_orientation());
             }
         });
         effect(move || {
@@ -727,7 +737,7 @@ impl Player {
         if event.name.as_ref() != "status" {
             return;
         }
-        let Ok(raw) = serde_json::from_value::<RawStatus>(event.data.clone()) else {
+        let Ok(raw) = RawStatus::deserialize(&event.data) else {
             log::warn!("invalid media status");
             return;
         };
@@ -1009,7 +1019,7 @@ impl Player {
         if video.interactive {
             return self.story_title(&video.title);
         }
-        if video.parts().len() > 1
+        if video.parts.len() > 1
             && let Ok(part) = video.part(Some(self.part.get()))
         {
             if self.shell.policy_untracked().is_tablet() {
@@ -1285,7 +1295,9 @@ impl Player {
             self.draw_layers(self.position());
         }
         host_post("giligili.fullscreen", Value::Bool(yes));
-        if yes && !self.audio_only() {
+        if !yes {
+            self.shell.release_orientation();
+        } else if !self.audio_only() {
             let aspect = untracked(|| self.inline_aspect());
             if self
                 .shell
@@ -1431,6 +1443,9 @@ impl Player {
             watch.flush();
         }
         self.session.set(SessionState::Idle);
+        if self.is_fullscreen_untracked() || self.shell.orientation_locked_untracked() {
+            self.shell.release_orientation();
+        }
         if self.is_fullscreen_untracked() {
             host_post("giligili.fullscreen", Value::Bool(false));
         }
@@ -1614,6 +1629,26 @@ impl Player {
             Some(MoreToolAction::Statistics),
         );
         if self.is_fullscreen_untracked() && !audio {
+            if policy.supports_orientation_controls(self.shell.can_rotate.get_untracked()) {
+                let locked = self.shell.orientation_locked_untracked();
+                push(
+                    ToolEntry::action("more-rotate", ROTATE, "切换横竖屏"),
+                    Some(MoreToolAction::RotateScreen),
+                );
+                push(
+                    ToolEntry::toggle(
+                        "more-orientation-lock",
+                        if locked {
+                            tokens::icons::LOCK
+                        } else {
+                            tokens::icons::UNLOCK
+                        },
+                        "锁定屏幕方向",
+                        locked,
+                    ),
+                    Some(MoreToolAction::OrientationLock),
+                );
+            }
             push(
                 ToolEntry::action("more-lock", tokens::icons::LOCK, "锁定控件"),
                 Some(MoreToolAction::Lock),
@@ -1711,6 +1746,8 @@ impl Player {
             MoreToolAction::Markers => self.show_menu_from(Menu::Markers, None, Some(action)),
             MoreToolAction::Timer => self.activate(Tool::Timer),
             MoreToolAction::Statistics => self.activate(Tool::Statistics),
+            MoreToolAction::RotateScreen => self.activate(Tool::Rotate),
+            MoreToolAction::OrientationLock => self.activate(Tool::OrientationLock),
             MoreToolAction::Lock => self.set_locked(true),
             MoreToolAction::ExitFullscreen => self.set_full(false),
         }
@@ -1967,13 +2004,31 @@ impl Player {
             Tool::Video => self.show_menu(Menu::Video),
             Tool::Rate => self.show_menu(Menu::Speed),
             Tool::More => self.open_more_tools(),
-            Tool::Fit => self.show_menu(Menu::Fit),
             Tool::Rotate if self.is_fullscreen_untracked() && !self.audio_only() => {
                 self.reveal();
                 self.shell
                     .rotate_screen(move || self.message("当前窗口无法旋转"));
             }
             Tool::Rotate => {}
+            Tool::OrientationLock if self.is_fullscreen_untracked() && !self.audio_only() => {
+                self.reveal();
+                self.shell.toggle_orientation_lock(
+                    move |locked| {
+                        let msg = if locked {
+                            if self.shell.policy_untracked().is_landscape() {
+                                "已锁定横屏"
+                            } else {
+                                "已锁定竖屏"
+                            }
+                        } else {
+                            "已解除方向锁定"
+                        };
+                        self.message(msg);
+                    },
+                    move || self.message("当前窗口无法锁定方向"),
+                );
+            }
+            Tool::OrientationLock => {}
             Tool::Lock => self.set_locked(!self.is_locked_untracked()),
             Tool::Background => self.toggle_background(),
             Tool::Timer => self.set_surface(PlayerSurface::SleepTimer),

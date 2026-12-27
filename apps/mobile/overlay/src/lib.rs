@@ -12,7 +12,7 @@ pub mod subjects;
 // positions locally, without owning a pointer to a Rust clock.
 // State layout: [anchorMs, velocity, limitMs, progressMs, rate, speedUpAtMs].
 // Returns 1 when state was updated, 0 when the sample was ignored, -1 on invalid input.
-#[cfg(any(test, target_os = "android"))]
+#[cfg(any(test, target_os = "android", target_os = "ios", target_os = "tvos"))]
 fn motion(elapsed_ms: f64, position_ms: i64, rate: f32, active: bool, state: &mut [f64; 6]) -> i32 {
     use media_core::danmaku::Motion;
     if position_ms < 0
@@ -160,6 +160,27 @@ pub extern "system" fn Java_io_github_giligili_VideoOverlay_layoutBatch(
 }
 
 /// # Safety
+/// The caller passes an exclusive writable buffer of `count` initialized
+/// doubles, aligned and valid until this synchronous function returns.
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn giligili_next_motion(
+    elapsed_ms: f64,
+    position_ms: i64,
+    rate: f32,
+    active: i32,
+    state: *mut f64,
+    count: usize,
+) -> i32 {
+    if count != 6 || state.is_null() || !state.is_aligned() {
+        return -1;
+    }
+    // SAFETY: provided by Swift's withUnsafeMutableBufferPointer scope.
+    let buf = unsafe { &mut *(state as *mut [f64; 6]) };
+    motion(elapsed_ms, position_ms, rate, active != 0, buf)
+}
+
+/// # Safety
 /// The caller passes the exclusive writable buffer of `count` initialized
 /// doubles, aligned and valid until this synchronous function returns.
 #[cfg(any(target_os = "ios", target_os = "tvos"))]
@@ -214,6 +235,42 @@ mod tests {
         assert_eq!(motion(0., 0, f32::INFINITY, false, &mut state), -1);
         assert_eq!(motion(0., -1, 1., false, &mut state), -1);
         assert_eq!(motion(-1., 0, 1., false, &mut state), -1);
+    }
+
+    #[test]
+    fn native_motion_stays_continuous_across_zero_elapsed_and_jittery_samples() {
+        let mut state = [0.; 6];
+        assert_eq!(motion(0., 5000, 1., false, &mut state), 1);
+        assert_eq!(state[0], 5000.);
+        assert_eq!(motion(58., 5060, 1., true, &mut state), 1);
+        let anchored = state[0];
+        assert_eq!(motion(0., 5055, 1., true, &mut state), 0);
+        assert_eq!(state[0], anchored);
+        assert_eq!(motion(0., 5055, 2., true, &mut state), 1);
+        assert_eq!(state[0], anchored);
+
+        let mut jitter_state = [0.; 6];
+        assert_eq!(motion(0., 10_000, 1., false, &mut jitter_state), 1);
+        let mut sampled_ms = 0u64;
+        let mut prev = 10_000.0;
+        for step in 1..=60u64 {
+            let now_ms = step * 50;
+            let jitter = if step % 2 == 0 { 18 } else { -18 };
+            let reported = 10_000 + now_ms as i64 + jitter;
+            let age = (now_ms - sampled_ms) as f64;
+            let status = motion(age, reported, 1., true, &mut jitter_state);
+            assert!(status >= 0);
+            if status > 0 {
+                sampled_ms = now_ms;
+            }
+            for frame in [8u64, 16, 24, 32, 40, 48] {
+                let elapsed = (now_ms + frame - sampled_ms) as f64;
+                let projected = (jitter_state[0] + jitter_state[1] * elapsed).min(jitter_state[2]);
+                assert!(projected >= prev, "moved backwards at {now_ms}+{frame}ms");
+                assert!(projected < jitter_state[2], "stalled at {now_ms}+{frame}ms");
+                prev = projected;
+            }
+        }
     }
 
     #[test]

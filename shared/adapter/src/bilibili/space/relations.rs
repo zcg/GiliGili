@@ -10,7 +10,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
 use url::Url;
 
-use super::{SPACE, SpaceClient, checked, endpoint_url};
+use super::{SPACE, SpaceClient, endpoint_url};
 use crate::bilibili::network::{CooldownReason, ResponseRead};
 use crate::bilibili::{Envelope, RequestError, cover_url, links::LinkTarget};
 use writes::{WriteError, enqueue, run_batch};
@@ -244,7 +244,7 @@ impl SpaceClient {
                     ],
                     false,
                 )?;
-                RawPage { list: checked(response)?, total: None }
+                RawPage { list: response.checked()?, total: None }
             }
             RelationList::SearchFollowing { owner, name } => {
                 self.require_owner(*owner)?;
@@ -388,7 +388,7 @@ impl SpaceClient {
                 for &id in &ids {
                     require_custom(id)?;
                 }
-                if self.relationship(owner, target)?.special() {
+                if self.relationship(owner, target)?.special {
                     ids.insert(GroupId::SPECIAL);
                 }
                 let tags = if ids.is_empty() {
@@ -474,7 +474,7 @@ impl SpaceClient {
             self.api.transport.observe_api_code(&url, response.code);
             self.api.transport.check_cooldown(&url)?;
         }
-        checked(response).map(drop).map_err(Into::into)
+        response.checked().map(drop).map_err(Into::into)
     }
 
     fn relation_form<T: DeserializeOwned>(
@@ -660,8 +660,8 @@ mod tests {
         assert!(!page.users[0].relationship.follows());
         let mutual = &page.users[1];
         assert_eq!(mutual.relationship.state, FollowState::Mutual);
-        assert!(mutual.relationship.special());
-        assert!(mutual.relationship.groups().contains(&GroupId(45)));
+        assert!(mutual.relationship.special);
+        assert!(mutual.relationship.groups.contains(&GroupId(45)));
         assert!(mutual.live);
         Ok(())
     }

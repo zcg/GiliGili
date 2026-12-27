@@ -118,6 +118,33 @@ pub enum TheaterDrawerMode {
     Overlay,
 }
 
+pub const FULLSCREEN_SURFACE: u32 = 0x16181deb;
+
+impl TheaterDrawerMode {
+    pub fn palette(self, page: Palette) -> Palette {
+        match self {
+            Self::Push => page,
+            Self::Overlay => page.player(),
+        }
+    }
+
+    pub fn background(self, page: Palette) -> gpui_kit::Rgba {
+        match self {
+            Self::Push if page.has_wallpaper() => page.background_fill(),
+            Self::Push if page.background == Palette::DARK.background => rgb(0x20242a),
+            Self::Push => rgb(page.background),
+            Self::Overlay => gpui_kit::rgba(FULLSCREEN_SURFACE),
+        }
+    }
+
+    pub fn scope(self, child: impl IntoElement, cx: &App) -> gpui_kit::AnyElement {
+        match self {
+            Self::Push => child.into_any_element(),
+            Self::Overlay => crate::ui::theme::PlayerTheme::sidebar_scope(child, cx),
+        }
+    }
+}
+
 pub enum ExpandedSurface {
     Canvas,
     Page,
@@ -127,7 +154,7 @@ pub enum ExpandedSurface {
 pub struct ExpandedSidebar {
     pub width: f32,
     pub visible_width: f32,
-    mode: TheaterDrawerMode,
+    pub mode: TheaterDrawerMode,
 }
 
 impl ExpandedSidebar {
@@ -312,6 +339,19 @@ mod tests {
             ColumnWidths { main: 1392., sidebar: None }
         );
         assert_eq!(shell.column_widths(0., None, None).main, 1.);
+    }
+
+    #[test]
+    fn expanded_sidebar_uses_the_page_theme_only_when_pushing_video() {
+        let pushed = ExpandedSidebar::new(1600., 360., 1., true, 1.).mode;
+        assert_eq!(pushed.background(Palette::DARK), rgb(0x20242a));
+        assert_eq!(pushed.background(Palette::LIGHT), rgb(Palette::LIGHT.background));
+        assert!(pushed.palette(Palette::LIGHT) == Palette::LIGHT);
+        for (width, theater) in [(900., true), (1600., false)] {
+            let floating = ExpandedSidebar::new(width, 360., 1., theater, 1.).mode;
+            assert_eq!(floating.background(Palette::LIGHT), gpui_kit::rgba(FULLSCREEN_SURFACE));
+            assert!(floating.palette(Palette::LIGHT) == Palette::LIGHT.player());
+        }
     }
 
     #[test]

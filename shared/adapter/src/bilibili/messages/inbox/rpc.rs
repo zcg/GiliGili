@@ -197,7 +197,7 @@ impl Session {
         });
         let preview = self.summary.map_or_else(String::new, |summary| summary.raw);
         let id = match id {
-            session_id::Kind::Direct(peer) => ConversationId::direct(NonZeroU64::new(peer.id)?),
+            session_id::Kind::Direct(peer) => ConversationId::Direct(NonZeroU64::new(peer.id)?),
             session_id::Kind::Group(group) => ConversationId::Group(NonZeroU64::new(group.id)?),
             session_id::Kind::Fold(fold) => {
                 let group = match fold.kind {

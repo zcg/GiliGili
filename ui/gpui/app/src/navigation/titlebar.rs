@@ -20,6 +20,7 @@ use crate::{
     incognito::Incognito,
     live_view::RoomStatus,
     navigation::{Destination, HomeTab, MineTab, Page, Route},
+    pgc_browse::BrowseKind,
     ui::{self, Palette},
 };
 
@@ -274,8 +275,8 @@ impl MainView {
                                 spec.refresh.refreshed = Self::home_refresh_unchanged(state, tab, cx);
                                 self.home_toolbar_tabs(tab, cx)
                             }
-                            BrowseTitleBar::Anime => self.anime_shortcut_tabs(cx),
-                            BrowseTitleBar::Film => self.film_shortcut_tabs(cx),
+                            BrowseTitleBar::Anime => self.pgc_shortcut_tabs(BrowseKind::Anime, cx),
+                            BrowseTitleBar::Film => self.pgc_shortcut_tabs(BrowseKind::Film, cx),
                             BrowseTitleBar::Live => self.live_toolbar_tabs(cx),
                         };
                         browse.configure(&mut spec.actions, tabs, || {
@@ -371,7 +372,7 @@ impl MainView {
                 TheaterView::Detail(_) => None,
             };
             let pin = theater::pin_button(view, self.guide.hints.get(Shortcut::PinWindow), palette, cx);
-            spec.theater_actions(button(TitleBarAction::Incognito), live_chat, pin);
+            spec.theater_actions(button, live_chat, pin);
         } else {
             spec.page_actions(button);
             let count = self.sidebar.downloads;
@@ -649,12 +650,12 @@ impl TitleBarSpec {
 
     fn theater_actions(
         &mut self,
-        incognito: ToolbarButton,
+        button: impl FnMut(TitleBarAction) -> ToolbarButton,
         live_chat: Option<ToolbarButton>,
         pin: ToolbarButton,
     ) {
         self.actions.clear();
-        self.actions.push(incognito);
+        self.page_actions(button);
         self.actions.extend(live_chat);
         self.actions.push(pin);
     }
@@ -1070,12 +1071,18 @@ mod tests {
             (
                 PlaybackTitle::Video("视频".into()),
                 None,
-                vec!["global-incognito", "theater-pin"],
+                vec!["global-search", "global-refresh", "global-incognito", "theater-pin"],
             ),
             (
                 PlaybackTitle::Live("直播".into(), None),
                 Some(test_button("theater-live-chat")),
-                vec!["global-incognito", "theater-live-chat", "theater-pin"],
+                vec![
+                    "global-search",
+                    "global-refresh",
+                    "global-incognito",
+                    "theater-live-chat",
+                    "theater-pin",
+                ],
             ),
         ] {
             let mut spec = spec(TitleBarCenter::PlaybackTitle(title), vec![]);
@@ -1084,7 +1091,7 @@ mod tests {
                 ["global-search", "global-refresh", "global-incognito"],
             );
             spec.theater_actions(
-                test_button(TitleBarAction::Incognito.id()),
+                |action| test_button(action.id()),
                 live_chat,
                 test_button("theater-pin"),
             );
