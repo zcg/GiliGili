@@ -5,7 +5,9 @@ use app_core::{
     Application, RequestError,
     accounts::Purpose,
     live_events::{Events, LiveDanmaku, LiveEvent, SuperChat},
-    live_interaction::OutgoingDanmaku,
+    live_interaction::{
+        LiveInteraction, OutgoingDanmaku, ReportReason, ShieldEdit, ShieldUser, Shields,
+    },
 };
 use async_channel::Receiver;
 
@@ -14,6 +16,124 @@ const HIGHLIGHTS: usize = 60;
 const RECENT_IDS: usize = 512;
 const BATCH: usize = 64;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShieldUserEntry {
+    pub uid: NonZeroU64,
+    pub name: String,
+}
+
+impl From<ShieldUser> for ShieldUserEntry {
+    fn from(value: ShieldUser) -> Self {
+        Self {
+            uid: value.uid,
+            name: value.name,
+        }
+    }
+}
+
+impl From<ShieldUserEntry> for ShieldUser {
+    fn from(value: ShieldUserEntry) -> Self {
+        Self {
+            uid: value.uid,
+            name: value.name,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShieldRules {
+    pub keywords: Vec<String>,
+    pub users: Vec<ShieldUserEntry>,
+}
+
+impl ShieldRules {
+    pub fn from_shields(shields: Shields) -> Self {
+        Self {
+            keywords: shields.keywords,
+            users: shields.users.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    pub fn to_shields(&self) -> Shields {
+        Shields {
+            keywords: self.keywords.clone(),
+            users: self.users.iter().cloned().map(Into::into).collect(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keywords.is_empty() && self.users.is_empty()
+    }
+
+    pub fn count(&self) -> usize {
+        self.keywords.len() + self.users.len()
+    }
+
+    pub fn contains_keyword(&self, keyword: &str) -> bool {
+        self.keywords.iter().any(|word| word == keyword)
+    }
+
+    pub fn contains_user(&self, uid: NonZeroU64) -> bool {
+        self.users.iter().any(|user| user.uid == uid)
+    }
+
+    pub fn is_duplicate(&self, edit: &ShieldEdit) -> bool {
+        match edit {
+            ShieldEdit::AddKeyword(keyword) => self.contains_keyword(keyword),
+            ShieldEdit::AddUser(user) => self.contains_user(user.uid),
+            ShieldEdit::RemoveKeyword(_) | ShieldEdit::RemoveUser(_) => false,
+        }
+    }
+
+    pub fn apply(&mut self, edit: &ShieldEdit, updated: Option<ShieldUser>) -> bool {
+        match edit {
+            ShieldEdit::AddKeyword(keyword) => {
+                if keyword.is_empty() || self.contains_keyword(keyword) {
+                    return false;
+                }
+                self.keywords.push(keyword.clone());
+                true
+            }
+            ShieldEdit::RemoveKeyword(keyword) => {
+                let before = self.keywords.len();
+                self.keywords.retain(|current| current != keyword);
+                self.keywords.len() != before
+            }
+            ShieldEdit::AddUser(user) => {
+                if self.contains_user(user.uid) {
+                    return false;
+                }
+                let entry = updated
+                    .filter(|resolved| resolved.uid == user.uid)
+                    .map(Into::into)
+                    .unwrap_or_else(|| ShieldUserEntry::from(user.clone()));
+                self.users.push(entry);
+                true
+            }
+            ShieldEdit::RemoveUser(user) => {
+                let before = self.users.len();
+                self.users.retain(|current| current.uid != user.uid);
+                self.users.len() != before
+            }
+        }
+    }
+
+    pub fn blocks_row(&self, row: &Row) -> bool {
+        self.keywords
+            .iter()
+            .any(|word| !word.is_empty() && row.text.contains(word))
+            || row
+                .sender
+                .is_some_and(|uid| self.users.iter().any(|user| user.uid == uid))
+    }
+
+    pub fn blocks_highlight(&self, highlight: &Highlight) -> bool {
+        self.keywords
+            .iter()
+            .any(|word| !word.is_empty() && highlight.text.contains(word))
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Row {
     pub key: u64,
@@ -21,6 +141,8 @@ pub struct Row {
     pub parts: Vec<app_core::danmaku::Part>,
     pub author: String,
     pub text: String,
+    pub sender: Option<NonZeroU64>,
+    pub report: Option<LiveDanmaku>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -68,6 +190,7 @@ pub struct Subscription {
     rows: VecDeque<Arc<Row>>,
     highlights: Vec<Arc<Highlight>>,
     ids: VecDeque<String>,
+    shields: Shields,
     status: Status,
     diagnostic: Option<&'static str>,
     key: u64,
@@ -96,6 +219,64 @@ pub fn send(
     )
 }
 
+pub fn shields(app: &Application, room: NonZeroU64) -> Result<ShieldRules, RequestError> {
+    let live = app.live_client(Purpose::Main)?;
+    shields_with(live.as_ref(), room)
+}
+
+fn shields_with(live: &dyn LiveInteraction, room: NonZeroU64) -> Result<ShieldRules, RequestError> {
+    if live.uid().is_none() {
+        return Ok(ShieldRules::default());
+    }
+    live.shields(room).map(ShieldRules::from_shields)
+}
+
+pub fn edit_shield(
+    app: &Application,
+    room: NonZeroU64,
+    actor: NonZeroU64,
+    edit: &ShieldEdit,
+) -> Result<Option<ShieldUser>, RequestError> {
+    let live = app.live_client(Purpose::Main)?;
+    edit_shield_with(live.as_ref(), room, actor, edit)
+}
+
+fn edit_shield_with(
+    live: &dyn LiveInteraction,
+    room: NonZeroU64,
+    actor: NonZeroU64,
+    edit: &ShieldEdit,
+) -> Result<Option<ShieldUser>, RequestError> {
+    if live.uid() != Some(actor) {
+        return Err(RequestError::SignIn("账号已变更".into()));
+    }
+    live.edit_shield(room, edit)
+}
+
+pub fn report(
+    app: &Application,
+    room: NonZeroU64,
+    actor: NonZeroU64,
+    message: &LiveDanmaku,
+    reason: ReportReason,
+) -> Result<(), RequestError> {
+    let live = app.live_client(Purpose::Main)?;
+    report_with(live.as_ref(), room, actor, message, reason)
+}
+
+fn report_with(
+    live: &dyn LiveInteraction,
+    room: NonZeroU64,
+    actor: NonZeroU64,
+    message: &LiveDanmaku,
+    reason: ReportReason,
+) -> Result<(), RequestError> {
+    if live.uid() != Some(actor) {
+        return Err(RequestError::SignIn("账号已变更".into()));
+    }
+    live.report(room, message, reason)
+}
+
 pub fn subscribe(app: &Application, room: NonZeroU64) -> Result<Subscription, RequestError> {
     let account = app.playback_account()?;
     Ok(Subscription::new(app.live_events().live_events(
@@ -112,6 +293,10 @@ impl Subscription {
             rows: VecDeque::new(),
             highlights: Vec::new(),
             ids: VecDeque::new(),
+            shields: Shields {
+                keywords: Vec::new(),
+                users: Vec::new(),
+            },
             status: Status::Connecting,
             diagnostic: None,
             key: 0,
@@ -180,6 +365,14 @@ impl Subscription {
         }
     }
 
+    pub fn set_shields(&mut self, shields: Shields) {
+        self.shields = shields;
+        self.rows
+            .retain(|entry| !blocked(&entry.text, entry.sender, &self.shields));
+        self.highlights
+            .retain(|item| !blocked(&item.text, None, &self.shields));
+    }
+
     pub fn clear(&mut self) {
         self.rows.clear();
         self.highlights.clear();
@@ -210,7 +403,8 @@ impl Subscription {
     }
 
     fn message(&mut self, mut message: LiveDanmaku) {
-        if message.text.trim().is_empty() {
+        let sender = message.sender.as_ref().map(|sender| sender.uid);
+        if message.text.trim().is_empty() || blocked(&message.text, sender, &self.shields) {
             return;
         }
         if let Some(id) = message
@@ -227,6 +421,8 @@ impl Subscription {
             self.ids.push_back(id);
         }
         self.key = self.key.wrapping_add(1);
+        let report =
+            (message.sender.is_some() && message.report.is_some()).then(|| message.clone());
         message.text = limited(&message.text, 240);
         let row = Row {
             parts: message.parts().take(48).collect(),
@@ -238,6 +434,8 @@ impl Subscription {
                 .sender
                 .map_or_else(String::new, |sender| limited(&sender.name, 80)),
             text: message.text,
+            sender,
+            report,
         };
         if self.rows.len() == ROWS {
             self.rows.pop_front();
@@ -246,7 +444,10 @@ impl Subscription {
     }
 
     fn highlight(&mut self, message: SuperChat, now: SystemTime) {
-        if message.expires_at <= now || message.message.trim().is_empty() {
+        if message.expires_at <= now
+            || message.message.trim().is_empty()
+            || blocked(&message.message, None, &self.shields)
+        {
             return;
         }
         let item = Highlight {
@@ -285,10 +486,19 @@ fn limited(value: &str, count: usize) -> String {
         .collect()
 }
 
+fn blocked(text: &str, sender: Option<NonZeroU64>, shields: &Shields) -> bool {
+    shields
+        .keywords
+        .iter()
+        .any(|word| !word.is_empty() && text.contains(word))
+        || sender.is_some_and(|uid| shields.users.iter().any(|user| user.uid == uid))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use app_core::live_events::{DanmakuSender, LiveDanmaku};
+    use app_core::live_interaction::ShieldUser;
     use std::time::Duration;
 
     fn message(text: &str, id: Option<&str>) -> Events {
@@ -392,6 +602,30 @@ mod tests {
     }
 
     #[test]
+    fn shields_remove_retained_messages_and_prevent_new_ones() {
+        let (_tx, rx) = async_channel::bounded(128);
+        let mut sub = Subscription::new(rx);
+        let now = SystemTime::now();
+        sub.apply(message("保留的合成文本", None), now);
+        sub.set_shields(Shields {
+            keywords: vec!["合成".into()],
+            users: Vec::new(),
+        });
+        assert!(sub.snapshot(ROWS).rows.is_empty());
+        sub.apply(message("合成新文本", None), now);
+        assert!(sub.snapshot(ROWS).rows.is_empty());
+        sub.set_shields(Shields {
+            keywords: Vec::new(),
+            users: vec![ShieldUser {
+                uid: NonZeroU64::MIN,
+                name: String::new(),
+            }],
+        });
+        sub.apply(message("其他内容", None), now);
+        assert!(sub.snapshot(ROWS).rows.is_empty());
+    }
+
+    #[test]
     fn highlights_expire_and_updates_keep_one_identity() {
         let (_tx, rx) = async_channel::bounded(128);
         let mut sub = Subscription::new(rx);
@@ -413,5 +647,251 @@ mod tests {
         assert!(sub.snapshot(ROWS).highlights.is_empty());
         sub.apply(event("过期内容", now), now);
         assert!(sub.snapshot(ROWS).highlights.is_empty());
+    }
+
+    #[test]
+    fn reportable_rows_preserve_original_credentials_and_sender_uid() {
+        let (_tx, rx) = async_channel::bounded(4);
+        let mut sub = Subscription::new(rx);
+        let long_text = "甲".repeat(260);
+        let report = app_core::live_events::DanmakuReport {
+            id: "dm-1".into(),
+            signature: "sig-abc".into(),
+            timestamp: 1700000000,
+            kind: 0,
+        };
+        sub.apply(
+            Ok(LiveEvent::Danmaku(Box::new(LiveDanmaku {
+                text: long_text.clone(),
+                sender: Some(DanmakuSender {
+                    uid: NonZeroU64::new(77).unwrap(),
+                    name: "发送者".into(),
+                }),
+                medal: None,
+                image: None,
+                emotes: Vec::new(),
+                id: Some("dm-1".into()),
+                reply_to: None,
+                report: Some(report),
+            }))),
+            SystemTime::now(),
+        );
+        let snap = sub.snapshot(4);
+        assert_eq!(snap.rows.len(), 1);
+        let row = &snap.rows[0];
+        assert_eq!(row.sender, NonZeroU64::new(77));
+        assert_eq!(row.text.chars().count(), 240);
+        let raw = row.report.as_ref().unwrap();
+        assert_eq!(raw.text, long_text);
+        assert_eq!(raw.report.as_ref().unwrap().signature, "sig-abc");
+    }
+
+    #[test]
+    fn shield_rules_sync_dedup_and_filter_rows_and_highlights() {
+        let mut rules = ShieldRules::from_shields(Shields {
+            keywords: vec!["广告".into()],
+            users: vec![ShieldUser {
+                uid: NonZeroU64::new(10).unwrap(),
+                name: "甲".into(),
+            }],
+        });
+        assert_eq!(rules.count(), 2);
+        assert!(rules.is_duplicate(&ShieldEdit::AddKeyword("广告".into())));
+        assert!(!rules.apply(&ShieldEdit::AddKeyword("广告".into()), None));
+        assert!(rules.apply(&ShieldEdit::AddKeyword("刷屏".into()), None));
+        assert!(rules.apply(
+            &ShieldEdit::AddUser(ShieldUser {
+                uid: NonZeroU64::new(20).unwrap(),
+                name: String::new(),
+            }),
+            Some(ShieldUser {
+                uid: NonZeroU64::new(20).unwrap(),
+                name: "乙".into(),
+            }),
+        ));
+        assert_eq!(rules.users[1].name, "乙");
+
+        let (_tx, rx) = async_channel::bounded(8);
+        let mut sub = Subscription::new(rx);
+        let now = SystemTime::now();
+        sub.apply(message("普通消息", None), now);
+        sub.apply(message("这是刷屏内容", None), now);
+        assert_eq!(sub.snapshot(ROWS).rows.len(), 2);
+        sub.set_shields(rules.to_shields());
+        let remaining = sub.snapshot(ROWS).rows;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].text, "普通消息");
+        assert!(!rules.blocks_row(&remaining[0]));
+
+        assert!(rules.apply(&ShieldEdit::RemoveKeyword("刷屏".into()), None));
+        assert!(rules.apply(
+            &ShieldEdit::RemoveUser(ShieldUser {
+                uid: NonZeroU64::new(20).unwrap(),
+                name: "乙".into(),
+            }),
+            None,
+        ));
+        assert_eq!(rules.count(), 2);
+        sub.set_shields(rules.to_shields());
+        sub.apply(message("解除后的刷屏", None), now);
+        assert_eq!(sub.snapshot(ROWS).rows.len(), 2);
+    }
+
+    #[test]
+    fn cloud_shield_and_report_verify_actor_identity() {
+        struct MockInteraction {
+            uid: Option<NonZeroU64>,
+            reported: std::sync::Mutex<Vec<(NonZeroU64, ReportReason)>>,
+        }
+        impl LiveInteraction for MockInteraction {
+            fn uid(&self) -> Option<NonZeroU64> {
+                self.uid
+            }
+            fn emotes(
+                &self,
+                _: NonZeroU64,
+            ) -> Result<Vec<app_core::live_interaction::LiveEmote>, RequestError> {
+                Ok(Vec::new())
+            }
+            fn send(&self, _: NonZeroU64, _: OutgoingDanmaku<'_>) -> Result<(), RequestError> {
+                Ok(())
+            }
+            fn shields(&self, _: NonZeroU64) -> Result<Shields, RequestError> {
+                Ok(Shields {
+                    keywords: vec!["词".into()],
+                    users: Vec::new(),
+                })
+            }
+            fn edit_shield(
+                &self,
+                _: NonZeroU64,
+                edit: &ShieldEdit,
+            ) -> Result<Option<ShieldUser>, RequestError> {
+                match edit {
+                    ShieldEdit::AddUser(u) => Ok(Some(ShieldUser {
+                        uid: u.uid,
+                        name: "已解析".into(),
+                    })),
+                    _ => Ok(None),
+                }
+            }
+            fn report(
+                &self,
+                room: NonZeroU64,
+                _: &LiveDanmaku,
+                reason: ReportReason,
+            ) -> Result<(), RequestError> {
+                self.reported.lock().unwrap().push((room, reason));
+                Ok(())
+            }
+            fn medals(
+                &self,
+                _: NonZeroU64,
+                _: Option<NonZeroU64>,
+                _: u32,
+            ) -> Result<app_core::live_interaction::MedalPage, RequestError> {
+                Ok(app_core::live_interaction::MedalPage {
+                    items: Vec::new(),
+                    has_more: false,
+                })
+            }
+            fn wear(&self, _: NonZeroU64, _: Option<NonZeroU64>) -> Result<(), RequestError> {
+                Ok(())
+            }
+            fn medal_display(
+                &self,
+                _: NonZeroU64,
+            ) -> Result<app_core::live_interaction::MedalDisplay, RequestError> {
+                Ok(app_core::live_interaction::MedalDisplay {
+                    hide_profile: None,
+                    only_wearing: None,
+                })
+            }
+            fn set_medal_display(
+                &self,
+                _: NonZeroU64,
+                _: app_core::live_interaction::MedalDisplayOption,
+                _: bool,
+            ) -> Result<(), RequestError> {
+                Ok(())
+            }
+            fn ranking(
+                &self,
+                _: NonZeroU64,
+                _: NonZeroU64,
+                _: app_core::live_interaction::RankPeriod,
+            ) -> Result<Vec<app_core::live_interaction::RankEntry>, RequestError> {
+                Ok(Vec::new())
+            }
+            fn prepare_like(
+                &self,
+                _: NonZeroU64,
+                _: Option<NonZeroU64>,
+                _: u32,
+            ) -> Result<app_core::live_interaction::LiveLike, RequestError> {
+                Ok(Box::new(|| Ok(())))
+            }
+            fn begin_trace(
+                &self,
+                _: NonZeroU64,
+                _: NonZeroU64,
+                _: app_core::streams::LiveArea,
+            ) -> Result<Box<dyn app_core::live_interaction::TraceSession>, RequestError>
+            {
+                Err(RequestError::Unavailable("unused".into()))
+            }
+        }
+
+        let room = NonZeroU64::new(50).unwrap();
+        let guest = MockInteraction {
+            uid: None,
+            reported: Default::default(),
+        };
+        assert!(shields_with(&guest, room).unwrap().is_empty());
+
+        let authed = MockInteraction {
+            uid: NonZeroU64::new(5),
+            reported: Default::default(),
+        };
+        assert_eq!(shields_with(&authed, room).unwrap().keywords, vec!["词"]);
+        let add_user = ShieldEdit::AddUser(ShieldUser {
+            uid: NonZeroU64::new(9).unwrap(),
+            name: String::new(),
+        });
+        assert!(edit_shield_with(&authed, room, NonZeroU64::new(6).unwrap(), &add_user).is_err());
+        let resolved = edit_shield_with(&authed, room, NonZeroU64::new(5).unwrap(), &add_user)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.name, "已解析");
+
+        let dm = LiveDanmaku {
+            text: "测试".into(),
+            sender: None,
+            medal: None,
+            image: None,
+            emotes: Vec::new(),
+            id: None,
+            reply_to: None,
+            report: None,
+        };
+        assert!(
+            report_with(
+                &authed,
+                room,
+                NonZeroU64::new(6).unwrap(),
+                &dm,
+                ReportReason::Spam
+            )
+            .is_err()
+        );
+        report_with(
+            &authed,
+            room,
+            NonZeroU64::new(5).unwrap(),
+            &dm,
+            ReportReason::Spam,
+        )
+        .unwrap();
+        assert!(*authed.reported.lock().unwrap() == vec![(room, ReportReason::Spam)]);
     }
 }

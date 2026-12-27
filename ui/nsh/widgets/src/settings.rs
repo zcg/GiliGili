@@ -73,7 +73,8 @@ pub fn categories(
         );
     }
     let tabs = stored(tabs);
-    ScrollableTabs::new().view(
+    let leading = ctx.get_untracked().controls().layout == ControlLayout::Phone;
+    ScrollableTabs::new().leading(leading).view(
         ctx,
         move || {
             tabs.with(|items| {
@@ -96,34 +97,34 @@ pub fn tabs(
     focused: impl Fn(usize) -> bool + Copy + 'static,
     choose: impl Fn(usize) + Copy + 'static,
 ) -> View {
+    let items: Vec<_> = tabs
+        .into_iter()
+        .map(|tab| controls::SegmentedItem::new(tab.label).with_test_id(tab.id))
+        .collect();
+    let count = items.len();
+    let phone = ctx.get_untracked().controls().layout == ControlLayout::Phone;
     view()
         .flex_row()
         .w_full()
         .flex_none()
-        .pt(px(8.))
-        .h(move || px(ctx.get().controls().sheet_row_height))
+        .pt(px(10.))
+        .pb(px(2.))
         .items_center()
-        .gap(px(tokens::space::XS))
-        .children(tabs.into_iter().enumerate().map(move |(i, tab)| {
-            button(
-                ctx,
-                None,
-                tab.label,
-                ButtonVariant::Subtle,
-                move || focused(i),
-                move || selected(i),
-                || true,
-                move || choose(i),
-            )
-            .h(move || {
-                px(if ctx.get().controls().layout == ControlLayout::Tv {
-                    44.
-                } else {
-                    30.
-                })
-            })
-            .test_id(tab.id)
-        }))
+        .child(
+            controls::SegmentedControl::new()
+                .compact(true)
+                .full_width(phone)
+                .equal_width(phone)
+                .role(AccessibilityRole::Tab)
+                .view(
+                    ctx,
+                    items,
+                    move || (0..count).find(|&i| selected(i)),
+                    focused,
+                    || true,
+                    choose,
+                ),
+        )
 }
 
 pub fn shell(rail: Option<View>, detail: View) -> View {
@@ -140,12 +141,15 @@ pub fn phone(categories: View, body: View) -> View {
     view()
         .flex_1()
         .min_h_0()
-        .items_center()
+        .w_full()
         .child(
             view()
+                .test_id("settings-phone-categories")
                 .w_full()
-                .max_w(px(298.))
                 .h(px(44.))
+                .px(px(12.))
+                .border_b(move || px(1. / pixel_ratio().max(1.)))
+                .border_b_color(tokens::hairline)
                 .flex_none()
                 .flex_row()
                 .items_center()
@@ -154,8 +158,10 @@ pub fn phone(categories: View, body: View) -> View {
         .child(body.w_full())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn detail(
     width: impl Fn() -> f32 + 'static,
+    scrollable: impl Fn() -> bool + 'static,
     header: impl IntoElement + 'static,
     list: ElementRef,
     offset: Stored<Points>,
@@ -177,6 +183,7 @@ pub fn detail(
         .child(header)
         .child(
             scroll()
+                .scrollable(scrollable)
                 .on_scroll(move |e: &ScrollEvent| {
                     offset.replace(e.offset.y);
                 })
@@ -207,7 +214,7 @@ pub fn card(content: impl IntoElement + 'static, raised: impl Fn() -> bool + 'st
 pub fn divider() -> View {
     view()
         .w_full()
-        .px(px(18.))
+        .px(px(12.))
         .child(view().h(px(0.5)).bg(|| tokens::INK.rgba().opacity(0.065)))
 }
 
@@ -260,7 +267,13 @@ pub fn row(
         .element_ref(&target)
         .child(
             content
-                .px(px(16.))
+                .px(move || {
+                    px(if ctx.get().controls().layout == ControlLayout::Phone {
+                        12.
+                    } else {
+                        16.
+                    })
+                })
                 .py(px(5.))
                 .min_h(move || {
                     px(if ctx.get().controls().layout == ControlLayout::Tv {

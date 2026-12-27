@@ -34,9 +34,17 @@ impl KeyboardRows {
     }
 }
 
+#[derive(Default)]
+enum Hover<K> {
+    #[default]
+    Outside,
+    Card(K),
+    Suppressed,
+}
+
 pub struct GridSelection<K> {
     active: Option<K>,
-    hovered: Rc<RefCell<Option<K>>>,
+    hovered: Rc<RefCell<Hover<K>>>,
     keys: Vec<K>,
     segments: Vec<KeyboardRows>,
     card_focus: Vec<(K, FocusHandle)>,
@@ -65,7 +73,12 @@ impl<K: Clone + Eq> GridSelection<K> {
         self.keys.clear();
         self.keys.extend(keys);
         self.active = self.active.take().filter(|key| self.keys.contains(key));
-        self.hovered.borrow_mut().take_if(|key| !self.keys.contains(key));
+        let mut hovered = self.hovered.borrow_mut();
+        match &*hovered {
+            Hover::Card(key) if !self.keys.contains(key) => *hovered = Hover::Outside,
+            Hover::Suppressed if self.active.is_none() => *hovered = Hover::Outside,
+            _ => {}
+        }
         self.card_focus.retain(|(key, _)| self.keys.contains(key));
         self.segments.clear();
     }
@@ -75,19 +88,28 @@ impl<K: Clone + Eq> GridSelection<K> {
         K: 'static,
     {
         let hovered = self.hovered.clone();
-        let current = hovered.clone();
-        let moving = key.clone();
-        card.on_mouse_move(move |_, _, _| {
-            if current.borrow().as_ref() != Some(&moving) {
-                current.replace(Some(moving.clone()));
+        let point_at_card = {
+            let hovered = hovered.clone();
+            let key = key.clone();
+            move || {
+                if !matches!(&*hovered.borrow(), Hover::Card(current) if *current == key) {
+                    hovered.replace(Hover::Card(key.clone()));
+                }
             }
-        })
-        .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
-        .on_hover(move |inside, _, _| {
-            if !inside && hovered.borrow().as_ref() == Some(&key) {
-                hovered.take();
-            }
-        })
+        };
+        let on_scroll = point_at_card.clone();
+        card.on_mouse_move(move |_, _, _| point_at_card())
+            .on_scroll(move |_, _, _| on_scroll())
+            .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+            .on_hover(move |inside, window, _| {
+                let mut hovered = hovered.borrow_mut();
+                match (&*hovered, *inside) {
+                    (Hover::Suppressed, true) if window.last_input_was_keyboard() => {}
+                    (_, true) => *hovered = Hover::Card(key.clone()),
+                    (Hover::Card(current), false) if *current == key => *hovered = Hover::Outside,
+                    _ => {}
+                }
+            })
     }
 
     pub fn pointed_or_focused(&self, focused: Option<&K>) -> Option<K> {
@@ -99,12 +121,10 @@ impl<K: Clone + Eq> GridSelection<K> {
     }
 
     fn pointed_or(&self, fallback: Option<&K>) -> Option<K> {
-        self.hovered
-            .borrow()
-            .as_ref()
-            .filter(|key| self.keys.contains(key))
-            .or(fallback)
-            .cloned()
+        match &*self.hovered.borrow() {
+            Hover::Card(key) if self.keys.contains(key) => Some(key.clone()),
+            _ => fallback.cloned(),
+        }
     }
 
     pub fn active(&self) -> Option<&K> {
@@ -200,7 +220,7 @@ impl<K: Clone + Eq> GridSelection<K> {
             }
             return Some(key);
         }
-        self.hovered.take();
+        self.hovered.replace(Hover::Suppressed);
         let active = self
             .active
             .as_ref()
@@ -436,13 +456,13 @@ mod tests {
         let mut selection = GridSelection::default();
         selection.layout(1..=6);
         track(&mut selection, 0, 6, 3);
-        selection.hovered.replace(Some(5));
+        selection.hovered.replace(Hover::Card(5));
         selection.select(&1);
         assert_eq!(selection.navigate(GridCommand::OpenInNewWindow), Some(5));
         assert_eq!(selection.navigate(GridCommand::OpenInNewWindow), Some(5));
         assert_eq!(selection.navigate(GridCommand::Right), Some(2));
         assert_eq!(selection.navigate(GridCommand::OpenInNewWindow), Some(2));
-        selection.hovered.replace(Some(6));
+        selection.hovered.replace(Hover::Card(6));
         assert_eq!(selection.navigate(GridCommand::Open), Some(6));
         assert_eq!(selection.active(), Some(&6));
     }
@@ -451,12 +471,12 @@ mod tests {
     fn opening_ignores_a_hover_that_left_the_grid_or_disappeared() {
         let mut selection = GridSelection::default();
         selection.layout(1..=6);
-        selection.hovered.replace(Some(5));
+        selection.hovered.replace(Hover::Card(5));
         assert_eq!(selection.navigate(GridCommand::OpenInNewWindow), Some(5));
         selection.hovered.take();
         selection.select(&2);
         assert_eq!(selection.navigate(GridCommand::OpenInNewWindow), Some(2));
-        selection.hovered.replace(Some(5));
+        selection.hovered.replace(Hover::Card(5));
         selection.layout(1..=4);
         selection.layout(1..=6);
         assert_eq!(selection.navigate(GridCommand::OpenInNewWindow), Some(2));
@@ -465,12 +485,76 @@ mod tests {
     }
 
     #[test]
+    fn quick_look_tracks_cards_moving_under_a_stationary_pointer() {
+        use gpui_kit::{Context, TestAppContext, TestDispatcher, div};
+
+        struct Grid {
+            selection: GridSelection<usize>,
+            offset: Pixels,
+        }
+
+        impl Render for Grid {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().children((0..2).map(|key| {
+                    let card = div()
+                        .id(key)
+                        .absolute()
+                        .top(px(40. * key as f32) - self.offset)
+                        .size(px(40.));
+                    self.selection.track_hover(card, key)
+                }))
+            }
+        }
+
+        let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+        let (grid, cx) = app.add_window_view(|_, _| {
+            let mut selection = GridSelection::default();
+            selection.layout(0..2);
+            track(&mut selection, 0, 2, 1);
+            Grid { selection, offset: px(0.) }
+        });
+        let draw = |cx: &mut gpui_kit::VisualTestContext, offset| {
+            cx.update(|window, cx| {
+                grid.update(cx, |grid, cx| {
+                    grid.offset = px(offset);
+                    cx.notify();
+                });
+                window.draw(cx).clear(cx);
+            });
+        };
+        let target = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|_, cx| grid.read(cx).selection.pointed_or_active())
+        };
+        draw(cx, 0.);
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Default::default());
+        assert_eq!(target(cx), Some(0));
+        draw(cx, 40.);
+        assert_eq!(target(cx), Some(1));
+
+        cx.simulate_keystrokes("down");
+        grid.update(cx, |grid, _| {
+            grid.selection.select(&0);
+            grid.selection.navigate(GridCommand::Down);
+        });
+        draw(cx, 0.);
+        assert_eq!(target(cx), Some(1));
+        cx.simulate_mouse_move(point(px(11.), px(10.)), None, Default::default());
+        assert_eq!(target(cx), Some(0));
+
+        cx.simulate_keystrokes("space");
+        draw(cx, 80.);
+        cx.simulate_keystrokes("escape");
+        draw(cx, 0.);
+        assert_eq!(target(cx), Some(0));
+    }
+
+    #[test]
     fn quick_look_prefers_hover_over_restored_card_focus() {
         let mut selection = GridSelection::default();
         selection.layout(0..4);
         selection.select(&0);
         assert_eq!(selection.pointed_or_focused(Some(&1)), Some(1));
-        selection.hovered.replace(Some(3));
+        selection.hovered.replace(Hover::Card(3));
         assert_eq!(selection.pointed_or_focused(Some(&1)), Some(3));
         assert_eq!(selection.pointed_or_focused(None), None);
     }
@@ -482,11 +566,11 @@ mod tests {
         track(&mut selection, 0, 4, 2);
         assert_eq!(selection.pointed_or_active(), None);
         selection.select(&0);
-        selection.hovered.replace(Some(3));
+        selection.hovered.replace(Hover::Card(3));
         assert_eq!(selection.pointed_or_active(), Some(3));
         selection.navigate(GridCommand::Right);
         assert_eq!(selection.pointed_or_active(), Some(1));
-        selection.hovered.replace(Some(3));
+        selection.hovered.replace(Hover::Card(3));
         selection.layout(0..2);
         assert_eq!(selection.pointed_or_active(), Some(1));
     }

@@ -25,7 +25,7 @@ use gpui_kit::{
     px, rgb,
 };
 use media_core::{
-    playback::SubtitleFile,
+    playback::{SubtitleDelay, SubtitleFile},
     subtitles::{Transcript, TranscriptFormat},
 };
 use regex::{Regex, RegexBuilder};
@@ -69,7 +69,8 @@ struct PlaybackLine {
 }
 
 impl PlaybackLine {
-    fn at(data: &Transcript, time: Duration) -> Option<Self> {
+    fn at(data: &Transcript, playback: Duration, delay: SubtitleDelay) -> Option<Self> {
+        let time = delay.subtitle_time(playback)?;
         if let Some(index) = data.current(time) {
             return Some(Self { index, active: true });
         }
@@ -206,6 +207,7 @@ impl SubtitleList {
         if !matches!(self.data, Read::Idle) {
             return;
         }
+        let id = self.track;
         self.data = Read::Loading {
             _task: cx.spawn(async move |view, cx| {
                 let result = cx
@@ -214,12 +216,15 @@ impl SubtitleList {
                     .await;
                 let _ = view.update(cx, |view, cx| {
                     let position = view.playback_position();
+                    let Some(delay) = view.subtitles.track(id).map(|track| track.delay) else {
+                        return;
+                    };
                     let Some(list) = &mut view.subtitles.list else {
                         return;
                     };
                     list.data = result.into();
                     if let Read::Ready(data) = &list.data {
-                        list.sections = Sections::new(&view.timeline.chapters, data);
+                        list.sections = Sections::new(&view.timeline.chapters, data, delay);
                         list.scroll.reset_with_uniform_height(
                             data.cues().len() + list.sections.len(),
                             ui::rem(SIDEBAR_ROW_HEIGHT).to_pixels(list.typography.rem_size),
@@ -233,23 +238,31 @@ impl SubtitleList {
         };
     }
 
-    fn sync_sections(&mut self, chapters: &Arc<[app_core::timeline::Chapter]>) {
+    pub(super) fn sync_sections(
+        &mut self,
+        chapters: &Arc<[app_core::timeline::Chapter]>,
+        delay: SubtitleDelay,
+    ) {
         let Read::Ready(data) = &self.data else { return };
-        if self.sections.matches(chapters) {
+        let same_chapters = self.sections.matches(chapters);
+        if same_chapters && (self.sections.delay == delay || chapters.is_empty()) {
+            self.sections.delay = delay;
             return;
         }
         let mut offset = self.scroll.logical_scroll_top();
         let top = self.sections.row(offset.item_ix);
-        self.sections = Sections::new(chapters, data);
+        self.sections = Sections::new(chapters, data, delay);
         self.scroll.reset_with_uniform_height(
             data.cues().len() + self.sections.len(),
             ui::rem(SIDEBAR_ROW_HEIGHT).to_pixels(self.typography.rem_size),
         );
-        if let Row::Cue(_) = top {
+        if same_chapters || matches!(top, Row::Cue(_)) {
             offset.item_ix = self.sections.index(top);
             self.scroll.scroll_to(offset);
         }
-        self.cursor = self.cursor.filter(|row| matches!(row, Row::Cue(_)));
+        if !same_chapters {
+            self.cursor = self.cursor.filter(|row| matches!(row, Row::Cue(_)));
+        }
         self.position = None;
     }
 
@@ -260,7 +273,7 @@ impl SubtitleList {
         let Ok(time) = Duration::try_from_secs_f64(seconds) else {
             return false;
         };
-        let position = PlaybackLine::at(data, time);
+        let position = PlaybackLine::at(data, time, self.sections.delay);
         let paused = self.follow && self.scroll.is_scrollbar_dragging();
         if paused {
             self.follow = false;
@@ -375,7 +388,7 @@ impl DetailView {
         }
         if let Some(list) = &mut self.subtitles.list {
             list.typography.update(window, &list.scroll);
-            list.sync_sections(&self.timeline.chapters);
+            list.sync_sections(&self.timeline.chapters, list.sections.delay);
         }
         self.follow_subtitle_position();
     }
@@ -426,7 +439,7 @@ impl DetailView {
             SidebarCommand::Open => match list.sections.row(index) {
                 Row::Chapter(section) => self.jump_to_chapter(section, window, cx),
                 Row::Cue(cue) => {
-                    let start = data.cues()[cue].start();
+                    let start = list.sections.delay.playback_time(data.cues()[cue].start());
                     self.seek_to_time(start, window, cx);
                 }
             },
@@ -766,7 +779,9 @@ impl DetailView {
                 start: None,
             });
         let owner = cx.weak_entity();
-        let time_width = crate::sidebar_time_width(data.cues().last().map(|cue| cue.start()));
+        let delay = state.sections.delay;
+        let time_width =
+            crate::sidebar_time_width(data.cues().last().map(|cue| delay.playback_time(cue.start())));
         let hints = self.list_hints.clone();
         let focus = if height.is_none() {
             self.player_sidebar_focus.clone()
@@ -831,7 +846,7 @@ impl DetailView {
                 Row::Cue(index) => index,
             };
             let cue = &data.cues()[index];
-            let start = cue.start();
+            let start = delay.playback_time(cue.start());
             let highlights = pattern
                 .iter()
                 .flat_map(|pattern| pattern.find_iter(cue.text()))
@@ -971,13 +986,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn adjusted_jump_times_highlight_the_requested_cue() {
+        use media_core::playback::Direction;
+        let data = Transcript::parse(
+            "WEBVTT\n\n00:00.000 --> 00:01.000\n一\n\n00:01.000 --> 00:02.000\n二",
+            TranscriptFormat::WebVtt,
+        )
+        .unwrap();
+        assert_eq!(PlaybackLine::at(&data, Duration::ZERO, SubtitleDelay::STEP), None);
+        for direction in [Direction::Backward, Direction::Forward] {
+            let delay = SubtitleDelay::default().step(direction);
+            let jump = delay.playback_time(data.cues()[1].start());
+            let at = |time| PlaybackLine::at(&data, time, delay).unwrap();
+            assert_eq!(at(jump - Duration::from_millis(1)), PlaybackLine { index: 0, active: true });
+            assert_eq!(at(jump), PlaybackLine { index: 1, active: true });
+        }
+    }
+
+    #[test]
     fn gaps_keep_a_reading_position_without_highlighting_an_expired_line() {
         let data = Transcript::parse(
             "WEBVTT\n\n00:02.000 --> 00:03.000\n一\n\n00:24.000 --> 00:25.000\n二",
             TranscriptFormat::WebVtt,
         )
         .unwrap();
-        let at = |seconds| PlaybackLine::at(&data, Duration::from_secs(seconds)).unwrap();
+        let at = |seconds| {
+            PlaybackLine::at(&data, Duration::from_secs(seconds), SubtitleDelay::default()).unwrap()
+        };
         assert_eq!(at(0), PlaybackLine { index: 0, active: false });
         assert_eq!(at(2), PlaybackLine { index: 0, active: true });
         assert_eq!(at(3), at(0));

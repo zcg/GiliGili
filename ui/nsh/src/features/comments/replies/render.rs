@@ -1,6 +1,6 @@
 use super::*;
 use crate::kit::{
-    controls::{pill_button, sized_icon_button},
+    controls::{SegmentedControl, SegmentedItem, pill_button, sized_icon_button},
     status::Notice,
 };
 
@@ -136,40 +136,28 @@ impl Panel {
                             .flex_row()
                             .items_center()
                             .gap(px(2.))
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(2.))
-                                    .when(!self.shell.tv, |v| {
-                                        v.p(px(2.)).rounded(px(7.)).bg(tokens::hairline)
-                                    })
-                                    .children(
-                                        [
-                                            (Order::Time, "时间", "reply-time"),
-                                            (Order::Hot, "热度", "reply-hot"),
-                                            (Order::Tree, "树形", "reply-tree"),
-                                        ]
-                                        .map(
-                                            move |(order, title, test_id)| {
-                                                let focus = Focus::Order(order);
-                                                super::super::toolbar::sort_button(
-                                                    ctx,
-                                                    title,
-                                                    move || self.focused(focus),
-                                                    move || self.order.get() == order,
-                                                    move || self.press(focus),
-                                                )
-                                                .px(px(if self.shell.tv { 8. } else { 5. }))
-                                                .min_w(px(if self.overlay { 36. } else { 42. }))
-                                                .test_id(test_id)
-                                                .accessibility_state(move || {
-                                                    selection(self.order.get() == order)
-                                                })
-                                            },
-                                        ),
-                                    ),
-                            )
+                            .child(SegmentedControl::new().compact(true).view(
+                                ctx,
+                                vec![
+                                    SegmentedItem::new("时间").with_test_id("reply-time"),
+                                    SegmentedItem::new("热度").with_test_id("reply-hot"),
+                                    SegmentedItem::new("树形").with_test_id("reply-tree"),
+                                ],
+                                move || match self.order.get() {
+                                    Order::Time => Some(0),
+                                    Order::Hot => Some(1),
+                                    Order::Tree => Some(2),
+                                },
+                                move |index| {
+                                    let order = [Order::Time, Order::Hot, Order::Tree][index];
+                                    self.focused(Focus::Order(order))
+                                },
+                                || true,
+                                move |index| {
+                                    let order = [Order::Time, Order::Hot, Order::Tree][index];
+                                    self.press(Focus::Order(order))
+                                },
+                            ))
                             .child(self.show_refresh().then(|| {
                                 sized_icon_button(
                                     ctx,

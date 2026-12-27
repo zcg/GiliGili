@@ -323,11 +323,7 @@ impl ThemeEditor {
             palette,
             cx,
         );
-        let random = Button::new("random-theme")
-            .small()
-            .secondary()
-            .outline()
-            .h(CONTROL_HEIGHT)
+        let random = crate::controls::secondary_button("random-theme")
             .icon(IconName::RefreshCw)
             .label("随机换色")
             .tooltip("随机更换主题色")
@@ -358,15 +354,13 @@ impl ThemeEditor {
                         }
                     }))
             }));
-        let cancel = Button::new("cancel-theme")
-            .small()
+        let cancel = crate::controls::action_button("cancel-theme")
             .ghost()
             .label("取消")
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.preview_mode(return_mode, window, cx);
             }));
-        let apply = Button::new("apply-theme")
-            .small()
+        let apply = crate::controls::action_button("apply-theme")
             .primary()
             .label("应用")
             .disabled(

@@ -57,10 +57,6 @@ pub(super) struct Fullscreen {
 }
 
 impl DetailView {
-    pub fn cancel_auto_fullscreen(&mut self) {
-        self.fullscreen.on_start.cancel();
-    }
-
     pub fn is_player_fullscreen(&self, window: &Window) -> bool {
         FullscreenMode::active(self.fullscreen.mode, window)
     }

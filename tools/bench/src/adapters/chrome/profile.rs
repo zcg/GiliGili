@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, ensure};
 use std::{
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io,
-    os::{fd::AsRawFd, unix::fs::DirBuilderExt},
+    os::unix::fs::DirBuilderExt,
     path::{Component, Path, PathBuf},
 };
 
@@ -14,7 +14,7 @@ const SINGLETON_FILES: &[&str] = &["SingletonLock", "SingletonSocket", "Singleto
 pub struct Profile {
     root: PathBuf,
     name: String,
-    _lease: File,
+    lease: File,
 }
 
 impl Profile {
@@ -53,12 +53,24 @@ impl Profile {
             .create(&root)
             .context("create dedicated Chrome test profile")?;
         let lease = File::open(&root).context("open Chrome test user-data directory")?;
-        ensure!(
-            unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-            "Chrome test user-data directory is already in use by another benchmark"
-        );
-        verify_not_running(&root)?;
-        Ok(Self { root, name: name.into(), _lease: lease })
+        match lease.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                anyhow::bail!("Chrome test user-data directory is already in use by another benchmark")
+            }
+            Err(TryLockError::Error(error)) => {
+                return Err(error).context("lock Chrome test user-data directory");
+            }
+        }
+        let profile = Self { root, name: name.into(), lease };
+        verify_not_running(&profile.root)?;
+        Ok(profile)
+    }
+}
+
+impl Drop for Profile {
+    fn drop(&mut self) {
+        let _ = self.lease.unlock();
     }
 }
 
@@ -167,12 +179,13 @@ mod tests {
         fs::create_dir_all(root.join(DEFAULT))?;
         let marker = root.join(DEFAULT).join("Preferences");
         fs::write(&marker, "{}")?;
-        for _ in 0..2 {
-            let profile = Profile::new(&root, DEFAULT)?;
-            assert_eq!(profile.path(), root.canonicalize()?);
-            assert_eq!(profile.name(), DEFAULT);
-            assert!(marker.is_file());
-        }
+        let first = Profile::new(&root, DEFAULT)?;
+        let _inherited = first.lease.try_clone()?;
+        drop(first);
+        let profile = Profile::new(&root, DEFAULT)?;
+        assert_eq!(profile.path(), root.canonicalize()?);
+        assert_eq!(profile.name(), DEFAULT);
+        assert!(marker.is_file());
         Ok(())
     }
 

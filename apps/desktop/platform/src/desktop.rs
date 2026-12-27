@@ -3,6 +3,8 @@ mod entry;
 mod geometry;
 pub mod links;
 mod native_window;
+#[cfg(all(target_os = "macos", feature = "screenshots"))]
+pub use native_window::{Control, window_controls};
 #[cfg(windows)]
 pub mod shortcut;
 mod topmost;

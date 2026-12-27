@@ -1,6 +1,25 @@
 use super::*;
-use crate::picker::Choice;
+use crate::{
+    kit::{
+        controls::{self, ButtonVariant},
+        search::search_field,
+        sheet::{SheetConfig, adaptive_sheet},
+    },
+    picker::Choice,
+};
+use app_core::messages::{ConversationId, Message, ReportReason};
 use mobile_client::messages::Receipt;
+use nsh_core::{
+    element::ImageSrc,
+    picker::{FilePickRequest, PickedStatus},
+};
+
+#[derive(Clone)]
+pub(super) struct ReportTarget {
+    pub(super) id: ConversationId,
+    pub(super) title: String,
+    pub(super) message: Option<Message>,
+}
 
 impl Panel {
     pub(super) fn dismiss_menu(self) {
@@ -57,6 +76,25 @@ impl Panel {
         if let Command::Link(action) = command {
             self.open(Action::Target(action.target));
             return;
+        }
+        match command {
+            Command::ReportMessage(message) => {
+                self.report_target.set(Some(ReportTarget {
+                    id: message.conversation,
+                    title: "举报私信消息".into(),
+                    message: Some(*message),
+                }));
+                return;
+            }
+            Command::ReportConversation(id, name) => {
+                self.report_target.set(Some(ReportTarget {
+                    id,
+                    title: format!("举报 {name}"),
+                    message: None,
+                }));
+                return;
+            }
+            _ => {}
         }
         let Some(owner) = self.owner.get_untracked() else {
             return;
@@ -173,8 +211,325 @@ impl Panel {
         });
     }
 
+    pub(super) fn pick_image(self) {
+        let (MessagePage::Chat(id, _), Some(owner)) =
+            (self.page.get_untracked(), self.owner.get_untracked())
+        else {
+            return;
+        };
+        if self.sending.get_untracked() {
+            return;
+        }
+        self.emote_open.set(false);
+        let epoch = self.shell.identity_epoch.get_untracked();
+        let client = self.shell.client.get();
+        self.sending.set(true);
+        self.status.set("正在选择图片…".into());
+        Owner::detached().run(|| {
+            spawn(async move {
+                let request = FilePickRequest::default()
+                    .max_size(messages::MAX_IMAGE_BYTES as u64)
+                    .filter(FileFilter::new(
+                        "图片",
+                        ["png", "jpg", "jpeg", "gif", "webp"],
+                    ));
+                let picked = pick_files(request).await.into_iter().next();
+                if self.shell.identity_epoch.try_get() != Some(epoch)
+                    || self.sending.try_get().is_none()
+                {
+                    return;
+                }
+                let Some(file) = picked else {
+                    self.sending.set(false);
+                    self.status.set(String::new());
+                    return;
+                };
+                if file.status != PickedStatus::Read {
+                    self.sending.set(false);
+                    self.status.set("单张图片大小不能超过 20 MiB。".into());
+                    return;
+                }
+                self.status.set("正在发送图片…".into());
+                let bytes = file.data.bytes().to_vec();
+                let result = client
+                    .write(move |app| messages::send_image_bytes(app, owner, id, &bytes))
+                    .await;
+                if self.shell.identity_epoch.try_get() != Some(epoch)
+                    || self.sending.try_get().is_none()
+                {
+                    return;
+                }
+                self.sending.set(false);
+                if !matches!(self.page.get_untracked(), MessagePage::Chat(current, _) if id == current)
+                {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        self.status.set(String::new());
+                        self.refresh();
+                    }
+                    Err(error) => self.status.set(describe(&error)),
+                }
+            })
+        });
+    }
+
+    pub(super) fn load_chat_emotes(self, force: bool) {
+        let Some(owner) = self.owner.get_untracked() else {
+            return;
+        };
+        if !force
+            && self
+                .chat_emotes
+                .with_untracked(|state| matches!(state, Some(Ok(_))))
+        {
+            return;
+        }
+        self.chat_emotes.set(None);
+        let epoch = self.shell.identity_epoch.get_untracked();
+        self.shell.load(
+            self.chat_emote_request,
+            Priority::Interactive,
+            move |app| messages::emote_list(app, owner),
+            move |result| {
+                if epoch != self.shell.identity_epoch.get_untracked() {
+                    return;
+                }
+                match result {
+                    Ok(list) => self.chat_emotes.set(Some(Ok(Rc::new(list)))),
+                    Err(err) => self.chat_emotes.set(Some(Err(describe(&err)))),
+                }
+            },
+        );
+    }
+
+    pub(super) fn toggle_emotes(self) {
+        let next = !self.emote_open.get_untracked();
+        if next {
+            dismiss_keyboard();
+            self.load_chat_emotes(false);
+        }
+        self.emote_open.set(next);
+    }
+
+    pub(super) fn report_sheet(self, target: ReportTarget) -> View {
+        let ctx = self.shell.ui_ctx;
+        let selected_reason = signal(ReportReason::Spam);
+        let description = signal(String::new());
+        let busy = signal(false);
+        let error = signal(String::new());
+        let close = move || {
+            if busy.get_untracked() {
+                return;
+            }
+            dismiss_keyboard();
+            self.report_target.set(None);
+        };
+        on_back_press(move || {
+            close();
+            true
+        });
+        on_host_event("giligili.key", move |e| {
+            if e.as_str() == Some("back") {
+                close();
+            }
+        });
+        let submit = move || {
+            let Some(owner) = self.owner.get_untracked() else {
+                error.set("请先登录主账号。".into());
+                return;
+            };
+            if busy.get_untracked() {
+                return;
+            }
+            let reason = selected_reason.get_untracked();
+            let detail = description.get_untracked();
+            let id = target.id;
+            let message = target.message.clone();
+            busy.set(true);
+            error.set(String::new());
+            let client = self.shell.client.get();
+            let epoch = self.shell.identity_epoch.get_untracked();
+            let scope = Owner::current();
+            Owner::detached().run(|| {
+                spawn(async move {
+                    let result = client
+                        .write(move |app| {
+                            messages::report(app, owner, id, message, reason, &detail)
+                        })
+                        .await;
+                    if self.shell.identity_epoch.try_get() != Some(epoch) {
+                        return;
+                    }
+                    if scope.is_live() {
+                        busy.set(false);
+                    }
+                    match result {
+                        Ok(()) => {
+                            dismiss_keyboard();
+                            self.report_target.set(None);
+                            self.browser.get().notify("举报已提交");
+                        }
+                        Err(err) if scope.is_live() => error.set(describe(&err)),
+                        Err(err) => self.browser.get().notify(describe(&err)),
+                    }
+                });
+            });
+        };
+
+        let body = view()
+            .w_full()
+            .p(px(16.))
+            .gap(px(12.))
+            .child(label("选择举报原因", 13., tokens::INK))
+            .child(
+                view().w_full().flex_row().flex_wrap().gap(px(6.)).children(
+                    ReportReason::ALL
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, reason)| {
+                            controls::pill_button(
+                                ctx,
+                                None,
+                                reason.label(),
+                                || false,
+                                move || selected_reason.get() == reason,
+                                move || {
+                                    error.set(String::new());
+                                    selected_reason.set(reason);
+                                },
+                            )
+                            .test_id(&format!("message-report-reason-{index}"))
+                        }),
+                ),
+            )
+            .child(label("补充说明（选填）", 13., tokens::INK))
+            .child(
+                search_field(
+                    ctx,
+                    "输入补充说明（最多 200 字）",
+                    messages::MAX_REPORT_DESCRIPTION_CHARS as u32,
+                    || false,
+                )
+                .test_id("message-report-description")
+                .value(description)
+                .disabled(busy)
+                .on_change(move |s: &str| {
+                    description.set(s.to_owned());
+                    error.set(String::new());
+                }),
+            )
+            .child(when(
+                move || !error.with(String::is_empty),
+                move || {
+                    text(move || error.get())
+                        .test_id("message-report-error")
+                        .text_size(px(13.))
+                        .text_color(tokens::status::DANGER)
+                },
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        controls::pill_button(ctx, None, "取消", || false, || false, close)
+                            .test_id("message-report-cancel"),
+                    )
+                    .child(
+                        controls::button(
+                            ctx,
+                            None,
+                            "提交举报",
+                            ButtonVariant::Destructive,
+                            || false,
+                            || false,
+                            move || !busy.get(),
+                            submit,
+                        )
+                        .test_id("message-report-submit"),
+                    ),
+            );
+
+        adaptive_sheet(
+            ctx,
+            SheetConfig::new("message-report-sheet", target.title),
+            close,
+            scroll().flex_1().child(body),
+        )
+    }
+
     pub(super) fn composer(self, split: impl Fn() -> bool + 'static) -> View {
         let ctx = self.shell.ui_ctx;
+        let emote_panel = when(self.emote_open, move || {
+            view()
+                .test_id("message-emote-picker")
+                .w_full()
+                .max_h(px(164.))
+                .pb(px(6.))
+                .border_b_1()
+                .border_color(tokens::hairline)
+                .child(dynamic(move || match self.chat_emotes.get() {
+                    None => view().py(px(10.)).items_center().child(label(
+                        "正在加载表情…",
+                        12.,
+                        tokens::MUTED,
+                    )),
+                    Some(Err(msg)) => view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .py(px(8.))
+                        .child(label(msg, 12., tokens::status::DANGER))
+                        .child(controls::pill_button(
+                            ctx,
+                            None,
+                            "重试",
+                            || false,
+                            || false,
+                            move || self.load_chat_emotes(true),
+                        )),
+                    Some(Ok(emotes)) if emotes.is_empty() => view()
+                        .py(px(10.))
+                        .items_center()
+                        .child(label("暂无可用表情", 12., tokens::MUTED)),
+                    Some(Ok(emotes)) => view().w_full().child(scroll().max_h(px(156.)).child(
+                        view().w_full().flex_row().flex_wrap().gap(px(6.)).children(
+                            emotes.iter().enumerate().map(|(index, emote)| {
+                                let token = emote.token.clone();
+                                let url = mobile_client::catalog::image_source(&emote.url);
+                                let label_text = emote.label.clone();
+                                view()
+                                    .test_id(&format!("message-emote-{index}"))
+                                    .size(px(38.))
+                                    .rounded(px(tokens::radius::SM))
+                                    .hover(|s| s.bg(tokens::HOVER))
+                                    .items_center()
+                                    .justify_center()
+                                    .role(AccessibilityRole::Button)
+                                    .label(label_text.clone())
+                                    .on_press(move || {
+                                        self.draft.update(|text| text.push_str(&token));
+                                    })
+                                    .child(if let Some(url) = url {
+                                        image(ImageSrc::from(url))
+                                            .size(px(30.))
+                                            .object_fit(ResizeMode::Contain)
+                                            .into_element()
+                                    } else {
+                                        text(label_text)
+                                            .text_size(px(11.))
+                                            .text_color(tokens::INK)
+                                            .number_of_lines(1)
+                                            .into_element()
+                                    })
+                            }),
+                        ),
+                    )),
+                }))
+        });
         view()
             .flex_none()
             .border_t_1()
@@ -191,13 +546,58 @@ impl Panel {
                 };
                 px(10. + extra)
             })
-            .gap(px(4.))
+            .gap(px(6.))
+            .child(emote_panel)
             .child(when(
                 move || !self.status.get().is_empty(),
                 move || label(move || self.status.get(), 13., tokens::MUTED),
             ))
-            .child(workspace::composer(self.draft, self.sending, move || {
-                self.send()
-            }))
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        controls::sized_icon_button(
+                            ctx,
+                            MEDIA_IMAGE,
+                            "发送图片",
+                            34.,
+                            || false,
+                            || false,
+                            move || {
+                                self.shell.note_touch_input();
+                                self.pick_image();
+                            },
+                        )
+                        .test_id("message-pick-image")
+                        .disabled(move || self.sending.get()),
+                    )
+                    .child(
+                        controls::sized_icon_button(
+                            ctx,
+                            EMOJI,
+                            "选择表情",
+                            34.,
+                            || false,
+                            move || self.emote_open.get(),
+                            move || {
+                                self.shell.note_touch_input();
+                                self.toggle_emotes();
+                            },
+                        )
+                        .test_id("message-toggle-emotes")
+                        .disabled(move || self.sending.get()),
+                    )
+                    .child(view().flex_1().min_w_0().child(workspace::composer(
+                        self.draft,
+                        self.sending,
+                        move || {
+                            self.emote_open.set(false);
+                            self.send();
+                        },
+                    ))),
+            )
     }
 }

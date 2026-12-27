@@ -56,6 +56,7 @@ pub(super) fn page(b: Browser, anchor: Option<usize>) -> View {
         .with(|rows| Entries::capture(rows.items.iter().map(Rc::as_ref), anchor));
     let remember = b.shell.preferences.with_untracked(|p| p.remember());
     let sync = b.shell.preferences.with_untracked(|p| p.watch_sync);
+    let from_watch_later = b.route.with_untracked(library::watch_later);
     let count = entries.items().len();
     let mut options = vec![];
     if let Some(i) = entries.anchor() {
@@ -112,7 +113,8 @@ pub(super) fn page(b: Browser, anchor: Option<usize>) -> View {
             Priority::Interactive,
             move |app| entries.start(app, action, remember, sync),
             move |result| match result {
-                Ok(queue) => {
+                Ok(mut queue) => {
+                    queue.watch_later = from_watch_later;
                     close();
                     b.detail.start_queue(queue);
                 }
@@ -127,8 +129,7 @@ pub(super) fn page(b: Browser, anchor: Option<usize>) -> View {
         close();
         true
     });
-    on_host_event("giligili.key", move |e| {
-        let Some(key) = e.as_str() else { return };
+    b.shell.on_key(move |key| {
         if error.get_untracked().is_some() || busy.get_untracked() {
             if matches!(key, "back" | "left" | "ok") {
                 close();

@@ -1,6 +1,12 @@
 package com.longbridge.nsh;
 
+import android.app.Activity;
+import android.content.Intent;
+import android.speech.RecognizerIntent;
 import android.view.KeyEvent;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 
 public final class KeyboardTest {
     private static KeyEvent down(int code, int meta) {
@@ -30,6 +36,34 @@ public final class KeyboardTest {
         if (MainActivity.shouldHideSystemBars(false, false, false)) throw new AssertionError("non-fullscreen shows bars");
         if (MainActivity.shouldHideSystemBars(true, true, false)) throw new AssertionError("multi-window keeps bars");
         if (MainActivity.shouldHideSystemBars(true, false, true)) throw new AssertionError("pip keeps bars");
+
+        if (MainActivity.supportsKeyboardNavigation(false, 412)) throw new AssertionError("phone disables keyboard nav");
+        if (MainActivity.supportsKeyboardNavigation(false, 599)) throw new AssertionError("narrow handheld disables keyboard nav");
+        if (!MainActivity.supportsKeyboardNavigation(false, 600)) throw new AssertionError("tablet enables keyboard nav");
+        if (!MainActivity.supportsKeyboardNavigation(true, 540)) throw new AssertionError("tv enables keyboard nav");
+
+        Intent voiceIntent = VoiceSearchBridge.buildIntent("  请说出搜索内容  ");
+        check(RecognizerIntent.ACTION_RECOGNIZE_SPEECH, voiceIntent.getAction(), "voice action");
+        check(RecognizerIntent.LANGUAGE_MODEL_FREE_FORM, voiceIntent.getStringExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL), "voice language model");
+        check("请说出搜索内容", voiceIntent.getStringExtra(RecognizerIntent.EXTRA_PROMPT), "voice prompt");
+        if (voiceIntent.getIntExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 0) != 1) throw new AssertionError("voice max results");
+        if (VoiceSearchBridge.buildIntent("   ").hasExtra(RecognizerIntent.EXTRA_PROMPT)) throw new AssertionError("blank voice prompt");
+        check("提示", VoiceSearchBridge.promptFrom(Map.of("prompt", "提示")), "voice map prompt");
+        check("直传", VoiceSearchBridge.promptFrom("直传"), "voice string prompt");
+        if (VoiceSearchBridge.promptFrom(null) != null) throw new AssertionError("null voice prompt");
+        if (VoiceSearchBridge.isAvailable(null)) throw new AssertionError("null context voice availability");
+
+        Intent matches = new Intent();
+        matches.putStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS, new ArrayList<>(List.of("   ", " 鬼畜 ")));
+        check("鬼畜", VoiceSearchBridge.extractResult(Activity.RESULT_OK, matches), "voice extract first non-blank");
+        if (VoiceSearchBridge.extractResult(Activity.RESULT_CANCELED, matches) != null) throw new AssertionError("canceled voice result");
+        Intent emptyMatches = new Intent();
+        emptyMatches.putStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS, new ArrayList<>(List.of("  ")));
+        if (VoiceSearchBridge.extractResult(Activity.RESULT_OK, emptyMatches) != null) throw new AssertionError("blank voice matches");
+        check("no_match", VoiceSearchBridge.errorCode(RecognizerIntent.RESULT_NO_MATCH), "voice no_match");
+        check("network", VoiceSearchBridge.errorCode(RecognizerIntent.RESULT_NETWORK_ERROR), "voice network");
+        check("audio", VoiceSearchBridge.errorCode(RecognizerIntent.RESULT_AUDIO_ERROR), "voice audio");
+        check("failed", VoiceSearchBridge.errorCode(RecognizerIntent.RESULT_SERVER_ERROR), "voice server error");
     }
 
     private static void check(String expected, String actual, String label) {

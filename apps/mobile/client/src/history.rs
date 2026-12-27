@@ -271,6 +271,113 @@ pub fn delete(
     Ok(())
 }
 
+fn cloud_account(
+    app: &Application,
+    expected: Option<NonZeroU64>,
+) -> Result<
+    (
+        NonZeroU64,
+        app_core::accounts::PlaybackAccount,
+        Option<String>,
+    ),
+    RequestError,
+> {
+    let accounts = app
+        .accounts()
+        .map_err(|_| RequestError::Retryable("无法读取观看记录账号。".into()))?;
+    let selection =
+        AccountSelection::read(accounts.as_ref(), Purpose::History, AccountScope::SavedOnly)
+            .map_err(|_| RequestError::Retryable("无法读取观看记录账号。".into()))?;
+    let Identity::Saved(uid) = selection.identity else {
+        return Err(RequestError::SignIn("请先登录观看记录账号。".into()));
+    };
+    if expected.is_some_and(|want| want != uid) {
+        return Err(RequestError::Unavailable(
+            "观看记录账号已切换，请刷新后重试。".into(),
+        ));
+    }
+    let session = selection
+        .session
+        .filter(|s| s.account().mid == uid)
+        .ok_or_else(|| RequestError::SignIn("观看记录账号的会话不可用。".into()))?;
+    let csrf = session.csrf().map(str::to_owned);
+    let source = app_core::accounts::PlaybackAccount::from_session(Some(session), selection.buvid);
+    Ok((uid, source, csrf))
+}
+
+fn verify_cloud_account(app: &Application, uid: NonZeroU64) -> Result<(), RequestError> {
+    let accounts = app
+        .accounts()
+        .map_err(|_| RequestError::Retryable("无法读取观看记录账号。".into()))?;
+    require_identity(accounts.as_ref(), Identity::Saved(uid))
+}
+
+pub fn cloud_paused(app: &Application) -> Result<(NonZeroU64, bool), RequestError> {
+    let (uid, source, _) = cloud_account(app, None)?;
+    let cookie = source
+        .cookie
+        .as_ref()
+        .ok_or_else(|| RequestError::SignIn("观看记录账号的会话不可用。".into()))?;
+    let paused = app.library().history_paused(cookie)?;
+    verify_cloud_account(app, uid)?;
+    Ok((uid, paused))
+}
+
+pub fn set_cloud_paused(
+    app: &Application,
+    expected: NonZeroU64,
+    paused: bool,
+) -> Result<bool, RequestError> {
+    let (uid, source, csrf) = cloud_account(app, Some(expected))?;
+    let cookie = source
+        .cookie
+        .as_ref()
+        .ok_or_else(|| RequestError::SignIn("观看记录账号的会话不可用。".into()))?;
+    let csrf = csrf
+        .as_deref()
+        .ok_or_else(|| RequestError::Unavailable("当前登录缺少操作凭据，请重新登录。".into()))?;
+    app.library().set_history_paused(cookie, csrf, paused)?;
+    verify_cloud_account(app, uid)?;
+    Ok(paused)
+}
+
+pub fn delete_cloud(
+    app: &Application,
+    expected: NonZeroU64,
+    keys: &[HistoryKey],
+) -> Result<(), RequestError> {
+    if keys.is_empty() {
+        return Err(RequestError::Unavailable(
+            "请先选择要删除的观看记录。".into(),
+        ));
+    }
+    let (uid, source, csrf) = cloud_account(app, Some(expected))?;
+    let cookie = source
+        .cookie
+        .as_ref()
+        .ok_or_else(|| RequestError::SignIn("观看记录账号的会话不可用。".into()))?;
+    let csrf = csrf
+        .as_deref()
+        .ok_or_else(|| RequestError::Unavailable("当前登录缺少操作凭据，请重新登录。".into()))?;
+    app.library().delete_history(cookie, csrf, keys)?;
+    app.invalidate_history(uid);
+    verify_cloud_account(app, uid)
+}
+
+pub fn clear_cloud(app: &Application, expected: NonZeroU64) -> Result<(), RequestError> {
+    let (uid, source, csrf) = cloud_account(app, Some(expected))?;
+    let cookie = source
+        .cookie
+        .as_ref()
+        .ok_or_else(|| RequestError::SignIn("观看记录账号的会话不可用。".into()))?;
+    let csrf = csrf
+        .as_deref()
+        .ok_or_else(|| RequestError::Unavailable("当前登录缺少操作凭据，请重新登录。".into()))?;
+    app.library().clear_history(cookie, csrf)?;
+    app.invalidate_history(uid);
+    verify_cloud_account(app, uid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,5 +567,37 @@ mod tests {
         state.remember(true);
         assert!(!state.current(current));
         assert!(state.current(state.capture(true).unwrap()));
+    }
+
+    #[test]
+    fn cloud_history_mutations_validate_empty_keys_and_require_saved_account() {
+        let client = crate::catalog::engagement::test_client();
+        let uid = uid(1);
+        let key = HistoryKey {
+            business: "archive".into(),
+            kid: uid,
+        };
+        assert!(matches!(
+            futures_executor::block_on(client.write(move |app| delete_cloud(app, uid, &[]))),
+            Err(RequestError::Unavailable(_))
+        ));
+        assert!(matches!(
+            futures_executor::block_on(client.write(move |app| delete_cloud(app, uid, &[key]))),
+            Err(RequestError::SignIn(_))
+        ));
+        assert!(matches!(
+            futures_executor::block_on(client.write(move |app| clear_cloud(app, uid))),
+            Err(RequestError::SignIn(_))
+        ));
+        assert!(matches!(
+            futures_executor::block_on(client.write(move |app| set_cloud_paused(app, uid, true))),
+            Err(RequestError::SignIn(_))
+        ));
+        assert!(matches!(
+            futures_executor::block_on(
+                client.read(app_core::network::Priority::Interactive, cloud_paused,)
+            ),
+            Err(RequestError::SignIn(_))
+        ));
     }
 }

@@ -7,7 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use app_core::accounts::auth::native::{Attempt, CaptchaProof, SmsCode, Step, Ticket};
+use app_core::accounts::auth::{
+    authorize::{DeviceAuthError, DeviceLoginConfirmation, DeviceLoginScene, DeviceLoginTarget},
+    native::{Attempt, CaptchaProof, SmsCode, Step, Ticket},
+};
 use app_core::{
     Application,
     accounts::{
@@ -15,6 +18,12 @@ use app_core::{
     },
 };
 use ui_model::qr;
+
+pub use app_core::accounts::auth::authorize::{
+    DeviceAuthError as AuthorizeError, DeviceLoginConfirmation as AuthorizeDecision,
+    DeviceLoginScene as AuthorizeScene, DeviceLoginTarget as AuthorizeTarget,
+    LoginEnvironmentOption as AuthorizeEnvironment,
+};
 
 pub enum LoginAction {
     Start(Attempt, Option<CaptchaProof>),
@@ -74,6 +83,108 @@ pub fn forget_local(app: &Application, mid: NonZeroU64) -> Result<(), AccountErr
     crate::history::invalidate();
     crate::snapshots::invalidate();
     Ok(())
+}
+
+pub fn parse_device_login(raw: &str) -> Result<DeviceLoginTarget, DeviceAuthError> {
+    DeviceLoginTarget::parse(raw).ok_or(DeviceAuthError::InvalidQr)
+}
+
+pub fn decode_qr_luma(width: usize, height: usize, luma: &[u8]) -> Option<String> {
+    qr::decode_luma(width, height, luma)
+}
+
+pub fn decode_qr_image_bytes(bytes: &[u8]) -> Option<String> {
+    qr::decode_image_bytes(bytes)
+}
+
+pub fn inspect_device_login(
+    app: &Application,
+    mid: NonZeroU64,
+    target: &DeviceLoginTarget,
+) -> Result<DeviceLoginScene, DeviceAuthError> {
+    let (session, buvid) = saved_session(app, mid)?;
+    let auth = app
+        .authentication()
+        .device_authorization()
+        .ok_or(AuthError::InvalidResponse)?;
+    auth.inspect_device_login(target, &session, buvid.as_ref())
+}
+
+pub fn confirm_device_login(
+    app: &Application,
+    mid: NonZeroU64,
+    target: &DeviceLoginTarget,
+    decision: &DeviceLoginConfirmation,
+) -> Result<(), DeviceAuthError> {
+    let (session, buvid) = saved_session(app, mid)?;
+    let auth = app
+        .authentication()
+        .device_authorization()
+        .ok_or(AuthError::InvalidResponse)?;
+    auth.confirm_device_login(target, decision, &session, buvid.as_ref())
+}
+
+pub fn cancel_device_login(
+    app: &Application,
+    mid: NonZeroU64,
+    target: &DeviceLoginTarget,
+) -> Result<(), DeviceAuthError> {
+    let (session, buvid) = saved_session(app, mid)?;
+    let auth = app
+        .authentication()
+        .device_authorization()
+        .ok_or(AuthError::InvalidResponse)?;
+    auth.cancel_device_login(target, &session, buvid.as_ref())
+}
+
+fn saved_session(
+    app: &Application,
+    mid: NonZeroU64,
+) -> Result<(Session, Option<app_core::accounts::Buvid>), DeviceAuthError> {
+    let store = app.accounts().map_err(|_| AuthError::Expired)?;
+    let session = store
+        .session(mid)
+        .map_err(|_| AuthError::Expired)?
+        .ok_or(AuthError::Expired)?;
+    let buvid = store
+        .buvid(Identity::Saved(mid))
+        .map_err(|_| AuthError::Expired)?;
+    Ok((session, buvid))
+}
+
+pub fn recheck_session(app: &Application, mid: NonZeroU64) -> Result<Account, AccountError> {
+    let store = app.accounts().map_err(|_| AccountError::Storage)?;
+    let session = store
+        .session(mid)
+        .map_err(|_| AccountError::Storage)?
+        .ok_or(AccountError::State)?;
+    let buvid = store
+        .buvid(Identity::Saved(mid))
+        .map_err(|_| AccountError::Storage)?;
+    let checked = app
+        .authentication()
+        .recheck_session(&session, buvid.as_ref())
+        .map_err(AccountError::Authentication)?;
+    Ok(checked.account().clone())
+}
+
+pub fn logout_cloud(app: &Application, mid: NonZeroU64) -> Result<bool, app_core::RequestError> {
+    let store = app
+        .accounts()
+        .map_err(|_| app_core::RequestError::Unavailable(AccountError::Storage.to_string()))?;
+    let session = store
+        .session(mid)
+        .map_err(|_| app_core::RequestError::Unavailable(AccountError::Storage.to_string()))?
+        .ok_or_else(|| app_core::RequestError::Unavailable("本机未找到该账号凭据。".into()))?;
+    let buvid = store
+        .buvid(Identity::Saved(mid))
+        .map_err(|_| app_core::RequestError::Unavailable(AccountError::Storage.to_string()))?;
+    let removed = app
+        .logout(&session, buvid.as_ref())
+        .map_err(app_core::RequestError::Unavailable)?;
+    crate::history::invalidate();
+    crate::snapshots::invalidate();
+    Ok(removed)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

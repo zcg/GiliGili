@@ -198,7 +198,7 @@ final class RemoteTests: XCTestCase {
     private func focusSettings(in app: XCUIApplication) {
         press(.left, in: app)
         expectSelected("rail-home", in: app)
-        for entry in ["rail-social", "rail-live", "rail-anime", "rail-film", "rail-notifications", "rail-settings"] {
+        for entry in ["rail-social", "rail-live", "rail-anime", "rail-film", "rail-settings"] {
             press(.down, in: app)
             expectSelected(entry, in: app)
         }

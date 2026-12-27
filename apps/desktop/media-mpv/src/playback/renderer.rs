@@ -283,7 +283,7 @@ impl<'mpv> Renderer<'mpv> {
                 }
             }
             Output::Software(renderer) => renderer
-                .frame(size, rotation, mirrored)
+                .frame(software_size(video_size, orient(viewport, rotation)), rotation, mirrored)
                 .map(|frame| frame.map(Frame::Pixels)),
         }?;
         if !mirrored {
@@ -426,6 +426,16 @@ impl<'mpv> Renderer<'mpv> {
             }
             Output::Software(_) => Err("视频画面不可用".into()),
         }
+    }
+}
+
+fn software_size(video_size: [u32; 2], bounds: [u32; 2]) -> [u32; 2] {
+    let source = video_size.map(|axis| axis.max(1));
+    let fitted = fit_video(source, bounds);
+    if fitted[0] > source[0] || fitted[1] > source[1] {
+        source
+    } else {
+        fitted
     }
 }
 
@@ -606,6 +616,14 @@ unsafe extern "C" fn on_render(context: *mut std::ffi::c_void) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn software_size_downscales_to_viewport_but_never_upscales_above_source() {
+        assert_eq!(software_size([1920, 1080], [3072, 1920]), [1920, 1080]);
+        assert_eq!(software_size([1920, 1080], [0, 0]), [1920, 1080]);
+        assert_eq!(software_size([1920, 1080], [960, 1920]), [960, 540]);
+        assert_eq!(software_size([1920, 1080], [3072, 900]), [1600, 900]);
+    }
 
     #[test]
     fn render_clock_accepts_microseconds_and_nanoseconds_but_never_waits_on_stale_targets() {

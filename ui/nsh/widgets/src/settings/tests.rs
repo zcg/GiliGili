@@ -26,6 +26,12 @@ fn slider_snaps_and_clamps_at_both_limits() {
 }
 
 #[test]
+fn slider_readout_min_width_fits_four_cjk_chars_in_compact_mode() {
+    assert!(slider_readout_min_width(true) >= 56.);
+    assert!(slider_readout_min_width(false) >= slider_readout_min_width(true));
+}
+
+#[test]
 fn color_field_requires_complete_channels() {
     assert_eq!(parse_color(" #A1b203 "), Some([161, 178, 3]));
     for bad in ["ff", "#12345g", "ffffffff", "＋bcd"] {

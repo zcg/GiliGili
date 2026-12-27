@@ -506,10 +506,8 @@ impl Panel {
 pub(crate) fn page(shell: Shell, close: impl Fn() + Copy + 'static) -> View {
     let panel = Panel::new(shell);
     panel.show(0);
-    on_host_event("giligili.key", move |event| {
-        if lifecycle() != Lifecycle::Background
-            && let Some(key) = event.as_str()
-        {
+    shell.on_key(move |key| {
+        if lifecycle() != Lifecycle::Background {
             panel.key(key, close);
         }
     });

@@ -75,7 +75,9 @@ impl DetailView {
                 view.open_control_panel(ControlPanel::Info, window, cx);
             }));
             let menu = if video {
-                menu.separator().item(row("独立窗口播放", "external-link", detach, DetailView::detach_player))
+                menu.separator().item(row(
+                    ui_core::actions::DETACH_PLAYER_LABEL, "external-link", detach, DetailView::detach_player,
+                ))
             } else { menu };
             if can_in_app {
                 menu.item(row(
@@ -327,7 +329,7 @@ impl DetailView {
             .when(video, |panel| {
                 panel
                     .child(row(
-                        button("detach-player", "独立窗口播放")
+                        button("detach-player", ui_core::actions::DETACH_PLAYER_LABEL)
                             .disabled(!self.can_detach(cx))
                             .on_click(cx.listener(|view, _, window, cx| view.detach_player(window, cx))),
                         "external-link",

@@ -38,20 +38,11 @@ mod view;
 mod watching;
 
 use std::num::NonZeroU64;
-#[cfg(windows)]
-use gpui_kit::component::Sizable;
 
 use app_core::{accounts::Purpose, favorites::Folder};
 use gpui_kit::{
-    AnyElement, Context, Div, Entity, Focusable, FontWeight, Window,
-    base::input::InputState,
-    component::{
-        Disableable,
-        button::{Button, ButtonVariants},
-    },
-    div,
-    prelude::*,
-    px, rgb,
+    AnyElement, Context, Div, Entity, Focusable, FontWeight, Window, base::input::InputState,
+    component::Disableable, div, prelude::*, px, rgb,
 };
 use platform::{APP_NAME, REPOSITORY_URL};
 use ui_account as account_view;
@@ -295,24 +286,6 @@ impl SettingsView {
                 "",
                 self.badge_choices(palette, cx).into_any_element(),
             ),
-            #[cfg(target_os = "linux")]
-            row(
-                Card::Privacy,
-                messages::NOTIFICATION_PREVIEW,
-                "",
-                ui::settings::settings_switch(
-                    "message-notification-preview",
-                    messages::NOTIFICATION_PREVIEW,
-                    settings.messages.notification_preview,
-                    cx,
-                )
-                .on_change(cx.listener(|view, &checked, window, cx| {
-                    view.edit_settings(window, cx, |settings| {
-                        settings.messages.notification_preview = checked
-                    })
-                }))
-                .into_any_element(),
-            ),
             row(
                 Card::Recommendations,
                 "首页推荐来源",
@@ -543,10 +516,7 @@ impl SettingsView {
                         Card::WindowAndSystem,
                         DEFAULT_APPS_TITLE,
                         "",
-                        Button::new("windows-default-apps")
-                            .secondary()
-                            .outline()
-                            .small()
+                        crate::controls::secondary_button("windows-default-apps")
                             .label("在 Windows 中管理")
                             .on_click(|_, _, cx| match platform::package::default_apps_settings_url() {
                                 Ok(url) => cx.open_url(url.as_str()),
@@ -709,9 +679,7 @@ impl SettingsView {
         let muted = |text: String| div().text_sm().text_color(rgb(palette.muted)).child(text);
         let picker = &self.favorite_picker;
         let content = controls::toggle_group().gap_2().items_center().child(
-            Button::new("load-video-favorite-default")
-                .secondary()
-                .outline()
+            crate::controls::secondary_button("load-video-favorite-default")
                 .label("选择收藏夹")
                 .disabled(matches!(picker, Read::Loading { .. }))
                 .on_click(cx.listener(|view, _, _, cx| view.load_video_favorite_choices(cx))),
@@ -824,9 +792,7 @@ impl SettingsView {
                     .items_start()
                     .gap_1()
                     .child(
-                        Button::new("retry-video-open-with")
-                            .secondary()
-                            .outline()
+                        crate::controls::secondary_button("retry-video-open-with")
                             .label("重试")
                             .on_click(|_, _, cx| VideoAssociation::toggle(cx)),
                     )

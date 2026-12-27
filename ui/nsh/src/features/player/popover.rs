@@ -65,21 +65,30 @@ impl Player {
             return Some(Tool::More);
         }
         let tool = self.menu_tool(menu)?;
-        let anchor = if self.shell.tv && matches!(menu, Menu::Speed | Menu::Sound) {
-            self.can_anchor()
-        } else {
-            self.use_popover()
-        };
+        let anchor =
+            if self.shell.tv && matches!(menu, Menu::Speed | Menu::Sound | Menu::AudioDelay) {
+                self.can_anchor()
+            } else {
+                self.use_popover()
+            };
         (anchor && self.toolbar().visible(tool)).then_some(tool)
     }
 
     pub(super) fn menu_tool(self, menu: Menu) -> Option<Tool> {
         let tool = match menu {
-            Menu::Video | Menu::Audio => Tool::Video,
+            Menu::Video
+            | Menu::Audio
+            | Menu::VideoRoutes
+            | Menu::AudioRoutes
+            | Menu::Translation => Tool::Video,
             Menu::Speed => Tool::Rate,
             Menu::Caption(_) => Tool::Subtitles,
             Menu::Sound => Tool::Sound,
-            Menu::Comments(_) if self.toolbar().visible(Tool::DanmakuSettings) => {
+            Menu::AudioDelay => Tool::More,
+            Menu::Comments(_)
+                if self.toolbar().visible(Tool::DanmakuSettings)
+                    || self.centered_danmaku_compose() =>
+            {
                 Tool::DanmakuSettings
             }
             Menu::Comments(_) => Tool::Danmaku,
@@ -149,10 +158,12 @@ impl Player {
     pub(super) fn option_rows(self, menu: Menu) -> usize {
         match menu {
             Menu::Sound if self.shell.tv => 2,
+            Menu::AudioDelay => 3,
             Menu::Sound => 1 + usize::from(self.light_available()),
             Menu::Comments(None) if !self.shell.tv => {
                 9 + usize::from(!self.danmaku.get_untracked().enabled())
             }
+            Menu::Speed if !self.shell.tv => self.menu_labels.with(|v| v.len().div_ceil(4).max(1)),
             _ => self.menu_labels.with(|v| v.len()),
         }
     }
@@ -169,12 +180,17 @@ impl Player {
         let width = match menu {
             Menu::Speed if tv => 194.,
             Menu::Sound if tv => 300.,
+            Menu::AudioDelay if tv => 380.,
             _ if tv => 352.,
             Menu::Comments(_) => 332.,
             _ if tool == Tool::More => 276.,
-            Menu::Speed => 128.,
+            Menu::Speed => 272.,
             Menu::Sound => 256.,
-            Menu::Video | Menu::Audio => 252.,
+            Menu::Video
+            | Menu::Audio
+            | Menu::VideoRoutes
+            | Menu::AudioRoutes
+            | Menu::Translation => 252.,
             _ => 264.,
         };
         let rows = self.option_rows(menu);
@@ -186,6 +202,8 @@ impl Player {
         };
         let body = if tv && sound {
             self.volume_controls().into_element()
+        } else if menu == Menu::AudioDelay {
+            self.audio_delay_controls().into_element()
         } else {
             body.into_element()
         };
@@ -281,6 +299,120 @@ impl Player {
             "ok" if at == 0 => self.toggle_mute(),
             "ok" if at == 1 && self.can_reset_light() => self.choose(Menu::Sound, 1),
             "back" | "menu" | "ok" | "left" => self.menu_back(Menu::Sound),
+            _ => {}
+        }
+    }
+
+    pub(super) fn set_audio_delay(self, ms: i32) {
+        if !self.shell.tv {
+            return;
+        }
+        let next = media_core::playback::normalize_audio_delay_ms(ms);
+        if self.shell.preferences.with_untracked(|p| p.audio_delay_ms) == next {
+            return;
+        }
+        self.shell.preferences.update(|p| p.audio_delay_ms = next);
+        self.audio_delay_dirty.replace(Some(next));
+        let client = self.shell.client.get();
+        self.audio_delay_save.start(async move {
+            timer(Duration::from_millis(250)).await;
+            if self.audio_delay_dirty.get() == Some(next) {
+                self.audio_delay_dirty.replace(None);
+                let _ = client.set_audio_delay_ms(next).await;
+            }
+        });
+    }
+
+    pub(super) fn step_audio_delay(self, delta: i32) {
+        let current = self.shell.preferences.with_untracked(|p| p.audio_delay_ms);
+        self.set_audio_delay(current.saturating_add(delta));
+    }
+
+    pub(super) fn flush_audio_delay(self) {
+        self.audio_delay_save.cancel();
+        if let Some(ms) = self.audio_delay_dirty.replace(None) {
+            let client = self.shell.client.get();
+            self.shell.owner.run(|| {
+                spawn(async move {
+                    let _ = client.set_audio_delay_ms(ms).await;
+                });
+            });
+        }
+    }
+
+    pub(super) fn audio_delay_controls(self) -> View {
+        use crate::kit::sheet::step_slider;
+        use crate::tokens::TypeScale;
+        use media_core::playback::{
+            AUDIO_DELAY_MAX_MS, AUDIO_DELAY_MIN_MS, AUDIO_DELAY_STEP_MS, format_audio_delay_ms,
+        };
+        let ctx = self.shell.ui_ctx;
+        let steps = ((AUDIO_DELAY_MAX_MS - AUDIO_DELAY_MIN_MS) / AUDIO_DELAY_STEP_MS) as u16;
+        let current = move || self.shell.preferences.with(|p| p.audio_delay_ms);
+        view()
+            .px(px(4.))
+            .child(
+                step_slider(
+                    ctx,
+                    "音画同步",
+                    steps,
+                    move || {
+                        ((current() - AUDIO_DELAY_MIN_MS) / AUDIO_DELAY_STEP_MS)
+                            .clamp(0, i32::from(steps)) as u16
+                    },
+                    move || format_audio_delay_ms(current()),
+                    move || self.item.get() == 0,
+                    move |step| {
+                        self.shell.note_touch_input();
+                        self.set_audio_delay(
+                            AUDIO_DELAY_MIN_MS + i32::from(step) * AUDIO_DELAY_STEP_MS,
+                        );
+                    },
+                )
+                .test_id("player-audio-delay"),
+            )
+            .child(
+                view().px(px(12.)).pb(px(6.)).child(
+                    text("声音偏慢调负值 (−)，声音偏快调正值 (+)")
+                        .text_size(px(TypeScale::TEN_FOOT.meta))
+                        .text_color(tokens::MUTED),
+                ),
+            )
+            .child(
+                kit::sheet::sheet_row(
+                    ctx,
+                    None,
+                    "恢复同步",
+                    Some(SharedString::from("0 ms")),
+                    move || self.item.get() == 1,
+                    || false,
+                    false,
+                    true,
+                    move || {
+                        self.shell.note_touch_input();
+                        self.set_audio_delay(0);
+                        self.message("音画同步已重置");
+                    },
+                )
+                .test_id("player-audio-delay-reset"),
+            )
+    }
+
+    pub(super) fn audio_delay_key(self, key: &str) {
+        use media_core::playback::{AUDIO_DELAY_COARSE_STEP_MS, AUDIO_DELAY_STEP_MS};
+        let at = self.item.get_untracked();
+        match key {
+            "up" | "shiftTab" => self.item.set(0),
+            "down" | "tab" => self.item.set(1),
+            "left" if at == 0 => self.step_audio_delay(-AUDIO_DELAY_STEP_MS),
+            "right" if at == 0 => self.step_audio_delay(AUDIO_DELAY_STEP_MS),
+            "pageUp" => self.step_audio_delay(-AUDIO_DELAY_COARSE_STEP_MS),
+            "pageDown" => self.step_audio_delay(AUDIO_DELAY_COARSE_STEP_MS),
+            "ok" if at == 1 => {
+                self.set_audio_delay(0);
+                self.message("音画同步已重置");
+            }
+            "back" | "menu" | "ok" => self.menu_back(Menu::AudioDelay),
             _ => {}
         }
     }

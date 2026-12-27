@@ -23,7 +23,7 @@ use gpui_kit::{
 use crate::{
     MainView, PageState,
     content::{CardGrid, PaginationTrigger, TitleLayout, plain_browse_grid},
-    gallery::{CardMenu, CardOverlay, LaterAction, VideoCardMenu, VideoCreator, VideoTile},
+    gallery::{CardMenu, CardOpen, CardOverlay, LaterAction, VideoCardMenu, VideoCreator, VideoTile},
     navigation::HomeTab,
     shortcuts::GridCommand,
     ui::{
@@ -153,18 +153,11 @@ impl MainView {
         match command {
             GridCommand::Open => {
                 *page.resume_focus.borrow_mut() = Some(self.grid_focus.clone());
-                self.open_card(feed, &target, true, window, cx);
+                self.open_card(feed, &target, CardOpen::Play, window, cx);
             }
             GridCommand::OpenInNewWindow => {
                 if let CardTarget::Video(id) = &target {
-                    self.open_feed_video(
-                        feed,
-                        id,
-                        false,
-                        Some(ui_core::actions::WindowMode::Browser),
-                        window,
-                        cx,
-                    );
+                    self.open_feed_video(feed, id, CardOpen::NewWindow, window, cx);
                 } else {
                     self.open_link_in_new_window(card_link(&target), window, cx);
                 }
@@ -417,13 +410,7 @@ impl MainView {
                 let kind = *kind;
                 body = body.child(
                     ui::status(palette, ui::Notice::Error, "列表加载失败", Some(&error.to_string()))
-                        .child(
-                            Button::new("retry-feed")
-                                .primary()
-                                .mt_2()
-                                .label("重试")
-                                .on_click(retry(kind)),
-                        ),
+                        .child(ui::button("retry-feed", "重试", true).on_click(retry(kind))),
                 );
             }
             Status::Ready if !any => body = body.child(ui::notice(palette, "暂无符合条件的内容", None)),
@@ -497,22 +484,29 @@ impl MainView {
             .flex()
             .flex_col()
             .gap_2()
-            .child(grid.container().gap_y(px(card.row_gap())).children(
+            .child(grid.container().gap_y(window.pixel_snap(px(card.row_gap()))).children(
                 (0..usize::from(grid.columns) * 2).map(|_| {
                     div()
                         .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
                         .child(
                             placeholder(card_width, f32::from(card.cover_height))
                                 .relative()
                                 .rounded(ui::COVER_RADIUS)
                                 .child(ui::CoverOutline(ui::COVER_RADIUS)),
                         )
-                        .child(placeholder(card_width * 0.9, 14. * scale))
-                        .child(placeholder(card_width * 0.66, 14. * scale))
-                        .child(placeholder(card_width * 0.42, 12. * scale))
+                        .child(
+                            card.title_container(card.title_line * 2., palette)
+                                .flex()
+                                .flex_col()
+                                .children([0.9, 0.66].map(|fraction| {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .h(card.title_line)
+                                        .child(placeholder(card_width * fraction, 14. * scale))
+                                })),
+                        )
+                        .child(card.metadata(palette, placeholder(card_width * 0.42, 12. * scale)))
                 }),
             ))
             .when(cx.reduce_motion(), |status| status.child(div().text_center().child("加载中")))
@@ -599,7 +593,7 @@ impl MainView {
                     return;
                 }
                 *page.resume_focus.borrow_mut() = Some(play_focus.clone());
-                view.open_card(feed, &target, false, window, cx);
+                view.open_card(feed, &target, CardOpen::Default, window, cx);
             }
         });
         let visual = cover.visual;
@@ -705,11 +699,11 @@ impl MainView {
             VideoCreator::known(card.owner_id, &card.owner),
         )
         .metrics(card.duration.map(Duration::from_secs), card.views, card.danmaku)
-        .on_window(cx.listener(move |view, mode, window, cx| {
-            view.open_feed_video(feed, &new_window, false, Some(*mode), window, cx);
+        .on_window(cx.listener(move |view, _, window, cx| {
+            view.open_feed_video(feed, &new_window, CardOpen::NewWindow, window, cx);
         }))
         .on_play(cx.listener(move |view, _, window, cx| {
-            view.open_feed_video(feed, &play, true, None, window, cx);
+            view.open_feed_video(feed, &play, CardOpen::Play, window, cx);
         }))
         .with_watch_later(card.aid, cx)
     }

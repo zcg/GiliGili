@@ -35,6 +35,7 @@ impl Manager {
         if self.work.get_untracked().is_busy() || self.section.get_untracked() == Some(section) {
             return;
         }
+        self.exit_select();
         self.filter.reveal.cancel();
         self.focus.set(Focus::Section);
         self.section.set(Some(section));

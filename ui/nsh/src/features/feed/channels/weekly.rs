@@ -232,11 +232,9 @@ pub(super) fn options(
         filter.back(close);
         true
     });
-    on_host_event("giligili.key", move |event| {
-        if let Some(key) = event.as_str() {
-            input.note_key_event(key);
-            filter.key(key, close, choose);
-        }
+    input.on_key(move |key| {
+        input.note_key_event(key);
+        filter.key(key, close, choose);
     });
     let list_ref = element_ref();
     effect(move || {

@@ -11,7 +11,7 @@ use roxmltree::{Document, Node};
 use socket2::{Domain, Protocol, Socket, Type};
 use url::{Host, Url};
 
-use super::{AV_TRANSPORT, Device, REQUEST_TIMEOUT, lan_client, read_xml};
+use super::{AV_TRANSPORT, Device, RENDERING_CONTROL, REQUEST_TIMEOUT, lan_client, read_xml};
 
 const SEARCH_GROUP: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900);
 const SEARCH_WINDOW: Duration = Duration::from_millis(2300);
@@ -193,6 +193,24 @@ fn parse_description(xml: &str, announcement: &Announcement) -> Option<Vec<Devic
                     })
                     .max_by_key(|(version, _, _)| *version)
                     .map(|(_, service, url)| (service, url))?;
+                let rendering = services
+                    .children()
+                    .filter(|node| node.has_tag_name("service"))
+                    .filter_map(|node| {
+                        let service = text(node, "serviceType")?;
+                        let version = service.strip_prefix(RENDERING_CONTROL)?.parse::<u32>().ok()?;
+                        if version == 0 {
+                            return None;
+                        }
+                        let path = text(node, "controlURL")?;
+                        let url = local_url(base.join(path).ok()?, announcement.address)?;
+                        Some((version, service, url))
+                    })
+                    .max_by_key(|(version, _, _)| *version);
+                let (rendering_service, rendering_control_url) = match rendering {
+                    Some((_, service, url)) => (Some(service.to_owned()), Some(url)),
+                    None => (None, None),
+                };
                 Some(Device {
                     name: text(device, "friendlyName")?.to_owned(),
                     address: IpAddr::V4(announcement.address),
@@ -200,6 +218,8 @@ fn parse_description(xml: &str, announcement: &Announcement) -> Option<Vec<Devic
                     local: announcement.local,
                     control_url,
                     service: service.to_owned(),
+                    rendering_control_url,
+                    rendering_service,
                 })
             })
             .collect(),

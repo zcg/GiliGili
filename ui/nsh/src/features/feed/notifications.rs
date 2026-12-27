@@ -1,27 +1,36 @@
 mod actions;
+mod share;
+pub(in crate::features) use share::share_modal;
+use std::sync::{Arc, Mutex};
 use ui_nsh_widgets::{messages as workspace, rich_text::Run as RichRun};
 
 use super::*;
 use crate::kit::{
     ScrollableTabs,
-    controls::{ButtonVariant, button, pill_button},
-    focus::focus_card_chrome,
+    controls::{self, ButtonVariant, button, pill_button},
+    focus::{focus_card_chrome, focus_ring_only},
     navigation::{toolbar, toolbar_button},
 };
 use crate::picker::Picker;
 use app_core::messages::{
     MessageTarget, NoticeKind, NoticeSubject, Notification, SessionGroup, UnreadCounts,
 };
-use mobile_client::messages::Command;
-use mobile_client::messages::{self, Action, Cursor as MessageCursor, Page as MessagePage, Row};
+use mobile_client::messages::{
+    self, Action, Command, Cursor as MessageCursor, Page as MessagePage, Row, SessionFilter,
+};
+use nsh_core::notifications::{Notification as SystemNotification, NotificationPermission};
 use std::num::NonZeroU64;
+
+const NOTIFICATION_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Clone, Copy)]
 pub(super) struct Badges {
     incoming: Signal<UnreadCounts>,
     counts: Memo<UnreadCounts>,
     pub(super) total: Memo<u64>,
+    tracker: Stored<Arc<Mutex<messages::UnreadTracker>>>,
     request: Task,
+    poll: Task,
 }
 
 fn unread_total(counts: UnreadCounts) -> u64 {
@@ -39,38 +48,110 @@ impl Badges {
             incoming,
             counts,
             total: computed(move || {
+                if shell.tv {
+                    return 0;
+                }
                 let counts = counts.get();
-                unread_total(counts).saturating_add(if !shell.tv {
-                    counts.conversations
-                } else {
-                    0
-                })
+                unread_total(counts).saturating_add(counts.conversations)
             }),
+            tracker: stored(Arc::new(Mutex::new(messages::UnreadTracker::default()))),
             request: Task::new(),
+            poll: Task::new(),
         };
         effect(move || {
             let _ = shell.identity_epoch.get();
             badges.request.cancel();
+            badges
+                .tracker
+                .replace(Arc::new(Mutex::new(messages::UnreadTracker::default())));
             incoming.set(UnreadCounts::default());
+            if !shell.tv {
+                close_all_notifications();
+                set_badge(0);
+            }
             if lifecycle() == Lifecycle::Active {
                 badges.refresh(shell);
+            }
+        });
+        effect(move || {
+            let active = lifecycle() == Lifecycle::Active;
+            let enabled = !shell.tv && shell.preferences.with(|p| p.system_notifications);
+            badges.poll.cancel();
+            if !shell.tv && !enabled {
+                set_badge(0);
+            }
+            if active && enabled {
+                badges.refresh(shell);
+                badges.poll.start(async move {
+                    loop {
+                        timer(NOTIFICATION_POLL_INTERVAL).await;
+                        if lifecycle() != Lifecycle::Active
+                            || !shell.preferences.with_untracked(|p| p.system_notifications)
+                        {
+                            break;
+                        }
+                        badges.refresh(shell);
+                    }
+                });
             }
         });
         badges
     }
 
     fn refresh(self, shell: Shell) {
+        if shell.tv {
+            return;
+        }
+        let prefs = shell.preferences.get_untracked();
+        let emit_alerts = !shell.tv && prefs.system_notifications;
+        let tracker = self.tracker.get();
+        let epoch = shell.identity_epoch.get_untracked();
         shell.load(
             self.request,
             Priority::Background,
-            |app| {
-                let Some(client) = app.selected_messages_client()? else {
-                    return Ok(UnreadCounts::default());
-                };
-                client.unread()
+            move |app| {
+                let mut guard = tracker
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.poll(app, prefs.badges, emit_alerts)
             },
             move |result| match result {
-                Ok(counts) => self.incoming.set(counts),
+                Ok((counts, alerts)) => {
+                    if epoch != shell.identity_epoch.get_untracked() {
+                        return;
+                    }
+                    self.incoming.set(counts);
+                    if !shell.tv {
+                        let current_prefs = shell.preferences.get_untracked();
+                        if current_prefs.system_notifications {
+                            let badge = self.total.get_untracked().min(u64::from(u32::MAX)) as u32;
+                            set_badge(badge);
+                            if !alerts.is_empty() {
+                                let preview_body = current_prefs.badges.notification_preview;
+                                shell.owner.run(|| {
+                                    spawn(async move {
+                                        if notification_permission().await
+                                            != NotificationPermission::Granted
+                                        {
+                                            return;
+                                        }
+                                        for alert in alerts {
+                                            let body = alert.format_body(preview_body);
+                                            let _ = show_notification(SystemNotification::new(
+                                                alert.id,
+                                                alert.title,
+                                                body,
+                                            ))
+                                            .await;
+                                        }
+                                    });
+                                });
+                            }
+                        } else {
+                            set_badge(0);
+                        }
+                    }
+                }
                 Err(error) => log::warn!("notification badges: {}", error.diagnostic()),
             },
         );
@@ -102,6 +183,11 @@ struct Panel {
     emotes: Signal<messages::Emotes>,
     parent: Option<Stored<Panel>>,
     detail_menu: Stored<bool>,
+    contacts_open: Signal<bool>,
+    report_target: Signal<Option<actions::ReportTarget>>,
+    emote_open: Signal<bool>,
+    chat_emotes: Signal<Option<Result<Rc<Vec<app_core::comments::Emote>>, String>>>,
+    chat_emote_request: Task,
 
     shell: Shell,
     rail: PageRail,
@@ -131,6 +217,7 @@ struct Panel {
 pub(super) fn page(
     b: Browser,
     peer: Option<NonZeroU64>,
+    initial_notice: Option<NoticeKind>,
     close: impl Fn() + Copy + 'static,
 ) -> View {
     let shell = b.shell;
@@ -142,7 +229,19 @@ pub(super) fn page(
         let current = selected.get()?;
         inbox_rows.with(|rows| rows.iter().position(|row| row.opens(&current)))
     });
-    let root_page = signal(if inbox {
+    let initial_tab = match initial_notice {
+        Some(kind) => {
+            NoticeKind::ALL
+                .iter()
+                .position(|k| *k == kind)
+                .unwrap_or_default()
+                + usize::from(inbox)
+        }
+        None => 0,
+    };
+    let root_page = signal(if let Some(kind) = initial_notice {
+        MessagePage::Notices(kind)
+    } else if inbox {
         MessagePage::Inbox(SessionGroup::MAIN)
     } else {
         MessagePage::Notices(NoticeKind::Reply)
@@ -152,7 +251,10 @@ pub(super) fn page(
         c.is_tablet()
             && c.content_width() >= 840.
             && c.safe_width() > c.safe_height()
-            && matches!(root_page.get(), MessagePage::Inbox(_))
+            && matches!(
+                root_page.get(),
+                MessagePage::Inbox(_) | MessagePage::Assistant
+            )
             && peer.is_none()
     });
     let p = Panel {
@@ -162,6 +264,11 @@ pub(super) fn page(
         selected_index,
         parent: None,
         detail_menu: stored(false),
+        contacts_open: signal(false),
+        report_target: signal_with(None, SignalEquals::Never),
+        emote_open: signal(false),
+        chat_emotes: signal_with(None, SignalEquals::Never),
+        chat_emote_request: Task::new(),
 
         browser: stored(b),
         page: root_page,
@@ -178,7 +285,7 @@ pub(super) fn page(
         shell,
         rail: PageRail::new(Some(b), Primary::Notifications, || false),
         badges: b.notices,
-        tab: signal(0),
+        tab: signal(initial_tab),
         rows: inbox_rows,
         next: stored(None),
         state: signal(State::Loading),
@@ -223,18 +330,32 @@ pub(super) fn page(
             );
         }
     });
-    let initial = stored(peer);
+    let self_chat_closed = stored(false);
     effect(move || {
         let _ = shell.identity_epoch.get();
         untracked(move || {
             emote_request.cancel();
+            p.chat_emote_request.cancel();
             requested.replace(false);
             p.emotes.set(messages::Emotes::new());
+            p.chat_emotes.set(None);
+            p.emote_open.set(false);
+            p.contacts_open.set(false);
+            p.report_target.set(None);
             p.stack.with(Vec::clear);
             p.owner.set(None);
             p.sending.set(false);
+            if let Some(uid) = peer
+                && b.main_uid() == Some(uid)
+            {
+                if !self_chat_closed.replace(true) {
+                    b.notify("无法给自己发私信");
+                    close();
+                }
+                return;
+            }
             p.reset_page();
-            if let Some(uid) = initial.replace(None) {
+            if let Some(uid) = peer {
                 p.selected.set(Some(MessagePage::Chat(
                     app_core::messages::ConversationId::Direct(uid),
                     b.creator.title(uid),
@@ -242,10 +363,24 @@ pub(super) fn page(
             }
         });
     });
+    if let Some(uid) = peer {
+        effect(move || {
+            if (b.main_uid() == Some(uid) || chat.owner.get() == Some(uid))
+                && !self_chat_closed.replace(true)
+            {
+                untracked(move || {
+                    b.notify("无法给自己发私信");
+                    close();
+                });
+            }
+        });
+    }
     effect(move || {
+        let _ = shell.identity_epoch.get();
         let selected = p.selected.get();
         untracked(move || {
             dismiss_keyboard();
+            chat.emote_open.set(false);
             chat.draft.set(String::new());
             chat.status.set(String::new());
             if let Some(page) = selected {
@@ -299,26 +434,32 @@ pub(super) fn page(
         }
     };
     on_back_press(move || {
-        if p.account.get_untracked() || b.gallery.visible() {
+        if p.account.get_untracked()
+            || b.gallery.visible()
+            || p.contacts_open.get_untracked()
+            || p.report_target.with_untracked(Option::is_some)
+        {
             return false;
         }
         back();
         true
     });
-    on_host_event("giligili.key", move |event| {
-        if p.account.get_untracked() || b.gallery.visible() || lifecycle() == Lifecycle::Background
+    shell.on_key(move |key| {
+        if p.account.get_untracked()
+            || b.gallery.visible()
+            || p.contacts_open.get_untracked()
+            || p.report_target.with_untracked(Option::is_some)
+            || lifecycle() == Lifecycle::Background
         {
             return;
         }
-        if let Some(key) = event.as_str() {
-            shell.note_key_event(key);
-            if p.menu.get_untracked() {
-                p.picker.key(key, move || p.dismiss_menu(), choose);
-            } else if key == "back" {
-                back()
-            } else {
-                if single() { chat } else { p }.key(step_key(key, false), close)
-            }
+        shell.note_key_event(key);
+        if p.menu.get_untracked() {
+            p.picker.key(key, move || p.dismiss_menu(), choose);
+        } else if key == "back" {
+            back()
+        } else {
+            if single() { chat } else { p }.key(step_key(key, false), close)
         }
     });
     view()
@@ -498,7 +639,90 @@ pub(super) fn page(
                                                     })
                                                 })
                                                 .child(when(
-                                                    move || p.nested(),
+                                                    move || {
+                                                        inbox
+                                                            && p.tab.get() == 0
+                                                            && !single()
+                                                            && !matches!(p.state.get(), State::Guest)
+                                                    },
+                                                    move || {
+                                                        let chips = view()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(6.))
+                                                            .children(
+                                                                SessionFilter::ALL
+                                                                    .into_iter()
+                                                                    .enumerate()
+                                                                    .map(|(idx, filter)| {
+                                                                        controls::pill_button(
+                                                                            ctx,
+                                                                            None,
+                                                                            filter.label(),
+                                                                            || false,
+                                                                            move || {
+                                                                                p.page.with(|pg| {
+                                                                                    SessionFilter::from_page(pg)
+                                                                                        == Some(filter)
+                                                                                })
+                                                                            },
+                                                                            move || {
+                                                                                shell.note_touch_input();
+                                                                                p.select_session_filter(filter);
+                                                                            },
+                                                                        )
+                                                                        .test_id(&format!(
+                                                                            "session-filter-{idx}"
+                                                                        ))
+                                                                    }),
+                                                            );
+                                                        view()
+                                                            .test_id("notifications-session-filters")
+                                                            .w_full()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(6.))
+                                                            .px(px(10.))
+                                                            .py(px(6.))
+                                                            .border_b_1()
+                                                            .border_color(tokens::hairline)
+                                                            .child(
+                                                                view()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .overflow_hidden()
+                                                                    .child(
+                                                                        scroll()
+                                                                            .horizontal()
+                                                                            .scrollbar(false)
+                                                                            .w_full()
+                                                                            .child(chips),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                controls::pill_button(
+                                                                    ctx,
+                                                                    Some(PROFILE),
+                                                                    "通讯录",
+                                                                    || false,
+                                                                    || false,
+                                                                    move || {
+                                                                        shell.note_touch_input();
+                                                                        p.contacts_open.set(true);
+                                                                    },
+                                                                )
+                                                                .test_id("notifications-contacts"),
+                                                            )
+                                                    },
+                                                ))
+                                                .child(when(
+                                                    move || {
+                                                        p.nested()
+                                                            && p.page.with(|pg| {
+                                                                SessionFilter::from_page(pg)
+                                                                    .is_none()
+                                                            })
+                                                    },
                                                     move || {
                                                         label(
                                                             move || {
@@ -589,6 +813,20 @@ pub(super) fn page(
         .child(when(p.menu, move || {
             p.picker.view(move || p.dismiss_menu(), choose)
         }))
+        .child(when(p.contacts_open, move || {
+            share::contacts_sheet(
+                shell,
+                move || p.contacts_open.set(false),
+                move |id, name| {
+                    p.open(Action::Open(MessagePage::Chat(id, name)));
+                },
+            )
+        }))
+        .child(dynamic(move || {
+            p.report_target
+                .get()
+                .map(|target| untracked(move || p.report_sheet(target)))
+        }))
         .child(when(p.account, move || {
             account::scoped_page(
                 shell,
@@ -610,10 +848,19 @@ impl Panel {
     }
 
     fn selected_avatar(self) -> Option<String> {
-        self.with_selected_row(|row| match row {
-            Row::Item(item) => item.avatar.clone(),
-            Row::Notice(_) => None,
-        })?
+        if let Some(avatar) = self
+            .with_selected_row(|row| match row {
+                Row::Item(item) => item.avatar.clone(),
+                Row::Notice(_) => None,
+            })
+            .flatten()
+        {
+            return Some(avatar);
+        }
+        if let Some(MessagePage::Chat(id, _)) = self.selected.get() {
+            return self.browser.get().creator.avatar(id.uid());
+        }
+        None
     }
 
     fn focused(self, focus: Focus) -> bool {
@@ -637,6 +884,22 @@ impl Panel {
         } else {
             MessagePage::Notices(NoticeKind::ALL[i])
         }
+    }
+
+    fn select_session_filter(self, filter: SessionFilter) {
+        if let Some(parent) = self.parent {
+            return parent.get().select_session_filter(filter);
+        }
+        let target = filter.page();
+        if self.page.get_untracked() == target {
+            return;
+        }
+        self.tab.set(0);
+        self.stack.with(Vec::clear);
+        if target != MessagePage::Inbox(SessionGroup::MAIN) {
+            self.stack.with(|stack| stack.push(target));
+        }
+        self.reset_page();
     }
 
     fn select(self, i: usize) {
@@ -976,26 +1239,20 @@ impl Panel {
                         .child(Notice::Error.inline(ctx, message))
                         .child(pill_button(ctx, None, "重试", focused, || false, press)),
                 ),
-                _ if self.has_action() => Some(
-                    view().items_center().py(px(5.)).child(
-                        view()
-                            .border_1()
-                            .border_color(tokens::BORDER)
-                            .rounded(px(18.))
-                            .child(pill_button(
-                                ctx,
-                                None,
-                                if self.page.get().chronological() {
-                                    "更早的消息"
-                                } else {
-                                    "加载更多"
-                                },
-                                focused,
-                                || false,
-                                press,
-                            )),
-                    ),
-                ),
+                _ if self.has_action() => Some(view().items_center().py(px(5.)).child(button(
+                    ctx,
+                    None,
+                    if self.page.get().chronological() {
+                        "更早的消息"
+                    } else {
+                        "加载更多"
+                    },
+                    ButtonVariant::Outlined,
+                    focused,
+                    || false,
+                    || true,
+                    press,
+                ))),
                 _ if !history => Some(view().items_center().py(px(14.)).child(label(
                     "已加载全部",
                     12.,
@@ -1074,8 +1331,10 @@ impl Panel {
                     content,
                     timestamp,
                     outgoing,
+                    system,
                     cover,
                     runs,
+                    system_segments,
                     ..
                 } = *item;
                 let avatar = self.selected_avatar();
@@ -1088,19 +1347,41 @@ impl Panel {
                     Some(Action::Image(p)) => Some(p.url.clone()),
                     _ => None,
                 };
+                let body = if system {
+                    if !system_segments.is_empty() && !ctx.get_untracked().is_tv() {
+                        system_segments
+                            .into_iter()
+                            .map(|segment| match segment {
+                                app_core::messages::SystemNoticeSegment::Link { label, target } => {
+                                    RichRun::link(label, target)
+                                }
+                                other => RichRun::Plain(other.text().to_owned()),
+                            })
+                            .collect()
+                    } else if content.is_empty() {
+                        vec![]
+                    } else {
+                        vec![RichRun::Plain(content)]
+                    }
+                } else if picture.is_none() {
+                    inline_runs(content, runs)
+                } else {
+                    vec![]
+                };
+                let outgoing = outgoing && !system;
                 let card = workspace::Bubble {
                     outgoing,
-                    name: (!outgoing && self.page.with(|p| p.title() != title)).then_some(title),
-                    avatar: if outgoing { None } else { avatar },
+                    system,
+                    name: (!system && !outgoing && self.page.with(|p| p.title() != title))
+                        .then_some(title),
+                    avatar: if system || outgoing { None } else { avatar },
                     timestamp: show_time.then_some(timestamp),
                     cover,
-                    body: if picture.is_none() {
-                        inline_runs(content, runs)
-                    } else {
-                        vec![]
-                    },
+                    body,
                     image: picture,
-                    hint: if matches!(action, Some(Action::Target(MessageTarget::Web(_)))) {
+                    hint: if !system
+                        && matches!(action, Some(Action::Target(MessageTarget::Web(_))))
+                    {
                         "在浏览器打开 ↗".into()
                     } else {
                         String::new()
@@ -1114,7 +1395,11 @@ impl Panel {
                     14.,
                     move |target| self.open(Action::Target(target)),
                 );
-                focus_card_chrome(card, ctx, focused, tokens::radius::SM)
+                if system {
+                    focus_ring_only(card, ctx, focused, tokens::radius::SM)
+                } else {
+                    focus_card_chrome(card, ctx, focused, tokens::radius::SM)
+                }
             }
         };
         let card = if let Some(action) = action {

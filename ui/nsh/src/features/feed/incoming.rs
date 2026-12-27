@@ -63,15 +63,28 @@ pub(super) fn listen(browser: Browser) {
     });
 }
 
+fn supported_on_tv(target: &Target) -> bool {
+    !matches!(
+        target,
+        Target::Reading(_)
+            | Target::Note(_)
+            | Target::Social(mobile_client::social::Link::Topic(_))
+    )
+}
+
 impl Inbox {
     fn receive(self, text: String) {
         self.pending.set(None);
+        let tv = self.browser.shell.tv;
         self.browser.shell.load(
             self.request,
             Priority::Interactive,
             move |_| Ok(parse(&text)),
             move |result| {
                 self.pending.set(Some(match result {
+                    Ok(Some(Incoming::Content(target))) if tv && !supported_on_tv(&target) => {
+                        Prompt::Unsupported
+                    }
                     Ok(Some(share)) => Prompt::Preview(share),
                     Ok(None) => Prompt::Unsupported,
                     Err(_) => Prompt::Failed,
@@ -107,7 +120,11 @@ impl Inbox {
                 .cancel("cancel", "关闭"),
             Prompt::Unsupported => base
                 .title("未识别到支持的链接")
-                .description("请分享哔哩哔哩的视频、剧集、直播、空间、话题或图文链接。")
+                .description(if self.browser.shell.tv {
+                    "请分享哔哩哔哩的视频、剧集、直播或空间链接。"
+                } else {
+                    "请分享哔哩哔哩的视频、剧集、直播、空间、话题或图文链接。"
+                })
                 .cancel("cancel", "关闭"),
         };
         let answer = dialog.show();
@@ -132,12 +149,14 @@ impl Inbox {
 
     fn resolve(self, link: ShortLink) {
         self.pending.set(Some(Prompt::Resolving));
+        let tv = self.browser.shell.tv;
         self.browser.shell.load(
             self.request,
             Priority::Interactive,
             move |app| link.resolve(app),
             move |result| {
                 self.pending.set(Some(match result {
+                    Ok(target) if tv && !supported_on_tv(&target) => Prompt::Unsupported,
                     Ok(target) => Prompt::Preview(Incoming::Content(target)),
                     Err(RequestError::Unavailable(_)) => Prompt::Unsupported,
                     Err(_) => Prompt::Failed,

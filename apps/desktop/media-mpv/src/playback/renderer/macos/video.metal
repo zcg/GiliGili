@@ -16,6 +16,7 @@ kernel void transform_plane(texture2d<float, access::read> input [[texture(0)]],
                             constant uint2 &transform [[buffer(0)]],
                             uint2 p [[thread_position_in_grid]]) {
     uint2 size(output.get_width(), output.get_height());
+    if (p.x >= size.x || p.y >= size.y) return;
     output.write(input.read(source_pixel(p, size, transform)), p);
 }
 
@@ -65,6 +66,7 @@ kernel void tone_map(texture2d<float> luma [[texture(0)]],
                      constant float4 &params [[buffer(2)]],
                      uint2 p [[thread_position_in_grid]]) {
     uint2 size(out_y.get_width(), out_y.get_height());
+    if (p.x >= size.x || p.y >= size.y) return;
     uint2 q = source_pixel(p, size, transform);
     float2 uv = (float2(q) + 0.5 - params.xy) / float2(luma.get_width(), luma.get_height());
     float4 yuv = float4(luma.read(q).r, chroma.sample(linear_filter, uv).rg, 1);
@@ -131,7 +133,9 @@ kernel void dolby_vision(texture2d<float> luma [[texture(0)]],
                          constant DolbyVision &dv [[buffer(1)]],
                          constant float4 &params [[buffer(2)]],
                          uint2 p [[thread_position_in_grid]]) {
-    uint2 q = source_pixel(p, uint2(out_y.get_width(), out_y.get_height()), transform);
+    uint2 size(out_y.get_width(), out_y.get_height());
+    if (p.x >= size.x || p.y >= size.y) return;
+    uint2 q = source_pixel(p, size, transform);
     float2 uv = (float2(q) + 0.5 - params.xy) / float2(luma.get_width(), luma.get_height());
     float3 signal = float3(luma.read(q).r, chroma.sample(linear_filter, uv).rg) * (65535.0f/65536.0f);
     float3 mapped = reshape(signal, dv.curves) - float3(dv.offset);
@@ -209,6 +213,7 @@ float2 chroma_from_luma(texture2d<float> luma, texture2d<float> chroma, uint2 p,
 kernel void weak_deband(texture2d<float, access::read> src [[texture(0)]],
                         texture2d<float, access::write> dst [[texture(1)]],
                         uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= dst.get_width() || p.y >= dst.get_height()) return;
     uint seed = p.x * 1664525u + p.y * 1013904223u;
     seed = (seed ^ (seed >> 16)) * 2246822519u;
     float angle = float(seed & 65535u) * (6.2831853f / 65536.0f);
@@ -243,6 +248,7 @@ kernel void sharpen_luma(texture2d<float> src [[texture(0)]],
                          constant uint2 &transform [[buffer(0)]],
                          uint2 p [[thread_position_in_grid]]) {
     uint2 size(dst.get_width(), dst.get_height());
+    if (p.x >= size.x || p.y >= size.y) return;
     dst.write(float4(cas_luma(src, source_pixel(p, size, transform))), p);
 }
 
@@ -252,6 +258,7 @@ kernel void sharpen_color(texture2d<float> luma [[texture(0)]],
                           constant float4 *matrix [[buffer(0)]],
                           constant float4 &params [[buffer(1)]],
                           uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= dst.get_width() || p.y >= dst.get_height()) return;
     float y = cas_luma(luma, p);
     float2 uv = chroma_from_luma(luma, chroma, p, params.xy, luma.read(p).r);
     float4 signal(y, uv, 1);
@@ -266,6 +273,7 @@ kernel void convert_yuv(texture2d<float> luma [[texture(0)]],
                         constant float4 *matrix [[buffer(0)]],
                         constant float4 &params [[buffer(1)]],
                         uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= output.get_width() || p.y >= output.get_height()) return;
     float y = luma.read(p).r;
     float2 uv;
     if (params.w) {
@@ -286,6 +294,7 @@ kernel void convolve(texture2d<half, access::read> input [[texture(0)]],
                      constant half4 *weights [[buffer(0)]],
                      constant float &first [[buffer(1)]],
                      uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= output.get_width() || p.y >= output.get_height()) return;
     int2 end = int2(input.get_width(), input.get_height()) - 1;
     half4 sum = weights[first != 0 ? 36 : 72];
     for (int i = 0; i < 9; ++i) {
@@ -330,6 +339,7 @@ kernel void project_rgb(array<texture2d<half, access::read>, 7> layers [[texture
                         texture2d<half, access::write> residual [[texture(7)]],
                         constant half4 *weights [[buffer(0)]],
                         uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= residual.get_width() || p.y >= residual.get_height()) return;
     residual.write(projection(layers, weights, p), p);
 }
 
@@ -341,6 +351,7 @@ kernel void restore_anime(texture2d<float> luma [[texture(0)]],
                           constant float4 *matrix [[buffer(0)]],
                           constant float &mirrored [[buffer(1)]],
                           uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= out_uv.get_width() || p.y >= out_uv.get_height()) return;
     float3 coeff(-matrix[1].z / matrix[0].z, 1, -matrix[1].y / matrix[2].y);
     coeff /= coeff.r + coeff.g + coeff.b;
     float2 delta = 0;
@@ -364,6 +375,7 @@ kernel void project(texture2d<float> luma [[texture(0)]],
                     constant float2 &params [[buffer(0)]],
                     constant half4 *weights [[buffer(1)]],
                     uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= luma.get_width() || p.y >= luma.get_height()) return;
     half4 sum = projection(layers, weights, p);
     write_block(luma, out_y, params, float4(sum), p);
 }
@@ -373,6 +385,7 @@ kernel void upscale(texture2d<float> luma [[texture(0)]],
                     texture2d<half, access::read> residual [[texture(2)]],
                     constant float2 &params [[buffer(0)]],
                     uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= residual.get_width() || p.y >= residual.get_height()) return;
     write_block(luma, out_y, params, float4(residual.read(p)), p);
 }
 
@@ -389,6 +402,7 @@ kernel void spatial(texture2d<float> luma [[texture(0)]],
                     constant float4 &params [[buffer(0)]],
                     uint2 p [[thread_position_in_grid]]) {
     uint2 size(out_y.get_width(), out_y.get_height());
+    if (p.x >= size.x || p.y >= size.y) return;
     int2 source(luma.get_width(), luma.get_height());
     float2 pos = (float2(p) + 0.5) * float2(source) / float2(size) - 0.5;
     int2 base = int2(floor(pos));
@@ -421,6 +435,7 @@ kernel void restore_color(texture2d<float> luma [[texture(0)]],
                           constant float4 &params [[buffer(0)]],
                           uint2 p [[thread_position_in_grid]]) {
     uint2 size(out_y.get_width(), out_y.get_height());
+    if (p.x >= size.x || p.y >= size.y) return;
     float2 source(luma.get_width(), luma.get_height());
     float2 uv = (float2(p) + 0.5) / float2(size);
     float4 local = luma.gather(linear_filter, uv);
@@ -445,6 +460,7 @@ kernel void luma_features(texture2d<float> luma [[texture(0)]],
                           constant half4 *weights [[buffer(0)]],
                           constant uint &quality [[buffer(1)]],
                           uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= output.get_width() || p.y >= output.get_height()) return;
     int2 end = int2(luma.get_width(), luma.get_height()) - 1;
     int n = quality ? 3 : 5;
     half4 result = weights[0];
@@ -462,6 +478,7 @@ kernel void luma_layer(array<texture2d<half, access::read>,4> input [[texture(0)
                        constant half4 *weights [[buffer(0)]],
                        constant uint3 &params [[buffer(1)]],
                        uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= output.get_width() || p.y >= output.get_height()) return;
     int2 end = int2(output.get_width(), output.get_height()) - 1;
     bool art = params.x != 0;
     uint layer = params.y;
@@ -491,6 +508,7 @@ kernel void luma_output(texture2d<float> luma [[texture(0)]],
                         texture2d<float, access::write> out_uv [[texture(4)]],
                         constant float4 &params [[buffer(0)]],
                         uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= out_uv.get_width() || p.y >= out_uv.get_height()) return;
     float2 uv = chroma_from_luma(luma, chroma, p, params.xy, luma.read(p).r);
     uint2 dst = p;
     if (params.z) dst.x = luma.get_width()-1-p.x;
@@ -511,6 +529,7 @@ kernel void easu(texture2d<float> luma [[texture(0)]],
                  constant float4 &params [[buffer(0)]],
                  uint2 p [[thread_position_in_grid]]) {
     uint2 size(out_y.get_width(),out_y.get_height());
+    if (p.x >= size.x || p.y >= size.y) return;
     int2 source(luma.get_width(),luma.get_height());
     float2 pos = (float2(p)+0.5)*float2(source)/float2(size)-0.5;
     float2 f = fract(pos);
@@ -557,6 +576,7 @@ kernel void easu(texture2d<float> luma [[texture(0)]],
 kernel void rcas(texture2d<float> input [[texture(0)]],
                  texture2d<float, access::write> output [[texture(1)]],
                  uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= output.get_width() || p.y >= output.get_height()) return;
     int2 end(input.get_width()-1,input.get_height()-1);
     float center = input.read(p).r;
     float low = 1, high = 0, sum = 0;

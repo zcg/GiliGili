@@ -10,7 +10,7 @@ use ui_core::services::LocalHistory;
 
 use super::{DetailView, fullscreen::HoldTrigger, input::Direction};
 
-const DOUBLE_CLICK_DELAY: Duration = Duration::from_millis(500);
+const DOUBLE_CLICK_DELAY: Duration = Duration::from_millis(200);
 
 pub(super) struct PendingStageClick {
     direction: Option<Direction>,
@@ -131,7 +131,7 @@ impl DetailView {
             }
             return;
         }
-        if double_click && self.pending_stage_click.is_none() {
+        if double_click && self.media.audio_only {
             return;
         }
         if let Some(pending) = self.pending_stage_click.take() {

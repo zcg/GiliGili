@@ -82,6 +82,7 @@ pub fn modal_backdrop(
         .absolute()
         .inset_0()
         .bg(color)
+        .on_wheel(|_: &WheelEvent| {})
         .child(view().absolute().inset_0().on_press(on_dismiss))
 }
 
@@ -221,6 +222,7 @@ pub fn sheet_surface(panel: View, layout: Memo<SheetLayout>, drawer_radius: f32)
     panel
         .flex_col()
         .overflow_hidden()
+        .on_press(|| {})
         .w(move || px(layout.get().width))
         .h(move || px(layout.get().height))
         .rounded_t(move || px(if bottom() { tokens::radius::SHEET } else { 0. }))
@@ -241,7 +243,7 @@ pub fn drag_handle() -> View {
                 .w(px(36.))
                 .h(px(4.))
                 .rounded_full()
-                .bg(rgb(0xffffff).opacity(0.20)),
+                .bg(move || tokens::INK.rgba().opacity(0.22)),
         )
 }
 
@@ -429,7 +431,7 @@ pub fn styled_row(
         }));
 
     focus_chrome(base, ctx, focused, selected, move || {
-        ctx.get().controls().radii.medium
+        ctx.get().controls().radii.small
     })
 }
 
@@ -477,6 +479,7 @@ pub fn sheet_key(
 
 pub fn popover_surface(panel: View) -> View {
     panel
+        .on_press(|| {})
         .bg(move || tokens::POPOVER.rgba().opacity(0.98))
         .rounded(px(10.))
         .shadow([BoxShadow {

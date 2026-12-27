@@ -17,6 +17,7 @@ use mobile_client::{
 
 use super::*;
 use crate::{
+    kit::controls::{SegmentedControl, SegmentedItem},
     picker::{Choice, Picker},
     tokens::{self, TypeScale},
 };
@@ -38,40 +39,46 @@ pub(super) fn controls(route: &Browse) -> Option<(usize, usize)> {
         Home::Ranking | Home::Weekly => Some((0, usize::from(!route.portrait()))),
         Home::Anime => Some((
             match route {
-                Browse::Channel(Channel::Today | Channel::Schedule { .. }) => 1,
+                Browse::Channel(Channel::Following(_)) => 1,
+                Browse::Channel(Channel::Today | Channel::Schedule { .. }) => 2,
+                Browse::Channel(Channel::Index(..)) => 3,
+                _ => 0,
+            },
+            3,
+        )),
+        Home::Film => Some((
+            match route {
+                Browse::Channel(Channel::Following(_)) => 1,
                 Browse::Channel(Channel::Index(..)) => 2,
                 _ => 0,
             },
             2,
         )),
-        Home::Film => Some((usize::from(matches!(route, Browse::Channel(_))), 1)),
         _ => None,
     }
 }
 
+fn phone_live_index(section: LiveSection) -> usize {
+    match section {
+        LiveSection::Following => 0,
+        LiveSection::Hot => 1,
+        LiveSection::All | LiveSection::Area { .. } => 2,
+    }
+}
+
 pub(super) fn focus_range(b: Browser, route: &Browse) -> Option<(usize, usize)> {
-    if let Browse::Live(section, _) = route
-        && b.shell.policy_untracked().is_tablet()
-    {
-        return Some((section.tab() as usize, LiveTab::TABS.len() - 1));
+    if let Browse::Live(section, _) = route {
+        return Some(if b.shell.family == UiFamily::LargeScreen {
+            (section.tab() as usize, LiveTab::TABS.len() - 1)
+        } else {
+            (phone_live_index(*section), 2)
+        });
     }
     let (active, last) = controls(route)?;
     if b.shell.family == UiFamily::LargeScreen
         && matches!(route.tab(), Some(Home::Ranking | Home::Weekly))
     {
         return None;
-    }
-    if b.shell.family == UiFamily::LargeScreen
-        && matches!(route.tab(), Some(Home::Anime | Home::Film))
-    {
-        let active = if matches!(route, Browse::Channel(Channel::Following(_))) {
-            1
-        } else if active > 0 {
-            active + 1
-        } else {
-            0
-        };
-        return Some((active, last + 1));
     }
     Some((active, last))
 }
@@ -139,8 +146,40 @@ fn select(b: Browser, tab: Home, index: usize) {
         (Home::Ranking | Home::Weekly, 1) => return b.offer_queue(None),
         (Home::Ranking, _) => Directory::Ranks,
         (Home::Weekly, _) => Directory::Weeks,
-        (Home::Anime | Home::Film, 0) => return b.go(Browse::Home(tab)),
-        (Home::Anime, 1) => Directory::Calendar,
+        (Home::Anime | Home::Film, 0) => {
+            let target = Browse::Home(tab);
+            if b.route.get_untracked() != target {
+                b.go(target);
+            }
+            return;
+        }
+        (Home::Anime | Home::Film, 1) => {
+            let kind = if tab == Home::Anime {
+                BrowseKind::Anime
+            } else {
+                BrowseKind::Film
+            };
+            if matches!(
+                b.route.get_untracked(),
+                Browse::Channel(Channel::Following(query)) if query.kind == kind
+            ) {
+                return;
+            }
+            let previous = b.previous.with(|stack| {
+                stack
+                    .iter()
+                    .find(|page| {
+                        matches!(
+                            page.grid.route,
+                            Browse::Channel(Channel::Following(query)) if query.kind == kind
+                        )
+                    })
+                    .map(|page| page.grid.route.clone())
+            });
+            b.go(previous.unwrap_or_else(|| channel_route(tab, 1)));
+            return;
+        }
+        (Home::Anime, 2) => Directory::Calendar,
         (Home::Anime, _) => Directory::Index(IndexCategory::Anime),
         (Home::Film, _) => Directory::Index(match b.route.get_untracked() {
             Browse::Channel(Channel::Index(category, _)) => category,
@@ -160,7 +199,7 @@ pub(super) fn open(b: Browser) {
             b,
             tab,
             if matches!(tab, Home::Anime | Home::Film) {
-                active.max(1)
+                active.max(2)
             } else {
                 active
             },
@@ -170,14 +209,17 @@ pub(super) fn open(b: Browser) {
 
 fn label_for(route: &Browse, i: usize) -> String {
     match route {
-        Browse::Channel(Channel::Schedule { label, .. }) if i == 1 => label.clone(),
-        Browse::Channel(Channel::Index(IndexCategory::Film(kind), _)) if i == 1 => {
+        Browse::Channel(Channel::Schedule { label, .. }) if i == 2 => label.clone(),
+        Browse::Channel(Channel::Index(IndexCategory::Film(kind), _)) if i == 2 => {
             format!("{}  ·  索引", kind.label())
         }
         _ => match (route.tab(), i) {
-            (Some(Home::Film), 1) => "影视索引",
-            (Some(Home::Anime), 1) => "时间表",
-            (Some(Home::Anime), 2) => "分类索引",
+            (Some(Home::Anime | Home::Film), 0) => "精选",
+            (Some(Home::Anime), 1) => "我的追番",
+            (Some(Home::Film), 1) => "我的追剧",
+            (Some(Home::Anime), 2) => "时间表",
+            (Some(Home::Anime), 3) => "分类索引",
+            (Some(Home::Film), 2) => "影视索引",
             _ => "推荐",
         }
         .to_owned(),
@@ -204,7 +246,14 @@ pub(super) fn bar(b: Browser) -> View {
         .flex_none()
         .items_center()
         .test_id("channel-bar")
-        .h(px(48.))
+        .h(move || {
+            let p = ctx.get();
+            px(if p.is_phone() && !b.geometry.get().bottom {
+                44.
+            } else {
+                48.
+            })
+        })
         .bg(tokens::CHROME)
         .border_b_1()
         .border_color(tokens::hairline)
@@ -257,6 +306,15 @@ pub(super) fn live_route(b: Browser, tab: LiveTab) -> Browse {
 pub(super) fn select_tab(b: Browser, index: usize) {
     let route = b.route.get_untracked();
     if let Browse::Live(section, _) = route {
+        if b.shell.family == UiFamily::Phone {
+            match index {
+                0 => b.go(Browse::Live(LiveSection::Following, "关注".into())),
+                1 => b.go(Browse::Live(LiveSection::Hot, "热门".into())),
+                2 => b.sheet.set(Some(Sheet::Areas)),
+                _ => {}
+            }
+            return;
+        }
         if let Some(&(tab, _)) = LiveTab::TABS.get(index)
             && tab != section.tab()
         {
@@ -303,41 +361,107 @@ pub(super) fn large_toolbar(b: Browser) -> View {
 
 fn filters(b: Browser, row: View) -> View {
     let ctx = b.shell.ui_ctx;
-    row.child(dynamic(move || {
+    let body = dynamic(move || {
         let route = b.route.get();
         let (Some(tab), Some((active, last))) = (route.tab(), controls(&route)) else {
-            return Vec::new();
+            return view().flex_1().min_w_0();
         };
-        (0..=last)
-            .map(|i| {
-                let label_text = label_for(&route, i);
-                let directory = last == 0 || i > 0;
-                let focused = move || b.focused(Focus::Filter(i));
-                let is_active = i == active;
-                crate::kit::controls::pill_button(
+        if matches!(tab, Home::Anime | Home::Film) {
+            let context = context_label(&route);
+            let items = (0..=last)
+                .map(|i| {
+                    SegmentedItem::new(label_for(&route, i))
+                        .with_test_id(format!("channel-option-{i}"))
+                })
+                .collect();
+            let narrow = ctx.get().safe_width() < 340.;
+            let expand =
+                !narrow && context.is_empty() && ctx.get().is_phone() && b.geometry.get().bottom;
+            let segmented = SegmentedControl::new()
+                .compact(true)
+                .equal_width(expand)
+                .full_width(expand)
+                .view(
                     ctx,
-                    directory.then_some(FILTER),
-                    label_text,
-                    focused,
-                    move || is_active,
-                    move || {
+                    items,
+                    move || active,
+                    move |i| b.focused(Focus::Filter(i)),
+                    || true,
+                    move |i| {
                         b.shell.note_touch_input();
                         activate(b, tab, i);
                     },
-                )
-                .px(px(tokens::space::SM))
-                .test_id(&format!("channel-option-{i}"))
+                );
+            if expand {
+                return view()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_row()
+                    .items_center()
+                    .child(segmented.max_w(px(440.)));
+            }
+            let strip = view()
+                .flex_row()
+                .items_center()
+                .gap(move || {
+                    px(if ctx.get().is_phone() {
+                        tokens::space::XS
+                    } else {
+                        tokens::space::SM
+                    })
+                })
+                .child(segmented)
+                .children((!context.is_empty()).then(|| {
+                    text(context)
+                        .text_size(move || px(TypeScale::for_distance(ctx.get().distance).meta))
+                        .text_color(tokens::MUTED)
+                        .number_of_lines(1)
+                        .flex_none()
+                }));
+            return view()
+                .flex_1()
+                .min_w_0()
+                .child(scroll().horizontal().scrollbar(false).w_full().child(strip));
+        }
+        let strip = view()
+            .flex_row()
+            .items_center()
+            .gap(move || {
+                px(if ctx.get().is_phone() {
+                    tokens::space::XS
+                } else {
+                    tokens::space::SM
+                })
             })
-            .collect::<Vec<_>>()
-    }))
-    .child(
-        text(move || b.route.with(context_label))
-            .text_size(move || px(TypeScale::for_distance(ctx.get().distance).meta))
-            .text_color(tokens::MUTED)
-            .number_of_lines(1)
+            .child(
+                crate::kit::controls::pill_button(
+                    ctx,
+                    Some(FILTER),
+                    label_for(&route, 0),
+                    move || b.focused(Focus::Filter(0)),
+                    move || active == 0,
+                    move || {
+                        b.shell.note_touch_input();
+                        activate(b, tab, 0);
+                    },
+                )
+                .flex_none()
+                .px(px(tokens::space::SM))
+                .test_id("channel-option-0"),
+            )
+            .child(
+                text(move || b.route.with(context_label))
+                    .text_size(move || px(TypeScale::for_distance(ctx.get().distance).meta))
+                    .text_color(tokens::MUTED)
+                    .number_of_lines(1)
+                    .flex_none(),
+            );
+        view()
             .flex_1()
-            .min_w_0(),
-    )
+            .min_w_0()
+            .child(scroll().horizontal().scrollbar(false).w_full().child(strip))
+    });
+    row.child(body)
 }
 
 #[derive(Clone)]
@@ -393,15 +517,13 @@ pub(super) fn page(b: Browser, directory: Directory) -> View {
         back();
         true
     });
-    on_host_event("giligili.key", move |event| {
-        if let Some(key) = event.as_str() {
-            if p.ready.get_untracked() {
-                p.picker.key(key, back, choose);
-            } else if matches!(key, "back" | "left") {
-                back();
-            } else if key == "ok" && p.error.get_untracked().is_some() {
-                p.fetch(p.directory.get());
-            }
+    b.shell.on_key(move |key| {
+        if p.ready.get_untracked() {
+            p.picker.key(key, back, choose);
+        } else if matches!(key, "back" | "left") {
+            back();
+        } else if key == "ok" && p.error.get_untracked().is_some() {
+            p.fetch(p.directory.get());
         }
     });
     view().absolute().inset_0().child(

@@ -179,6 +179,24 @@ impl PlaybackHistory for HistoryStore {
         Ok(rows.collect::<Result<_>>()?)
     }
 
+    fn season_ids_for_bvids(&self, bvids: &[Bvid]) -> HistoryResult<HashMap<Bvid, NonZeroU64>> {
+        if bvids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut query = self.connection.prepare(
+            "SELECT bvid, season FROM season_metadata WHERE bvid IN (SELECT value FROM json_each(?1))",
+        )?;
+        let mut rows = query.query([serde_json::to_string(bvids)?])?;
+        let mut map = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let bvid = Bvid::try_from(row.get::<_, String>(0)?)
+                .map_err(|error| Error::FromSqlConversionFailure(0, Type::Text, error.into()))?;
+            let season: NonZeroU64 = row.get(1)?;
+            map.entry(bvid).or_insert(season);
+        }
+        Ok(map)
+    }
+
     fn save_metadata(&self, detail: &app_core::VideoDetail, part: NonZeroU32) -> HistoryResult<()> {
         let duration = detail.parts.iter().find(|p| p.number == part).and_then(|p| p.duration);
         self.connection.execute(
@@ -220,10 +238,12 @@ impl PlaybackHistory for HistoryStore {
         let mut query = self.connection.prepare(
             "SELECT a.recency, a.bvid, a.part, a.position_ms, a.watched_at_ms,
                     coalesce(m.title,a.bvid), m.cover_url, m.author_mid,
-                    coalesce(m.author_name,''), m.duration_secs
+                    coalesce(m.author_name,''), m.duration_secs, s.episode
              FROM playback_activity a LEFT JOIN media_metadata m USING(bvid,part)
+             LEFT JOIN season_metadata s ON s.bvid=a.bvid AND s.cid=a.cid
              WHERE account_uid=?1 AND a.recency < ?2
-               AND (?3='' OR a.part=?5 OR instr(lower(a.bvid),lower(?3)) OR instr(lower(m.title),lower(?3))
+               AND (?3='' OR (s.episode IS NULL AND a.part=?5) OR instr(lower(a.bvid),lower(?3))
+                    OR instr(lower(m.title),lower(?3))
                     OR instr(lower(m.author_name),lower(?3)))
              ORDER BY a.recency DESC LIMIT ?4",
         )?;
@@ -250,6 +270,22 @@ impl PlaybackHistory for HistoryStore {
                 WatchProgress::At(d) => Progress::Elapsed(d),
                 WatchProgress::Completed => Progress::Completed,
             };
+            let key = HistoryKey { business: bvid.as_str().into(), kid };
+            let episode = row.get::<_, Option<NonZeroU64>>(10)?;
+            let target = match episode {
+                Some(id) => {
+                    let link = app_core::pgc::SeasonLink::Episode(id);
+                    let mut url = url::Url::parse(&link.address())?;
+                    url.query_pairs_mut()
+                        .append_pair("start_progress", &progress.start().as_millis().to_string());
+                    LinkTarget::Page(url)
+                }
+                None => LinkTarget::Video(VideoLink {
+                    id: VideoId::Bv(bvid),
+                    part: Some(part),
+                    start: Some(progress.start()),
+                }),
+            };
             items.push(ListItem {
                 title: row.get(5)?,
                 subtitle: row.get(8)?,
@@ -258,13 +294,9 @@ impl PlaybackHistory for HistoryStore {
                 duration: row.get::<_, Option<u64>>(9)?.map(Duration::from_secs),
                 viewed_at: row.get::<_, Option<i64>>(4)?.and_then(DateTime::from_timestamp_millis),
                 progress: Some(progress),
-                key: Some(ListKey::History(HistoryKey { business: bvid.as_str().into(), kid })),
-                target: Some(LinkTarget::Video(VideoLink {
-                    id: VideoId::Bv(bvid),
-                    part: Some(part),
-                    start: Some(progress.start()),
-                })),
-                queueable: true,
+                key: Some(ListKey::History(key)),
+                target: Some(target),
+                queueable: episode.is_none(),
             });
         }
         Ok(ListPage { items, next, categories: None })
@@ -530,5 +562,35 @@ fn read_progress(row: &Row<'_>, ms: usize) -> Result<WatchProgress> {
         position => u64::try_from(position)
             .map(|millis| WatchProgress::At(Duration::from_millis(millis)))
             .map_err(|_| Error::IntegralValueOutOfRange(ms, position)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn season_ids_for_bvids_returns_saved_season_mappings() -> HistoryResult<()> {
+        let dir = tempfile::tempdir()?;
+        let store = HistoryStore::open(dir.path().join("history.sqlite3"))?;
+        let bvid_a = Bvid::parse("BV1B7411m7LV").ok_or("bvid a")?;
+        let bvid_b = Bvid::parse("BV1et411b73Z").ok_or("bvid b")?;
+        let season = NonZeroU64::new(42).ok_or("season")?;
+        store.save_season_entry(
+            &bvid_a,
+            NonZeroU64::new(100).ok_or("cid")?,
+            SeasonEntry {
+                season,
+                episode: NonZeroU64::new(200).ok_or("episode")?,
+                number: NonZeroU32::new(3).ok_or("number")?,
+                total: NonZeroU32::new(12).ok_or("total")?,
+            },
+        )?;
+        let empty = store.season_ids_for_bvids(&[])?;
+        assert!(empty.is_empty());
+        let found = store.season_ids_for_bvids(&[bvid_a.clone(), bvid_b.clone()])?;
+        assert_eq!(found.get(&bvid_a), Some(&season));
+        assert!(!found.contains_key(&bvid_b));
+        Ok(())
     }
 }

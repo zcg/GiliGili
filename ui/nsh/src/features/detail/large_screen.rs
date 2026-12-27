@@ -136,11 +136,20 @@ impl Details {
                                     ))
                             },
                         )
-                        .otherwise(move || self.detail_tabs()),
+                        .otherwise(move || {
+                            when(
+                                move || !self.tabs.get().is_empty(),
+                                move || self.detail_tabs(),
+                            )
+                        }),
                     ),
                     self.sidebar_body(),
                     when(
-                        move || !self.inspector_hidden() && !self.split_recommendations(),
+                        move || {
+                            !self.shell.tv
+                                && !self.inspector_hidden()
+                                && !self.split_recommendations()
+                        },
                         move || {
                             if self.tablet_upload() {
                                 self.discussion
@@ -193,13 +202,30 @@ impl Details {
                 self.section(tab)
             }
         })
+        .test_id("detail-sidebar-body")
+        .overflow_hidden()
         .max_h(move || {
             if collapsed.get() {
                 return px(0.);
             }
             let height = self.inline.get().h;
-            if self.shell.tv || !self.split_recommendations() {
+            if !self.split_recommendations() {
                 return px(height);
+            }
+            if self.shell.tv {
+                let rows = self.count().clamp(1, 3) as f32;
+                let preferred = match self.tab.get() {
+                    Tab::Parts => {
+                        rows * TV_PART_HEIGHT + (rows - 1.).max(0.) * tokens::space::XS + 12.
+                    }
+                    Tab::Seasons => rows * 56. + (rows - 1.).max(0.) * tokens::space::XS + 12.,
+                    Tab::Collection | Tab::Queue => {
+                        rows * 60. + (rows - 1.).max(0.) * tokens::space::XS + 12.
+                    }
+                    Tab::Notes => height * 0.55,
+                    _ => height * 0.45,
+                };
+                return px(preferred.min(height * 0.48));
             }
             let preferred = match self.tab.get() {
                 Tab::Parts => self.count().min(4) as f32 * PART_HEIGHT + design::GUTTER,
@@ -349,15 +375,27 @@ impl Details {
                     .child(author)
                     .child(actions),
             )
-            .child(when(move || !compact() && has_stats, {
+            .child(when(
+                move || !compact() && (has_stats || self.online_viewers.get().is_some()),
                 move || {
-                    text(stats.clone())
-                        .test_id("detail-stats-line")
-                        .text_size(px(scale.meta))
-                        .text_color(tokens::MUTED)
-                        .number_of_lines(1)
-                }
-            }))
+                    let stats = stats.clone();
+                    text(move || {
+                        let online = self
+                            .online_viewers
+                            .get()
+                            .map(|count| format!("{count} 人正在看"));
+                        match (stats.is_empty(), online) {
+                            (false, Some(viewers)) => format!("{stats}  ·  {viewers}"),
+                            (true, Some(viewers)) => viewers,
+                            _ => stats.clone(),
+                        }
+                    })
+                    .test_id("detail-stats-line")
+                    .text_size(px(scale.meta))
+                    .text_color(tokens::MUTED)
+                    .number_of_lines(1)
+                },
+            ))
             .child((!preview.is_empty()).then(|| {
                 when(
                     move || g.get().summary_h >= 190.,
@@ -433,11 +471,17 @@ impl Details {
             }))
             .child(widgets::metadata(
                 move || {
-                    if multi {
-                        format!("{metadata}  ·  第 {} P", self.player.part.get())
-                    } else {
-                        metadata.clone()
+                    let mut parts = Vec::with_capacity(3);
+                    if !metadata.is_empty() {
+                        parts.push(metadata.clone());
                     }
+                    if let Some(count) = self.online_viewers.get() {
+                        parts.push(format!("{count} 人正在看"));
+                    }
+                    if multi {
+                        parts.push(format!("第 {} P", self.player.part.get()));
+                    }
+                    parts.join("  ·  ")
                 },
                 warning,
                 scale.meta,
@@ -573,9 +617,45 @@ impl Details {
         )
     }
 
+    fn wide_byline(self) -> View {
+        let scale = TypeScale::for_distance(self.shell.ui_ctx.get_untracked().distance);
+        self.byline().child(when(
+            move || self.about_expanded.get(),
+            move || {
+                let current = self.data.get();
+                view()
+                    .test_id("detail-inline-description")
+                    .w_full()
+                    .gap(px(6.))
+                    .py(px(8.))
+                    .child(
+                        text(move || self.player.display_title())
+                            .text_size(px(scale.section))
+                            .text_color(tokens::INK),
+                    )
+                    .child(self.bvid(current.video.bvid.to_string(), scale.meta))
+                    .child(self.description_body(&current.description, scale.body))
+                    .child(self.credits(&current, scale.body))
+                    .child(
+                        current
+                            .video
+                            .stats
+                            .as_ref()
+                            .and_then(|v| v.shares)
+                            .map(|n| {
+                                label(
+                                    format!("分享 {}", ui_model::format::grouped_count(n)),
+                                    scale.meta,
+                                    tokens::MUTED,
+                                )
+                            }),
+                    )
+            },
+        ))
+    }
+
     fn wide_summary(self) -> View {
         let ctx = self.shell.ui_ctx;
-        let scale = TypeScale::for_distance(ctx.get_untracked().distance);
         let titlebar = self.titlebar();
         let chrome = view()
             .absolute()
@@ -593,59 +673,69 @@ impl Details {
         if self.tablet_upload() {
             return chrome;
         }
-        let byline = self.byline().child(when(
-            move || self.about_expanded.get(),
-            move || {
-                let current = self.data.get();
-                view()
-                    .test_id("detail-inline-description")
-                    .w_full()
-                    .gap(px(6.))
-                    .py(px(8.))
-                    .child(
-                        text(move || self.player.display_title())
-                            .text_size(px(scale.section))
-                            .text_color(tokens::INK),
+        let summary = self
+            .summary_frame()
+            .child(if !self.shell.tv && self.comments_enabled() {
+                if self.data.get().is_course() {
+                    view().flex_1().items_center().child(
+                        view()
+                            .flex_1()
+                            .w_full()
+                            .max_w(move || px(ctx.get().comment_width()))
+                            .child(
+                                when(self.course_comments_opened, move || {
+                                    self.main_conversation(self.wide_byline())
+                                })
+                                .otherwise(move || {
+                                    scroll()
+                                        .scrollable(move || !self.modal_open())
+                                        .element_ref(&self.main_comments)
+                                        .flex_1()
+                                        .child(self.wide_byline())
+                                        .child(
+                                            view().pt(px(12.)).flex_row().child(
+                                                action_pill(
+                                                    ctx,
+                                                    CHAT,
+                                                    "加载课程评论",
+                                                    || false,
+                                                    || false,
+                                                    move || {
+                                                        self.shell.note_touch_input();
+                                                        self.course_comments_opened.set(true);
+                                                        self.discussion.show();
+                                                    },
+                                                )
+                                                .test_id("course-load-comments"),
+                                            ),
+                                        )
+                                }),
+                            ),
                     )
-                    .child(self.bvid(current.video.bvid.to_string(), scale.meta))
-                    .child(self.links.prose(&current.description, scale.body))
-                    .child(self.credits(&current, scale.body))
-                    .child(
-                        current
-                            .video
-                            .stats
-                            .as_ref()
-                            .and_then(|v| v.shares)
-                            .map(|n| {
-                                label(
-                                    format!("分享 {}", ui_model::format::grouped_count(n)),
-                                    scale.meta,
-                                    tokens::MUTED,
-                                )
-                            }),
+                } else {
+                    view().flex_1().items_center().child(
+                        view()
+                            .flex_1()
+                            .w_full()
+                            .max_w(move || px(ctx.get().comment_width()))
+                            .child(self.main_conversation(self.wide_byline())),
                     )
-            },
-        ));
-        let summary = self.summary_frame().child(if self.comments_enabled() {
-            view().flex_1().items_center().child(
-                view()
-                    .flex_1()
-                    .w_full()
-                    .max_w(move || px(ctx.get().comment_width()))
-                    .child(self.main_conversation(byline)),
-            )
-        } else {
-            view().flex_1().child(
-                scroll()
-                    .element_ref(&self.main_comments)
-                    .on_scroll_drag_start(move |_: &Point<Points>| self.shell.note_touch_input())
-                    .flex_1()
-                    .on_scroll(move |e: &ScrollEvent| {
-                        self.main_offset.replace(e.offset.y.0);
-                    })
-                    .child(byline),
-            )
-        });
+                }
+            } else {
+                view().flex_1().child(
+                    scroll()
+                        .scrollable(move || !self.modal_open())
+                        .element_ref(&self.main_comments)
+                        .on_scroll_drag_start(move |_: &Point<Points>| {
+                            self.shell.note_touch_input()
+                        })
+                        .flex_1()
+                        .on_scroll(move |e: &ScrollEvent| {
+                            self.main_offset.replace(e.offset.y.0);
+                        })
+                        .child(self.wide_byline()),
+                )
+            });
         chrome.child(summary)
     }
 
@@ -823,10 +913,11 @@ impl Details {
             .child(is_follow.then(|| {
                 text(move || {
                     if subscribe {
-                        if active() {
-                            format!("已{season_name}")
-                        } else {
-                            season_name.into()
+                        match panel.and_then(actions::Panel::follow_status) {
+                            Some(status) if status != app_core::pgc::FollowStatus::Unfollowed => {
+                                format!("已{season_name} · {}", status.label())
+                            }
+                            _ => season_name.into(),
                         }
                     } else if active() {
                         "已关注".to_owned()
@@ -897,7 +988,7 @@ impl Details {
                         || false,
                         tokens::radius::SM,
                     ))
-                    .child(self.discussion.toolbar(
+                    .child(self.discussion.toolbar_without_count(
                         move || match self.focus.get() {
                             Focus::CommentTool(tool) => Some(tool),
                             _ => None,
@@ -952,9 +1043,12 @@ impl Details {
     pub(super) fn sidebar_recommendations(self) -> View {
         let scale = TypeScale::for_distance(self.shell.policy_untracked().distance);
         view()
+            .test_id("detail-sidebar-recommendations")
             .flex_grow(if self.shell.tv { 1.6 } else { 1. })
             .basis(px(0.))
             .min_h_0()
+            .bg(tokens::BG)
+            .overflow_hidden()
             .border_t(move || px(if self.sidebar_collapsed() { 0. } else { 1. }))
             .border_color(tokens::hairline)
             .child(

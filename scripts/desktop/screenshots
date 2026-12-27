@@ -1,0 +1,1315 @@
+#!/usr/bin/env python3
+import argparse
+import datetime
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import visual_review
+
+ROOT = Path(__file__).resolve().parents[2]
+ARCHIVE = ROOT / "outputs/desktop-ui"
+KEEP_VERSIONS = 5
+FIXTURE = "v1"
+FIXED_GROUP = {
+    "P137": "settings",
+    "P138": "profile",
+    "P139": "profile",
+    "P140": "history",
+    "P141": "media",
+    "P142": "media",
+    "P143": "room",
+    "P144": "player",
+    "P145": "installed",
+    "P146": "player",
+    "P147": "media",
+    "P148": "picker",
+    "P149": "profile",
+    "P150": "profile",
+    "P151": "profile",
+    "P152": "media",
+    "P153": "installed",
+    "P154": "profile",
+}
+NATIVE = {"播放/画中画", "播放/画中画/悬停", "播放/系统全屏", "系统/文件选择器"}
+REGISTRY = json.loads(Path(__file__).with_name("screenshot-ids.json").read_text())
+PAGES = REGISTRY["pages"]
+GROUPS = list(dict.fromkeys([row[0] for row in PAGES.values() if row[0]] + list(FIXED_GROUP.values())))
+CODES = {
+    kind: {value[1] if kind == "pages" else value: code for code, value in entries.items()}
+    for kind, entries in REGISTRY.items()
+}
+
+
+def number(kind, key):
+    if code := CODES[kind].get(key):
+        return code
+    if kind == "pages" and key.endswith((" · 加载超时", " · 加载失败")):
+        return number(kind, key.rsplit(" · ", 1)[0]) + "!"
+    raise ValueError(f"请在截图编号表中登记 {kind} / {key}")
+
+
+GAPS = {
+    "账号/登录二维码": "不保存有效登录凭据",
+    "消息/会话正文": "需要登录或脱敏样本",
+    "动态/关注内容": "需要登录或脱敏样本",
+    "我的/观看记录有数据": "独立临时资料库",
+    "播放/画中画": "独立原生窗口",
+    "播放/系统全屏": "系统空间切换",
+    "直播/直播间": "需要稳定直播源",
+    "评论/发布结果": "不发送真实评论",
+    "设置/安装版更新与卸载": "测试构建未安装，部分入口不可用",
+    "评论/作者 UP 徽标": "当前评论样本没有可单独定位的作者徽标",
+    "播放/实际播放帧": "截图时关闭自动播放，保留封面与操作栏",
+    "系统/文件选择器": "系统窗口不在 GPUI 画面内",
+}
+
+
+def collect_frames(run):
+    frames = {}
+    source = run / "pages/frames.jsonl"
+    if source.exists():
+        for line in source.read_text().splitlines():
+            frame = json.loads(line)
+            frames[frame["path"]] = frame
+    return frames
+
+
+PRIVATE_PAGES = {"消息/会话正文", "消息/收件箱", "设置详情/互动提醒与私信拦截", "设置详情/消息屏蔽词"}
+
+
+MAIN_ONLY = {"交互/账号操作/悬停", "菜单/账号操作", "账号/分场景指定账号", "动态/关注内容"}
+
+
+def sources(signed_in, fixed=False):
+    if fixed:
+        return {path: FIXED_GROUP.get(code, group) for code, (group, path, *_) in PAGES.items()}
+
+    return {
+        path: group
+        for group, path, *_ in PAGES.values()
+        if group and (signed_in or path not in MAIN_ONLY) and not (signed_in and path == "动态/游客")
+    }
+
+
+FIXED_LABELS = {
+    "设置/安装版更新与卸载": {"卸载 GiliGili", "更新通道"},
+    "设置详情/安装版卸载": {"卸载并退出", "缓存与运行日志"},
+    "消息/会话正文": {"输入私信…", "聊天设置", "发送"},
+    "动态/关注内容": {"我的动态", "详情"},
+    "我的/观看记录有数据": {"删除此条观看记录"},
+    "评论/发布结果": {"海岸观测员", "回复"},
+    "账号/离线账号": {"账号操作", "分场景指定账号"},
+    "账号/分场景指定账号": {"观看记录", "推荐与搜索", "视频取流"},
+    "直播/直播间": {"输入直播弹幕…", "发送", "分享", "沿海观测 · 机位 02"},
+}
+
+
+def page_index(frames, groups, signed_in=False, fixed=False):
+    expected = {k: g for k, g in sources(signed_in, fixed).items() if not k.endswith(" · 02")}
+    gaps = {} if fixed else GAPS.copy()
+    if signed_in:
+        if PRIVATE_PAGES.intersection(frames):
+            raise ValueError("登录环境不能包含私信页面")
+        gaps.pop("动态/关注内容")
+        gaps.pop("我的/观看记录有数据")
+    pages = []
+    for path in dict.fromkeys([*expected, *frames, *gaps]):
+        area, name = path.split("/", 1)
+        frame = frames.get(path)
+        status, state, note = "captured", "默认", ""
+        labels = {n["label"] for n in frame["controls"]} if frame else set()
+        retry = labels.intersection({"重试", "重新加载分区", "重新加载"})
+        if not frame:
+            if signed_in and path in PRIVATE_PAGES:
+                status, note = "skipped", "主账号采集跳过私信及消息设置"
+            elif path in gaps:
+                note = gaps[path]
+                status = "skipped" if path in ("评论/发布结果", "账号/登录二维码") else "missing"
+            elif expected[path] not in groups:
+                status, note = "skipped", "不在本次采集范围"
+            else:
+                status, note = "failed", "未进入目标状态或页面没有返回画面"
+        elif "加载超时" in name or "加载失败" in name:
+            status, state, note = "failed", "加载失败", "原图保留供排查"
+        elif "加载中" in name:
+            state = "加载中"
+            if not frame.get("refreshing", True) or retry or locate(frame, "#card"):
+                status, note = "failed", "截图时已结束加载"
+        elif frame.get("refreshing") and area not in ("控件样本", "弹窗", "交互", "菜单"):
+            status, state, note = "failed", "加载中", "截图时尚在刷新"
+        elif frame.get("pending_covers") and (area in ("首页", "直播", "番剧", "影视") or "卡片" in name):
+            status, state, note = "failed", "封面未就绪", "尚有完整可见的卡片没有绘制封面"
+        elif area == "异常状态":
+            state = "请求失败"
+            if not retry or locate(frame, "#card"):
+                status, note = "failed", "未确认请求失败"
+        elif (
+            path == "搜索/用户"
+            and "重试" in labels
+            and sum(n["label"] == "重试" for n in frame["controls"]) > 1
+        ):
+            status, state, note = "failed", "部分加载失败", "用户列表已显示，关注状态查询失败"
+        elif retry and area in ("播放", "直播", "首页", "搜索", "番剧", "影视", "我的", "动态"):
+            status, state, note = "failed", "请求失败", "检测到重试入口"
+        elif path == "菜单/评论表情" and "小黄脸" not in labels and "重试" in labels:
+            status, state, note = "failed", "请求失败", "表情面板未能加载"
+        elif fixed and path in NATIVE:
+            state = "悬停" if path.endswith("/悬停") else name
+            note = "系统原生面板，裁去个人收藏栏" if area == "系统" else "本地生成的测试视频"
+        elif fixed and path == "播放/实际播放帧":
+            state, note = "播放中", "本地测试视频，经播放器解码"
+        elif fixed and path == "直播/直播间":
+            state, note = "播放中", "以本地视频模拟直播，不连接外部直播间"
+        elif fixed and path == "账号/登录二维码":
+            state, note = "未登录", "无效二维码，不含登录凭据"
+            if "刷新二维码" not in labels:
+                status, note = "failed", "未检测到二维码"
+        elif fixed and path == "评论/发布结果":
+            state, note = "模拟发布", "仅本地插入样本，没有发送请求"
+        elif fixed and path == "评论/作者 UP 徽标":
+            state = "作者"
+            if "UP" not in labels:
+                status, note = "failed", "未检测到作者徽标"
+        elif fixed and path in ("设置/安装版更新与卸载", "设置详情/安装版卸载"):
+            state, note = "安装版", "临时 .app，不执行更新或卸载"
+        elif fixed and path == "我的/观看记录有数据":
+            state, note = "有数据", "来自隔离资料库"
+        elif path == "设置详情/卸载 GiliGili":
+            state, note = "不可用", "仅安装版支持卸载"
+        elif (
+            area in ("菜单", "设置展开")
+            and name not in ("弹幕设置", "播放器工具", "评论表情")
+            and not any(n["role"] in ("Menu", "List") for n in frame["controls"])
+        ):
+            status, state, note = "failed", "展开", "未检测到菜单或选项列表"
+        elif area == "设置搜索" and "搜索设置" not in labels:
+            status, note = "failed", "未进入设置搜索"
+        elif area == "控件样本" or name in ("长文本", "匹配结果"):
+            state = name
+        elif area == "交互":
+            state = name.split("/")[-1]
+        elif area in ("菜单", "设置展开", "弹窗") or name == "展开详情":
+            state = "展开"
+        elif (
+            signed_in
+            and path == "账号/分场景指定账号"
+            and not {"观看记录", "推荐与搜索", "视频取流"}.issubset(labels)
+        ):
+            status, note = "failed", "分场景账号选项未展开"
+        elif signed_in and path in ("设置/账号", "账号/分场景指定账号") and "账号操作" not in labels:
+            status, note = "failed", "未发现主账号"
+        elif (
+            signed_in
+            and area in ("我的", "动态", "直播", "影视", "番剧")
+            and labels.intersection({"登录哔哩哔哩", "登录主账号", "账号与登录", "重新登录"})
+        ):
+            status, note = "failed", "页面要求登录"
+        elif (
+            signed_in
+            and (
+                area in ("我的", "动态", "账号")
+                or path in ("设置/账号", "直播/关注", "番剧/我的追番", "影视/我的追剧")
+            )
+            and name not in ("离线", "屏蔽与黑名单")
+        ):
+            state = "已登录"
+        elif name in ("无匹配", "离线", "观看记录", "屏蔽与黑名单"):
+            state = "空数据"
+        elif labels.intersection({"登录哔哩哔哩", "登录主账号", "账号与登录"}):
+            state = "未登录"
+        elif name in ("输入焦点", "回复"):
+            state = "输入焦点"
+        if fixed and frame and status == "captured" and not FIXED_LABELS.get(path, set()) <= labels:
+            status, note = "failed", "未检测到目标页面的关键控件"
+        if frame and frame.get("sample_account"):
+            if not fixed or signed_in:
+                raise ValueError("模拟账号只允许出现在离线批次")
+            if state == "默认":
+                state = "模拟登录"
+            if not note:
+                note = "隔离资料库中的虚构账号与内容"
+        pages.append(
+            {
+                "id": path,
+                "code": number("pages", path),
+                "area": area,
+                "name": name,
+                "status": status,
+                "state": state,
+                "note": note,
+                "file": f"pages/{path}.png" if frame else None,
+            }
+        )
+    return pages
+
+
+def locate(frame, key):
+    controls = frame["controls"]
+    if isinstance(key, tuple):
+        nodes = [locate(frame, label) for label in key]
+        if None in nodes:
+            return None
+        boxes = [n["rect"] for n in nodes]
+        x, y = min(b[0] for b in boxes), min(b[1] for b in boxes)
+        right, bottom = max(b[0] + b[2] for b in boxes), max(b[1] + b[3] for b in boxes)
+        return {"role": "Group", "enabled": True, "selected": None, "rect": [x, y, right - x, bottom - y]}
+    if key == "#card":
+        return next(
+            (
+                n
+                for n in controls
+                if n["role"] == "Button"
+                and n["rect"][2] > 100 * frame["scale"]
+                and n["rect"][3] > 120 * frame["scale"]
+            ),
+            None,
+        )
+    if key.startswith("#"):
+        return next((n for n in controls if n["role"] == key[1:]), None)
+    return next(
+        (
+            n
+            for n in controls
+            if (n["label"].startswith(key[:-1]) if key.endswith("*") else n["label"] == key)
+        ),
+        None,
+    )
+
+
+def layout(signed_in, fixed=False):
+    components, sheets = {}, {}
+
+    def part(key, *args):
+        components[key] = args
+        return key
+
+    def sheet(key, family, title, ids, kind="sheets"):
+        sheets[key] = {"key": key, "family": family, "title": title, "ids": ids, "kind": kind}
+
+    def states(key, family, title, page, selector, toggle=False, popup=None):
+        location = page if family == "卡片" else page.split("/")[-1]
+        ids = [part(key + "/base", page, location, selector)]
+        for slot, action in [("hover", "悬停"), ("down", "按下"), ("changed", "切换后")][
+            : 3 if toggle else 1
+        ]:
+            ids.append(
+                part(
+                    f"{key}/{slot}",
+                    f"交互/{title}/{action}",
+                    location,
+                    selector,
+                    action if slot != "changed" else None,
+                )
+            )
+        if popup:
+            ids.append(part(f"{key}/open", popup, location, selector, "展开"))
+        sheet(key, family, title, ids)
+
+    def compare(key, family, title, samples):
+        ids = []
+        for sample in samples:
+            if isinstance(sample, str):
+                ids.append(sample if "/" in sample else sample + "/base")
+            else:
+                code, *args = sample
+                ids.append(part(f"{key}/{code}", *args))
+        sheet(key, family, title, ids, "comparisons")
+
+    general, content, play, look = "设置/通用", "设置/内容", "设置/播放", "设置/外观"
+    video, reply = "播放/视频", "评论/回复"
+    for key, name, page, selector in [
+        ("copy", "复制信息", general, "复制信息"),
+        ("update", "检查更新", general, "检查更新"),
+        ("star", "仓库链接", general, "在 GitHub 上点 Star"),
+        ("account", "添加账号", "设置/账号", "添加账号"),
+        ("entry", "详情入口", general, "运行与错误日志"),
+        ("share", "分享", video, "分享"),
+        ("order", "分集排序", "播放/番剧", "正序"),
+        ("reply", "评论回复", "评论/列表", "回复"),
+        ("cancel", "取消回复", reply, "取消回复"),
+        ("submit", "发送回复", reply, "发送回复"),
+    ]:
+        states(key, "按钮", name, page, selector)
+    for key, name, page, selector, family in [
+        ("history", "搜索记录", content, "记录搜索历史", "开关"),
+        ("subtitle", "字幕拖拽", "设置/字幕", "允许拖拽字幕", "开关"),
+        ("unread", "未读提醒", "设置/账号", "私信", "多选标签"),
+        ("info", "评论信息", content, "显示评论 IP 属地", "多选标签"),
+        ("type", "弹幕类型", "设置/弹幕", "显示滚动弹幕", "多选标签"),
+    ]:
+        states(key, family, name, page, selector, True)
+    if signed_in or fixed:
+        accounts = "账号/离线账号" if fixed else "设置/账号"
+        states("account-actions", "按钮", "账号操作", accounts, "账号操作", popup="菜单/账号操作")
+        sheet(
+            "purposes",
+            "按钮",
+            "分场景指定账号",
+            [
+                part("purposes/base", accounts, "账号", "分场景指定账号", "收起"),
+                part("purposes/open", "账号/分场景指定账号", "账号", "分场景指定账号", "展开"),
+            ],
+        )
+        compare(
+            "account-selectors",
+            "下拉框",
+            "分场景指定账号",
+            [
+                (key, "账号/分场景指定账号", label, label, "已登录")
+                for key, label in [("history", "观看记录"), ("feed", "推荐与搜索"), ("playback", "视频取流")]
+            ],
+        )
+    if fixed:
+        chat, room = "消息/会话正文", "直播/直播间"
+        compare(
+            "sharing",
+            "按钮",
+            "视频、番剧与直播 · 分享",
+            ["share", ("series", "播放/番剧", "番剧", "分享"), ("room", room, "直播", "分享")],
+        )
+        compare(
+            "composer-tools",
+            "按钮",
+            "评论与私信 · 编辑工具",
+            [
+                "reply-tools/image",
+                "reply-tools/emoji",
+                ("image", chat, "私信", "添加图片", "默认", 2),
+                ("emoji", chat, "私信", "表情", "默认", 2),
+            ],
+        )
+        compare(
+            "send",
+            "按钮",
+            "评论、私信与直播 · 发送",
+            ["submit", ("chat", chat, "私信", "发送"), ("room", room, "直播", "发送")],
+        )
+    states("quality", "下拉框", "默认画质", play, "默认画质", popup="设置展开/画质列表")
+    states("height", "滑块", "高度滑块", look, "顶部栏高度")
+    states("theme", "分段控件", "主题分段", look, "跟随系统")
+    states("keys", "分段控件", "快捷键分类", "设置/快捷键", "播放器")
+    for key, name, page in [
+        ("home", "视频", "首页/热门"),
+        ("live", "直播", "直播/热门"),
+        ("anime", "番剧", "番剧/精选"),
+        ("film", "影视", "影视/精选"),
+    ]:
+        states(key, "卡片", name + "卡片", page, "#card")
+
+    compare(
+        "actions",
+        "按钮",
+        "设置与评论 · 次要操作",
+        [
+            "copy",
+            "update",
+            ("feedback", general, "通用", "问题反馈"),
+            ("clear", "设置详情/缓存管理", "缓存管理", "清除缓存"),
+            "cancel",
+        ],
+    )
+    compare(
+        "reaction-groups",
+        "组合控件",
+        "视频与番剧 · 三连按钮组",
+        [
+            (key, page, place, ("点赞*", "投币*", "收藏*", "选择收藏夹"))
+            for key, page, place in [("video", video, "视频"), ("series", "播放/番剧", "番剧")]
+        ],
+    )
+    compare(
+        "reply-tools",
+        "按钮",
+        "评论 · 编辑工具",
+        [
+            ("image", reply, "回复", "添加图片*", "默认", 2),
+            ("emoji", reply, "回复", "表情", "默认", 2),
+            ("mention", reply, "回复", "@ 用户", "默认", 2),
+            ("math", reply, "回复", "LaTeX*", "默认", 2),
+            "cancel",
+            "submit",
+        ],
+    )
+    sheet(
+        "theater",
+        "按钮",
+        "影院模式",
+        [
+            part("theater/base", video, "视频", "影院模式", "常规"),
+            part("theater/on", "播放/影院模式", "视频", "退出影院模式", "影院"),
+        ],
+    )
+    sheet(
+        "reply-compose",
+        "组合控件",
+        "评论 · 回复输入区",
+        [
+            part(
+                "reply-compose/" + key,
+                page,
+                "评论",
+                ("写回复…", "取消回复", "添加图片*", "发送回复"),
+                state,
+                4,
+            )
+            for key, page, state in [
+                ("base", reply, "回复"),
+                ("hover", "交互/发送回复/悬停", "悬停发送"),
+                ("open", "菜单/评论表情", "展开表情"),
+            ]
+        ],
+    )
+    sheet(
+        "comment-chips",
+        "组合控件",
+        "设置 · 评论信息选择",
+        [
+            part("comment-chips/" + key, page, "内容", ("显示评论 IP 属地", "显示 UP 主点赞"), state)
+            for key, page, state in [
+                ("base", content, "默认"),
+                ("hover", "交互/评论信息/悬停", "悬停"),
+                ("down", "交互/评论信息/按下", "按下"),
+                ("changed", "交互/评论信息/切换后", "切换后"),
+            ]
+        ],
+    )
+    sheet(
+        "episodes",
+        "组合控件",
+        "番剧 · 分集与排序",
+        [
+            part("episodes/" + key, page, "番剧", ("分集", "弹幕列表", "正序"), state)
+            for key, page, state in [
+                ("base", "播放/番剧", "默认"),
+                ("hover", "交互/分集排序/悬停", "悬停排序"),
+            ]
+        ],
+    )
+    compare(
+        "primary",
+        "按钮",
+        "主要操作与不可用操作",
+        [
+            "account",
+            "submit",
+            ("apply", "设置详情/缓存管理", "缓存管理", "应用"),
+            ("clear", "设置详情/运行与错误日志", "日志", "清理日志"),
+        ],
+    )
+    compare(
+        "reactions",
+        "按钮",
+        "视频与番剧 · 三连操作",
+        [
+            (str(i) + label, page, name, label + "*")
+            for i, (page, name) in enumerate([(video, "视频"), ("播放/番剧", "番剧")])
+            for label in ("点赞", "投币", "收藏")
+        ],
+    )
+    compare(
+        "switches",
+        "开关",
+        "设置 · 开启与关闭",
+        [
+            "history",
+            "subtitle",
+            ("tray", general, "通用", "菜单栏图标"),
+            ("auto", play, "播放", "进入详情页自动播放"),
+        ],
+    )
+    compare(
+        "chips",
+        "多选标签",
+        "评论 · 信息标签",
+        [
+            "info",
+            ("vip", content, "内容", "显示大会员"),
+            ("level", content, "内容", "显示用户等级"),
+            ("like", content, "内容", "显示 UP 主点赞"),
+        ],
+    )
+    compare(
+        "menus",
+        "下拉框",
+        "单选菜单 · 不同字段宽度",
+        [
+            "quality",
+            ("type", play, "播放", "视频"),
+            ("reply", content, "内容", "回复"),
+            ("font", look, "外观", "界面字体"),
+        ],
+    )
+    compare(
+        "segments",
+        "分段控件",
+        "设置 · 分段选择",
+        [
+            ("app", content, "内容", "App 端"),
+            ("dock", general, "通用", "Dock"),
+            ("theme", look, "外观", "浅色"),
+            ("size", look, "外观", "标准"),
+            ("filter", "设置/快捷键", "快捷键", "全部"),
+        ],
+    )
+    compare(
+        "tabs",
+        "标签页",
+        "全局、页面与侧栏标签",
+        [
+            ("global", general, "工具栏", "系统"),
+            ("section", general, "通用", "通用"),
+            ("sidebar", "播放/番剧", "番剧", "分集"),
+            ("rank", "首页/排行榜", "排行榜", "全站"),
+            ("search", "搜索/综合", "搜索", "综合"),
+            ("comments", "评论/列表", "评论", "热门"),
+        ],
+    )
+    compare(
+        "inputs",
+        "输入框",
+        "输入区 · 文本内容边界",
+        [
+            ("shortcut", "设置/快捷键", "快捷键", "#TextField", "默认", 13),
+            ("settings", "设置搜索/输入焦点", "设置搜索", "#TextField", "焦点", 13),
+            ("cdn", "设置详情/视频 CDN 测速", "CDN 测速", "#TextField", "默认", 13),
+        ],
+    )
+    compare("cards", "卡片", "首页、直播与剧集卡片", ["home", "live", "anime", "film"])
+    compare(
+        "controls",
+        "按钮",
+        "播放控制栏",
+        [
+            (str(i), video, "视频", label)
+            for i, label in enumerate(["播放", "发送", "弹幕设置", "倍速*", "字幕 (CC)", "小窗", "全屏"])
+        ],
+    )
+    compare(
+        "sidebar",
+        "按钮",
+        "侧边栏 · 导航入口",
+        [
+            (str(i), general, "侧边栏", label)
+            for i, label in enumerate(["首页", "动态", "直播", "番剧", "设置"])
+        ],
+    )
+    for key, title, selector in [("startup", "默认启动页", "默认启动页"), ("fold", "长评论折叠", "长评论")]:
+        page, popup = (look, "启动页列表") if key == "startup" else (content, "评论折叠行数")
+        sheet(
+            key,
+            "下拉框",
+            title,
+            [
+                part(key + "/base", page, page.split("/")[-1], selector),
+                part(key + "/open", "设置展开/" + popup, page.split("/")[-1], selector, "展开"),
+            ],
+        )
+    sample = "控件样本/默认"
+    sheet(
+        "submit-states",
+        "按钮",
+        "发送回复 · 控件样本",
+        [
+            part("send/" + k, "控件样本/" + st, "控件样本", "可发送", st, 1)
+            for k, st in [("base", "默认"), ("hover", "悬停"), ("down", "按下"), ("focus", "键盘焦点")]
+        ]
+        + [part("send/disabled", sample, "控件样本", "不可发送", "禁用", 1)],
+    )
+    sheet(
+        "badge",
+        "徽标",
+        "徽标 · 控件样本",
+        [
+            part("badge/" + k, sample, "控件样本", title, tone, 1)
+            for k, title, tone in [
+                ("normal", "已关注", "普通"),
+                ("danger", "直播中", "危险"),
+                ("info", "主账号", "信息"),
+                ("success", "已完成", "成功"),
+                ("warning", "限时", "警示"),
+            ]
+        ],
+    )
+    compare(
+        "retry",
+        "按钮",
+        "请求失败 · 重试入口",
+        [
+            ("home", "异常状态/首页请求失败", "首页", "重试", "请求失败"),
+            ("live", "异常状态/直播请求失败", "直播", "重新加载分区", "请求失败"),
+        ],
+    )
+    sheet(
+        "settings-search",
+        "输入框",
+        "设置搜索",
+        [
+            part("settings-search/" + state, "设置搜索/" + state, "设置", "#TextField", state, 12)
+            for state in ["输入焦点", "匹配结果", "无匹配", "长文本"]
+        ],
+    )
+    sheet(
+        "settings-tab",
+        "标签页",
+        "设置 · 内容标签",
+        [
+            part("settings-tab/" + state, page, "工具栏", "内容", state)
+            for state, page in [("默认", general), ("选中", content)]
+        ],
+    )
+    sheet(
+        "details",
+        "按钮",
+        "播放详情",
+        [
+            part("details/base", video, "视频", "详情", "收起"),
+            part("details/open", "播放/展开详情", "视频", "收起详情", "展开"),
+        ],
+    )
+
+    return components, sheets
+
+
+def build(run, meta, previous=None):
+    frames = collect_frames(run)
+    if not frames:
+        raise ValueError(f"没有可处理的画面 {run}")
+    main_frames = [f for name, f in frames.items() if name not in NATIVE]
+    first = main_frames[0] if main_frames else next(iter(frames.values()))
+    scale = first["scale"]
+    if any(f[k] != first[k] for k in ("width", "height", "scale") for f in main_frames):
+        raise ValueError("批次内窗口尺寸或倍率不同，请分别采集")
+    for name in frames:
+        if not (run / "pages" / (name + ".png")).is_file():
+            raise FileNotFoundError(name)
+    signed_in = meta.get("signed_in", False)
+    if any(
+        f.get("signed_in", False) != signed_in or f.get("fixed", False) != bool(meta.get("fixture"))
+        for f in frames.values()
+    ):
+        raise ValueError("登录状态与截图批次不匹配")
+    fixed = bool(meta.get("fixture"))
+    pages = page_index(frames, meta["groups"], signed_in, fixed)
+    for item in pages:
+        if item["file"] and item["id"] in NATIVE:
+            frame = frames[item["id"]]
+            item["viewport"] = f"{frame['width'] / frame['scale']:g} × {frame['height'] / frame['scale']:g}"
+            item["scale"] = frame["scale"]
+    definitions, strips = layout(signed_in, fixed)
+    parts, sheets, missing = {}, [], []
+    usable = {p["id"] for p in pages if p["status"] == "captured"}
+
+    def part(key, page, label, selector, state=None, pad=6):
+        frame = frames.get(page)
+        if page not in usable:
+            return None
+        if key == "send/room":
+            editor = locate(frame, "输入直播弹幕…")
+            controls = [n for n in frame["controls"] if editor and n["rect"][1] > editor["rect"][1]]
+            node = locate({"controls": controls}, selector)
+        else:
+            node = locate(frame, selector)
+        name = (
+            " · ".join(v.rstrip("*") for v in selector)
+            if isinstance(selector, tuple)
+            else (selector.rstrip("*") if not selector.startswith("#") else label)
+        )
+        if not node:
+            missing.append(
+                {"id": key, "name": name, "page": page, "note": "控件不可见或未找到", "status": "missing"}
+            )
+            return None
+        if not node["enabled"]:
+            state = "禁用"
+        if not state:
+            state = {None: "默认", True: "选中", False: "未选中"}[node["selected"]]
+        box = [round(v) for v in node["rect"]]
+        x, y, w, h = box
+        if node["role"] == "RadioButton" or (node["role"] == "CheckBox" and h > 20 * scale):
+            pad = min(pad, 2)
+        padding = round(pad * scale)
+        left, top = max(0, x - padding), max(0, y - padding)
+        right, bottom = min(frame["width"], x + w + padding), min(frame["height"], y + h + padding)
+        if node["role"] == "TextField" and node["label"].startswith("搜索"):
+            left = max(0, x - round(34 * scale))
+        if page == "菜单/评论表情" and node["role"] == "Group":
+            tabs = locate(frame, "小黄脸")
+            if not tabs:
+                missing.append(
+                    {"id": key, "name": name, "page": page, "note": "未确认表情面板", "status": "missing"}
+                )
+                return None
+            _, ty, _, th = tabs["rect"]
+            bottom = min(frame["height"], round(ty + th + 8 * scale))
+        if page == "账号/分场景指定账号" and state == "展开":
+            pickers = [n["rect"] for n in frame["controls"] if n["role"] == "PopUpButton"]
+            if not pickers:
+                missing.append({"id": key, "page": page, "note": "未展开账号选择器", "status": "missing"})
+                return None
+            bottom = min(frame["height"], round(max(b[1] + b[3] for b in pickers)) + padding)
+        if state == "展开" and (node["role"] == "PopUpButton" or page == "菜单/账号操作"):
+            menu = locate(frame, "#Menu" if page == "菜单/账号操作" else "#List")
+            if not menu:
+                missing.append({"id": key, "page": page, "note": "未发现展开列表", "status": "missing"})
+                return None
+            mx, my, mw, mh = map(round, menu["rect"])
+            left, top = max(0, min(left, mx - padding)), max(0, min(top, my - padding))
+            right, bottom = (
+                min(frame["width"], max(right, mx + mw + padding)),
+                min(frame["height"], max(bottom, my + mh + padding)),
+            )
+        parts[key] = {
+            "id": key,
+            "code": number("components", key),
+            "page_code": number("pages", page),
+            "name": name,
+            "page": page,
+            "state": state,
+            "label": label,
+            "role": node["role"],
+            "rect": box,
+            "crop": [left, top, right - left, bottom - top],
+            "file": f"components/{key}.png",
+            "dimensions": f"{w / scale:g} × {h / scale:g}",
+        }
+        return key
+
+    def sheet(key, family, title, ids, kind="sheets"):
+        selected = [i for i in ids if i in parts]
+        if len(selected) < 2:
+            return
+        sheets.append(
+            {
+                "id": key,
+                "code": number("sheets", key),
+                "family": family,
+                "title": title,
+                "kind": kind,
+                "parts": selected,
+                "file": f"{kind}/{family}/{key}.png",
+            }
+        )
+
+    for key, args in definitions.items():
+        part(key, *args)
+    for definition in strips.values():
+        sheet(**definition)
+    for item in missing:
+        item["code"] = number("components", item["id"])
+
+    result = dict(
+        meta,
+        scale=scale,
+        viewport=f"{first['width'] / scale:g} × {first['height'] / scale:g}",
+        pages=pages,
+        components=list(parts.values()),
+        sheets=sheets,
+        missing=missing,
+    )
+    changed = set(meta.get("updated", []))
+    if meta.get("base"):
+        old = previous or json.loads((run / "manifest.json").read_text())
+        earlier = {p["id"]: p for p in old["pages"]}
+        for page in pages:
+            parent = earlier.get(page["id"])
+            if parent and page["id"] not in changed and page["file"]:
+                page["origin"] = parent.get("origin", old["id"])
+    if previous:
+        obsolete = set()
+        for kind in ("components", "sheets"):
+            prior = {v["id"]: v for v in previous[kind]}
+            obsolete.update(v["file"] for v in prior.values())
+            for v in result[kind]:
+                affected = (
+                    v["page"] in changed
+                    if kind == "components"
+                    else any(parts[k]["file"] in obsolete for k in v["parts"])
+                )
+                if not affected and prior.get(v["id"]) == v:
+                    obsolete.discard(v["file"])
+        for file in obsolete:
+            (run / file).unlink(missing_ok=True)
+    if previous or changed:
+        requested = set(meta.get("requested", []))
+        produced = {x["code"] for x in result["components"] + result["sheets"] + pages if x["file"]}
+        if requested - produced:
+            raise ValueError("没有取得指定画面，已取消发布 · " + ", ".join(sorted(requested - produced)))
+    (run / "manifest.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
+    command = ["swift", ROOT / "scripts/desktop/macos/sheets.swift", run]
+    if previous:
+        command.append("--missing")
+    subprocess.run(command, check=True)
+    captured = sum(p["status"] == "captured" for p in pages)
+    if changed:
+        print(f"{run.name}  更新 {len(changed)} 页 · 沿用 {len(frames) - len(changed)} 页")
+    else:
+        print(f"{run.name}  {captured} 个已采集页面状态  {len(parts)} 个组件样本  {len(sheets)} 张横图")
+    for entry in pages + missing:
+        if changed and entry.get("page", entry["id"]) not in changed:
+            continue
+        if entry["status"] == "failed" or entry.get("page"):
+            print(f"{entry['id']}  {entry['note']}", file=sys.stderr)
+
+
+def batch_name(stamp, revision, profile):
+    theme = "light" if profile["theme"] == "浅色" else "dark"
+    width = "narrow" if profile["narrow"] else "wide"
+    account = "-signed-in" if profile.get("signed_in") else ""
+    if profile.get("fixture"):
+        account = "-fixed-" + profile["fixture"]
+    return f"{stamp:%Y%m%d-%H%M%S}-{revision[:8]}-{theme}-{width}{account}"
+
+
+def batches():
+    items = []
+    for file in ARCHIVE.glob("*/batch.json"):
+        run = file.parent
+        manifest = run / "manifest.json"
+        if run.is_symlink() or not manifest.is_file() or not (run / "pages/frames.jsonl").is_file():
+            continue
+        meta = json.loads(file.read_text())
+        stamp = datetime.datetime.fromisoformat(meta["at"])
+        if run.name != batch_name(stamp, meta["commit"], meta) or run.name != meta["id"]:
+            raise ValueError(f"批次目录与记录不一致 {run}")
+        items.append((stamp, run, meta))
+    for _, run, meta in sorted(items, reverse=True):
+        yield run, meta
+
+
+def index():
+    ARCHIVE.mkdir(parents=True, exist_ok=True)
+    versions, retained, expired = set(), [], []
+    for run, meta in batches():
+        batch = json.loads((run / "manifest.json").read_text())
+        if any(batch.get(k) != v for k, v in meta.items()):
+            raise ValueError(f"批次与清单不一致 {run}")
+        commit = batch["commit"]
+        if commit not in versions and len(versions) >= KEEP_VERSIONS:
+            expired.append(run)
+        else:
+            versions.add(commit)
+            retained.append(batch)
+    reviews = visual_review.reports(ARCHIVE, retained)
+    for filename, var, data in [("reviews.js", "reviews", reviews), ("catalog.js", "batches", retained)]:
+        with tempfile.NamedTemporaryFile(mode="w", dir=ARCHIVE, delete=False) as tmp:
+            tmp.write(f"window.{var} = " + json.dumps(data, ensure_ascii=False))
+        Path(tmp.name).replace(ARCHIVE / filename)
+    if retained:
+        latest = reviews[retained[0]["id"]]
+        count = len(latest["changes"])
+        delta = f"{count} 处变化" if latest["baseline"] else "首个同规格批次"
+        print(f"视觉检查 · {delta} · {len(latest['checks'])} 组差异待核对")
+        for change in latest["changes"][:6]:
+            fields = "、".join(visual_review.FIELDS[k] for k in change.get("fields", {}))
+            print(f"  {change['code']}  {change.get('status') or fields or '像素变化'}")
+        if latest["checks"]:
+            print("  " + "  ".join(check["code"] for check in latest["checks"]))
+    for run in expired:
+        shutil.rmtree(run)
+        print(f"已清理旧批次 {run.name}")
+    entry = ARCHIVE / "index.html"
+    print(entry if entry.exists() else f"图库数据已生成，需保留本机的 {entry}")
+
+
+def verify():
+    for kind, entries in REGISTRY.items():
+        if len(CODES[kind]) != len(entries):
+            raise ValueError(f"编号表包含重复项 {kind}")
+    for code in PAGES:
+        climb(code)
+    for signed_in, fixed in ((True, False), (False, False), (False, True)):
+        list(catalog(signed_in, fixed))
+    for run, _ in batches():
+        print(verify_run(run))
+        manifest = json.loads((run / "manifest.json").read_text())
+        review = json.loads((run / "review.json").read_text())
+        if review["schema"] != visual_review.SCHEMA:
+            raise ValueError(f"{run.name} 报告格式已更新，请运行 --rebuild")
+        if set(review["metrics"]) != {p["code"] for p in manifest["components"]}:
+            raise ValueError(f"{run.name} 检查报告与组件不一致")
+        if review["baseline"]:
+            before = json.loads((ARCHIVE / review["baseline"] / "manifest.json").read_text())
+            if visual_review.environment(before) != visual_review.environment(manifest):
+                raise ValueError(f"{run.name} 基准环境不同")
+
+
+def verify_run(run):
+    def dimensions(file):
+        with file.open("rb") as image:
+            header = image.read(24)
+            image.seek(-8, 2)
+            if not header.startswith(b"\x89PNG\r\n\x1a\n") or image.read(4) != b"IEND":
+                raise ValueError(f"PNG 不完整 {file}")
+            return struct.unpack(">II", header[16:24])
+
+    path = run / "manifest.json"
+    manifest = json.loads(path.read_text())
+    frames = collect_frames(run)
+    if not frames or manifest["id"] != run.name:
+        raise ValueError(f"批次与清单不一致 {run}")
+    signed_in = manifest.get("signed_in", False)
+    if any(
+        f.get("signed_in", False) != signed_in or f.get("fixed", False) != bool(manifest.get("fixture"))
+        for f in frames.values()
+    ):
+        raise ValueError(f"批次包含不同登录状态 {run}")
+    if signed_in and (PRIVATE_PAGES.intersection(frames) or run.stat().st_mode & 0o077):
+        raise ValueError(f"请检查主账号批次的私信范围及目录权限 {run}")
+    for field in ("pages", "components", "sheets"):
+        for item in manifest[field]:
+            if item["code"] != number(field, item["id"]):
+                raise ValueError(f"编号与清单不一致 {item['id']}")
+        if len({item["id"] for item in manifest[field]}) != len(manifest[field]):
+            raise ValueError(f"{run.name} 有重复标识 {field}")
+    pages = {p["id"]: p for p in manifest["pages"]}
+    updated = set(manifest.get("updated", []))
+    if not updated <= frames.keys():
+        raise ValueError("更新清单与画面不一致")
+    for key, page in pages.items():
+        if manifest.get("base") and page["file"] and (key in updated) == bool(page.get("origin")):
+            raise ValueError(f"{key} 缺少来源或来源不一致")
+        if not page["file"] and page["status"] != "captured":
+            continue
+        frame = frames[key]
+        if dimensions(run / page["file"]) != (frame["width"], frame["height"]):
+            raise ValueError(f"{key} 原图与记录尺寸不同")
+    parts = {p["id"] for p in manifest["components"]}
+    for part in manifest["components"]:
+        key = part["page"]
+        x, y, w, h = part["crop"]
+        left, top, width, height = part["rect"]
+        if (
+            part["page_code"] != pages[key]["code"]
+            or pages[key]["status"] != "captured"
+            or dimensions(run / part["file"]) != (w, h)
+            or not (0 <= x <= left < left + width <= x + w <= frames[key]["width"])
+            or not (0 <= y <= top < top + height <= y + h <= frames[key]["height"])
+        ):
+            raise ValueError(f"{key} 组件边界或原图状态异常 {part['id']}")
+    for sheet in manifest["sheets"]:
+        dimensions(run / sheet["file"])
+        if len(sheet["parts"]) < 2 or not parts.issuperset(sheet["parts"]):
+            raise ValueError(f"横图引用了无效样本 {sheet['id']}")
+    return (
+        f"{run.name} 通过 · {len(frames)} 张原图 · {len(parts)} 个组件样本 · {len(manifest['sheets'])} 张横图"
+    )
+
+
+def catalog(signed_in, fixed=False):
+    available = sources(signed_in, fixed)
+    parts, sheets = layout(signed_in, fixed)
+    for code, (group, path, *_) in PAGES.items():
+        if path in available and not (signed_in and (path in PRIVATE_PAGES or group == "offline")):
+            yield code, available[path], path, [path]
+    for key, strip in sheets.items():
+        paths = list(dict.fromkeys(parts[k][0] for k in strip["ids"]))
+        yield number("sheets", key), strip["family"], strip["title"], paths
+    for key, (page, label, selector, *_) in parts.items():
+        name = " · ".join(selector) if isinstance(selector, tuple) else selector
+        state = page.rsplit("/", 1)[-1] if page.startswith(("交互/", "控件样本/", "设置搜索/")) else ""
+        yield number("components", key), label, (name.rstrip("*") + " " + state).strip(), [page]
+
+
+def select(args):
+    entries = list(catalog(args.signed_in, args.fixed))
+    available_groups = set(sources(args.signed_in, args.fixed).values())
+    allowed = {code: paths for code, _, _, paths in entries if code.startswith("P")}
+    pages = {v[0] for v in allowed.values()}
+    for code, _, _, paths in entries:
+        if set(paths) <= pages:
+            allowed[code] = paths
+    if args.list:
+        lookup = {code: (kind, title, paths) for code, kind, title, paths in entries}
+        for code, kind, title, paths in catalog(not args.signed_in):
+            lookup.setdefault(code, (kind, title, paths))
+        for code, kind, title, paths in catalog(False, True):
+            lookup.setdefault(code, (kind, title, paths))
+        for code, (kind, title, paths) in lookup.items():
+            refs = ", ".join(number("pages", p) for p in paths) if code[0] != "P" else ""
+            hint = ""
+            if code not in allowed:
+                hint = (
+                    "需 --fixed"
+                    if any(PAGES[number("pages", v)][0] is None for v in paths)
+                    else ("仅游客" if args.signed_in else "需 --fixed 或 --signed-in")
+                )
+            if args.fixed and code not in allowed:
+                hint = "无固定样本"
+            row = f"{code}  {kind}  {title}  {refs}  {hint}".rstrip()
+            if all(q.casefold() in row.casefold() for q in args.targets):
+                print(row)
+        return
+    groups = available_groups if not args.targets else set()
+    targets = set()
+    for target in args.targets:
+        if target in available_groups:
+            groups.add(target)
+        elif target.upper() in allowed:
+            targets.update(allowed[target.upper()])
+        else:
+            raise ValueError(f"当前环境无法采集 {target}，用 --list 查看可用编号")
+    if args.signed_in:
+        if "offline" in args.targets:
+            raise ValueError("联网验证主账号与断网用例不能同时运行")
+        groups.discard("offline")
+    return groups, targets, sorted({t.upper() for t in args.targets if t.upper() in allowed})
+
+
+def compile_worker():
+    command = [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "giligili",
+        "--features",
+        "screenshots",
+        "--test",
+        "playback",
+        "--no-run",
+        "--message-format=json-render-diagnostics",
+    ]
+    messages = subprocess.check_output(command, cwd=ROOT, text=True)
+    return next(
+        m["executable"]
+        for m in map(json.loads, messages.splitlines())
+        if m.get("executable") and m["target"]["name"] == "playback"
+    )
+
+
+def climb(code):
+    seen = set()
+    while len(PAGES[code]) > 2:
+        if code in seen:
+            raise ValueError(f"页面依赖循环 {code}")
+        seen.add(code)
+        code = PAGES[code][2]
+    return {PAGES[PAGES[n][2]][1] for n in seen}
+
+
+def capture_picker(run, temp, meta):
+    directory = temp / "缓存目录"
+    directory.mkdir()
+    file = run / "pages/系统/文件选择器.png"
+    file.parent.mkdir(exist_ok=True)
+    command = ["swift", ROOT / "scripts/desktop/macos/picker.swift", directory, file, meta["theme"]]
+    scale = float(subprocess.check_output(command, text=True, timeout=45).strip())
+    with file.open("rb") as png:
+        width, height = struct.unpack(">II", png.read(24)[16:])
+    frame = {
+        "path": "系统/文件选择器",
+        "fixed": True,
+        "signed_in": False,
+        "width": width,
+        "height": height,
+        "scale": scale,
+        "controls": [],
+        "paint": [],
+    }
+    with (run / "pages/frames.jsonl").open("a") as index:
+        print(json.dumps(frame, ensure_ascii=False), file=index)
+
+
+def capture(binary, run, meta, groups, targets):
+    env = {
+        k: v for k, v in os.environ.items() if not k.startswith(("GILIGILI_PLAYBACK_", "GILIGILI_SCREENSHOT"))
+    }
+    env["GILIGILI_SCREENSHOTS"] = str(run / "pages")
+    if meta.get("fixture"):
+        env["GILIGILI_SCREENSHOT_FIXED"] = "1"
+    if meta["signed_in"]:
+        env["GILIGILI_SCREENSHOT_ACCOUNT"] = str(
+            Path.home() / "Library/Application Support/giligili/accounts.sqlite3"
+        )
+    if meta["theme"] == "浅色":
+        env["GILIGILI_SCREENSHOT_LIGHT"] = "1"
+    if meta["narrow"]:
+        env["GILIGILI_SCREENSHOT_NARROW"] = "1"
+    mapping = sources(meta["signed_in"], bool(meta.get("fixture")))
+    routes = set()
+    for path in targets:
+        routes.update(climb(number("pages", path)))
+    selected = {mapping[p] for p in targets}
+    for whole in (True, False):
+        requested = groups if whole else selected - groups
+        normal = [g for g in GROUPS if g in requested and g not in ("samples", "offline")]
+        subsets = [[group] for group in normal] if meta.get("fixture") else [normal]
+        for subset in (*subsets, ["samples"], ["offline"]):
+            if not subset or subset[0] not in requested:
+                continue
+            parent = Path.home() / "Library/Caches" if subset == ["installed"] else None
+            with tempfile.TemporaryDirectory(prefix="giligili-screenshots-", dir=parent) as tmp:
+                worker_env = env.copy()
+                if meta.get("fixture") and subset == ["settings"]:
+                    worker_env["HOME"] = tmp
+                if subset in (["media"], ["room"]):
+                    worker_env["GILIGILI_SCREENSHOT_VIDEO"] = str(Path(tmp) / "色彩与运动.mp4")
+                if subset == ["picker"]:
+                    capture_picker(run, Path(tmp), meta)
+                    continue
+                worker = binary
+                if subset == ["installed"]:
+                    contents = Path(tmp) / "GiliGili.app/Contents"
+                    (contents / "MacOS").mkdir(parents=True)
+                    shutil.copy2(ROOT / "scripts/desktop/macos/Info.plist", contents / "Info.plist")
+                    worker = shutil.copy2(binary, contents / "MacOS/giligili")
+                cmd = [worker]
+                if subset == ["offline"] or meta.get("fixture"):
+                    policy = '(version 1)(allow default)(deny network-outbound (remote ip "*:*"))'
+                    cmd = ["/usr/bin/sandbox-exec", "-p", policy, worker]
+                worker_env["TMPDIR"] = tmp
+                worker_env["GILIGILI_SCREENSHOT_GROUP"] = ",".join(subset)
+                if not whole:
+                    worker_env["GILIGILI_SCREENSHOT_TARGETS"] = json.dumps(
+                        [p for p in targets if mapping[p] in subset]
+                    )
+                    worker_env["GILIGILI_SCREENSHOT_ROUTES"] = json.dumps(sorted(routes))
+                subprocess.run(cmd, cwd=ROOT, env=worker_env, check=True, timeout=600)
+
+
+def base_for(profile):
+    for run, meta in batches():
+        if all(meta.get(k, False) == v for k, v in profile.items()):
+            return json.loads((run / "manifest.json").read_text())
+    return None
+
+
+def snapshot(binary, profile, groups, targets, requested):
+    stamp = datetime.datetime.now().astimezone()
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT))
+    name = batch_name(stamp, revision, profile)
+    meta = {
+        **profile,
+        "id": name,
+        "at": stamp.isoformat(timespec="seconds"),
+        "commit": revision,
+        "dirty": dirty,
+    }
+    mapping = sources(profile["signed_in"], bool(profile.get("fixture")))
+    partial = bool(targets) or groups != set(mapping.values()) - (
+        {"offline"} if profile["signed_in"] else set()
+    )
+    base = base_for(profile) if partial else None
+    meta["groups"] = sorted(groups | set(base["groups"] if base else []))
+    ARCHIVE.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=ARCHIVE) as temp:
+        fresh = Path(temp) / "fresh"
+        (fresh / "pages").mkdir(parents=True)
+        capture(binary, fresh, meta, groups, targets)
+        frames = collect_frames(fresh)
+        if partial:
+            statuses = page_index(frames, meta["groups"], profile["signed_in"], bool(profile.get("fixture")))
+            bad = [
+                p["id"]
+                for p in statuses
+                if p["status"] == "failed"
+                and (p["file"] or p["id"] in targets or mapping.get(p["id"]) in groups)
+            ]
+            if bad or targets - frames.keys() or not frames:
+                raise ValueError(
+                    "局部采集失败，原批次保留 · " + ", ".join(sorted(set(bad) | (targets - frames.keys())))
+                )
+            meta["updated"] = sorted(frames)
+            meta["requested"] = requested
+        run = Path(temp) / name
+        if base:
+            old = ARCHIVE / base["id"]
+            meta["base"] = base["id"]
+            subprocess.run(["cp", "-cR", old, run], check=True)
+            prior = collect_frames(old)
+            for page in frames:
+                file = Path("pages") / (page + ".png")
+                (run / file).parent.mkdir(exist_ok=True, parents=True)
+                (fresh / file).replace(run / file)
+            prior.update(frames)
+            (run / "pages/frames.jsonl").write_text(
+                "".join(json.dumps(f, ensure_ascii=False) + "\n" for f in prior.values())
+            )
+        else:
+            fresh.rename(run)
+        (run / "batch.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2))
+        build(run, meta, base)
+        verify_run(run)
+        run.rename(ARCHIVE / name)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=f"无参数全量采集，指定编号或分组局部更新。保留最近采集的 {KEEP_VERSIONS} 个 Git 版本。"
+    )
+    parser.add_argument(
+        "targets", nargs="*", metavar="编号/分组", help="如 P007、S024、C001 或 " + " ".join(GROUPS)
+    )
+    data = parser.add_mutually_exclusive_group()
+    data.add_argument("--fixed", action="store_true", help="离线固定数据，适合回归检查")
+    data.add_argument("--signed-in", action="store_true", help="本机主账号，跳过消息和断网用例")
+    parser.add_argument("--light", action="store_true", help="浅色")
+    parser.add_argument("--narrow", action="store_true", help="窄窗")
+    parser.add_argument("--matrix", action="store_true", help="深浅色 × 宽窄窗")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--list", action="store_true", help="按关键词或编号查清单")
+    mode.add_argument("--verify", action="store_true", help="校验图库")
+    mode.add_argument(
+        "--rebuild",
+        nargs="?",
+        const=ARCHIVE,
+        type=Path,
+        metavar="批次目录",
+        help="刷新索引并清理旧版本，可指定批次目录重新合成",
+    )
+    mode.add_argument("--index", dest="rebuild", action="store_const", const=ARCHIVE, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.rebuild or args.verify:
+        if args.targets or args.matrix or args.light or args.narrow or args.signed_in or args.fixed:
+            parser.error("维护操作不能附带采集参数")
+        if args.verify:
+            return verify()
+        run = args.rebuild.resolve()
+        if run != ARCHIVE:
+            build(run, json.loads((run / "batch.json").read_text()))
+        return index()
+    selection = select(args)
+    if args.list:
+        return
+    if sys.platform != "darwin":
+        parser.error("采集需要 macOS")
+    if args.matrix and (args.narrow or args.light):
+        parser.error("--matrix 已包含全部显示组合")
+    binary = compile_worker()
+    variants = (
+        [(False, False), (True, False), (False, True), (True, True)]
+        if args.matrix
+        else [(args.light, args.narrow)]
+    )
+    if args.signed_in:
+        os.umask(0o077)
+    with tempfile.TemporaryDirectory(prefix="giligili-capture-") as workspace:
+        worker = shutil.copy2(binary, Path(workspace) / "giligili")
+        for light, narrow in variants:
+            snapshot(
+                worker,
+                {
+                    "theme": "浅色" if light else "深色",
+                    "narrow": narrow,
+                    "signed_in": args.signed_in,
+                    "fixture": FIXTURE if args.fixed else False,
+                },
+                selection[0],
+                selection[1].copy(),
+                selection[2],
+            )
+    index()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        sys.exit(str(error))

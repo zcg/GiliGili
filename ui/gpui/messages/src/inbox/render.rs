@@ -9,7 +9,7 @@ use gpui_kit::{
     assets::IconName,
     base::input::InputEvent,
     component::{
-        Disableable, Icon, Selectable, Sizable,
+        Disableable, Selectable, Sizable,
         button::{Button, ButtonCustomVariant, ButtonVariants},
         input::{Input, Textarea},
         menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
@@ -616,51 +616,51 @@ impl MessagesView {
                                     .flex()
                                     .items_center()
                                     .gap_1()
-                                    .p_1()
+                                    .px_2()
+                                    .py_1()
+                                    .border_t_1()
+                                    .border_color(self.palette.panel_border())
                                     .child(
-                                        ui::page::icon_button(
+                                        ui::composer_tool(
                                             "message-picture",
-                                            IconName::Image,
+                                            "image",
                                             "添加图片",
+                                            false,
+                                            self.palette,
                                         )
                                         .disabled(self.work.is_some() || chat.picture_prompt.is_some())
                                         .on_click(cx.listener(|view, _, _, cx| view.choose_picture(cx))),
                                     )
                                     .child(
-                                        Button::new("message-emoji")
-                                            .ghost()
-                                            .small()
-                                            .icon(
-                                                Icon::empty()
-                                                    .path("iconoir/emoji-satisfied.svg")
-                                                    .size(px(16.)),
-                                            )
-                                            .tooltip("表情")
-                                            .accessibility_label("表情")
-                                            .selected(chat.emoji_open)
-                                            .on_click(
-                                                cx.listener(|view, _, _, cx| view.toggle_emotes(cx)),
-                                            ),
+                                        ui::composer_tool(
+                                            "message-emoji",
+                                            "emoji-satisfied",
+                                            "表情",
+                                            chat.emoji_open,
+                                            self.palette,
+                                        )
+                                        .aria_expanded(chat.emoji_open)
+                                        .on_click(cx.listener(|view, _, _, cx| view.toggle_emotes(cx))),
                                     )
                                     .child(div().flex_1().min_w_0())
                                     .when(self.layout.chat_width() >= 400., |row| {
                                         row.child(self.caption("Shift + Enter 换行").text_xs().mr_1())
                                     })
                                     .child(
-                                        Button::new("send-message")
-                                            .small()
-                                            .when(can_send && self.work.is_none(), |button| {
-                                                button.primary()
-                                            })
-                                            .label(if chat.picture.is_some() {
+                                        ui::submit_button(
+                                            "send-message",
+                                            if chat.picture.is_some() {
                                                 "发送图片"
                                             } else {
                                                 "发送"
-                                            })
-                                            .disabled(!can_send || self.work.is_some())
-                                            .on_click(cx.listener(|view, _, window, cx| {
+                                            },
+                                            !can_send || self.work.is_some(),
+                                        )
+                                        .on_click(
+                                            cx.listener(|view, _, window, cx| {
                                                 view.send_chat(window, cx)
-                                            })),
+                                            }),
+                                        ),
                                     ),
                             ),
                     ),

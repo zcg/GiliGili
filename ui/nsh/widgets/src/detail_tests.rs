@@ -118,3 +118,75 @@ fn tags_and_credits_only_dispatch_available_targets() -> Result<(), &'static str
     assert!(press(&mut core, &batch, "无主页").is_err());
     Ok(())
 }
+
+#[component]
+fn SelectionAndOnlineFixture() -> impl IntoElement {
+    let online = signal(None::<String>);
+    let searched = signal(String::new());
+    view()
+        .child(statistics_with_online(
+            [Some("100".into()), None, None],
+            Some(online),
+            None,
+        ))
+        .child(
+            view()
+                .role(AccessibilityRole::Button)
+                .label("set-online")
+                .on_press(move || online.set(Some("1.2万+".into()))),
+        )
+        .child(
+            view()
+                .role(AccessibilityRole::Button)
+                .label("clear-online")
+                .on_press(move || online.set(None)),
+        )
+        .child(selectable_description(
+            text("这是一段关于 Rust 异步编程的视频简介"),
+            true,
+            move |term| searched.set(format!("search:{term}")),
+        ))
+        .child(text(move || searched.get()))
+}
+
+#[test]
+fn selectable_description_searches_selected_text_and_online_viewers_toggle_cleanly()
+-> Result<(), &'static str> {
+    use nsh_core::PayloadValue;
+
+    let mut core = Core::new(
+        ApproxTextEngine,
+        Size {
+            width: px(400.),
+            height: px(900.),
+        },
+    );
+    core.mount_root(&Root::of::<SelectionAndOnlineFixture>());
+    let batch = core.commit().ok_or("render")?;
+    assert!(!shows(&batch, "1.2万+ 人正在看"));
+    assert!(!shows(&batch, "搜索选中文字"));
+
+    let with_online = press(&mut core, &batch, "set-online")?;
+    assert!(shows(&with_online, "1.2万+ 人正在看"));
+
+    let cleared = press(&mut core, &batch, "clear-online")?;
+    assert!(!shows(&cleared, "1.2万+ 人正在看"));
+
+    let selectable_id =
+        node(&batch, "detail-description-selectable").ok_or("selectable container")?;
+    core.component_event(
+        selectable_id,
+        EventKind::SelectionChange,
+        &EventPayload::Map(vec![(
+            "text",
+            PayloadValue::Str("  Rust 异步编程  ".into()),
+        )]),
+    );
+    let selected = core.commit().ok_or("selection update")?;
+    assert!(shows(&selected, "搜索选中文字"));
+
+    let after_search = press(&mut core, &selected, "搜索选中文字")?;
+    assert!(shows(&after_search, "search:Rust 异步编程"));
+    assert!(!shows(&after_search, "搜索选中文字"));
+    Ok(())
+}

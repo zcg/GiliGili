@@ -53,6 +53,7 @@ impl Tab {
 pub(super) enum Item {
     Back,
     Field,
+    Voice,
     Submit,
     Topics,
     Switch(Tab),
@@ -61,7 +62,14 @@ pub(super) enum Item {
     Delete(usize),
 }
 
-pub(super) fn step(at: Item, key: &str, tab: Option<Tab>, n: usize, tabs: &[Tab]) -> Item {
+pub(super) fn step(
+    at: Item,
+    key: &str,
+    tab: Option<Tab>,
+    n: usize,
+    tabs: &[Tab],
+    voice: bool,
+) -> Item {
     use Item::*;
     let end = tabs.last().copied().unwrap_or(Tab::History);
     let can_clear = tab == Some(Tab::History) && n > 0;
@@ -74,10 +82,25 @@ pub(super) fn step(at: Item, key: &str, tab: Option<Tab>, n: usize, tabs: &[Tab]
         tab.map_or(Submit, |_| Switch(end))
     };
     match (at, key) {
-        (Back, "right" | "tab") | (Submit, "left" | "shiftTab") => Field,
+        (Back, "right" | "tab") => Field,
         (Field, "left" | "shiftTab") => Back,
-        (Field, "right" | "tab") => Submit,
-        (Back | Field | Submit, "down") if tab.is_some() => enter,
+        (Field, "right" | "tab") => {
+            if voice {
+                Voice
+            } else {
+                Submit
+            }
+        }
+        (Voice, "left" | "shiftTab") => Field,
+        (Voice, "right" | "tab") => Submit,
+        (Submit, "left" | "shiftTab") => {
+            if voice {
+                Voice
+            } else {
+                Field
+            }
+        }
+        (Back | Field | Voice | Submit, "down") if tab.is_some() => enter,
         (Submit, "tab") if tab.is_some() => tabs.first().copied().map_or(Back, Switch),
         (Switch(first), "left" | "shiftTab") => tabs
             .iter()
@@ -135,7 +158,7 @@ mod tests {
     #[test]
     fn navigation_skips_hidden_modules_in_both_directions() {
         let tabs = [Tab::History, Tab::Discovery];
-        let step = |from, key| step(from, key, Some(Tab::History), 1, &tabs);
+        let step = |from, key| step(from, key, Some(Tab::History), 1, &tabs, false);
         assert_eq!(
             step(Item::Switch(Tab::History), "right"),
             Item::Switch(Tab::Discovery)
@@ -150,7 +173,7 @@ mod tests {
 
     #[test]
     fn controller_reaches_last_history_term_and_delete() {
-        let move_key = |at, key| step(at, key, Some(Tab::History), 3, &Tab::ALL);
+        let move_key = |at, key| step(at, key, Some(Tab::History), 3, &Tab::ALL, false);
         let mut current = Item::Field;
         for key in ["down", "down", "down", "right", "down"] {
             current = move_key(current, key);
@@ -159,41 +182,72 @@ mod tests {
         assert_eq!(move_key(current, "down"), current);
         assert_eq!(move_key(current, "left"), Item::Row(2));
         assert_eq!(move_key(Item::Row(0), "up"), Item::Switch(Tab::History));
-        assert_eq!(step(Item::Field, "down", None, 0, &Tab::ALL), Item::Field);
+        assert_eq!(
+            step(Item::Field, "down", None, 0, &Tab::ALL, false),
+            Item::Field
+        );
+    }
+
+    #[test]
+    fn voice_search_sits_between_field_and_submit_when_available() {
+        let move_key = |at, key| step(at, key, Some(Tab::History), 1, &Tab::ALL, true);
+        assert_eq!(move_key(Item::Field, "right"), Item::Voice);
+        assert_eq!(move_key(Item::Voice, "right"), Item::Submit);
+        assert_eq!(move_key(Item::Submit, "left"), Item::Voice);
+        assert_eq!(move_key(Item::Voice, "left"), Item::Field);
+        assert_eq!(move_key(Item::Voice, "down"), Item::Switch(Tab::History));
+        assert_eq!(
+            step(Item::Voice, "down", None, 0, &Tab::ALL, true),
+            Item::Voice
+        );
+        assert_eq!(
+            step(
+                Item::Field,
+                "right",
+                Some(Tab::History),
+                1,
+                &Tab::ALL,
+                false
+            ),
+            Item::Submit
+        );
     }
 
     #[test]
     fn remote_words_never_reach_a_deletion_action_and_tab_cycle_is_reversible() {
-        for tab in Tab::ALL {
-            for n in [0, 1, 20] {
-                let mut at = Item::Back;
-                let mut visited = vec![at];
-                for _ in 0..64 {
-                    let next = step(at, "tab", Some(tab), n, &Tab::ALL);
-                    assert_eq!(step(next, "shiftTab", Some(tab), n, &Tab::ALL), at);
-                    if next == Item::Back {
-                        break;
-                    }
-                    assert!(!visited.contains(&next));
-                    visited.push(next);
-                    at = next;
-                }
-                assert_eq!(
-                    visited.len(),
-                    7 + n
-                        + if tab == Tab::History && n > 0 {
-                            1 + n
-                        } else {
-                            0
+        for voice in [false, true] {
+            for tab in Tab::ALL {
+                for n in [0, 1, 20] {
+                    let mut at = Item::Back;
+                    let mut visited = vec![at];
+                    for _ in 0..64 {
+                        let next = step(at, "tab", Some(tab), n, &Tab::ALL, voice);
+                        assert_eq!(step(next, "shiftTab", Some(tab), n, &Tab::ALL, voice), at);
+                        if next == Item::Back {
+                            break;
                         }
-                );
-                if tab != Tab::History {
-                    for key in ["left", "right", "up", "down", "tab", "shiftTab"] {
-                        for item in &visited {
-                            assert!(!matches!(
-                                step(*item, key, Some(tab), n, &Tab::ALL),
-                                Item::Delete(_) | Item::Clear
-                            ));
+                        assert!(!visited.contains(&next));
+                        visited.push(next);
+                        at = next;
+                    }
+                    assert_eq!(
+                        visited.len(),
+                        7 + usize::from(voice)
+                            + n
+                            + if tab == Tab::History && n > 0 {
+                                1 + n
+                            } else {
+                                0
+                            }
+                    );
+                    if tab != Tab::History {
+                        for key in ["left", "right", "up", "down", "tab", "shiftTab"] {
+                            for item in &visited {
+                                assert!(!matches!(
+                                    step(*item, key, Some(tab), n, &Tab::ALL, voice),
+                                    Item::Delete(_) | Item::Clear
+                                ));
+                            }
                         }
                     }
                 }

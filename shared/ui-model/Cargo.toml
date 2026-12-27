@@ -13,8 +13,10 @@ app-core.workspace = true
 media-core.workspace = true
 material-colors.workspace = true
 chrono.workspace = true
+image.workspace = true
 qrcode.workspace = true
 regex.workspace = true
+rqrr.workspace = true
 serde.workspace = true
 url.workspace = true
 

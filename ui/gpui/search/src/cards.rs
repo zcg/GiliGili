@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 
 use ui_kit::{
-    gallery::{CardMenu, CardOverlay, SeasonAction, VideoTile},
+    gallery::{CardMenu, CardOpen, CardOverlay, SeasonAction, VideoTile},
     ui::{
         self,
         grid::{CardGrid, selection_outline},
@@ -385,10 +385,14 @@ impl SearchView {
             })
             .focus_visible(move |card| card.bg(palette.selection_fill()))
             .on_click(cx.listener(move |view, event, _, cx| {
-                let mode = (ui_kit::gallery::WindowOpener::modified(event, cx)
-                    && ui_kit::gallery::WindowOpener::for_target(&target).is_some())
-                .then_some(ui_core::actions::WindowMode::Browser);
-                view.open_result(index, &target, false, mode, cx);
+                let open = if ui_kit::gallery::WindowOpener::modified(event, cx)
+                    && ui_kit::gallery::WindowOpener::for_target(&target).is_some()
+                {
+                    CardOpen::NewWindow
+                } else {
+                    CardOpen::Default
+                };
+                view.open_result(index, &target, open, cx);
             }))
     }
 

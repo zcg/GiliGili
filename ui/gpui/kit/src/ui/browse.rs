@@ -18,7 +18,7 @@ use gpui_kit::{
 use super::{Palette, rem};
 
 const ROW_HEIGHT: Rems = rems(32. / 14.);
-pub const CONTROL_HEIGHT: Rems = rems(2.);
+pub use super::CONTROL_HEIGHT;
 const SCROLL_ARROW_WIDTH: Rems = rems(1.25);
 
 pub fn scroll_reselected_tab(selected: bool, click_count: usize, scroll: impl FnOnce()) -> bool {

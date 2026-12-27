@@ -1,5 +1,6 @@
 use super::*;
 use app_core::segments::Category as Kind;
+use nsh_core::element::ClipboardWrite;
 
 pub(super) const GROUPS: &[Group] = &[
     ("社区片段", &[Setting::SponsorEnabled]),
@@ -31,6 +32,9 @@ pub(super) const GROUPS: &[Group] = &[
             Setting::SponsorMinimum,
             Setting::SponsorServer,
             Setting::SponsorCheck,
+            Setting::SponsorUserId,
+            Setting::SponsorCopyUserId,
+            Setting::SponsorRegenerateUserId,
         ],
     ),
 ];
@@ -61,6 +65,15 @@ pub(super) fn address(prefs: &Preferences) -> &str {
     }
 }
 
+pub(super) fn user_id_summary(prefs: &Preferences) -> String {
+    let masked = prefs.sponsor.masked_user_id();
+    if masked.is_empty() {
+        "未生成".into()
+    } else {
+        masked
+    }
+}
+
 impl Editor {
     pub(super) fn check_sponsor(self) {
         self.busy.set(true);
@@ -78,6 +91,48 @@ impl Editor {
                 ) => message,
                 Err(e) => describe(&e),
             });
+        });
+    }
+
+    pub(super) fn copy_sponsor_user_id(self) {
+        if !self.shell.clipboard {
+            return;
+        }
+        let user_id = self
+            .shell
+            .preferences
+            .with_untracked(|prefs| prefs.sponsor.user_id().to_owned());
+        if user_id.is_empty() {
+            self.message.set("尚未生成私人用户 ID".into());
+            return;
+        }
+        let answer = set_clipboard_text(user_id);
+        spawn(async move {
+            let message = match answer.await {
+                ClipboardWrite::Written => "私人用户 ID 已复制",
+                ClipboardWrite::Requested => "已请求复制私人用户 ID",
+                ClipboardWrite::Failed => "无法复制私人用户 ID",
+            };
+            self.message.set(message.into());
+        });
+    }
+
+    pub(super) fn regenerate_sponsor_user_id(self) {
+        let mut prefs = self.shell.preferences.get_untracked();
+        let existed = prefs.sponsor.has_valid_user_id();
+        if let Err(error) = prefs.sponsor.regenerate_user_id() {
+            self.message.set(error.into());
+            return;
+        }
+        self.persist_then(prefs, move || {
+            self.message.set(
+                if existed {
+                    "已重新生成私人用户 ID"
+                } else {
+                    "已生成私人用户 ID"
+                }
+                .into(),
+            );
         });
     }
 }

@@ -9,15 +9,6 @@ pub enum LiveMediaAction {
     Danmaku,
 }
 
-pub async fn show(summary: &str, body: &str) {
-    let _ = Notification::new()
-        .appname(APP_NAME)
-        .summary(summary)
-        .body(body)
-        .show_async()
-        .await;
-}
-
 pub async fn live_media_action(
     title: String,
     closed: async_channel::Receiver<()>,

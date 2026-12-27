@@ -16,7 +16,10 @@ if [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+-preview\.([1-9][0-9]*)$ ]]; then
   number=${BASH_REMATCH[1]}
   flags=(--prerelease --latest=false)
 else
-  [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && $tag == "$GITHUB_REF_NAME" ]]
+  [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+  if [[ ${GITHUB_EVENT_NAME:-} == push ]]; then
+    [[ $tag == "$GITHUB_REF_NAME" ]]
+  fi
 fi
 
 check_target() {
@@ -50,21 +53,23 @@ check_target
 current=$(release)
 if [[ $current == '{}' ]]; then
   body=
-  if [[ $preview == true && $PREVIEW_BASE != "$previous" ]]; then
+  if [[ $preview == true && -n ${PREVIEW_BASE:-} && $PREVIEW_BASE != "$previous" && -n ${PREVIEW_BASE_SHA:-} ]]; then
     generated_header=${notes/"$commit"/$PREVIEW_BASE_SHA}
     body=$(gh release view "$PREVIEW_BASE" --repo "$repo" --json body --jq .body)
     if [[ $body == "$generated_header"* && $body == *"## What's Changed"* ]]; then
       body=
     fi
   fi
+  notes_flags=()
   if [[ -n $body ]]; then
     notes=${body//"$PREVIEW_BASE"/$tag}
     notes=${notes//"$PREVIEW_BASE_SHA"/$commit}
     notes=${notes//"\`${PREVIEW_BASE_SHA:0:8}\`"/"\`${commit:0:8}\`"}
-  else
-    flags+=(--generate-notes --notes-start-tag "$previous")
+  elif [[ ${GENERATE_NOTES:-0} == 1 && -n "$previous" ]]; then
+    notes_flags=(--generate-notes --notes-start-tag "$previous")
   fi
-  gh release create "$tag" -R "$repo" --draft --target "$commit" "${flags[@]}" --notes "$notes"
+  gh release create "$tag" -R "$repo" --draft --target "$commit" "${flags[@]}" \
+    "${notes_flags[@]}" --notes "$notes"
   current=$(release)
 fi
 id=$(jq -er --arg sha "$commit" --argjson preview "$preview" '

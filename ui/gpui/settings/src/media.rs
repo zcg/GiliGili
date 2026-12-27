@@ -619,8 +619,7 @@ impl SettingsView {
         if !cfg!(target_os = "macos") {
             let mut controls = crate::ui::settings::action_flow();
             let button = |label: &'static str, action| {
-                Button::new(label)
-                    .small()
+                crate::controls::action_button(label)
                     .label(label)
                     .on_click(cx.listener(move |view, _, _, cx| view.manage_interpolation(action, cx)))
             };
@@ -653,8 +652,7 @@ impl SettingsView {
             rows.add((Card::Enhancement, COMPONENTS, help, controls.into_any_element()), cx);
             if info.lossless_scaling {
                 let action = if cfg!(windows) {
-                    Button::new("open-lossless-scaling")
-                        .small()
+                    crate::controls::action_button("open-lossless-scaling")
                         .label("在 Steam 中启动")
                         .on_click(|_, _, cx| cx.open_url("steam://run/993090"))
                         .into_any_element()

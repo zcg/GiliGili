@@ -165,7 +165,7 @@ impl Topic {
     }
 
     pub fn phone_interactions(self) -> bool {
-        self.purpose == Purpose::Main && self.is_video() && self.expected.is_none()
+        self.purpose == Purpose::Main
     }
 
     pub fn bind(self, app: &Application, identity: Option<Identity>) -> Result<Self, RequestError> {
@@ -189,12 +189,12 @@ impl Topic {
         self.expected
     }
 
-    pub(crate) fn main(subject: Subject, identity: Identity) -> Self {
+    pub(crate) fn main(subject: Subject, identity: Identity, owner: Option<NonZeroU64>) -> Self {
         Self {
             subject,
             purpose: Purpose::Main,
             expected: Some(identity),
-            owner: None,
+            owner,
         }
     }
 
@@ -358,7 +358,10 @@ impl Topic {
 }
 
 mod interaction;
-pub use interaction::{Change, Edit};
+pub use interaction::{
+    COMMENT_REPORT_REASONS, Change, Edit, MAX_COMMENT_PICTURES, comment_report_needs_detail,
+    emote_packages, search_mentions, upload_picture_bytes,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Location {
@@ -558,6 +561,25 @@ impl Thread {
             &self.open,
             |_| true,
         )
+    }
+
+    pub fn remove_author(&mut self, uid: NonZeroU64) -> bool {
+        let removed: Vec<NonZeroU64> = self
+            .window
+            .replies
+            .items
+            .iter()
+            .filter(|row| row.author.id == Some(uid))
+            .map(|row| row.id)
+            .collect();
+        if removed.is_empty() {
+            return false;
+        }
+        for id in removed {
+            self.window.remove(id);
+            self.open.remove(&id);
+        }
+        true
     }
 }
 

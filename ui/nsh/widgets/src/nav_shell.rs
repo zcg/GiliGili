@@ -163,6 +163,8 @@ pub fn destinations<T: Copy + 'static>(
                     .children(items.into_iter().map(move |item| {
                         let RailItem {
                             value,
+                            profile,
+                            unread,
                             glyph,
                             id,
                             label,
@@ -178,7 +180,7 @@ pub fn destinations<T: Copy + 'static>(
                             })
                             .rgba()
                         };
-                        let badge = item.unread.map(|count| {
+                        let badge = unread.map(|count| {
                             notification_badge(
                                 true,
                                 ctx.get_untracked().scale,
@@ -186,7 +188,44 @@ pub fn destinations<T: Copy + 'static>(
                                 computed(|| 0.),
                             )
                         });
-                        let button = view()
+                        let visual = match profile {
+                            Some(profile) => {
+                                dynamic(move || match profile.get().and_then(|p| p.avatar) {
+                                    Some(url) => view()
+                                        .test_id("bottom-nav-avatar")
+                                        .relative()
+                                        .size(px(24.))
+                                        .rounded_full()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(crate::UserCard::avatar(Some(url), 22.))
+                                        .child(
+                                            view()
+                                                .absolute()
+                                                .inset_0()
+                                                .rounded_full()
+                                                .pointer_events(PointerEvents::None)
+                                                .border(px(1.5))
+                                                .border_color(move || {
+                                                    if active() {
+                                                        tokens::ACCENT.rgba()
+                                                    } else {
+                                                        tokens::transparent()
+                                                    }
+                                                }),
+                                        )
+                                        .into_element(),
+                                    None => icon(glyph, 23., tint).into_element(),
+                                })
+                                .into_element()
+                            }
+                            None => icon(glyph, 23., tint).into_element(),
+                        };
+                        let pill = focus::nav_icon_pill(ctx, active, focused)
+                            .relative()
+                            .child(visual)
+                            .child(badge);
+                        view()
                             .test_id(id)
                             .flex_1()
                             .h(move || px(ctx.get().bottom_height - 4.))
@@ -197,19 +236,18 @@ pub fn destinations<T: Copy + 'static>(
                             .role(AccessibilityRole::Button)
                             .label(label)
                             .accessibility_state(move || selection(active()))
+                            .active(|s| s.opacity(0.76))
                             .on_press(move || {
                                 press(value);
                             })
-                            .child(icon(glyph, 23., tint))
-                            .child(badge)
+                            .child(pill)
                             .child(
                                 text(label)
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(tint)
                                     .number_of_lines(1),
-                            );
-                        focus_chrome(button, ctx, focused, || false, tokens::radius::MD)
+                            )
                     })),
             );
     }

@@ -1,8 +1,10 @@
-use crate::tokens::{self, MUTED};
+use crate::icons::{DOWNLOAD, MUTE, PAUSE, PLAY, SOUND, icon};
+use crate::tokens::{self, ACCENT, MUTED};
 #[path = "gallery_controls.rs"]
 mod controls;
 use controls::*;
 use nsh_core::{ResizeMode, TouchEvent, TouchPhase, element::ImageSrc, prelude::*};
+use std::rc::Rc;
 
 #[path = "gallery_camera.rs"]
 mod camera;
@@ -11,12 +13,22 @@ mod camera;
 mod geometry;
 use camera::{Camera, decode_size};
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Picture {
     pub url: String,
     pub size: Option<(u32, u32)>,
     pub thumbnail: Option<String>,
+    pub motion: Option<String>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveKind {
+    Original,
+    LivePhoto,
+}
+
+type SaveCallback = Rc<dyn Fn(Picture, SaveKind)>;
+type LiveRenderer = Rc<dyn Fn(String, Signal<bool>, Rc<dyn Fn(Option<String>)>) -> AnyElement>;
 
 fn label(s: impl IntoReactive<SharedString>, size: f32, color: impl Into<tokens::Tone>) -> Text {
     text(s)
@@ -70,6 +82,12 @@ pub struct Lightbox {
     load: Signal<ImageLoadState>,
     chrome: Signal<bool>,
     generation: Stored<u64>,
+    live_playing: Signal<bool>,
+    live_muted: Signal<bool>,
+    save_busy: Signal<bool>,
+    save_status: Signal<Option<String>>,
+    on_save: Stored<Option<SaveCallback>>,
+    live_renderer: Stored<Option<LiveRenderer>>,
 }
 
 impl Lightbox {
@@ -85,7 +103,31 @@ impl Lightbox {
             load: signal(ImageLoadState::Loading),
             chrome: signal(true),
             generation: stored(0),
+            live_playing: signal(false),
+            live_muted: signal(true),
+            save_busy: signal(false),
+            save_status: signal(None),
+            on_save: stored(None),
+            live_renderer: stored(None),
         }
+    }
+
+    pub fn on_save(self, callback: impl Fn(Picture, SaveKind) + 'static) -> Self {
+        self.on_save.replace(Some(Rc::new(callback)));
+        self
+    }
+
+    pub fn on_live(
+        self,
+        renderer: impl Fn(String, Signal<bool>, Rc<dyn Fn(Option<String>)>) -> AnyElement + 'static,
+    ) -> Self {
+        self.live_renderer.replace(Some(Rc::new(renderer)));
+        self
+    }
+
+    pub fn set_save_state(self, busy: bool, status: Option<String>) {
+        self.save_busy.set(busy);
+        self.save_status.set(status);
     }
 
     pub fn show(self, pictures: Vec<Picture>, index: usize) {
@@ -104,6 +146,8 @@ impl Lightbox {
     fn present(self, index: Option<usize>) {
         self.gesture.replace(TouchGesture::Idle);
         self.load.set(ImageLoadState::Loading);
+        self.live_playing.set(false);
+        self.save_status.set(None);
         self.camera.update(|at| {
             let viewport = at.view;
             *at = Camera::default();
@@ -119,6 +163,20 @@ impl Lightbox {
         self.pictures.replace(vec![]);
     }
 
+    fn toggle_live(self) {
+        let Some(index) = self.index.get_untracked() else {
+            return;
+        };
+        let has_motion = self
+            .pictures
+            .with(|pics| pics.get(index).and_then(|p| p.motion.as_ref()).is_some());
+        if !has_motion {
+            return;
+        }
+        self.save_status.set(None);
+        self.live_playing.update(|playing| *playing = !*playing);
+    }
+
     fn dispatch(self, action: Action) {
         let Some(index) = self.index.get_untracked() else {
             return;
@@ -132,10 +190,12 @@ impl Lightbox {
             Action::Close => self.close(),
             Action::Fit => self.toggle(None),
             Action::Rotate if ready => {
+                self.live_playing.set(false);
                 self.gesture.replace(TouchGesture::Idle);
                 self.camera.update(Camera::rotate);
             }
             Action::Smaller | Action::Larger if ready => {
+                self.live_playing.set(false);
                 self.gesture.replace(TouchGesture::Idle);
                 self.camera.update(|at| {
                     at.zoom_by(
@@ -149,6 +209,10 @@ impl Lightbox {
     }
 
     fn toggle(self, anchor: Option<[f32; 2]>) {
+        if self.live_playing.get_untracked() {
+            self.live_playing.set(false);
+            return;
+        }
         match self.load.get_untracked() {
             ImageLoadState::Failed => self.present(self.index.get_untracked()),
             ImageLoadState::Ready => self.camera.update(|at| at.toggle(anchor)),
@@ -182,7 +246,7 @@ impl Lightbox {
     }
 
     fn wheel(self, event: &WheelEvent) {
-        if !self.load.get_untracked().is_ready() {
+        if !self.load.get_untracked().is_ready() || self.live_playing.get_untracked() {
             return;
         }
         let zoom = event.modifiers.ctrl || event.modifiers.cmd;
@@ -213,7 +277,7 @@ impl Lightbox {
             self.gesture.replace(TouchGesture::Idle);
             return;
         }
-        let ready = self.load.get_untracked().is_ready();
+        let ready = self.load.get_untracked().is_ready() && !self.live_playing.get_untracked();
         let origin = self.camera.get_untracked();
         if event.phase == TouchPhase::Start {
             self.keys.set(false);
@@ -387,12 +451,12 @@ impl Lightbox {
 
     fn stage(self, index: usize, picture: Picture) -> View {
         let thumb = computed(move || {
-            self.load
-                .get()
-                .is_ready()
+            (!self.live_playing.get() && self.load.get().is_ready())
                 .then(|| self.camera.get().thumb())
                 .flatten()
         });
+        let motion = picture.motion.clone();
+        let generation = self.generation.get();
         view()
             .test_id("gallery-stage")
             .flex_1()
@@ -417,16 +481,47 @@ impl Lightbox {
                 }
             })
             .child(self.picture(index, picture))
+            .child(dynamic(move || {
+                let motion_url = motion.as_ref()?;
+                if !self.live_playing.get() {
+                    return None;
+                }
+                let renderer = self.live_renderer.get()?;
+                let stop: Rc<dyn Fn(Option<String>)> = Rc::new(move |message| {
+                    if self.generation.get() == generation
+                        && self.index.get_untracked() == Some(index)
+                    {
+                        self.live_playing.set(false);
+                        if let Some(msg) = message {
+                            self.save_status.set(Some(msg));
+                        }
+                    }
+                });
+                Some(
+                    view()
+                        .test_id("gallery-live-player")
+                        .absolute()
+                        .inset_0()
+                        .pointer_events(PointerEvents::None)
+                        .child(renderer(motion_url.clone(), self.live_muted, stop)),
+                )
+            }))
             .child(
                 view()
                     .absolute()
                     .inset_0()
+                    .pointer_events(PointerEvents::None)
                     .items_center()
                     .justify_center()
-                    .child(dynamic(move || match self.load.get() {
-                        ImageLoadState::Loading => Some(label("正在载入图片", 17., MUTED)),
-                        ImageLoadState::Failed => Some(label("图片暂时无法显示", 17., MUTED)),
-                        ImageLoadState::Ready => None,
+                    .child(dynamic(move || {
+                        if self.live_playing.get() {
+                            return None;
+                        }
+                        match self.load.get() {
+                            ImageLoadState::Loading => Some(label("正在载入图片", 17., MUTED)),
+                            ImageLoadState::Failed => Some(label("图片暂时无法显示", 17., MUTED)),
+                            ImageLoadState::Ready => None,
+                        }
                     }))
                     .child(when(
                         move || thumb.get().is_some(),
@@ -453,6 +548,10 @@ impl Lightbox {
                 .pictures
                 .with(|pics| (pics.get(index).cloned(), pics.len()));
             let picture = picture?;
+            let has_motion = picture.motion.is_some();
+            let has_live_player = has_motion && self.live_renderer.with(|r| r.is_some());
+            let save_cb = self.on_save.get();
+            let save_picture = picture.clone();
             let tv = self.tv;
             Some(
                 if tv { view() } else { (self.overlay)() }
@@ -466,6 +565,8 @@ impl Lightbox {
                     .pr(move || safe_area().right)
                     .child(self.stage(index, picture))
                     .child(when(self.chrome, move || {
+                        let save_cb = save_cb.clone();
+                        let save_picture = save_picture.clone();
                         let control = move |action: Action| {
                             tool(action, 46.)
                                 .role(AccessibilityRole::Button)
@@ -491,6 +592,67 @@ impl Lightbox {
                                     }))
                             })
                         });
+                        let export_bar =
+                            (!tv).then(|| {
+                                let cb = save_cb.clone()?;
+                                let orig_cb = cb.clone();
+                                let orig_pic = save_picture.clone();
+                                let live_cb = cb;
+                                let live_pic = save_picture.clone();
+                                let pill =
+                                    move |id: &'static str,
+                                          title: &'static str,
+                                          press: Rc<dyn Fn()>| {
+                                        view()
+                                            .test_id(id)
+                                            .role(AccessibilityRole::Button)
+                                            .label(title)
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .h(px(34.))
+                                            .px(px(12.))
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(rgb(0xffffff).opacity(0.22))
+                                            .bg(rgb(0x22252a).opacity(0.86))
+                                            .disabled(move || self.save_busy.get())
+                                            .opacity(move || {
+                                                if self.save_busy.get() { 0.55_f32 } else { 1. }
+                                            })
+                                            .on_press(move || {
+                                                if !self.save_busy.get_untracked() {
+                                                    press();
+                                                }
+                                            })
+                                            .child(icon(DOWNLOAD, 15., || rgb(0xffffff)))
+                                            .child(label(title, 13., 0xffffff))
+                                    };
+                                Some(
+                                    view()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(8.))
+                                        .child(pill(
+                                            "gallery-save-original",
+                                            "保存原图",
+                                            Rc::new(move || {
+                                                orig_cb(orig_pic.clone(), SaveKind::Original)
+                                            }),
+                                        ))
+                                        .child(has_motion.then(|| {
+                                            pill(
+                                                "gallery-save-live",
+                                                "保存实况照片",
+                                                Rc::new(move || {
+                                                    live_cb(live_pic.clone(), SaveKind::LivePhoto)
+                                                }),
+                                            )
+                                        })),
+                                )
+                            });
                         view()
                             .absolute()
                             .inset_0()
@@ -508,7 +670,105 @@ impl Lightbox {
                                     .bg(rgb(0x000000).opacity(0.56))
                                     .px(px(8.))
                                     .child(control(Action::Close))
-                                    .child(counter(index, count, if tv { 19. } else { 15. }))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(counter(
+                                                index,
+                                                count,
+                                                if tv { 19. } else { 15. },
+                                            ))
+                                            .child(has_motion.then(|| {
+                                                view()
+                                                    .test_id("gallery-live-toggle")
+                                                    .role(AccessibilityRole::Button)
+                                                    .label(move || {
+                                                        if self.live_playing.get() {
+                                                            "切回静态图"
+                                                        } else {
+                                                            "播放实况照片"
+                                                        }
+                                                    })
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .h(px(30.))
+                                                    .px(px(10.))
+                                                    .rounded_full()
+                                                    .bg(move || {
+                                                        if self.live_playing.get() {
+                                                            ACCENT.rgba()
+                                                        } else {
+                                                            rgb(0xffffff).opacity(0.18)
+                                                        }
+                                                    })
+                                                    .on_press(move || {
+                                                        if has_live_player {
+                                                            self.toggle_live();
+                                                        } else {
+                                                            self.live_playing.update(|v| *v = !*v);
+                                                        }
+                                                    })
+                                                    .child(dynamic(move || {
+                                                        icon(
+                                                            if self.live_playing.get() {
+                                                                PAUSE
+                                                            } else {
+                                                                PLAY
+                                                            },
+                                                            13.,
+                                                            || rgb(0xffffff),
+                                                        )
+                                                    }))
+                                                    .child(label(
+                                                        move || {
+                                                            if self.live_playing.get() {
+                                                                "静态图"
+                                                            } else {
+                                                                "实况"
+                                                            }
+                                                        },
+                                                        12.5,
+                                                        0xffffff,
+                                                    ))
+                                            }))
+                                            .child(when(
+                                                move || has_motion && self.live_playing.get(),
+                                                move || {
+                                                    view()
+                                                        .test_id("gallery-live-mute")
+                                                        .role(AccessibilityRole::Button)
+                                                        .label(move || {
+                                                            if self.live_muted.get() {
+                                                                "取消静音"
+                                                            } else {
+                                                                "静音"
+                                                            }
+                                                        })
+                                                        .size(px(30.))
+                                                        .rounded_full()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .bg(rgb(0xffffff).opacity(0.18))
+                                                        .on_press(move || {
+                                                            self.live_muted.update(|m| *m = !*m);
+                                                        })
+                                                        .child(dynamic(move || {
+                                                            icon(
+                                                                if self.live_muted.get() {
+                                                                    MUTE
+                                                                } else {
+                                                                    SOUND
+                                                                },
+                                                                15.,
+                                                                || rgb(0xffffff),
+                                                            )
+                                                        }))
+                                                },
+                                            )),
+                                    )
                                     .child(control(Action::Rotate)),
                             )
                             .child(
@@ -516,6 +776,20 @@ impl Lightbox {
                                     .items_center()
                                     .gap(px(6.))
                                     .mb(px(14.))
+                                    .child(dynamic(move || {
+                                        let message = self.save_status.get()?;
+                                        Some(
+                                            view()
+                                                .test_id("gallery-save-status")
+                                                .px(px(12.))
+                                                .py(px(6.))
+                                                .rounded_full()
+                                                .bg(rgb(0x14161a).opacity(0.9))
+                                                .on_press(move || self.save_status.set(None))
+                                                .child(label(message, 13., 0xffffff)),
+                                        )
+                                    }))
+                                    .child(export_bar.flatten())
                                     .child(strip)
                                     .child(
                                         view()
@@ -524,7 +798,7 @@ impl Lightbox {
                                             .justify_center()
                                             .self_center()
                                             .px(px(6.))
-                                            .rounded_full()
+                                            .rounded(px(tokens::radius::MD))
                                             .border_1()
                                             .border_color(rgb(0xffffff).opacity(0.22))
                                             .bg(rgb(0x22252a).opacity(0.86))
@@ -544,7 +818,9 @@ impl Lightbox {
                                                     .justify_center()
                                                     .role(AccessibilityRole::Button)
                                                     .label(move || {
-                                                        if self.load.get().is_failed() {
+                                                        if self.live_playing.get() {
+                                                            "静态图"
+                                                        } else if self.load.get().is_failed() {
                                                             "重试"
                                                         } else {
                                                             self.camera.get().button()
@@ -552,12 +828,22 @@ impl Lightbox {
                                                     })
                                                     .on_press(move || self.toggle(None))
                                                     .child(label(
-                                                        move || match self.load.get() {
-                                                            ImageLoadState::Failed => "重试",
-                                                            ImageLoadState::Ready => {
-                                                                self.camera.get().button()
+                                                        move || {
+                                                            if self.live_playing.get() {
+                                                                "静态图"
+                                                            } else {
+                                                                match self.load.get() {
+                                                                    ImageLoadState::Failed => {
+                                                                        "重试"
+                                                                    }
+                                                                    ImageLoadState::Ready => {
+                                                                        self.camera.get().button()
+                                                                    }
+                                                                    ImageLoadState::Loading => {
+                                                                        "放大"
+                                                                    }
+                                                                }
                                                             }
-                                                            ImageLoadState::Loading => "放大",
                                                         },
                                                         if tv { 18. } else { 15. },
                                                         0xffffff,
@@ -585,11 +871,22 @@ mod tests {
             url: "https://example.org/post.png".into(),
             size: None,
             thumbnail: None,
+            motion: Some("https://example.org/post.mp4".into()),
         };
-        viewer.show(vec![photo.clone(), photo], 0);
+        let still = Picture {
+            motion: None,
+            ..photo.clone()
+        };
+        viewer.show(vec![photo, still], 0);
         assert!(viewer.key("previous"));
         assert_eq!(viewer.index.get_untracked(), Some(0));
+        viewer.toggle_live();
+        assert!(viewer.live_playing.get_untracked());
         viewer.key("next");
+        assert_eq!(viewer.index.get_untracked(), Some(1));
+        assert!(!viewer.live_playing.get_untracked());
+        viewer.toggle_live();
+        assert!(!viewer.live_playing.get_untracked());
         viewer.key("next");
         assert_eq!(viewer.index.get_untracked(), Some(1));
         assert!(viewer.key("escape"));

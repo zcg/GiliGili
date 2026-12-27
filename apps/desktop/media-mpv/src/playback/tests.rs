@@ -159,6 +159,43 @@ fn suspension_restores_the_configured_read_ahead_and_pause() {
 }
 
 #[test]
+fn subtitle_delay_updates_paused_text_and_resets_with_the_track() {
+    use media_core::playback::{Direction, SubtitleDelay};
+
+    let backend = MpvBackend::default();
+    let video = video();
+    let (player, mut updates) = start(&backend, video.path(), true);
+    first_picture(player.as_ref(), &mut updates);
+    let file = backend
+        .prepare_vtt(
+            "WEBVTT\n\n00:00:00.000 --> 00:00:00.500\nFirst\n\n00:00:00.500 --> 00:00:02.000\nSecond\n",
+        )
+        .unwrap();
+    let mut expect = |revision, text: Option<&str>| {
+        next_matching(&mut updates, |update| {
+            update.status.as_ref().is_some_and(|s| {
+                assert_eq!(s.subtitle_error, None);
+                s.phase == Phase::Paused
+                    && s.subtitle_revision == revision
+                    && s.subtitle_text.as_deref() == text
+            })
+        });
+    };
+    let zero = SubtitleDelay::default();
+    let early = (0..10).fold(zero, |delay, _| delay.step(Direction::Backward));
+    player.send(Command::SetSubtitle { file: Some(file.clone()), delay: zero, revision: 1 });
+    expect(1, Some("First"));
+    player.send(Command::SetSubtitleDelay(early));
+    expect(1, Some("Second"));
+    player.send(Command::SetSubtitleDelay(zero.step(Direction::Forward)));
+    expect(1, None);
+    player.send(Command::SetSubtitle { file: Some(file), delay: zero, revision: 2 });
+    expect(2, Some("First"));
+    drop(player);
+    backend.wait_for_stopped_players();
+}
+
+#[test]
 fn playing_video_reports_timing_samples_and_clears_them_when_paused() {
     let backend = MpvBackend::default();
     let video = video();
@@ -669,6 +706,7 @@ pub(super) fn video_options(paused: bool) -> Options {
             interpolation: Default::default(),
             buffer: Buffer::VOD,
             volume: Default::default(),
+            audio_delay_ms: 0,
         },
         #[cfg(target_os = "macos")]
         target: Some(media_output::Target::CoreVideo),
@@ -874,7 +912,11 @@ fn interpolation_keeps_original_pts_and_recovers_from_speed_changes_and_seeks() 
             "WEBVTT\n\n00:00:00.000 --> 00:00:07.000\nBefore\n\n00:00:08.000 --> 00:00:14.000\nAfter\n",
         )
         .unwrap();
-    player.send(Command::SetSubtitle { file: Some(captions), revision: 1 });
+    player.send(Command::SetSubtitle {
+        file: Some(captions),
+        delay: Default::default(),
+        revision: 1,
+    });
     let mut pts = Vec::new();
     let mut samples = 0;
     let mut last_fps = None;

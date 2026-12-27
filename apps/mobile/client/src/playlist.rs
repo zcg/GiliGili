@@ -142,6 +142,7 @@ impl Entries {
             initial: None,
             following: None,
             automatic: false,
+            watch_later: false,
             start_audio: mode == Start::Audio,
         })
     }
@@ -259,6 +260,7 @@ impl LocalEntries {
             initial: None,
             following: None,
             automatic: false,
+            watch_later: false,
             start_audio: false,
         })
     }
@@ -276,6 +278,7 @@ pub struct Queue {
     initial: Option<Continuation>,
     following: Option<usize>,
     pub automatic: bool,
+    pub watch_later: bool,
     start_audio: bool,
 }
 
@@ -337,6 +340,7 @@ impl Queue {
         Some(Self {
             list,
             automatic: false,
+            watch_later: false,
             initial: Some(target),
             following: Some(target.index().checked_sub(offset)?),
             from_beginning: false,
@@ -747,5 +751,19 @@ mod tests {
                 .build(Start::First, None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn watch_later_flag_defaults_false_and_survives_advancing() {
+        let cards = [video(1), video(2)];
+        let mut queue = Entries::capture(cards.iter(), None)
+            .build(Start::First, None)
+            .unwrap();
+        assert!(!queue.watch_later);
+        queue.watch_later = true;
+        assert_eq!(queue.finished(EndBehavior::Advance).unwrap().key(), "av2/1");
+        assert!(queue.watch_later);
+        assert_eq!(queue.change(Move::Previous).unwrap().key(), "av1/1");
+        assert!(queue.watch_later);
     }
 }

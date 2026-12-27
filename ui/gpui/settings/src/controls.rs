@@ -9,7 +9,7 @@ use gpui_kit::{
         slider::SliderState,
     },
     component::{
-        ActiveTheme, Disableable, Selectable, Sizable,
+        ActiveTheme, Disableable, Icon, Selectable, Sizable,
         button::{Button, ButtonVariants},
         input::Input,
         slider::Slider,
@@ -34,6 +34,8 @@ use crate::{
 
 pub(super) use ui_kit::ui::settings::{SELECT_WIDTH, choice, segmented_control};
 
+pub(super) const LAYOUT_CONTROL_WIDTH: gpui_kit::Rems = rems(20.);
+
 pub(super) struct SliderReset<'a> {
     pub(super) slider: &'a Entity<SliderState>,
     pub(super) label: &'static str,
@@ -55,10 +57,10 @@ impl SettingsView {
             .flex()
             .items_center()
             .gap_2()
-            .w(rems(21.))
+            .w(LAYOUT_CONTROL_WIDTH)
             .max_w_full()
             .child(
-                div().flex_1().min_w_0().px_1().child(
+                div().flex_1().min_w_0().pr_1().child(
                     Slider::new(config.slider)
                         .accessibility_label(config.label)
                         .bg(rgb(palette.primary_fill())),
@@ -202,6 +204,8 @@ pub(super) fn disclosure_button(
         .icon(ui::settings::disclosure_icon(expanded))
 }
 
+pub(crate) use ui_kit::ui::{action_button, secondary_button};
+
 pub(super) fn toggle_group() -> Div {
     action_flow().min_w_0().max_w_full().justify_end().gap_1()
 }
@@ -213,18 +217,18 @@ pub(super) fn toggle_chip(
     selected: bool,
     palette: Palette,
 ) -> Button {
-    ui::chip(id, label, selected, palette)
-        .secondary()
-        .outline()
-        .rounded(gpui_kit::px(ui::settings::CONTROL_RADIUS_PX))
-        .h(CONTROL_HEIGHT)
+    secondary_button(id)
+        .when(selected, |button| button.px_2().child(Icon::new(IconName::Check).size_3()))
+        .when(!selected, |button| button.px_4())
+        .when(!label.is_empty(), |button| button.label(label))
         .flex_none()
         .accessibility_label(accessible_label)
         .toggled(selected)
+        .selected(selected)
         .when(selected, |button| {
             button
-                .icon(IconName::Check)
                 .bg(palette.soft_fill(0.14))
+                .active(|style| style.bg(palette.soft_fill(0.24)))
                 .text_color(rgb(palette.panel_selection()))
                 .border_color(transparent_black())
         })
@@ -248,7 +252,6 @@ pub(super) fn numeric_input(state: &Entity<InputState>, unit: &'static str, cx: 
 
 fn stepper_frame(
     id: &'static str,
-    width: gpui_kit::Rems,
     minus: Button,
     value: impl IntoElement,
     plus: Button,
@@ -257,7 +260,8 @@ fn stepper_frame(
     div().flex().child(
         div()
             .id(id)
-            .w(width)
+            .w(rems(9.5))
+            .h(CONTROL_HEIGHT)
             .flex()
             .items_center()
             .border_1()
@@ -269,6 +273,10 @@ fn stepper_frame(
                 div()
                     .flex_1()
                     .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .border_x_1()
                     .border_color(cx.theme().border)
                     .child(value),
@@ -280,7 +288,8 @@ fn stepper_frame(
 fn step_button(label: &'static str, name: &'static str, icon: IconName) -> Button {
     Button::new(name)
         .ghost()
-        .size(rems(2.))
+        .w(CONTROL_HEIGHT)
+        .h_full()
         .flex_none()
         .icon(icon)
         .tooltip(format!("{name}{label}"))
@@ -299,6 +308,7 @@ fn stepper_input(
     div()
         .flex()
         .items_center()
+        .size_full()
         .justify_center()
         .gap_1()
         .cursor_text()
@@ -309,7 +319,7 @@ fn stepper_input(
             div()
                 .relative()
                 .min_w_0()
-                .h(CONTROL_HEIGHT)
+                .h_full()
                 .child(
                     div()
                         .invisible()
@@ -321,6 +331,7 @@ fn stepper_input(
                 .child(
                     div().absolute().inset_0().child(
                         inset_input(state, cx)
+                            .h_full()
                             .accessibility_id(id)
                             .px_0()
                             .text_sm()
@@ -330,7 +341,12 @@ fn stepper_input(
                     ),
                 ),
         )
-        .child(hint(unit, cx).flex_none().debug_selector(move || format!("{id}-unit")))
+        .child(
+            hint(unit, cx)
+                .line_height(rems(1.25))
+                .flex_none()
+                .debug_selector(move || format!("{id}-unit")),
+        )
 }
 
 pub(super) fn editable_stepper(
@@ -350,7 +366,6 @@ pub(super) fn editable_stepper(
     };
     stepper_frame(
         label,
-        rems(10.5),
         adjust(false, "减小", IconName::Minus, bounds.0),
         stepper_input(state, unit, id, busy, cx),
         adjust(true, "增大", IconName::Plus, bounds.1),
@@ -478,13 +493,12 @@ pub(super) fn step_control(
     };
     stepper_frame(
         id,
-        rems(124. / 14.),
         adjust(false, "减小", IconName::Minus),
         div()
             .text_sm()
             .text_center()
             .whitespace_nowrap()
-            .line_height(rems(2.))
+            .line_height(ui::rem(18.))
             .font_family(cx.theme().mono_font_family.clone())
             .child(display),
         adjust(true, "增大", IconName::Plus),
@@ -506,15 +520,62 @@ mod tests {
         ("decimal", "decimal-unit", "0.25", "秒"),
     ];
 
+    #[test]
+    fn settings_actions_and_chips_keep_their_geometry_when_toggled() {
+        struct Actions(bool);
+        impl Render for Actions {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                window.set_rem_size(ui::BASE_REM_SIZE);
+                let palette = Palette::for_theme(&Default::default(), window);
+                action_flow()
+                    .child(
+                        secondary_button("update")
+                            .label("检查更新")
+                            .debug_selector(|| "update".into()),
+                    )
+                    .child(
+                        toggle_chip("ip", "IP 属地", "显示评论 IP 属地", self.0, palette)
+                            .debug_selector(|| "ip".into()),
+                    )
+                    .child(
+                        toggle_chip("up", "UP 主点赞", "显示 UP 主点赞", true, palette)
+                            .debug_selector(|| "up".into()),
+                    )
+            }
+        }
+
+        let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+        app.update(gpui_kit::init);
+        let actions = app.update(|cx| cx.new(|_| Actions(true)));
+        let (_, cx) = app.add_window_view(|window, cx| Root::new(actions.clone(), window, cx));
+        cx.run_until_parked();
+        let ids = ["update", "ip", "up"];
+        let initial = ids.map(|id| cx.debug_bounds(id).unwrap());
+        for item in initial {
+            assert_eq!(item.size.height, initial[0].size.height);
+            assert_eq!(item.center().y, initial[0].center().y);
+        }
+        actions.update(cx, |view, cx| {
+            view.0 = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(ids.map(|id| cx.debug_bounds(id).unwrap()), initial);
+    }
+
     struct Durations([Entity<InputState>; CASES.len()]);
 
     impl Render for Durations {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .w(px(86.))
-                .children(self.0.iter().zip(CASES).map(|(input, (id, _, _, unit))| {
-                    stepper_input(input, unit, id, false, cx).debug_selector(move || id.into())
-                }))
+            div().children(self.0.iter().zip(CASES).map(|(input, (id, _, _, unit))| {
+                stepper_frame(
+                    id,
+                    step_button(id, "减小", IconName::Minus),
+                    stepper_input(input, unit, id, false, cx).debug_selector(move || id.into()),
+                    step_button(id, "增大", IconName::Plus),
+                    cx,
+                )
+            }))
         }
     }
 
@@ -547,7 +608,10 @@ mod tests {
                 text.top() >= row.top() && text.bottom() <= row.bottom(),
                 "{id}: {text:?} {row:?}"
             );
-            assert!((text.center().y - unit.center().y).abs() <= px(1.));
+            assert!(
+                (text.center().y - unit.center().y).abs() <= px(1.),
+                "{id} {text:?} {unit:?} {row:?}"
+            );
             let gap = unit.left() - number.right();
             assert!(gap >= px(0.) && gap <= px(5.), "{gap:?}");
             assert!(((number.left() + unit.right()) / 2. - row.center().x).abs() <= px(1.));

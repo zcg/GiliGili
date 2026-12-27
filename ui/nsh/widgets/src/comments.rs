@@ -1,5 +1,8 @@
 use crate::{
-    controls::{pill_button, render_icon_button, selection},
+    controls::{
+        SegmentedControl, SegmentedItem, pill_button, render_icon_button, segment_thumb_layer,
+        selection,
+    },
     focus,
     icons::*,
     status::Notice,
@@ -35,42 +38,80 @@ pub fn sort_button(
     }
     let desktop = ctx.get_untracked().controls().layout == ControlLayout::Desktop;
     let scale = move || ctx.get().controls().typography.body / 14.;
-    focus::focus_ring_only(
-        view()
-            .h(move || px(if desktop { 18. * scale() } else { 26. }))
-            .px(move || px(if desktop { 10. * scale() } else { 8. }))
-            .items_center()
-            .justify_center()
-            .role(AccessibilityRole::Button)
-            .label(title)
-            .on_press(press)
-            .child(
-                text(title)
-                    .text_size(move || px(if desktop { 12.5 * scale() } else { 12.5 }))
-                    .text_color(move || {
-                        if !active() {
-                            MUTED.rgba()
-                        } else if desktop {
-                            ACCENT.rgba()
-                        } else {
-                            INK.rgba()
-                        }
-                    }),
-            ),
-        ctx,
-        focused,
-        5.,
-    )
-    .bg(move || {
-        if active() && desktop {
-            active_fill_rgba()
-        } else if active() {
-            INK.rgba().opacity(0.12)
-        } else {
-            transparent()
-        }
-    })
-    .active(|v| v.opacity(0.75))
+    let is_focused = move || focus::shows_focus(ctx.get(), focused());
+    view()
+        .relative()
+        .h(move || px(if desktop { 22. * scale() } else { 26. }))
+        .px(move || px(if desktop { 10. * scale() } else { 8. }))
+        .items_center()
+        .justify_center()
+        .rounded(px(radius::SM))
+        .border(move || {
+            px(if is_focused() {
+                focus::focus_border_width(ctx.get())
+            } else {
+                0.
+            })
+        })
+        .border_color(move || {
+            if is_focused() {
+                FOCUS_RING.rgba()
+            } else {
+                transparent()
+            }
+        })
+        .bg(move || {
+            if is_focused() && !active() {
+                FOCUS_SURFACE.rgba()
+            } else {
+                transparent()
+            }
+        })
+        .hover(move |s| {
+            s.bg(move || {
+                if active() {
+                    transparent()
+                } else {
+                    INK.rgba().opacity(0.04)
+                }
+            })
+        })
+        .hit_slop(move || {
+            if ctx.get().controls().layout == ControlLayout::Phone {
+                EdgeInsets {
+                    top: px(9.),
+                    bottom: px(9.),
+                    left: px(2.),
+                    right: px(2.),
+                }
+            } else {
+                EdgeInsets::default()
+            }
+        })
+        .role(AccessibilityRole::Button)
+        .label(title)
+        .on_press(press)
+        .active(|v| v.opacity(0.75))
+        .child(when(active, || segment_thumb_layer(radius::SM)))
+        .child(dynamic(move || {
+            let is_active = active();
+            text(title)
+                .text_size(move || px(if desktop { 12.5 * scale() } else { 12.5 }))
+                .font_weight(if is_active {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(move || {
+                    if is_active {
+                        ACCENT.rgba()
+                    } else if is_focused() {
+                        INK.rgba()
+                    } else {
+                        MUTED.rgba()
+                    }
+                })
+        }))
 }
 
 pub fn toolbar(
@@ -86,19 +127,35 @@ pub fn toolbar(
     let desktop = style.layout == ControlLayout::Desktop;
     let compact = style.layout != ControlLayout::Tv;
     let scale = style.typography.body / 14.;
-    let filter = move |tool, title: &'static str, id: &'static str| {
-        let active = move || selected() == tool;
-        sort_button(
+    let sort_control = dynamic(move || {
+        let mut items = vec![
+            SegmentedItem::new("热门").with_test_id("comment-sort-hot"),
+            SegmentedItem::new("最新").with_test_id("comment-sort-new"),
+        ];
+        if mine() {
+            items.push(SegmentedItem::new("我的").with_test_id("comment-mine"));
+        }
+        let tool_for = |index| match index {
+            0 => Tool::Hot,
+            1 => Tool::Latest,
+            _ => Tool::Mine,
+        };
+        SegmentedControl::new().compact(true).view(
             ctx,
-            title,
-            move || focus() == Some(tool),
-            active,
-            move || tap(tool),
+            items,
+            move || match selected() {
+                Tool::Hot => Some(0),
+                Tool::Latest => Some(1),
+                Tool::Mine => Some(2),
+                Tool::Refresh => None,
+            },
+            move |index| focus() == Some(tool_for(index)),
+            move || !busy(),
+            move |index| tap(tool_for(index)),
         )
-        .disabled(busy)
-        .test_id(id)
-        .accessibility_state(move || selection(active()))
-    };
+    });
+    let count = count.into_reactive();
+    let has_count = count.clone();
     view()
         .flex_none()
         .flex_row()
@@ -111,38 +168,25 @@ pub fn toolbar(
                 .border_color(BORDER)
         })
         .gap(px(space::XS))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .when(compact, |group| {
-                    group
-                        .p(px(2.))
-                        .rounded(px(if desktop { 4. } else { 7. }))
-                        .bg(hairline)
-                })
-                .when(!compact, |group| group.gap(px(space::XS)))
-                .child(filter(Tool::Hot, "热门", "comment-sort-hot"))
-                .child(filter(Tool::Latest, "最新", "comment-sort-new"))
-                .child(when(mine, move || {
-                    filter(Tool::Mine, "我的", "comment-mine")
-                })),
-        )
-        .child(
-            label(
-                count,
-                if desktop {
-                    style.typography.meta
-                } else if compact {
-                    12.
-                } else {
-                    16.
-                },
-                MUTED,
-            )
-            .min_w_0()
-            .when(!desktop, |v| v.flex_1()),
-        )
+        .child(sort_control)
+        .child(when(
+            move || compact || !has_count.get().is_empty(),
+            move || {
+                label(
+                    count.clone(),
+                    if desktop {
+                        style.typography.meta
+                    } else if compact {
+                        12.
+                    } else {
+                        16.
+                    },
+                    MUTED,
+                )
+                .min_w_0()
+                .when(!desktop, |v| v.flex_1())
+            },
+        ))
         .child(desktop.then(|| view().w(px(1.)).h(px(14. * scale)).bg(BORDER)))
         .child(
             render_icon_button(

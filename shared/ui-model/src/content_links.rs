@@ -25,7 +25,6 @@ pub enum SeasonOpen {
     Resume(FollowResume),
     Advance,
     Episodes,
-    PlayerWindow,
 }
 
 impl PlaybackLink {

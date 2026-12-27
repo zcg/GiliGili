@@ -76,7 +76,7 @@ fn portrait_timeline_spans_above_one_row_of_touch_targets() -> Result<(), String
         assert_eq!(seeks, 1);
         ui.press("id:player-time")?;
         ui.wait_for("id:player-options")?;
-        key(&mut ui, "back")?;
+        ui.back()?;
     }
     Ok(())
 }

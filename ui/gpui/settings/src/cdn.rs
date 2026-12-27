@@ -5,10 +5,7 @@ use app_core::{
 use gpui_kit::{
     Context, Div, Entity, Task, Window,
     base::input::InputState,
-    component::{
-        ActiveTheme, Disableable, Sizable,
-        button::{Button, ButtonVariants},
-    },
+    component::{ActiveTheme, Disableable},
     div,
     prelude::*,
 };
@@ -82,10 +79,7 @@ impl SettingsView {
             .w_full()
             .accessibility_id("cdn-test-video")
             .disabled(running);
-        let test = Button::new("test-video-cdn")
-            .small()
-            .secondary()
-            .outline()
+        let test = crate::controls::secondary_button("test-video-cdn")
             .flex_none()
             .label(if running { "正在测速…" } else { "测试 CDN" })
             .disabled(running)

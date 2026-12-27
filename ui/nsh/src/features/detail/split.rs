@@ -427,7 +427,7 @@ impl Details {
                                 .absolute()
                                 .left(px((d.at.0 - 44.).clamp(0., (w - 112.).max(0.))))
                                 .top(px(d.at.1 - 42.))
-                                .rounded_full()
+                                .rounded(px(tokens::radius::SM))
                                 .px(px(12.))
                                 .py(px(6.))
                                 .bg(tokens::RAISED.rgba().opacity(0.94))

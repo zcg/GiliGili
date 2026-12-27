@@ -1,4 +1,5 @@
 use ui_core::network::ReadExecutor;
+mod authorize;
 mod login;
 mod switcher;
 pub use switcher::switcher;
@@ -43,7 +44,7 @@ use ui_kit::ui::{
     self, DialogSize, Palette,
     settings::{
         Entry, detail_entry, child_rows, SECTION_GAP, SettingsChoice, hint, row_inset, section,
-        setting_label,
+        status_row, setting_label,
     },
 };
 
@@ -971,7 +972,7 @@ impl AccountView {
             move |view, identity, _, cx| view.switch(purpose, identity, cx),
             cx,
         )
-        .dropdown(rems(180. / 14.))
+        .dropdown(gpui_kit::relative(1.))
         .disabled(self.pending.is_some())
     }
 }
@@ -991,7 +992,7 @@ impl Render for AccountView {
                 let main = snapshot.selected(Purpose::Main);
                 let accounts = &snapshot.accounts;
                 let accent: Hsla = rgb(palette.accent).into();
-                let add_account = Button::new("open-login")
+                let add_account = ui::action_button("open-login")
                     .custom(
                         ButtonCustomVariant::new(cx)
                             .color(accent.alpha(0.65))
@@ -999,8 +1000,6 @@ impl Render for AccountView {
                             .hover(accent.alpha(0.20))
                             .active(accent.alpha(0.27)),
                     )
-                    .small()
-                    .h(rems(26. / 14.))
                     .icon(IconName::Plus)
                     .accessibility_label("添加账号")
                     .child(div().text_size(rems(12. / 14.)).child("添加账号"))
@@ -1010,7 +1009,7 @@ impl Render for AccountView {
                     return root.child(section(
                         "账号管理",
                         Some(add_account.into_any_element()),
-                        [row_inset().child(hint("添加账号后可分场景指定账号", cx))],
+                        [status_row(hint("添加账号后可分场景指定账号", cx))],
                         cx,
                     ));
                 }
@@ -1079,9 +1078,24 @@ impl Render for AccountView {
                         child_rows(cx).child(row_inset().flex().flex_wrap().gap_3().children(purposes)),
                     )
                 });
+                let authorize_device = Button::new("open-device-authorize")
+                    .ghost()
+                    .small()
+                    .h(rems(26. / 14.))
+                    .accessibility_label("授权其他设备")
+                    .tooltip("使用本机账号扫码或识别图片，为桌面端、TV 或网页端授权登录")
+                    .child(div().text_size(rems(12. / 14.)).child("授权设备"))
+                    .disabled(self.pending.is_some())
+                    .on_click(|_, window, cx| authorize::open(window, cx));
+                let actions = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(authorize_device)
+                    .child(add_account);
                 root.child(section(
                     "账号管理",
-                    Some(add_account.into_any_element()),
+                    Some(actions.into_any_element()),
                     account_rows.chain([scenarios.into_any_element()]),
                     cx,
                 ))
@@ -1102,7 +1116,7 @@ fn muted(palette: Palette, text: impl Into<SharedString>) -> Div {
 }
 
 fn button(id: impl Into<ElementId>, text: &str, selected: bool, disabled: bool) -> Button {
-    Button::new(id)
+    ui::action_button(id)
         .label(text.to_owned())
         .when(selected, Button::primary)
         .disabled(disabled)

@@ -28,8 +28,7 @@ pub const LABEL_SIZE: Rems = rems(13. / 14.);
 const HELP_SIZE: Rems = rems(12. / 14.);
 const HELP_LINE_HEIGHT: Rems = rems(17. / 14.);
 
-pub const CONTROL_HEIGHT: Rems = rems(2.);
-pub const CONTROL_RADIUS_PX: f32 = 6.;
+pub use super::{CONTROL_HEIGHT, CONTROL_RADIUS_PX};
 pub const CONTROL_RADIUS: Rems = rems(CONTROL_RADIUS_PX / 14.);
 pub const SELECT_WIDTH: Rems = rems(11.);
 
@@ -67,7 +66,7 @@ pub fn control_surface(cx: &App) -> Hsla {
 pub fn input_surface(cx: &App) -> Hsla {
     let theme = cx.theme();
     if theme.is_dark() && Palette::wallpaper(cx).is_none() {
-        theme.sidebar
+        theme.button
     } else {
         control_surface(cx)
     }
@@ -150,15 +149,14 @@ pub fn grouped_controls(fields: impl IntoIterator<Item = (&'static str, AnyEleme
         .flex()
         .items_center()
         .flex_wrap()
-        .justify_between()
-        .gap_3()
+        .gap_x_6()
+        .gap_y_2()
         .children(fields.into_iter().map(|(label, control)| {
             div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .text_size(LABEL_SIZE)
-                .child(label)
+                .child(div().min_w(super::rem(52.)).text_size(LABEL_SIZE).child(label))
                 .child(control)
         }))
 }
@@ -239,6 +237,10 @@ pub fn row_inset() -> Div {
         .min_h(rems(44. / 14.))
         .px(rems(SECTION_PADDING / 14.))
         .py(rems(8. / 14.))
+}
+
+pub fn status_row(content: Div) -> Div {
+    row_inset().flex().flex_col().justify_center().child(content)
 }
 
 #[derive(Clone, Copy)]
@@ -361,6 +363,11 @@ pub fn setting_label(
         .line_height(rems(18. / 14.))
         .child(title.clone());
     if let Some(help) = help {
+        let help = if help.ends_with('。') {
+            SharedString::from(help.trim_end_matches('。').to_owned())
+        } else {
+            help
+        };
         let foreground = cx.theme().foreground;
         let hint = |help: SharedString| {
             move |window: &mut Window, cx: &mut App| {
@@ -531,7 +538,7 @@ type OnSelect<T> = dyn Fn(T, &mut Window, &mut App);
 enum ChoicePresentation {
     Adaptive,
     Searchable(Rems, SharedString),
-    Dropdown(Rems),
+    Dropdown(gpui_kit::Length),
 }
 
 #[derive(IntoElement)]
@@ -600,8 +607,8 @@ where
         self
     }
 
-    pub fn dropdown(mut self, width: Rems) -> Self {
-        self.presentation = ChoicePresentation::Dropdown(width);
+    pub fn dropdown(mut self, width: impl Into<gpui_kit::Length>) -> Self {
+        self.presentation = ChoicePresentation::Dropdown(width.into());
         self
     }
 
@@ -648,8 +655,9 @@ where
         };
         let searchable = search_placeholder.is_some();
         let width = match self.presentation {
-            ChoicePresentation::Adaptive => SELECT_WIDTH,
-            ChoicePresentation::Searchable(width, _) | ChoicePresentation::Dropdown(width) => width,
+            ChoicePresentation::Adaptive => SELECT_WIDTH.into(),
+            ChoicePresentation::Searchable(width, _) => width.into(),
+            ChoicePresentation::Dropdown(width) => width,
         };
         let picker = window.use_keyed_state(self.id.clone(), cx, |window, cx| {
             let select = cx.new(|cx| {
@@ -690,7 +698,7 @@ where
                         select.search_placeholder(placeholder)
                     })
                     .when(self.muted, |select| select.text_color(cx.theme().muted_foreground))
-                    .bg(control_surface(cx))
+                    .bg(input_surface(cx))
                     .h(CONTROL_HEIGHT)
                     .rounded(CONTROL_RADIUS)
                     .disabled(self.disabled || self.items.len() <= 1)
@@ -819,7 +827,7 @@ mod tests {
                 )
                 .child(
                     SettingRow::new("设置标题", control().debug_selector(|| "control".into()))
-                        .help("设置说明")
+                        .help("设置说明。")
                         .status(Some(
                             div()
                                 .debug_selector(|| "status".into())

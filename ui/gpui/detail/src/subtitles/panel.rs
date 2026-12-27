@@ -1,17 +1,19 @@
+use std::time::Duration;
+
 use app_core::subtitles::{SubtitleFormat, language_order};
 use gpui_kit::{
-    Anchor, Context, Div, Window,
+    Anchor, Context, Div, MouseButton, Window,
     assets::IconName,
     component::{
         Disableable, Icon,
-        button::Button,
+        button::{Button, ButtonCustomVariant, ButtonVariants},
         menu::{DropdownMenu, PopupMenu, PopupMenuItem},
     },
     div,
     prelude::*,
-    px,
+    px, rgb,
 };
-use media_core::playback::SubtitlePolicy;
+use media_core::playback::{Direction, SubtitleDelay, SubtitlePolicy};
 use ui_kit::ui::{self, Palette, player};
 
 use crate::chrome::ControlPanel;
@@ -83,19 +85,11 @@ impl DetailView {
 
     fn subtitle_options(&self, window: &Window, cx: &Context<Self>) -> Div {
         let palette = self.palette.player();
-        let status = self
-            .playback
-            .active()
-            .and_then(|active| self.subtitles.status(&active.status));
         let message = self
             .subtitles
             .notice
             .clone()
-            .or_else(|| {
-                status
-                    .and_then(|status| status.subtitle_error.as_ref())
-                    .map(|error| format!("字幕加载失败。{error}"))
-            })
+            .or_else(|| self.subtitle_error().map(|error| format!("字幕加载失败。{error}")))
             .or_else(|| {
                 matches!(self.subtitles.catalog, CatalogState::Failed(_))
                     .then(|| "在线字幕不可用".into())
@@ -124,6 +118,9 @@ impl DetailView {
                 panel
                     .child(self.subtitle_choices(cx))
                     .child(div().h(px(1.)).bg(palette.panel_border()))
+                    .when_some(self.subtitle_delay(), |panel, delay| {
+                        panel.child(self.delay_controls(delay, palette, cx))
+                    })
                     .when(show_list, |panel| {
                         panel.child(
                             player::menu_row(
@@ -146,6 +143,122 @@ impl DetailView {
                 ui_core::navigation::SettingsSection::Subtitles,
                 palette,
             ))
+    }
+
+    fn subtitle_delay(&self) -> Option<SubtitleDelay> {
+        let id = self.subtitles.active?;
+        if self.subtitle_target() != Some(id) || self.subtitle_error().is_some() {
+            return None;
+        }
+        Some(self.subtitles.track(id)?.delay)
+    }
+
+    fn step_subtitle_delay(&mut self, direction: Direction, cx: &mut Context<Self>) -> bool {
+        let Some(delay) = self.subtitle_delay() else {
+            return false;
+        };
+        let next = delay.step(direction);
+        if next == delay {
+            return false;
+        }
+        self.set_subtitle_delay(next, cx);
+        true
+    }
+
+    fn hold_subtitle_delay(&mut self, direction: Direction, cx: &mut Context<Self>) {
+        if !self.step_subtitle_delay(direction, cx) {
+            return;
+        }
+        self.subtitles.delay_repeat = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(Duration::from_millis(400)).await;
+            while view
+                .update(cx, |view, cx| {
+                    view.control_menu.active() == Some(ControlPanel::Subtitles)
+                        && view.step_subtitle_delay(direction, cx)
+                })
+                .unwrap_or(false)
+            {
+                cx.background_executor().timer(Duration::from_millis(80)).await;
+            }
+        }));
+    }
+
+    fn delay_controls(&self, delay: SubtitleDelay, palette: Palette, cx: &Context<Self>) -> Div {
+        let step = |id, icon, action: &'static str, direction| {
+            let label = format!("字幕{action} {:.1} 秒", SubtitleDelay::STEP.seconds());
+            player::sidebar_tool_control(id, Icon::new(icon).size(ui::rem(16.)), label)
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .foreground(rgb(palette.ink).into())
+                        .hover_foreground(rgb(palette.accent).into()),
+                )
+                .disabled(delay.step(direction) == delay)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |view, _, _, cx| {
+                        view.hold_subtitle_delay(direction, cx);
+                    }),
+                )
+                .on_click(cx.listener(move |view, event, _, cx| {
+                    if !matches!(event, gpui::ClickEvent::Mouse(_)) {
+                        view.step_subtitle_delay(direction, cx);
+                    }
+                }))
+        };
+        let adjusted = delay != SubtitleDelay::default();
+        let value = if adjusted {
+            format!("{:+.1}s", delay.seconds())
+        } else {
+            "0.0s".into()
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .pl_2()
+            .text_sm()
+            .text_color(rgb(palette.ink))
+            .capture_any_mouse_up(cx.listener(|view, event: &gpui::MouseUpEvent, _, _| {
+                if event.button == MouseButton::Left {
+                    view.subtitles.cancel_delay_repeat();
+                }
+            }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|view, _, _, _| {
+                    view.subtitles.cancel_delay_repeat();
+                }),
+            )
+            .child(div().flex_1().child("时间校正"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .rounded_md()
+                    .bg(rgb(palette.surface))
+                    .child(step("subtitle-earlier", IconName::Minus, "提前", Direction::Backward))
+                    .child(
+                        ui::caption(palette)
+                            .w(ui::rem(48.))
+                            .text_center()
+                            .whitespace_nowrap()
+                            .font_features(ui::tabular_numbers())
+                            .when(adjusted, |label| label.text_color(rgb(palette.accent)))
+                            .child(value),
+                    )
+                    .child(step("subtitle-later", IconName::Plus, "延后", Direction::Forward)),
+            )
+            .child(
+                player::sidebar_tool_control(
+                    "subtitle-delay-reset",
+                    Icon::new(IconName::RotateCcw).size(ui::rem(16.)),
+                    "重置时间校正",
+                )
+                .disabled(!adjusted)
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.set_subtitle_delay(SubtitleDelay::default(), cx);
+                })),
+            )
     }
 
     fn subtitle_choices(&self, cx: &Context<Self>) -> Div {

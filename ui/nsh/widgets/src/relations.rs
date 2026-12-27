@@ -1,6 +1,6 @@
 use crate::{
     UserCard,
-    controls::selection,
+    controls::{ButtonVariant, button, pill_button, selection, sized_icon_button},
     focus::{focus_chrome, reveal_focused},
     icons::*,
     tokens::{self, ControlContext},
@@ -186,6 +186,7 @@ pub fn following_strip(
             tokens::radius::SM,
         )
     };
+    let tv = ctx.get_untracked().controls().layout == tokens::ControlLayout::Tv;
     view()
         .test_id("following-strip")
         .px(px(12.))
@@ -193,7 +194,12 @@ pub fn following_strip(
         .flex_row()
         .items_center()
         .gap(px(4.))
-        .child(chip(0, "全部动态".into(), None, selected.is_none()))
+        .child(chip(
+            0,
+            if tv { "全部视频" } else { "全部动态" }.into(),
+            None,
+            selected.is_none(),
+        ))
         .child(
             view()
                 .flex_1()
@@ -231,8 +237,18 @@ pub fn following_strip(
                 ),
         )
         .child(chip(authors.len() + 1, "更多".into(), None, false))
-        .child(view().w(px(1.)).h(px(16.)).bg(tokens::hairline))
-        .child(chip(authors.len() + 2, "我的动态".into(), None, false))
+        .when(!tv, |v| {
+            v.child(view().w(px(1.)).h(px(16.)).bg(tokens::hairline))
+                .child(chip(authors.len() + 2, "我的动态".into(), None, false))
+        })
+        .children((!tv).then(|| {
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .child(view().w(px(1.)).h(px(16.)).bg(tokens::hairline))
+                .child(chip(authors.len() + 3, "关注管理".into(), None, false))
+        }))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -272,17 +288,563 @@ pub fn profile_field(title: &'static str) -> View {
                 .w(px(68.)),
         )
 }
-pub fn record(title: String, details: String) -> View {
+pub fn record_header(title: &'static str) -> View {
+    view().w_full().px(px(12.)).pt(px(14.)).pb(px(6.)).child(
+        text(title)
+            .text_color(tokens::MUTED)
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .number_of_lines(1),
+    )
+}
+
+pub fn record_entry(
+    title: String,
+    details: String,
+    trailing: Option<(String, tokens::Tone)>,
+) -> View {
     view()
         .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
         .p(px(12.))
         .border_b_1()
         .border_color(tokens::hairline)
         .min_w_0()
-        .gap(px(4.))
-        .child(text(title).text_color(tokens::INK).text_size(px(14.)))
         .child(
-            (!details.is_empty())
-                .then(|| text(details).text_color(tokens::MUTED).text_size(px(13.))),
+            view()
+                .flex_1()
+                .min_w_0()
+                .gap(px(4.))
+                .child(text(title).text_color(tokens::INK).text_size(px(14.)))
+                .child(
+                    (!details.is_empty())
+                        .then(|| text(details).text_color(tokens::MUTED).text_size(px(13.))),
+                ),
         )
+        .child(trailing.map(|(caption, tone)| {
+            text(caption)
+                .flex_none()
+                .text_color(tone)
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .number_of_lines(1)
+        }))
+}
+
+pub fn record(title: String, details: String) -> View {
+    record_entry(title, details, None)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct FollowGroupChip {
+    pub id: Option<i64>,
+    pub label: String,
+    pub count: Option<u64>,
+    pub active: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn group_filter_bar(
+    ctx: Memo<impl ControlContext>,
+    chips: Vec<FollowGroupChip>,
+    loading: bool,
+    error: Option<String>,
+    show_manage_groups: bool,
+    batch_enabled: bool,
+    busy: bool,
+    on_select: impl Fn(Option<i64>) + Copy + 'static,
+    on_retry: impl Fn() + Copy + 'static,
+    on_manage_groups: impl Fn() + Copy + 'static,
+    on_toggle_batch: impl Fn() + Copy + 'static,
+) -> View {
+    let items = view()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .children(chips.into_iter().enumerate().map(move |(index, chip)| {
+            let active = chip.active;
+            let id = chip.id;
+            let title = match chip.count {
+                Some(count) => format!("{} {count}", chip.label),
+                None => chip.label,
+            };
+            pill_button(
+                ctx,
+                None,
+                title,
+                || false,
+                move || active,
+                move || {
+                    if !busy {
+                        on_select(id);
+                    }
+                },
+            )
+            .test_id(&format!("follow-group-tab-{index}"))
+            .disabled(busy)
+        }))
+        .children(loading.then(|| {
+            text("正在读取分组…")
+                .text_size(px(12.))
+                .text_color(tokens::MUTED)
+        }))
+        .children(error.map(move |message| {
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    text(message)
+                        .text_size(px(12.))
+                        .text_color(tokens::status::DANGER)
+                        .number_of_lines(1),
+                )
+                .child(
+                    pill_button(ctx, None, "重试分组", || false, || false, on_retry)
+                        .test_id("follow-groups-retry"),
+                )
+        }));
+    view()
+        .test_id("relation-toolbar")
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .py(px(6.))
+        .child(
+            view()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .child(scroll().horizontal().scrollbar(false).w_full().child(items)),
+        )
+        .children(show_manage_groups.then(move || {
+            pill_button(
+                ctx,
+                Some(EDIT),
+                "管理分组",
+                || false,
+                || false,
+                move || {
+                    if !busy {
+                        on_manage_groups();
+                    }
+                },
+            )
+            .test_id("relation-manage-groups")
+            .disabled(busy)
+        }))
+        .children(batch_enabled.then(move || {
+            pill_button(
+                ctx,
+                Some(LIST),
+                "批量管理",
+                || false,
+                || false,
+                move || {
+                    if !busy {
+                        on_toggle_batch();
+                    }
+                },
+            )
+            .test_id("relation-batch-toggle")
+            .disabled(busy)
+        }))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RelationBatchAction {
+    AssignGroups,
+    Unfollow,
+    RemoveFan,
+    Unblock,
+}
+
+impl RelationBatchAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AssignGroups => "设置分组",
+            Self::Unfollow => "批量取消关注",
+            Self::RemoveFan => "批量移除粉丝",
+            Self::Unblock => "批量解除拉黑",
+        }
+    }
+
+    pub fn test_id(self) -> &'static str {
+        match self {
+            Self::AssignGroups => "relation-batch-assign",
+            Self::Unfollow => "relation-batch-unfollow",
+            Self::RemoveFan => "relation-batch-remove-fan",
+            Self::Unblock => "relation-batch-unblock",
+        }
+    }
+
+    pub fn is_danger(self) -> bool {
+        matches!(self, Self::Unfollow | Self::RemoveFan)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn batch_action_bar(
+    ctx: Memo<impl ControlContext>,
+    selected_count: usize,
+    all_selected: bool,
+    actions: Vec<RelationBatchAction>,
+    busy: bool,
+    on_select_all: impl Fn() + Copy + 'static,
+    on_action: impl Fn(RelationBatchAction) + Copy + 'static,
+    on_done: impl Fn() + Copy + 'static,
+) -> View {
+    let has_selection = selected_count > 0;
+    view()
+        .test_id("relation-batch-bar")
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .py(px(6.))
+        .child(
+            text(format!("已选 {selected_count} 位"))
+                .text_size(px(13.))
+                .text_color(tokens::INK)
+                .font_weight(FontWeight::MEDIUM)
+                .test_id("relation-batch-count"),
+        )
+        .child(
+            pill_button(
+                ctx,
+                None,
+                if all_selected {
+                    "取消全选"
+                } else {
+                    "全选已加载"
+                },
+                || false,
+                || false,
+                move || {
+                    if !busy {
+                        on_select_all();
+                    }
+                },
+            )
+            .test_id("relation-select-all")
+            .disabled(busy),
+        )
+        .child(view().flex_1())
+        .children(actions.into_iter().map(move |action| {
+            let enabled = has_selection && !busy;
+            button(
+                ctx,
+                None,
+                action.label(),
+                if action.is_danger() {
+                    ButtonVariant::Destructive
+                } else {
+                    ButtonVariant::Primary
+                },
+                || false,
+                || false,
+                move || enabled,
+                move || on_action(action),
+            )
+            .test_id(action.test_id())
+        }))
+        .child(
+            pill_button(
+                ctx,
+                None,
+                "完成",
+                || false,
+                || false,
+                move || {
+                    if !busy {
+                        on_done();
+                    }
+                },
+            )
+            .test_id("relation-batch-done")
+            .disabled(busy),
+        )
+}
+
+pub fn batch_status_banner(
+    ctx: Memo<impl ControlContext>,
+    message: String,
+    is_error: bool,
+    busy: bool,
+    on_dismiss: Option<Box<dyn Fn()>>,
+) -> View {
+    let tint = if is_error {
+        tokens::status::DANGER
+    } else if busy {
+        tokens::ACCENT
+    } else {
+        tokens::INK
+    };
+    view()
+        .test_id("relation-batch-status")
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .px(px(12.))
+        .py(px(8.))
+        .rounded(px(tokens::radius::SM))
+        .bg(tokens::SURFACE)
+        .border_1()
+        .border_color(if is_error {
+            tokens::status::DANGER.rgba().opacity(0.45)
+        } else {
+            tokens::hairline()
+        })
+        .child(
+            text(message)
+                .flex_1()
+                .min_w_0()
+                .text_size(px(13.))
+                .text_color(tint)
+                .number_of_lines(2),
+        )
+        .children(on_dismiss.map(move |dismiss| {
+            sized_icon_button(
+                ctx,
+                CLOSE,
+                "关闭提示",
+                28.,
+                || false,
+                || false,
+                move || dismiss(),
+            )
+            .test_id("relation-batch-status-close")
+        }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn group_management_row(
+    ctx: Memo<impl ControlContext>,
+    index: usize,
+    name: String,
+    count: u64,
+    can_up: bool,
+    can_down: bool,
+    busy: bool,
+    on_up: impl Fn() + 'static,
+    on_down: impl Fn() + 'static,
+    on_rename: impl Fn() + 'static,
+    on_delete: impl Fn() + 'static,
+) -> View {
+    let icon_action = |id: String,
+                       glyph: &'static str,
+                       title: &'static str,
+                       enabled: bool,
+                       press: Box<dyn Fn()>| {
+        focus_chrome(
+            view()
+                .test_id(&id)
+                .flex_none()
+                .size(px(32.))
+                .items_center()
+                .justify_center()
+                .role(AccessibilityRole::Button)
+                .label(title)
+                .disabled(!enabled)
+                .opacity(if enabled { 1. } else { 0.35 })
+                .accessibility_state(move || AccessibilityState {
+                    disabled: !enabled,
+                    ..Default::default()
+                })
+                .on_press(move || {
+                    if enabled {
+                        press();
+                    }
+                })
+                .child(icon(glyph, 16., || tokens::INK.rgba())),
+            ctx,
+            || false,
+            || false,
+            tokens::radius::SM,
+        )
+    };
+    view()
+        .test_id(&format!("follow-group-row-{index}"))
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .px(px(12.))
+        .py(px(8.))
+        .border_b_1()
+        .border_color(tokens::hairline)
+        .child(
+            view()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.))
+                .child(
+                    text(name)
+                        .text_size(px(14.))
+                        .text_color(tokens::INK)
+                        .font_weight(FontWeight::MEDIUM)
+                        .number_of_lines(1),
+                )
+                .child(
+                    text(format!("{count} 位关注"))
+                        .text_size(px(12.))
+                        .text_color(tokens::MUTED),
+                ),
+        )
+        .child(icon_action(
+            format!("follow-group-up-{index}"),
+            MOVE_UP,
+            "上移分组",
+            can_up && !busy,
+            Box::new(on_up),
+        ))
+        .child(icon_action(
+            format!("follow-group-down-{index}"),
+            MOVE_DOWN,
+            "下移分组",
+            can_down && !busy,
+            Box::new(on_down),
+        ))
+        .child(icon_action(
+            format!("follow-group-rename-{index}"),
+            EDIT,
+            "重命名分组",
+            !busy,
+            Box::new(on_rename),
+        ))
+        .child(icon_action(
+            format!("follow-group-delete-{index}"),
+            ERASE,
+            "删除分组",
+            !busy,
+            Box::new(on_delete),
+        ))
+}
+
+pub fn selection_badge(checked: bool) -> View {
+    view()
+        .size(px(22.))
+        .flex_none()
+        .border_1()
+        .border_color(if checked {
+            tokens::ACCENT.rgba()
+        } else {
+            tokens::MUTED.rgba()
+        })
+        .rounded(px(tokens::radius::SM))
+        .bg(if checked {
+            tokens::ACCENT.rgba()
+        } else {
+            tokens::BG.rgba().opacity(0.8)
+        })
+        .items_center()
+        .justify_center()
+        .children(checked.then(|| icon(DONE, 15., || tokens::ON_ACCENT.rgba())))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn reorder_row(
+    ctx: Memo<impl ControlContext>,
+    index: usize,
+    title: String,
+    subtitle: String,
+    movable: bool,
+    can_up: bool,
+    can_down: bool,
+    busy: bool,
+    on_top: impl Fn() + 'static,
+    on_up: impl Fn() + 'static,
+    on_down: impl Fn() + 'static,
+    on_bottom: impl Fn() + 'static,
+) -> View {
+    let mut row = view()
+        .test_id(&format!("reorder-row-{index}"))
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .px(px(12.))
+        .py(px(8.))
+        .border_b_1()
+        .border_color(tokens::hairline)
+        .child(
+            text(format!("{}", index + 1))
+                .w(px(28.))
+                .text_size(px(12.))
+                .text_color(tokens::MUTED),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.))
+                .child(
+                    text(title)
+                        .text_size(px(14.))
+                        .text_color(tokens::INK)
+                        .font_weight(FontWeight::MEDIUM)
+                        .number_of_lines(1),
+                )
+                .children((!subtitle.is_empty()).then(|| {
+                    text(subtitle)
+                        .text_size(px(12.))
+                        .text_color(tokens::MUTED)
+                        .number_of_lines(1)
+                })),
+        );
+    if !movable {
+        row = row.child(
+            view()
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(px(tokens::radius::SM))
+                .bg(tokens::CHROME)
+                .child(text("固定").text_size(px(12.)).text_color(tokens::MUTED)),
+        );
+    } else {
+        let action = |id: String, label_text: &'static str, enabled: bool, press: Box<dyn Fn()>| {
+            button(
+                ctx,
+                None,
+                label_text,
+                ButtonVariant::Subtle,
+                || false,
+                || false,
+                move || enabled,
+                move || press(),
+            )
+            .test_id(&id)
+        };
+        row = row
+            .child(action(
+                format!("reorder-top-{index}"),
+                "置顶",
+                can_up && !busy,
+                Box::new(on_top),
+            ))
+            .child(action(
+                format!("reorder-up-{index}"),
+                "上移",
+                can_up && !busy,
+                Box::new(on_up),
+            ))
+            .child(action(
+                format!("reorder-down-{index}"),
+                "下移",
+                can_down && !busy,
+                Box::new(on_down),
+            ))
+            .child(action(
+                format!("reorder-bottom-{index}"),
+                "置底",
+                can_down && !busy,
+                Box::new(on_bottom),
+            ));
+    }
+    row
 }

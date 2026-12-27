@@ -97,7 +97,8 @@ impl Player {
 
     pub(super) fn wheel(self, event: &WheelEvent, height: f32) {
         use media_core::playback::ScrollAction;
-        if self.scrub.get_untracked().is_some()
+        if !self.shell.supports_playback_wheel()
+            || self.scrub.get_untracked().is_some()
             || self.downloading.get_untracked()
             || self.selecting()
             || self.shell.in_pip.get_untracked()

@@ -56,6 +56,23 @@ impl LiveEvents for Api {
         cookie: Option<HeaderValue>,
     ) -> Receiver<Events> {
         let (sender, receiver) = async_channel::bounded(128);
+        #[cfg(feature = "memory-soak")]
+        if matches!(self.transport.replay, Some(super::soak::Replay::Screenshots)) {
+            for (index, text) in
+                ["画面清晰", "颜色正常，声音也同步", "这是测试信号吗？", "下一站去看灯塔"]
+                    .into_iter()
+                    .enumerate()
+            {
+                let packet = serde_json::json!({
+                    "cmd": "DANMU_MSG",
+                    "info": [[], text, [index + 1, format!("观测员 {:02}", index + 1)]],
+                });
+                if let Some(event) = notification(packet.to_string().as_bytes()) {
+                    let _ = sender.try_send(Ok(event));
+                }
+            }
+            return receiver;
+        }
         let stream = EventStream {
             api: self.clone(),
             room,

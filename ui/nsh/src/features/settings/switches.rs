@@ -10,6 +10,7 @@ impl Setting {
             Self::Comment(Control::Top) => "顶部",
             Self::Comment(Control::Bottom) => "底部",
             Self::Comment(Control::Colored) => "彩色",
+            Self::Comment(Control::Advanced) => "高级",
             _ => self.title(),
         }
     }
@@ -39,6 +40,13 @@ impl Editor {
                 Comment(Control::Top),
                 Comment(Control::Bottom),
                 Comment(Control::Colored),
+            ]
+            | [
+                Comment(Control::Scroll),
+                Comment(Control::Top),
+                Comment(Control::Bottom),
+                Comment(Control::Colored),
+                Comment(Control::Advanced),
             ] => ("屏蔽弹幕类型", items),
             _ => return None,
         };
@@ -91,7 +99,7 @@ impl Editor {
             .when(self.stacked(), |v| v.w_full().flex_wrap())
             .children(buttons);
         control_row(ctx, None, title, help, row, || false, self.stacked())
-            .px(px(16.))
+            .px(move || px(if ctx.get().is_phone() { 12. } else { 16. }))
             .py(px(5.))
     }
 

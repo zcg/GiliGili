@@ -63,6 +63,10 @@ impl Polyline {
         Some(Self { start, segments })
     }
 
+    pub fn points(&self) -> impl Iterator<Item = [f32; 2]> + '_ {
+        std::iter::once(self.start).chain(self.segments.iter().map(|point| point.position))
+    }
+
     fn sample(&self, fraction: f64) -> [f32; 2] {
         let Some(last) = self.segments.last() else {
             return self.start;

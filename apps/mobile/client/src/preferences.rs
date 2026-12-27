@@ -15,11 +15,13 @@ use app_core::{
         AudioQuality, AudioQualityPreference, Codec, LiveQualityPreference, VideoQualityPreference,
         order_codecs,
     },
+    updates::UpdateChannel,
 };
 use media_core::{
     playback::{
-        Buffer, DEFAULT_RATES, HoldRate, PlayerOptions, ProgressStyle, SubtitlePolicy, Volume,
-        normalize_rates, parse_rates,
+        Buffer, DEFAULT_RATES, EnhancementPreset, EnhancementTier, HardwareDecode, HoldRate,
+        PlayerOptions, ProgressStyle, SubtitlePolicy, SuperResolution, Volume, normalize_rates,
+        parse_rates,
     },
     playlist::EndBehavior,
 };
@@ -30,7 +32,95 @@ const VERSION: u64 = 1;
 pub const BUFFER_MIB: [u16; 6] = [8, 16, 32, 64, 96, 128];
 pub const BUFFER_SECONDS: [u16; 11] = [3, 5, 8, 10, 12, 16, 20, 30, 45, 60, 90];
 pub const SKIP_SECONDS: [u16; 4] = [5, 10, 15, 30];
+pub const HOLD_RATES: [u16; 4] = [150, 200, 250, 300];
+pub const MOBILE_SPEED_PRESETS: [u16; 7] = [50, 75, 100, 125, 150, 200, 300];
+
+pub fn format_rate(rate: u16) -> String {
+    if rate.is_multiple_of(100) {
+        format!("{}×", rate / 100)
+    } else if rate.is_multiple_of(10) {
+        format!("{}.{}×", rate / 100, (rate % 100) / 10)
+    } else {
+        format!("{}.{:02}×", rate / 100, rate % 100)
+    }
+}
+
+pub fn mobile_rates(rates: &[u16], active: u16) -> Vec<u16> {
+    let mut list = if rates == DEFAULT_RATES {
+        MOBILE_SPEED_PRESETS.to_vec()
+    } else {
+        rates.to_vec()
+    };
+    if active > 0 && !list.contains(&active) {
+        list.push(active);
+        list.sort_unstable();
+        list.dedup();
+    }
+    list
+}
 pub const CAPTION_SCALES: [u16; 4] = [80, 100, 120, 140];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuperResolutionMode {
+    #[default]
+    Off,
+    Performance,
+    Quality,
+}
+
+impl SuperResolutionMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Performance, Self::Quality];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "关闭",
+            Self::Performance => "性能",
+            Self::Quality => "质量",
+        }
+    }
+
+    pub fn preset(self, anime: bool) -> EnhancementPreset {
+        match (self, anime) {
+            (Self::Off, _) => EnhancementPreset::Original,
+            (Self::Performance, true) => EnhancementPreset::Anime(EnhancementTier::Performance),
+            (Self::Quality, true) => EnhancementPreset::Anime(EnhancementTier::Quality),
+            (Self::Performance, false) => EnhancementPreset::General(EnhancementTier::Performance),
+            (Self::Quality, false) => EnhancementPreset::General(EnhancementTier::Quality),
+        }
+    }
+
+    pub fn resolve(self, anime: bool) -> SuperResolution {
+        self.preset(anime).mode()
+    }
+}
+
+pub fn hardware_decode_label(mode: HardwareDecode) -> &'static str {
+    match mode {
+        HardwareDecode::Auto => "自动硬解",
+        HardwareDecode::AutoCopy => "兼容硬解",
+        HardwareDecode::Off => "软件解码",
+    }
+}
+
+pub fn hardware_decode_wire(mode: HardwareDecode) -> &'static str {
+    match mode {
+        HardwareDecode::Auto => "auto",
+        HardwareDecode::AutoCopy => "compatible",
+        HardwareDecode::Off => "software",
+    }
+}
+
+pub fn super_resolution_wire(mode: SuperResolution) -> &'static str {
+    match mode {
+        SuperResolution::Anime4kS => "anime4k_s",
+        SuperResolution::Anime4kM => "anime4k_m",
+        SuperResolution::Fsrcnnx => "fsrcnnx",
+        SuperResolution::ArtCnnC4F16 => "art_cnn_c4f16",
+        SuperResolution::Fsr => "fsr",
+        _ => "off",
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -132,6 +222,7 @@ pub struct Preferences {
     pub comments: app_core::comments::Preferences,
     pub interactions: app_core::comments::InteractionPrefs,
     pub badges: ui_model::messages::badge::MessagePrefs,
+    pub system_notifications: bool,
     pub dynamics: app_core::dynamics::Filters,
     pub feed: FeedPrefs,
     pub navigation: navigation::Navigation,
@@ -150,6 +241,7 @@ pub struct Preferences {
     pub exit_fullscreen: bool,
     pub progress_style: ProgressStyle,
     pub volume_balance: bool,
+    pub audio_delay_ms: i32,
     pub vod_buffer: Buffer,
     pub live_buffer: Buffer,
     pub muted: bool,
@@ -165,9 +257,12 @@ pub struct Preferences {
     pub rate_percent: u16,
     pub hold_rate: HoldRate,
     pub quality: VideoQualityPreference,
+    pub cellular_quality: VideoQualityPreference,
     pub audio_quality: AudioQualityPreference,
     pub live_quality: LiveQualityPreference,
     pub preferred_codec: Option<Codec>,
+    pub hardware_decode: HardwareDecode,
+    pub super_resolution: SuperResolutionMode,
     #[serde(rename = "remember")]
     pub history_mode: HistoryMode,
     pub watch_sync: bool,
@@ -176,7 +271,9 @@ pub struct Preferences {
     pub opening: Policy,
     pub ending: Policy,
     pub end_behavior: Option<EndBehavior>,
+    pub watch_later_auto_remove: bool,
     pub wifi_only_download: bool,
+    pub update_channel: UpdateChannel,
 }
 
 impl Default for Preferences {
@@ -188,6 +285,7 @@ impl Default for Preferences {
             comments: Default::default(),
             interactions: Default::default(),
             badges: Default::default(),
+            system_notifications: false,
             dynamics: Default::default(),
             feed: FeedPrefs::default(),
             navigation: navigation::Navigation::default(),
@@ -209,6 +307,7 @@ impl Default for Preferences {
             exit_fullscreen: player.exit_fullscreen,
             progress_style: player.progress_style,
             volume_balance: Volume::default().balance,
+            audio_delay_ms: 0,
             vod_buffer: Buffer::VOD,
             live_buffer: Buffer::LIVE,
             muted: false,
@@ -224,9 +323,12 @@ impl Default for Preferences {
             rate_percent: player.video.rate,
             hold_rate: player.hold_rate,
             quality: VideoQualityPreference::Automatic,
+            cellular_quality: VideoQualityPreference::Automatic,
             audio_quality: AudioQualityPreference::Fixed(AudioQuality::Kbps192.code()),
             live_quality: LiveQualityPreference::Automatic,
             preferred_codec: None,
+            hardware_decode: HardwareDecode::Auto,
+            super_resolution: SuperResolutionMode::Off,
             history_mode: HistoryMode::default(),
             watch_sync: false,
             skip_seconds: 10,
@@ -234,7 +336,9 @@ impl Default for Preferences {
             opening: Policy::Manual,
             ending: Policy::Manual,
             end_behavior: player.end_behavior,
+            watch_later_auto_remove: false,
             wifi_only_download: false,
+            update_channel: UpdateChannel::installed(),
         }
     }
 }
@@ -327,9 +431,25 @@ impl Preferences {
         order_codecs(supported, self.preferred_codec)
     }
 
+    pub fn video_quality(&self, network: crate::NetworkState) -> VideoQualityPreference {
+        if network.allows_wifi_only() {
+            self.quality
+        } else {
+            self.cellular_quality
+        }
+    }
+
     pub fn streams(&self, supported: &[Codec]) -> crate::playback::StreamOptions {
+        self.streams_for(supported, crate::NetworkState::default())
+    }
+
+    pub fn streams_for(
+        &self,
+        supported: &[Codec],
+        network: crate::NetworkState,
+    ) -> crate::playback::StreamOptions {
         crate::playback::StreamOptions {
-            video: self.quality,
+            video: self.video_quality(network),
             audio: self.audio_quality,
             codecs: self.codecs(supported),
         }
@@ -349,6 +469,15 @@ impl Preferences {
 
     pub fn held_rate(&self, selected: u16) -> u16 {
         self.hold_rate.resolve(selected).clamp(25, 400)
+    }
+
+    pub fn has_custom_buffers(&self) -> bool {
+        self.vod_buffer != Buffer::VOD || self.live_buffer != Buffer::LIVE
+    }
+
+    pub fn reset_buffers(&mut self) {
+        self.vod_buffer = Buffer::VOD;
+        self.live_buffer = Buffer::LIVE;
     }
 
     pub fn card_width(&self, list: CardList) -> u16 {
@@ -401,11 +530,15 @@ impl Preferences {
         if !self.rates.contains(&self.rate_percent) {
             self.rate_percent = Self::default().rate_percent;
         }
-        if let HoldRate::Fixed(rate) = self.hold_rate
-            && !self.rates.contains(&rate)
-            && !matches!(rate, 200 | 400)
-        {
-            self.hold_rate = Self::default().hold_rate;
+        if let HoldRate::Fixed(rate) = self.hold_rate {
+            if rate <= 100 {
+                self.hold_rate = HoldRate::Fixed(200);
+            } else if !HOLD_RATES.contains(&rate)
+                && !self.rates.contains(&rate)
+                && !matches!(rate, 200 | 400)
+            {
+                self.hold_rate = Self::default().hold_rate;
+            }
         }
         if !SKIP_SECONDS.contains(&self.skip_seconds) {
             self.skip_seconds = Self::default().skip_seconds;
@@ -417,6 +550,7 @@ impl Preferences {
         if !CAPTION_SCALES.contains(&self.caption_scale) {
             self.caption_scale = Self::default().caption_scale;
         }
+        self.audio_delay_ms = media_core::playback::normalize_audio_delay_ms(self.audio_delay_ms);
         self
     }
 
@@ -463,10 +597,12 @@ impl Preferences {
             exit_fullscreen: field(&map, "exit_fullscreen", default.exit_fullscreen),
             progress_style: field(&map, "progress_style", default.progress_style),
             volume_balance: field(&map, "volume_balance", default.volume_balance),
+            audio_delay_ms: field(&map, "audio_delay_ms", default.audio_delay_ms),
             vod_buffer: field(&map, "vod_buffer", default.vod_buffer),
             live_buffer: field(&map, "live_buffer", default.live_buffer),
             muted: field(&map, "muted", default.muted),
             badges: field(&map, "badges", default.badges),
+            system_notifications: field(&map, "system_notifications", default.system_notifications),
             system_media: field(&map, "system_media", default.system_media),
             danmaku: field(&map, "danmaku", default.danmaku),
             subtitle_policy: field(&map, "subtitle_policy", default.subtitle_policy),
@@ -479,9 +615,12 @@ impl Preferences {
             rate_percent: field(&map, "rate_percent", default.rate_percent),
             hold_rate: field(&map, "hold_rate", default.hold_rate),
             quality: field(&map, "quality", default.quality),
+            cellular_quality: field(&map, "cellular_quality", default.cellular_quality),
             audio_quality: field(&map, "audio_quality", default.audio_quality),
             live_quality: field(&map, "live_quality", default.live_quality),
             preferred_codec: field(&map, "preferred_codec", default.preferred_codec),
+            hardware_decode: field(&map, "hardware_decode", default.hardware_decode),
+            super_resolution: field(&map, "super_resolution", default.super_resolution),
             watch_sync: field(&map, "watch_sync", false),
             history_mode: if map.contains_key("remember") {
                 field(&map, "remember", HistoryMode::Disabled)
@@ -497,7 +636,13 @@ impl Preferences {
             } else {
                 field(&map, "continuous", false).then_some(EndBehavior::Advance)
             },
+            watch_later_auto_remove: field(
+                &map,
+                "watch_later_auto_remove",
+                default.watch_later_auto_remove,
+            ),
             wifi_only_download: field(&map, "wifi_only_download", default.wifi_only_download),
+            update_channel: field(&map, "update_channel", default.update_channel),
         }
         .normalized())
     }
@@ -543,18 +688,89 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn system_notification_preferences_default_private_and_round_trip() {
+        let defaults = Preferences::default();
+        assert!(!defaults.system_notifications);
+        assert!(!defaults.badges.notification_preview);
+        let mut prefs = defaults;
+        prefs.system_notifications = true;
+        prefs.badges.notification_preview = true;
+        let encoded = prefs.encode(json!({})).unwrap();
+        let decoded = Preferences::decode(encoded).unwrap();
+        assert!(decoded.system_notifications);
+        assert!(decoded.badges.notification_preview);
+    }
+
+    #[test]
+    fn cellular_quality_persists_and_selects_by_network_state() {
+        use crate::{NetworkKind, NetworkState};
+
+        let prefs = Preferences {
+            quality: VideoQualityPreference::Fixed(VideoQuality::P1080),
+            cellular_quality: VideoQualityPreference::Fixed(VideoQuality::P480),
+            ..Preferences::default()
+        };
+
+        let encoded = prefs.encode(json!({})).unwrap();
+        let decoded = Preferences::decode(encoded).unwrap();
+        assert_eq!(
+            decoded.quality,
+            VideoQualityPreference::Fixed(VideoQuality::P1080)
+        );
+        assert_eq!(
+            decoded.cellular_quality,
+            VideoQualityPreference::Fixed(VideoQuality::P480)
+        );
+        assert_eq!(
+            decoded.video_quality(NetworkState::new(NetworkKind::Wifi, false)),
+            VideoQualityPreference::Fixed(VideoQuality::P1080)
+        );
+        assert_eq!(
+            decoded.video_quality(NetworkState::new(NetworkKind::Cellular, true)),
+            VideoQualityPreference::Fixed(VideoQuality::P480)
+        );
+        assert_eq!(
+            decoded.video_quality(NetworkState::new(NetworkKind::Wifi, true)),
+            VideoQualityPreference::Fixed(VideoQuality::P480)
+        );
+        assert_eq!(
+            decoded.video_quality(NetworkState::default()),
+            VideoQualityPreference::Fixed(VideoQuality::P1080)
+        );
+    }
+
+    #[test]
     fn output_defaults_and_invalid_buffer_dimensions_are_isolated() {
         let defaults = Preferences::default();
         assert_eq!(defaults.volume_balance, Volume::default().balance);
+        assert_eq!(defaults.audio_delay_ms, 0);
         assert_eq!(defaults.vod_buffer, Buffer::VOD);
         assert_eq!(defaults.live_buffer, Buffer::LIVE);
-        let stored = Preferences::decode(json!({
+        assert!(!defaults.has_custom_buffers());
+        let mut stored = Preferences::decode(json!({
             "volume_balance": false,
+            "audio_delay_ms": -163,
             "vod_buffer": {"mib": 512, "seconds": 30},
             "live_buffer": {"mib": 16, "seconds": 0}
         }))
         .unwrap();
         assert!(!stored.volume_balance);
+        assert_eq!(stored.audio_delay_ms, -175);
+        assert_eq!(
+            Preferences::decode(json!({"audio_delay_ms": 9999}))
+                .unwrap()
+                .audio_delay_ms,
+            media_core::playback::AUDIO_DELAY_MAX_MS
+        );
+        assert_eq!(
+            Preferences::decode(json!({"audio_delay_ms": "invalid"}))
+                .unwrap()
+                .audio_delay_ms,
+            0
+        );
+        let saved = stored.encode(Value::Null).unwrap();
+        assert_eq!(saved["audio_delay_ms"], -175);
+        assert_eq!(Preferences::decode(saved).unwrap().audio_delay_ms, -175);
         assert_eq!(
             stored.vod_buffer,
             Buffer {
@@ -569,6 +785,15 @@ mod tests {
                 seconds: Buffer::LIVE.seconds
             }
         );
+        assert!(stored.has_custom_buffers());
+        stored.reset_buffers();
+        assert!(!stored.has_custom_buffers());
+        assert_eq!(stored.vod_buffer, Buffer::VOD);
+        assert_eq!(stored.live_buffer, Buffer::LIVE);
+        assert!(!stored.volume_balance);
+        let reloaded = Preferences::decode(stored.encode(Value::Null).unwrap()).unwrap();
+        assert!(!reloaded.has_custom_buffers());
+        assert!(!reloaded.volume_balance);
     }
 
     #[test]
@@ -756,7 +981,25 @@ mod tests {
         let saved = options.encode(Value::Null).unwrap();
         assert_eq!(Preferences::decode(saved).unwrap(), options);
         options.hold_rate = HoldRate::Fixed(65000);
-        assert_eq!(options.normalized().held_rate(100), 200);
+        assert_eq!(options.clone().normalized().held_rate(100), 200);
+        for legacy in [50, 75, 100] {
+            let mut migrated = options.clone();
+            migrated.hold_rate = HoldRate::Fixed(legacy);
+            assert_eq!(migrated.normalized().hold_rate, HoldRate::Fixed(200));
+        }
+        assert_eq!(format_rate(50), "0.5×");
+        assert_eq!(format_rate(75), "0.75×");
+        assert_eq!(format_rate(100), "1×");
+        assert_eq!(format_rate(125), "1.25×");
+        assert_eq!(format_rate(150), "1.5×");
+        assert_eq!(format_rate(200), "2×");
+        assert_eq!(format_rate(250), "2.5×");
+        assert_eq!(format_rate(300), "3×");
+        assert_eq!(mobile_rates(DEFAULT_RATES, 100), MOBILE_SPEED_PRESETS);
+        assert_eq!(
+            mobile_rates(DEFAULT_RATES, 250),
+            vec![50, 75, 100, 125, 150, 200, 250, 300]
+        );
     }
     #[test]
     fn older_partial_settings_keep_valid_values_and_default_invalid_fields() {
@@ -785,6 +1028,57 @@ mod tests {
             Preferences::decode(Value::Null).unwrap(),
             Preferences::default()
         );
+    }
+
+    #[test]
+    fn decode_and_super_resolution_preferences_round_trip_and_resolve_by_content_kind() {
+        let defaults = Preferences::default();
+        assert_eq!(defaults.hardware_decode, HardwareDecode::Auto);
+        assert_eq!(defaults.super_resolution, SuperResolutionMode::Off);
+        assert_eq!(
+            SuperResolutionMode::Performance.resolve(true),
+            SuperResolution::Anime4kS
+        );
+        assert_eq!(
+            SuperResolutionMode::Quality.resolve(true),
+            SuperResolution::Anime4kM
+        );
+        assert_eq!(
+            SuperResolutionMode::Performance.resolve(false),
+            SuperResolution::Fsrcnnx
+        );
+        assert_eq!(
+            SuperResolutionMode::Quality.resolve(false),
+            SuperResolution::ArtCnnC4F16
+        );
+        assert_eq!(
+            super_resolution_wire(SuperResolutionMode::Quality.resolve(true)),
+            "anime4k_m"
+        );
+        assert_eq!(
+            super_resolution_wire(SuperResolutionMode::Quality.resolve(false)),
+            "art_cnn_c4f16"
+        );
+        assert_eq!(hardware_decode_wire(HardwareDecode::Off), "software");
+        assert_eq!(hardware_decode_wire(HardwareDecode::AutoCopy), "compatible");
+
+        let stored = Preferences::decode(json!({
+            "hardware_decode": "off",
+            "super_resolution": "quality"
+        }))
+        .unwrap();
+        assert_eq!(stored.hardware_decode, HardwareDecode::Off);
+        assert_eq!(stored.super_resolution, SuperResolutionMode::Quality);
+        let saved = stored.encode(Value::Null).unwrap();
+        assert_eq!(Preferences::decode(saved).unwrap(), stored);
+
+        let fallback = Preferences::decode(json!({
+            "hardware_decode": "invalid",
+            "super_resolution": "invalid"
+        }))
+        .unwrap();
+        assert_eq!(fallback.hardware_decode, HardwareDecode::Auto);
+        assert_eq!(fallback.super_resolution, SuperResolutionMode::Off);
     }
 
     #[test]
@@ -921,6 +1215,28 @@ mod tests {
         let encoded = enabled.encode(Value::Null)?;
         assert_eq!(encoded["wifi_only_download"], true);
         assert!(Preferences::decode(encoded)?.wifi_only_download);
+        Ok(())
+    }
+
+    #[test]
+    fn watch_later_auto_remove_defaults_false_and_preserves_backward_compatibility()
+    -> Result<(), RequestError> {
+        assert!(!Preferences::default().watch_later_auto_remove);
+
+        let legacy = Preferences::decode(json!({"muted": true}))?;
+        assert!(legacy.muted);
+        assert!(!legacy.watch_later_auto_remove);
+
+        let malformed =
+            Preferences::decode(json!({"watch_later_auto_remove": "yes", "muted": true}))?;
+        assert!(malformed.muted);
+        assert!(!malformed.watch_later_auto_remove);
+
+        let enabled = Preferences::decode(json!({"watch_later_auto_remove": true}))?;
+        assert!(enabled.watch_later_auto_remove);
+        let encoded = enabled.encode(Value::Null)?;
+        assert_eq!(encoded["watch_later_auto_remove"], true);
+        assert!(Preferences::decode(encoded)?.watch_later_auto_remove);
         Ok(())
     }
 

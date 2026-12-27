@@ -1,5 +1,5 @@
 use crate::{
-    controls::pill_button,
+    controls::{ButtonVariant, button},
     icons::{CLOCK, LIST, PROFILE, REFRESH, icon},
     tokens::{self, ControlContext},
 };
@@ -54,6 +54,13 @@ impl Notice {
         )
     }
 
+    pub fn action_variant(self) -> ButtonVariant {
+        match self {
+            Self::SignIn => ButtonVariant::Primary,
+            Self::Loading | Self::Empty | Self::Error => ButtonVariant::Outlined,
+        }
+    }
+
     pub fn action(
         self,
         ctx: Memo<impl ControlContext>,
@@ -62,12 +69,14 @@ impl Notice {
         focused: impl Fn() -> bool + Copy + 'static,
         press: impl Fn() + 'static,
     ) -> View {
-        self.panel(ctx, title, None).child(pill_button(
+        self.panel(ctx, title, None).child(button(
             ctx,
             None,
             caption,
+            self.action_variant(),
             focused,
             || false,
+            || true,
             press,
         ))
     }

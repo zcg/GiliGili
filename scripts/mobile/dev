@@ -172,20 +172,21 @@ stage_java() {
     local java=crates/nsh-platform-android/java patch="$ROOT/patches/nsh/android-images.patch"
     local regions="$ROOT/patches/nsh/android-regions.patch"
     local refresh="$ROOT/patches/nsh/android-refresh.patch"
+    local modal_scroll="$ROOT/patches/nsh/android-modal-scroll.patch"
     local key staged
     case "${GILIGILI_IMAGES:-bounded}" in
         upstream) export GILIGILI_NSH_JAVA="$RUNTIME/$java" GILIGILI_IMAGES=upstream; return;;
         bounded) export GILIGILI_IMAGES=bounded;;
         *) fail 'GILIGILI_IMAGES must be upstream or bounded';;
     esac
-    key=$({ echo "$runtime_key"; cat "$patch" "$regions" "$refresh"; } | sha256sum | cut -d' ' -f1)
+    key=$({ echo "$runtime_key"; cat "$patch" "$regions" "$refresh" "$modal_scroll"; } | sha256sum | cut -d' ' -f1)
     if [[ ! -d "$MOBILE/build/java/$key" ]]; then
         mkdir -p "$MOBILE/build/java"
         staged=$(mktemp -d "$MOBILE/tmp/java.XXXXXX")
         mkdir -p "$staged/${java%/*}"
         cp -R "$RUNTIME/$java" "$staged/$java"
         (cd "$staged" && GIT_CEILING_DIRECTORIES="$MOBILE" git apply --no-index "$patch")
-        (cd "$staged" && GIT_CEILING_DIRECTORIES="$MOBILE" git apply --no-index "$regions" "$refresh")
+        (cd "$staged" && GIT_CEILING_DIRECTORIES="$MOBILE" git apply --no-index "$regions" "$refresh" "$modal_scroll")
         mv "$staged/$java" "$MOBILE/build/java/$key"
         rmdir "$staged/crates/nsh-platform-android" "$staged/crates" "$staged"
     fi
@@ -333,7 +334,11 @@ build_apk() {
     stage_java
     gradle --console=plain -p apps/android :app:clean ":app:assemble${variant^}"
     apk="apps/android/app/build/outputs/apk/$variant/app-$variant.apk"
-    apksigner verify --verbose "$apk"
+    if [[ $variant == release && ${GILIGILI_ANDROID_UNSIGNED:-0} == 1 ]]; then
+        apk="${apk%.apk}-unsigned.apk"
+    else
+        apksigner verify --verbose "$apk"
+    fi
     zipalign -c -P 16 4 "$apk"
     output=$(apk_path "$variant" "$arch")
     publish_apk "$apk" "$output"

@@ -259,6 +259,7 @@ impl Details {
                 )
         })
         .element_ref(&self.panel)
+        .scrollable(move || !self.modal_open())
         .on_scroll(move |event: &ScrollEvent| {
             self.scroll.replace(*event);
         })
@@ -269,6 +270,7 @@ impl Details {
                 .map_or(0, |index| index.saturating_sub(1)),
         )
         .estimated_item_size(px(height))
+        .scrollable(move || !self.modal_open())
         .row_gap(px(4.))
         .content_padding(px(8.))
     }
@@ -311,6 +313,7 @@ impl Details {
                 )
         })
         .element_ref(&self.panel)
+        .scrollable(move || !self.modal_open())
         .on_scroll(move |event: &ScrollEvent| {
             self.scroll.replace(*event);
         })

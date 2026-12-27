@@ -1,6 +1,10 @@
-//! Plain, uncompressed QR codes for sharing and for native login prompts.
-//! Never log the text or retain an encoded image after the prompt closes.
+use image::imageops::FilterType;
 use qrcode::{Color, QrCode};
+use rqrr::PreparedImage;
+
+const MAX_QR_TEXT_BYTES: usize = 4096;
+const MAX_DECODE_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+const MAX_DECODE_SIDE: u32 = 2048;
 
 pub enum Size {
     Compact,
@@ -13,7 +17,7 @@ pub struct Image {
 }
 
 pub fn render(text: &str, size: Size) -> Option<Image> {
-    if text.len() > 4096 {
+    if text.len() > MAX_QR_TEXT_BYTES {
         return None;
     }
     let code = QrCode::new(text.as_bytes()).ok()?;
@@ -41,6 +45,45 @@ pub fn render(text: &str, size: Size) -> Option<Image> {
     Some(Image { side: side as u32, rgba })
 }
 
+pub fn decode_luma(width: usize, height: usize, luma: &[u8]) -> Option<String> {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return None;
+    }
+    if width.checked_mul(height)? != luma.len() {
+        return None;
+    }
+    let mut prepared = PreparedImage::prepare_from_greyscale(width, height, |x, y| luma[y * width + x]);
+    for grid in prepared.detect_grids() {
+        let Ok((_, content)) = grid.decode() else {
+            continue;
+        };
+        let trimmed = content.trim();
+        if !trimmed.is_empty()
+            && trimmed.len() <= MAX_QR_TEXT_BYTES
+            && !trimmed
+                .chars()
+                .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+        {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+pub fn decode_image_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || bytes.len() > MAX_DECODE_IMAGE_BYTES {
+        return None;
+    }
+    let decoded = image::load_from_memory(bytes).ok()?;
+    let scaled = if decoded.width() > MAX_DECODE_SIDE || decoded.height() > MAX_DECODE_SIDE {
+        decoded.resize(MAX_DECODE_SIDE, MAX_DECODE_SIDE, FilterType::Triangle)
+    } else {
+        decoded
+    };
+    let gray = scaled.to_luma8();
+    decode_luma(gray.width() as usize, gray.height() as usize, gray.as_raw())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,6 +107,23 @@ mod tests {
                     assert_eq!(*pixel, [0, 0, 0, 255]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn decode_round_trips_rendered_qr_from_luma_and_png_bytes() {
+        let text = "https://passport.bilibili.com/x/passport-tv-login/h5/qrcode/auth?auth_code=ed65a6268d0930a9682c9b4c2d61dbd1&mobi_app=android_hd";
+        for size in [Size::Compact, Size::Large] {
+            let rendered = render(text, size).unwrap();
+            let luma: Vec<u8> = rendered.rgba.as_chunks::<4>().0.iter().map(|pixel| pixel[0]).collect();
+            assert_eq!(
+                decode_luma(rendered.side as usize, rendered.side as usize, &luma).as_deref(),
+                Some(text)
+            );
+            let mut png = std::io::Cursor::new(Vec::new());
+            let rgba = image::RgbaImage::from_raw(rendered.side, rendered.side, rendered.rgba).unwrap();
+            rgba.write_to(&mut png, image::ImageFormat::Png).unwrap();
+            assert_eq!(decode_image_bytes(png.get_ref()).as_deref(), Some(text));
         }
     }
 }

@@ -88,9 +88,50 @@ impl fmt::Debug for FolderKey {
 pub struct Folder {
     pub key: FolderKey,
     pub is_default: bool,
+    pub public: bool,
     pub title: String,
+    pub intro: String,
     pub cover: Option<String>,
     pub count: u64,
+}
+
+pub fn folder_link(id: NonZeroU64) -> String {
+    app_core::links::FavoriteFolderLink(id).to_url().into()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HistoryFilter {
+    #[default]
+    All,
+    Video,
+    Live,
+    Article,
+}
+
+impl HistoryFilter {
+    pub const ALL: [Self; 4] = [Self::All, Self::Video, Self::Live, Self::Article];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Video => "视频",
+            Self::Live => "直播",
+            Self::Article => "专栏",
+        }
+    }
+
+    pub fn category(self) -> Option<app_core::list::HistoryCategory> {
+        let (kind, name) = match self {
+            Self::All => return None,
+            Self::Video => ("archive", "视频"),
+            Self::Live => ("live", "直播"),
+            Self::Article => ("article", "专栏"),
+        };
+        Some(app_core::list::HistoryCategory {
+            kind: kind.into(),
+            name: name.into(),
+        })
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +144,8 @@ pub enum Query {
         keyword: String,
     },
     History {
+        #[serde(default)]
+        category: HistoryFilter,
         keyword: String,
     },
     Favorites {
@@ -159,7 +202,7 @@ impl Query {
             Self::Category(_) => "",
             Self::Collection(c) => &c.keyword,
             Self::WatchLater { keyword, .. }
-            | Self::History { keyword }
+            | Self::History { keyword, .. }
             | Self::Favorites { keyword, .. } => keyword,
         }
     }
@@ -179,7 +222,7 @@ impl Query {
                 c.keyword = text;
             }
             Self::WatchLater { keyword, .. }
-            | Self::History { keyword }
+            | Self::History { keyword, .. }
             | Self::Favorites { keyword, .. } => *keyword = text,
         }
         self
@@ -190,7 +233,13 @@ impl Query {
             _ => Purpose::Main,
         }
     }
-    fn list(&self) -> Option<List<'static>> {
+    fn history_category(&self) -> Option<app_core::list::HistoryCategory> {
+        match self {
+            Self::History { category, .. } => category.category(),
+            _ => None,
+        }
+    }
+    fn list<'a>(&self, category: &'a Option<app_core::list::HistoryCategory>) -> Option<List<'a>> {
         match self {
             Self::WatchLater {
                 unfinished, oldest, ..
@@ -206,7 +255,7 @@ impl Query {
                     AddedOrder::Newest
                 },
             })),
-            Self::History { .. } => Some(List::History(None)),
+            Self::History { .. } => Some(List::History(category.as_ref())),
             Self::Favorites { .. } | Self::Collection(_) | Self::Category(_) => None,
         }
     }
@@ -274,9 +323,11 @@ impl fmt::Debug for Cursor {
 }
 
 pub type ResourceIds = std::collections::HashMap<String, app_core::favorites::ResourceId>;
+pub type WatchLaterIds = std::collections::HashMap<String, NonZeroU64>;
 
 pub struct Page {
     pub resources: ResourceIds,
+    pub watch_later_aids: WatchLaterIds,
     pub account: NonZeroU64,
     pub items: Vec<Card>,
     pub next: Option<Cursor>,
@@ -353,12 +404,12 @@ fn cursor_valid(cursor: &Cursor, query: &Query, account: NonZeroU64) -> bool {
         (Position::List(app_core::list::Cursor::Page(page)), Query::WatchLater { .. }) => {
             cursor.pages > 0 && page.get() >= 2 && page.get() <= u32::from(MAX_PAGES)
         }
-        (Position::List(app_core::list::Cursor::Page(page)), Query::History { keyword })
+        (Position::List(app_core::list::Cursor::Page(page)), Query::History { keyword, .. })
             if !keyword.is_empty() =>
         {
             cursor.pages > 0 && page.get() >= 2 && page.get() <= u32::from(MAX_PAGES)
         }
-        (Position::List(app_core::list::Cursor::History(_)), Query::History { keyword }) => {
+        (Position::List(app_core::list::Cursor::History(_)), Query::History { keyword, .. }) => {
             cursor.pages > 0 && keyword.is_empty()
         }
         _ => false,
@@ -387,11 +438,13 @@ pub fn folders(app: &Application) -> Result<Vec<Folder>, RequestError> {
         .into_iter()
         .map(|folder| Folder {
             is_default: Some(folder.id) == default,
+            public: folder.public,
             key: FolderKey {
                 account: account.uid,
                 id: folder.id,
             },
             title: folder.title,
+            intro: folder.intro,
             cover: folder.cover,
             count: folder.media_count,
         })
@@ -555,7 +608,9 @@ pub fn page(
     validate(query, cursor, account.uid)?;
     let cookie = account.source.cookie.as_ref().ok_or_else(sign_in)?;
     let mut ids = ResourceIds::new();
-    let (items, position) = if let Some(list) = query.list() {
+    let mut watch_later_aids = WatchLaterIds::new();
+    let history_category = query.history_category();
+    let (items, position) = if let Some(list) = query.list(&history_category) {
         let before = cursor.and_then(|cursor| match &cursor.position {
             Position::List(position) => Some(position),
             _ => None,
@@ -570,7 +625,7 @@ pub fn page(
         let items = raw
             .items
             .into_iter()
-            .filter_map(Card::from_list_item)
+            .filter_map(|item| list_card(item, &mut watch_later_aids))
             .collect();
         (items, next)
     } else if let Query::Category(category) = query {
@@ -612,6 +667,7 @@ pub fn page(
                         let Some(default) = default_folder(&folders) else {
                             return Ok(Page {
                                 resources: ids,
+                                watch_later_aids,
                                 account: account.uid,
                                 items: Vec::new(),
                                 next: None,
@@ -651,6 +707,7 @@ pub fn page(
     let pages = cursor.map_or(1, |cursor| cursor.pages + 1);
     Ok(Page {
         resources: ids,
+        watch_later_aids,
         account: account.uid,
         items,
         next: position
@@ -662,6 +719,21 @@ pub fn page(
                 pages,
             }),
     })
+}
+
+fn list_card(item: app_core::list::ListItem, watch_later_aids: &mut WatchLaterIds) -> Option<Card> {
+    let key = item.key.clone();
+    let owner = item.owner_id;
+    let mut card = Card::from_list_item(item)?;
+    card.owner_id = owner;
+    match key {
+        Some(app_core::list::ListKey::History(key)) => card.history_key = Some(key),
+        Some(app_core::list::ListKey::WatchLater(aid)) => {
+            watch_later_aids.entry(card.target.key()).or_insert(aid);
+        }
+        None => {}
+    }
+    Some(card)
 }
 
 #[cfg(test)]
@@ -858,6 +930,7 @@ mod tests {
         assert_eq!(query.purpose(), Purpose::Main);
         assert_eq!(
             Query::History {
+                category: HistoryFilter::All,
                 keyword: String::new()
             }
             .purpose(),
@@ -869,6 +942,7 @@ mod tests {
     #[test]
     fn history_search_and_recent_history_use_distinct_cursor_protocols() {
         let search = Query::History {
+            category: HistoryFilter::Video,
             keyword: "合成".into(),
         };
         let mut cursor = Cursor {
@@ -882,6 +956,7 @@ mod tests {
         assert!(validate(&search, Some(&cursor), NonZeroU64::MIN).is_err());
         cursor.pages = 1;
         cursor.query = Query::History {
+            category: HistoryFilter::Video,
             keyword: String::new(),
         };
         assert!(validate(&cursor.query, Some(&cursor), NonZeroU64::MIN).is_err());
@@ -893,6 +968,71 @@ mod tests {
             },
         ));
         assert!(validate(&cursor.query, Some(&cursor), NonZeroU64::MIN).is_ok());
+    }
+
+    #[test]
+    fn history_filters_and_list_cards_preserve_delete_and_watch_later_keys() {
+        assert_eq!(HistoryFilter::All.category(), None);
+        assert_eq!(
+            HistoryFilter::Video.category().map(|c| c.kind),
+            Some("archive".into())
+        );
+        assert_eq!(
+            HistoryFilter::Live.category().map(|c| c.kind),
+            Some("live".into())
+        );
+        assert_eq!(
+            HistoryFilter::Article.category().map(|c| c.kind),
+            Some("article".into())
+        );
+
+        let aid = NonZeroU64::new(170001).unwrap();
+        let link = app_core::links::LinkTarget::Video(app_core::links::VideoLink {
+            id: app_core::links::VideoId::Av(aid),
+            part: None,
+            start: None,
+        });
+        let mut watch_later_aids = WatchLaterIds::new();
+        let later = list_card(
+            app_core::list::ListItem {
+                title: "待看".into(),
+                subtitle: "作者".into(),
+                owner_id: Some(NonZeroU64::MIN),
+                cover: None,
+                target: Some(link.clone()),
+                key: Some(app_core::list::ListKey::WatchLater(aid)),
+                progress: None,
+                duration: None,
+                viewed_at: None,
+                queueable: true,
+            },
+            &mut watch_later_aids,
+        )
+        .unwrap();
+        assert_eq!(watch_later_aids.get(&later.target.key()), Some(&aid));
+        assert!(later.history_key.is_none());
+
+        let hkey = app_core::list::HistoryKey {
+            business: "archive".into(),
+            kid: aid,
+        };
+        let cloud = list_card(
+            app_core::list::ListItem {
+                title: "云端历史".into(),
+                subtitle: "作者".into(),
+                owner_id: Some(NonZeroU64::MIN),
+                cover: None,
+                target: Some(link),
+                key: Some(app_core::list::ListKey::History(hkey.clone())),
+                progress: None,
+                duration: None,
+                viewed_at: None,
+                queueable: true,
+            },
+            &mut watch_later_aids,
+        )
+        .unwrap();
+        assert_eq!(cloud.history_key, Some(hkey));
     }
 
     #[test]

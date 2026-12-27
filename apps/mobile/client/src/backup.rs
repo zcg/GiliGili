@@ -19,6 +19,8 @@ const PORTABLE: &[&str] = &[
     "comments",
     "dynamics",
     "danmaku",
+    "network",
+    "sponsor",
     "autoplay",
     "enter_fullscreen",
     "exit_fullscreen",
@@ -37,13 +39,17 @@ const PORTABLE: &[&str] = &[
     "rate_percent",
     "hold_rate",
     "quality",
+    "cellular_quality",
     "audio_quality",
     "live_quality",
     "preferred_codec",
+    "hardware_decode",
+    "super_resolution",
     "skip_seconds",
     "opening",
     "ending",
     "end_behavior",
+    "watch_later_auto_remove",
     "wifi_only_download",
 ];
 
@@ -78,6 +84,9 @@ fn filter(map: &mut Map<String, Value>) {
     }
     if let Some(Value::Object(danmaku)) = map.get_mut("danmaku") {
         danmaku.remove("sync_rules");
+    }
+    if let Some(Value::Object(network)) = map.get_mut("network") {
+        network.remove("cache_max_bytes");
     }
 }
 
@@ -138,6 +147,7 @@ pub fn restore(bytes: &[u8], current: &Preferences) -> Result<Preferences, Reque
     result.history_mode = current.history_mode;
     result.danmaku.set_sync_rules(current.danmaku.sync_rules());
     result.comments.record_sent = current.comments.record_sent;
+    result.network.cache_max_bytes = current.network.cache_max_bytes;
     Ok(result.normalized())
 }
 
@@ -243,6 +253,10 @@ mod tests {
             .default_folders
             .insert(123.try_into().unwrap(), 456.try_into().unwrap());
         p.network.http2 = false;
+        p.network.retry_count = 5;
+        p.network.cache_max_bytes = 512 << 20;
+        p.sponsor.set_enabled(true);
+        p.sponsor.set_minimum("4").unwrap();
         p.system_media.hide_metadata = true;
         p
     }
@@ -256,11 +270,17 @@ mod tests {
         source.exit_fullscreen = false;
         source.progress_style = media_core::playback::ProgressStyle::Thin;
         source.volume_balance = false;
+        source.audio_delay_ms = -200;
         source.vod_buffer.seconds = 30;
         source.live_buffer.mib = 16;
         source.playback_layouts.video = crate::preferences::PlaybackLayout::Theater;
         source.theater_sidebar_open = true;
+        source.watch_later_auto_remove = true;
         source.wifi_only_download = true;
+        source.cellular_quality =
+            app_core::streams::VideoQualityPreference::Fixed(app_core::streams::VideoQuality::P720);
+        source.hardware_decode = media_core::playback::HardwareDecode::Off;
+        source.super_resolution = crate::preferences::SuperResolutionMode::Quality;
         let tabs = [
             ui_model::split_sidebar::Tab::Related,
             ui_model::split_sidebar::Tab::Comments,
@@ -274,16 +294,18 @@ mod tests {
             "record_sent",
             "interactions",
             "default_folders",
-            "network",
+            "cache_max_bytes",
             "sync_rules",
             "watch_sync",
             "remember",
             "search",
             "shortcuts",
+            "audio_delay_ms",
         ] {
             assert!(!doc.settings.contains_key(key), "{key}");
             assert!(doc.settings["comments"].get(key).is_none());
             assert!(doc.settings["danmaku"].get(key).is_none());
+            assert!(doc.settings["network"].get(key).is_none());
         }
         let current = Preferences::default();
         let copy = restore(text.as_bytes(), &current).unwrap();
@@ -291,16 +313,50 @@ mod tests {
         assert!(copy.enter_fullscreen && !copy.exit_fullscreen);
         assert_eq!(copy.progress_style, source.progress_style);
         assert!(!copy.volume_balance);
+        assert_eq!(copy.audio_delay_ms, 0);
+        assert_eq!(reset(&source).audio_delay_ms, 0);
         assert_eq!(copy.vod_buffer, source.vod_buffer);
         assert_eq!(copy.live_buffer, source.live_buffer);
         assert_eq!(copy.playback_layouts, source.playback_layouts);
         assert_eq!(copy.theater_sidebar_open, source.theater_sidebar_open);
+        assert!(copy.watch_later_auto_remove);
+        assert!(!reset(&copy).watch_later_auto_remove);
         assert!(copy.wifi_only_download);
+        assert_eq!(
+            copy.cellular_quality,
+            app_core::streams::VideoQualityPreference::Fixed(app_core::streams::VideoQuality::P720)
+        );
         assert!(!reset(&copy).wifi_only_download);
+        assert_eq!(
+            reset(&copy).cellular_quality,
+            app_core::streams::VideoQualityPreference::Automatic
+        );
+        assert_eq!(
+            copy.hardware_decode,
+            media_core::playback::HardwareDecode::Off
+        );
+        assert_eq!(
+            copy.super_resolution,
+            crate::preferences::SuperResolutionMode::Quality
+        );
+        assert_eq!(
+            reset(&copy).hardware_decode,
+            media_core::playback::HardwareDecode::Auto
+        );
+        assert_eq!(
+            reset(&copy).super_resolution,
+            crate::preferences::SuperResolutionMode::Off
+        );
         assert_eq!(copy.split_sidebar, source.split_sidebar);
         assert_eq!(copy.dynamics, source.dynamics);
         assert_eq!(copy.video, current.video);
-        assert_eq!(copy.network, current.network);
+        assert!(!copy.network.http2);
+        assert_eq!(copy.network.retry_count, 5);
+        assert_eq!(
+            copy.network.cache_max_bytes,
+            current.network.cache_max_bytes
+        );
+        assert_eq!(copy.sponsor, source.sponsor);
         assert_eq!(copy.search, None);
         assert!(!copy.watch_sync);
     }
@@ -310,7 +366,7 @@ mod tests {
         let current = private();
         let mut doc: Value =
             serde_json::from_str(&export(&Preferences::default()).unwrap()).unwrap();
-        doc["settings"]["network"] = serde_json::json!({"http2": true});
+        doc["settings"]["network"]["cache_max_bytes"] = (32u64 << 20).into();
         doc["settings"]["comments"]["record_sent"] = true.into();
         doc["settings"]["remember"] = true.into();
         doc["settings"]["watch_sync"] = false.into();
@@ -318,7 +374,10 @@ mod tests {
         doc["settings"]["video"] = serde_json::json!({});
         doc["settings"]["shortcuts"] = serde_json::json!({"mute": "shift-x", "search": null});
         let next = restore(doc.to_string().as_bytes(), &current).unwrap();
-        assert_eq!(next.network, current.network);
+        assert_eq!(
+            next.network.cache_max_bytes,
+            current.network.cache_max_bytes
+        );
         for p in [next, reset(&current)] {
             assert_eq!(p.search, current.search);
             assert_eq!(p.video, current.video);

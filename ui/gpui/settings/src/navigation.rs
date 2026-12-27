@@ -1,11 +1,7 @@
 use app_core::search::Category;
 use gpui_kit::{
-    Context, Div, EntityId, KeyDownEvent, Modifiers, Stateful, Window,
-    assets::IconName,
-    component::{Disableable, Icon},
-    div,
-    prelude::*,
-    px, rgb,
+    Context, Div, EntityId, KeyDownEvent, Modifiers, Stateful, Window, component::Disableable, div,
+    prelude::*, px, rgb,
 };
 use ui_core::navigation::{with_last_tab, Destination, FeedTab, FilmTab, HomeTab, LiveTab, MineTab, PgcMode};
 
@@ -71,7 +67,6 @@ impl<T: Copy + Eq + 'static> ChipGroup<T> {
                 let movable = can_move(item, item);
                 let chip =
                     toggle_chip("toggle", label, format!("{} · {label}", self.title), visible, palette)
-                        .when(!visible, |chip| chip.icon(Icon::new(IconName::Check).opacity(0.)))
                         .tooltip(if !movable {
                             "点击切换显示，位置固定在设置上方"
                         } else if enabled {

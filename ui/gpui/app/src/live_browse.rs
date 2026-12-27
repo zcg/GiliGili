@@ -35,7 +35,10 @@ use ui_core::accounts::AccountChanges;
 use crate::{
     MainView, PageContent, PageState,
     browse_nav::{BrowseSubpage, LiveTab},
-    content::{CardGrid, GridSelection, PaginationTrigger, adjacent_category, selection_outline},
+    content::{
+        CardGrid, GridSelection, PaginationTrigger, adjacent_category, plain_browse_grid,
+        selection_outline,
+    },
     gallery::VideoTile,
     navigation::chrome::ToolbarTab,
     shortcuts::GridCommand,
@@ -546,14 +549,16 @@ impl MainView {
         let show_rooms = state.scope().is_some();
         let area_tab = state.tab == LiveTab::Area;
         drop(state);
-        let sections = if area_tab {
-            BrowseSections::tabbed(Self::live_area_controls(page, palette, cx), palette)
+        let body = if area_tab {
+            let controls = Self::live_area_controls(page, palette, cx);
+            if !show_rooms {
+                return plain_browse_grid(self.settings.scale()).child(controls);
+            }
+            BrowseSections::tabbed(controls, palette).render()
         } else {
-            BrowseSections::new()
+            plain_browse_grid(self.settings.scale())
         };
-        sections.render().when(show_rooms, |body| {
-            body.child(self.live_room_cards(page, grid, palette, window, cx))
-        })
+        body.child(self.live_room_cards(page, grid, palette, window, cx))
     }
 
     pub(crate) fn open_live_room_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -600,8 +605,8 @@ impl MainView {
 
     fn live_area_controls(page: &Rc<PageState>, palette: Palette, cx: &Context<Self>) -> Div {
         let state = page.live().borrow();
-        let retry = || {
-            ui::button("live-areas-retry", "重新加载分区", false).on_click(Self::live_click(
+        let retry = |primary| {
+            ui::button("live-areas-retry", "重新加载分区", primary).on_click(Self::live_click(
                 page,
                 cx,
                 |_, page, _, cx| Self::load_live_areas(page, LoadMode::Refresh, cx),
@@ -612,10 +617,11 @@ impl MainView {
                 return ui::notice(palette, "正在加载分区…", None);
             }
             Read::Failed(error) => {
-                return ui::notice(palette, "分区加载失败", Some(&error.to_string())).child(retry());
+                return ui::status(palette, ui::Notice::Error, "分区加载失败", Some(&error.to_string()))
+                    .child(retry(true));
             }
             Read::Ready(areas) if areas.is_empty() => {
-                return ui::notice(palette, "暂无直播分区", None).child(retry());
+                return ui::notice(palette, "暂无直播分区", None).child(retry(false));
             }
             Read::Ready(areas) => areas,
         };
@@ -668,7 +674,7 @@ impl MainView {
             }
             AppendPage::Loading { .. } => Some(ui::append_loading(cx).into_any_element()),
             AppendPage::Failed { error, .. } => {
-                let retry = ui::button("live-load-rooms", "重新加载", false).on_click(Self::live_click(
+                let retry = ui::button("live-load-rooms", "重新加载", empty).on_click(Self::live_click(
                     page,
                     cx,
                     |_, page, _, cx| Self::load_live_rooms(page, cx),

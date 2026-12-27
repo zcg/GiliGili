@@ -333,16 +333,14 @@ impl DetailView {
         let site = ActionSite::Video;
         let action_buttons = self.action_buttons(site, cx);
         let details_open = matches!(self.video_panel_at(site), Some(Panel::Details));
-        let (leading, kind) = match self.mode.season() {
-            Some(season) => (
-                self.season_byline(cx),
-                if season.is_course() {
-                    ActionLeading::Instructor
-                } else {
-                    ActionLeading::Season
-                },
-            ),
-            None => (self.video_byline(video, cx), ActionLeading::Owner),
+        let leading = match self.mode.season() {
+            Some(_) => self.season_byline(cx),
+            None => self.video_byline(video, cx),
+        };
+        let kind = if self.mode.season().is_some_and(|season| season.is_course()) {
+            ActionLeading::Instructor
+        } else {
+            ActionLeading::Owner
         };
         let layout = VideoActionLayout::new(logical_width, leading.as_ref().map(|_| kind));
         let details = Button::new("video-info")
@@ -1079,19 +1077,11 @@ impl DetailView {
         selected: bool,
         palette: ui::Palette,
     ) -> Button {
-        Button::new(id)
-            .ghost()
-            .rounded(px(16.))
-            .h(px(32.))
-            .flex_none()
-            .icon(video_icon(icon, 18.))
-            .tooltip(label.to_owned())
-            .accessibility_label(label.to_owned())
-            .when(selected, |button| {
-                button
-                    .bg(palette.selection_fill())
-                    .text_color(rgb(palette.selection_ink()))
-            })
+        ui::player::detail_tool_button(id, icon, label).when(selected, |button| {
+            button
+                .bg(palette.selection_fill())
+                .text_color(rgb(palette.selection_ink()))
+        })
     }
 
     fn video_caption(&self, text: &str) -> Div {

@@ -67,6 +67,7 @@ fn recovers_external_audio_without_reloading_the_paused_video() -> io::Result<()
                     interpolation: Default::default(),
                     buffer: Buffer::VOD,
                     volume: Default::default(),
+                    audio_delay_ms: 0,
                 },
                 target: None,
                 window_id: 0,

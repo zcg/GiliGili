@@ -91,12 +91,18 @@ fn tablet_reply_depth_survives_resizing_and_reopening() -> Result<(), String> {
         ui.wait_for("id:settings-search")?;
         ui.press("id:settings-search")?;
         ui.type_text("id:settings-query", "折叠")?;
-        ui.wait_for("id:find-settings-fold-lines")?;
-        if !tv && width == 800 {
-            ui.press("id:find-settings-fold-depth")?;
-            ui.wait_for("id:settings-fold-depth >> text:不折叠")?;
-        } else {
+        if tv {
+            ui.wait_for("text:没有匹配的设置")?;
+            assert!(ui.screen().id("id:find-settings-fold-lines").is_err());
             assert!(ui.screen().id("id:find-settings-fold-depth").is_err());
+        } else {
+            ui.wait_for("id:find-settings-fold-lines")?;
+            if width == 800 {
+                ui.press("id:find-settings-fold-depth")?;
+                ui.wait_for("id:settings-fold-depth >> text:不折叠")?;
+            } else {
+                assert!(ui.screen().id("id:find-settings-fold-depth").is_err());
+            }
         }
     }
     Ok(())

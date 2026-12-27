@@ -26,9 +26,6 @@ pub fn history(
         .items
         .into_iter()
         .filter_map(|mut item| {
-            if !matches!(item.target, Some(LinkTarget::Video(_))) {
-                return None;
-            }
             let history_key = match item.key.take() {
                 Some(ListKey::History(key)) => Some(key),
                 _ => None,
@@ -48,13 +45,20 @@ pub struct HistoryChanges {
     items: HashMap<NonZeroU32, HashMap<String, Card>>,
 }
 
+fn history_part(target: &Target) -> Option<NonZeroU32> {
+    match target {
+        Target::Online(link) => link.part,
+        Target::Series(SeasonLink::Episode(_)) | Target::TimedSeries(SeasonLink::Episode(_), _) => {
+            Some(NonZeroU32::MIN)
+        }
+        _ => None,
+    }
+}
+
 impl HistoryChanges {
     pub fn take(&mut self, old: &Card) -> Option<Card> {
-        let Target::Online(link) = &old.target else {
-            return None;
-        };
         let key = old.history_key.as_ref()?;
-        let part = self.items.get_mut(&link.part?)?;
+        let part = self.items.get_mut(&history_part(&old.target)?)?;
         let update = part.get(&key.business)?;
         if update.history_key.as_ref()?.kid <= key.kid {
             return None;
@@ -91,13 +95,13 @@ pub async fn history_changes(
             ));
         }
         for card in page.items {
-            let (Some(key), Target::Online(link)) = (&card.history_key, &card.target) else {
+            let Some(key) = &card.history_key else {
                 continue;
             };
             if key.kid <= newest || remaining == 0 {
                 return Ok(changed);
             }
-            if let Some(part) = link.part {
+            if let Some(part) = history_part(&card.target) {
                 changed
                     .items
                     .entry(part)

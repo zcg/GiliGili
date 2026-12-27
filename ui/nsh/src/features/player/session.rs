@@ -132,9 +132,19 @@ impl Player {
             resume_notice: signal(None),
             notice_timer: Task::new(),
             watch: stored(None),
-            rates: stored(prefs.rates.clone()),
+            rates: stored({
+                let active =
+                    options.map_or(prefs.rate_percent, |s| (s.speed * 100.).round() as u16);
+                if shell.tv {
+                    prefs.rates.clone()
+                } else {
+                    mobile_client::preferences::mobile_rates(&prefs.rates, active)
+                }
+            }),
             speed: signal(options.map_or(f64::from(prefs.rate_percent) / 100., |s| s.speed)),
             picture: signal(options.map_or_else(Picture::default, |s| s.picture)),
+            decode_override: signal(None),
+            sr_override: signal(None),
             source_aspect: signal(media_core::playback::ASPECT_RATIO),
             video: element_ref(),
             part: signal(
@@ -168,7 +178,11 @@ impl Player {
             more_entries: signal(Vec::new()),
             more_actions: stored(Vec::new()),
             more_focus: signal(0),
+            audio_delay_save: Task::new(),
+            audio_delay_dirty: stored(None),
             exit_detail: stored(None),
+            watch_later_complete: stored(None),
+            watch_later_auto_removed: stored(false),
             compose: stored(None),
             reactions: stored(None),
             danmaku: signal(options.map_or(prefs.danmaku, |s| s.danmaku.clone())),
@@ -176,6 +190,9 @@ impl Player {
             clear_hint: Task::new(),
             scrub: signal(None),
             guide: timeline::Guide::new(),
+            watched: timeline::Watched::new(shell.watched_epoch.get_untracked()),
+            cast: cast::CastState::new(),
+            translation_task: Task::new(),
             story: story::Story::new(returning.as_ref().map(|p| &p.story)),
             hold: hold::Hold::new(),
         };
@@ -319,6 +336,7 @@ impl Player {
             }
             PlayerSurface::None
             | PlayerSurface::Settings
+            | PlayerSurface::Cast
             | PlayerSurface::MoreTools
             | PlayerSurface::Drawer(_) => {}
         }
@@ -358,6 +376,12 @@ impl Player {
                 self.end_sample();
                 self.statistics.open(self.video);
             }
+            PlayerSurface::Cast => {
+                self.cancel_hold();
+                self.chrome.cancel_timer();
+                self.levels.clear();
+                self.end_sample();
+            }
             PlayerSurface::MoreTools => {
                 self.cancel_hold();
                 self.stall.cancel();
@@ -386,6 +410,14 @@ impl Player {
 
     pub(in crate::features) fn bind_exit(self, on_exit: impl Fn() + 'static) {
         self.exit_detail.replace(Some(Rc::new(on_exit)));
+    }
+
+    pub(in crate::features) fn bind_watch_later_complete(
+        self,
+        on_complete: impl Fn(bool) + 'static,
+    ) {
+        self.watch_later_complete
+            .replace(Some(Rc::new(on_complete)));
     }
 
     pub(super) fn trigger_exit_detail(self) {
@@ -455,11 +487,17 @@ impl Player {
         }
         self.shell.sleep.cancel_waiting();
         self.resume_check.cancel();
+        self.translation_task.cancel();
         self.persist();
+        self.flush_watched(true);
         if let Some(mut watch) = self.watch.replace(None) {
             watch.flush();
         }
         let changed = self.part.get_untracked() != part;
+        if changed {
+            self.end_cast();
+            self.watched.reset();
+        }
         if changed && self.session_id().is_some() {
             self.on_start.with(|start| start.cancel());
         }
@@ -478,6 +516,7 @@ impl Player {
         self.reviewing
             .replace(queued_review || self.detail.get().reviewing(part));
         self.access.set(PlaybackAccess::Full);
+        self.watch_later_auto_removed.replace(false);
         self.credits.reset(changed);
         self.part.set(part);
         self.downloading.set(false);
@@ -509,10 +548,11 @@ impl Player {
             autoplay,
             pause_on_open: false,
         });
+        let network = self.shell.client.get().network();
         let streams = self
             .shell
             .preferences
-            .with_untracked(|p| p.streams(&self.shell.codecs.get()));
+            .with_untracked(|p| p.streams_for(&self.shell.codecs.get(), network));
         let choices = self.restore_choices.get();
         let resolving_clip = clip.clone();
         self.shell.load(
@@ -649,11 +689,26 @@ impl Player {
             PlaybackAccess::Partial { available, .. } => Some(available),
             _ => clip.expected(&detail),
         };
+        let audio_only = mode.audio_only();
+        let hardware_decode = if audio_only {
+            media_core::playback::HardwareDecode::Auto
+        } else {
+            self.active_hardware_decode()
+        };
+        let super_resolution = if audio_only {
+            media_core::playback::SuperResolution::Off
+        } else {
+            self.active_super_resolution()
+        };
         let mut props = json!({
             "id": id, "video": source.video, "audio": source.audio,
             "expectedMs": expected.map_or(0, |d| d.as_millis() as u64),
             "preview": matches!(source.access, PlaybackAccess::Preview { .. }),
-            "audioOnly": mode.audio_only(),
+            "audioOnly": audio_only,
+            "hardwareDecode": mobile_client::preferences::hardware_decode_wire(hardware_decode),
+            "superResolution": mobile_client::preferences::super_resolution_wire(super_resolution),
+            "hdr": !audio_only,
+            "hdrContent": !audio_only && source.hdr,
             "positionMs": position_ms,
             "playing": playing, "speed": self.speed.get_untracked(),
             "muted": self.levels.muted.get_untracked(),
@@ -663,12 +718,7 @@ impl Player {
             .media_options(&mut props, detail.records_progress(), || {
                 self.playback_title()
             });
-        if self.shell.can_tune_playback() {
-            self.shell.preferences.with_untracked(|p| {
-                props["volumeGainDb"] = json!(source.volume_gain(p.volume_balance));
-                props["buffer"] = json!(p.vod_buffer);
-            });
-        }
+        self.shell.vod_tuning_options(&mut props, &source);
         self.quality.set(source.quality);
         self.media_navigation(&mut props);
         if let Some(kind) = self.offline {
@@ -688,17 +738,36 @@ impl Player {
             source.audio.len()
         );
         if !self.audio_only() {
+            self.prepare_watched(position_ms as f64 / 1000.);
             self.prepare_layers();
         }
     }
 
-    pub(super) fn audio_only(self) -> bool {
+    pub(in crate::features) fn audio_only(self) -> bool {
         self.mode.get().audio_only()
     }
 
     pub(super) fn status(self, event: &NativeEvent) {
         if event.name.as_ref() == "captionBounds" {
             self.caption_rect(&event.data);
+            return;
+        }
+        if event.name.as_ref() == "screenshot"
+            && let Some(active_id) = self.session_id()
+            && event.data.get("id").and_then(Value::as_i64) == Some(active_id)
+        {
+            let ok = event.data.get("ok").and_then(Value::as_bool) == Some(true);
+            let detail = event
+                .data
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            self.message(match (ok, detail) {
+                (true, Some(msg)) => msg.to_owned(),
+                (true, None) => "截图已保存".to_owned(),
+                (false, Some(msg)) => format!("截图失败：{msg}"),
+                (false, None) => "截图失败".to_owned(),
+            });
             return;
         }
         if event.name.as_ref() == "backgroundUnavailable"
@@ -924,6 +993,9 @@ impl Player {
                 next.speed,
             )
         });
+        let confirmed_position =
+            ready && next_pending_seek.is_none() && !released && !next.is_error();
+        self.observe_watched(&next, confirmed_position);
         self.watch.with(|watch| {
             let Some(watch) = watch else { return };
             if self.protected_review() {
@@ -985,6 +1057,18 @@ impl Player {
             let interaction = self.sync_story();
             let stop = ended && !old_ended && !interaction && self.shell.sleep.stop_at_end();
             if stop {
+                if visible
+                    && !released
+                    && !self.access.get_untracked().is_limited()
+                    && !self.shell.in_pip.get_untracked()
+                    && untracked(lifecycle) != Lifecycle::Background
+                    && !self.has_error_untracked()
+                {
+                    self.maybe_auto_remove_watch_later(
+                        &mobile_client::playlist::Finish::Stop,
+                        false,
+                    );
+                }
                 self.stop_at_end();
                 self.message("本集已播完，定时结束");
             }
@@ -1204,6 +1288,9 @@ impl Player {
             && let Some(target) = value.as_u64()
         {
             self.credits.seek_started();
+            self.watched
+                .tracker
+                .with(mobile_client::watched::Tracker::seek_started);
             self.watch.with(|watch| {
                 if let Some(watch) = watch {
                     watch.sought();
@@ -1277,6 +1364,7 @@ impl Player {
             | PlayerSurface::Story
             | PlayerSurface::SleepTimer
             | PlayerSurface::Statistics
+            | PlayerSurface::Cast
             | PlayerSurface::Menu { .. }
             | PlayerSurface::Transcript { .. } => {}
         }
@@ -1363,6 +1451,7 @@ impl Player {
                 self.sleep_menu.back(|message| self.timer_done(message));
             }
             PlayerSurface::Statistics => self.hide_statistics(),
+            PlayerSurface::Cast => self.close_cast(),
             PlayerSurface::MoreTools => self.close_more_tools(),
             PlayerSurface::Drawer(_) => self.dismiss_drawer(),
             PlayerSurface::Menu { kind, .. } => self.menu_back(kind),
@@ -1424,7 +1513,9 @@ impl Player {
     }
 
     pub fn leave(self) {
+        self.flush_audio_delay();
         self.request.cancel();
+        self.translation_task.cancel();
         self.stall.cancel();
         self.chrome.hide();
         self.clear_hint.cancel();
@@ -1432,6 +1523,9 @@ impl Player {
         self.layers.reset();
         self.captions.reset();
         self.guide.reset();
+        self.flush_watched(true);
+        self.watched.reset();
+        self.end_cast();
         self.cancel_hold();
         self.end_sample();
         self.levels.clear();
@@ -1523,6 +1617,39 @@ impl Player {
                 ),
                 Some(MoreToolAction::Video),
             );
+            if self.has_video_routes() {
+                push(
+                    ToolEntry::submenu(
+                        "more-video-route",
+                        SETTINGS,
+                        "视频线路",
+                        Some(self.video_route_summary()),
+                    ),
+                    Some(MoreToolAction::VideoRoutes),
+                );
+            }
+            if self.has_audio_routes() {
+                push(
+                    ToolEntry::submenu(
+                        "more-audio-route",
+                        SOUND,
+                        "音频线路",
+                        Some(self.audio_route_summary()),
+                    ),
+                    Some(MoreToolAction::AudioRoutes),
+                );
+            }
+            if self.has_translations() {
+                push(
+                    ToolEntry::submenu(
+                        "more-translation",
+                        SUBTITLE,
+                        "原声翻译",
+                        Some(self.translation_summary()),
+                    ),
+                    Some(MoreToolAction::Translation),
+                );
+            }
         }
         if self.offline.is_none() && (self.can_listen() || audio) {
             push(
@@ -1556,6 +1683,12 @@ impl Player {
                 ),
                 Some(MoreToolAction::Danmaku),
             );
+            if self.is_fullscreen_untracked() && policy.is_phone() {
+                push(
+                    ToolEntry::action("more-danmaku-list", LIST, "弹幕列表"),
+                    Some(MoreToolAction::DanmakuList),
+                );
+            }
             push(
                 ToolEntry::submenu(
                     "more-captions",
@@ -1591,6 +1724,16 @@ impl Player {
             ),
             Some(MoreToolAction::Sound),
         );
+        if policy.is_tv() {
+            let delay = self
+                .shell
+                .preferences
+                .with_untracked(|p| media_core::playback::format_audio_delay_ms(p.audio_delay_ms));
+            push(
+                ToolEntry::submenu("more-audio-delay", ACTIVITY, "音画同步", Some(delay)),
+                Some(MoreToolAction::AudioDelay),
+            );
+        }
 
         push(ToolEntry::divider(), None);
 
@@ -1605,6 +1748,45 @@ impl Player {
                 ToolEntry::submenu("more-picture", ASPECT, "画面比例与方向", Some(pic_summary)),
                 Some(MoreToolAction::Fit),
             );
+            if !policy.is_phone() {
+                push(
+                    ToolEntry::submenu(
+                        "more-decode",
+                        SETTINGS,
+                        "解码方式",
+                        Some(
+                            mobile_client::preferences::hardware_decode_label(
+                                self.active_hardware_decode(),
+                            )
+                            .into(),
+                        ),
+                    ),
+                    Some(MoreToolAction::Decode),
+                );
+            }
+            if policy.is_tablet() {
+                push(
+                    ToolEntry::submenu(
+                        "more-super-resolution",
+                        FRAME,
+                        "超分辨率",
+                        Some(self.active_super_resolution_mode().label().into()),
+                    ),
+                    Some(MoreToolAction::SuperResolution),
+                );
+            }
+            if self.shell.screenshot {
+                push(
+                    ToolEntry::action("more-screenshot", FRAME, "截图"),
+                    Some(MoreToolAction::Screenshot),
+                );
+            }
+            if self.can_cast() {
+                push(
+                    ToolEntry::submenu("more-cast", PICTURE, "投屏", None),
+                    Some(MoreToolAction::Cast),
+                );
+            }
         }
         push(
             ToolEntry::submenu("more-end", tokens::icons::REPEAT, "播完后", None),
@@ -1674,27 +1856,30 @@ impl Player {
         };
         let sleep_summary = self.shell.sleep.summary();
         let sleep_active = sleep_summary.is_some();
-        let quick_tiles = vec![
+        let mut quick_tiles = vec![
             QuickActionTile::new("more-speed", tokens::icons::SPEED, "倍速")
                 .with_value(format!("{speed}×"))
                 .active((speed - 1.0).abs() > 0.01),
             QuickActionTile::new("more-quality", SETTINGS, "清晰度")
                 .with_value(quality_label)
                 .enabled(self.offline.is_none()),
-            QuickActionTile::new("more-audio-only", SOUND, "仅音频")
-                .with_value(if audio { "开启" } else { "关闭" })
-                .active(audio)
-                .enabled(self.offline.is_none() && (self.can_listen() || audio)),
+        ];
+        let mut quick_ids = vec![MoreToolAction::Speed, MoreToolAction::Video];
+        if self.shell.online_audio || audio {
+            quick_tiles.push(
+                QuickActionTile::new("more-audio-only", SOUND, "仅音频")
+                    .with_value(if audio { "开启" } else { "关闭" })
+                    .active(audio)
+                    .enabled(self.offline.is_none() && (self.can_listen() || audio)),
+            );
+            quick_ids.push(MoreToolAction::AudioOnly);
+        }
+        quick_tiles.push(
             QuickActionTile::new("more-timer", CLOCK, "定时暂停")
                 .with_value(sleep_summary.unwrap_or_else(|| "关闭".into()))
                 .active(sleep_active),
-        ];
-        let quick_ids = vec![
-            MoreToolAction::Speed,
-            MoreToolAction::Video,
-            MoreToolAction::AudioOnly,
-            MoreToolAction::Timer,
-        ];
+        );
+        quick_ids.push(MoreToolAction::Timer);
         self.more_quick_ids.replace(quick_ids);
         self.more_quick_actions.set(quick_tiles);
         self.more_actions.replace(actions);
@@ -1727,6 +1912,15 @@ impl Player {
     fn run_more_action(self, action: MoreToolAction) {
         match action {
             MoreToolAction::Video => self.show_menu_from(Menu::Video, None, Some(action)),
+            MoreToolAction::VideoRoutes => {
+                self.show_menu_from(Menu::VideoRoutes, None, Some(action))
+            }
+            MoreToolAction::AudioRoutes => {
+                self.show_menu_from(Menu::AudioRoutes, None, Some(action))
+            }
+            MoreToolAction::Translation => {
+                self.show_menu_from(Menu::Translation, None, Some(action))
+            }
             MoreToolAction::AudioOnly => self.toggle_audio(),
             MoreToolAction::Speed => self.show_menu_from(Menu::Speed, None, Some(action)),
             MoreToolAction::Captions => {
@@ -1736,8 +1930,18 @@ impl Player {
             MoreToolAction::Danmaku => {
                 self.show_menu_from(Menu::Comments(None), None, Some(action))
             }
+            MoreToolAction::DanmakuList => self.open_drawer(FullscreenDrawerTab::Danmaku),
             MoreToolAction::Sound => self.show_menu_from(Menu::Sound, None, Some(action)),
+            MoreToolAction::AudioDelay => {
+                self.show_menu_from(Menu::AudioDelay, Some(0), Some(action))
+            }
             MoreToolAction::Fit => self.show_menu_from(Menu::Fit, None, Some(action)),
+            MoreToolAction::Decode => self.show_menu_from(Menu::Decode, None, Some(action)),
+            MoreToolAction::SuperResolution => {
+                self.show_menu_from(Menu::SuperResolution, None, Some(action))
+            }
+            MoreToolAction::Screenshot => self.capture_screenshot(),
+            MoreToolAction::Cast => self.open_cast(),
             MoreToolAction::EndBehavior => {
                 self.end_options();
                 self.attach_menu_parent(action);
@@ -1780,6 +1984,12 @@ impl Player {
                     .key(step_key(key, false), move || self.hide_statistics());
                 return true;
             }
+            PlayerSurface::Cast => {
+                if matches!(key, "back" | "menu" | "escape") {
+                    self.close_cast();
+                }
+                return true;
+            }
             PlayerSurface::MoreTools => {
                 if key != "right" {
                     self.cancel_hold();
@@ -1814,6 +2024,10 @@ impl Player {
                     }
                     return true;
                 }
+                if menu == Menu::AudioDelay {
+                    self.audio_delay_key(key);
+                    return true;
+                }
                 if menu == Menu::Sound && (!self.shell.tv || self.popover_tool(menu).is_some()) {
                     self.volume_key(key);
                     return true;
@@ -1828,10 +2042,6 @@ impl Player {
                 let len = self.menu_labels.with(|l| l.len());
                 if matches!(menu, Menu::Comments(None)) && key == "right" {
                     self.choose(menu, self.item.get_untracked());
-                    return true;
-                }
-                if key == "right" && self.shell.family == UiFamily::Phone {
-                    self.menu_back(menu);
                     return true;
                 }
                 let handled = sheet_key(
@@ -1938,6 +2148,7 @@ impl Player {
             "left" | "rewind" => self.seek_step(false),
             "right" if self.right_down() => {}
             "right" | "forward" => self.seek_step(true),
+            "ok" if self.skip_credits_on_confirm() => {}
             "ok" => self.activate(self.tool.get_untracked().unwrap_or(Tool::Play)),
             "toggle" | "pause" | "play" => self.command(key, Value::Null),
             "menu" | "up"
@@ -2120,6 +2331,9 @@ impl Player {
     pub(super) fn options(self, menu: Menu) -> Vec<String> {
         match menu {
             Menu::Video | Menu::Audio => self.stream_labels(menu),
+            Menu::VideoRoutes => self.video_route_labels(),
+            Menu::AudioRoutes => self.audio_route_labels(),
+            Menu::Translation => self.translation_labels(),
             Menu::Time => self.time_labels(),
             Menu::Markers => self.marker_labels(),
             Menu::End => self.end_labels(),
@@ -2128,20 +2342,17 @@ impl Player {
                 .map(|(_, label)| (*label).into())
                 .collect(),
             Menu::Sound => self.sound_labels(),
+            Menu::AudioDelay => vec!["音画同步".into(), "恢复同步".into()],
             Menu::Speed => self.rates.with(|rates| {
                 rates
                     .iter()
-                    .map(|&s| {
-                        if !self.shell.tv && s % 10 == 0 {
-                            format!("{:.1}×", f64::from(s) / 100.)
-                        } else {
-                            format!("{}×", f64::from(s) / 100.)
-                        }
-                    })
+                    .map(|&s| mobile_client::preferences::format_rate(s))
                     .collect()
             }),
             Menu::Fit => self.picture_labels(),
-            Menu::Caption(panel) => self.captions.labels(panel),
+            Menu::Decode => Self::decode_labels(),
+            Menu::SuperResolution => self.super_resolution_labels(),
+            Menu::Caption(panel) => self.captions.labels(panel, !self.shell.tv),
             Menu::Comments(None) => Self::comment_labels(),
             Menu::Comments(Some(c)) => self.danmaku.with_untracked(|p| c.labels(p)),
         }
@@ -2154,11 +2365,17 @@ impl Player {
             Menu::End => self.end_index(),
             Menu::Order => self.order_index(),
             Menu::Sound => self.sound_index(),
+            Menu::AudioDelay => 0,
             Menu::Fit => self.picture_choice(),
+            Menu::Decode => self.decode_index(),
+            Menu::SuperResolution => self.super_resolution_index(),
             Menu::Caption(panel) => self.captions.current(panel),
             Menu::Comments(None) => 0,
             Menu::Comments(Some(c)) => c.selected(&self.danmaku.get_untracked()),
             Menu::Video | Menu::Audio => self.stream_index(menu),
+            Menu::VideoRoutes => self.video_route_index(),
+            Menu::AudioRoutes => self.audio_route_index(),
+            Menu::Translation => self.translation_index(),
         }
     }
 
@@ -2249,12 +2466,15 @@ impl Player {
             Menu::End => self.choose_end(index),
             Menu::Order => self.choose_order(index),
             Menu::Sound => self.choose_level(index),
+            Menu::AudioDelay => {}
             Menu::Speed => {
                 if let Some(rate) = self.rates.with(|rates| rates.get(index).copied()) {
                     self.apply_rate(rate);
                 }
             }
             Menu::Fit => self.choose_picture(index),
+            Menu::Decode => self.choose_decode(index),
+            Menu::SuperResolution => self.choose_super_resolution(index),
             Menu::Caption(_) => self.choose_caption(index),
             Menu::Comments(control) => self.choose_comment(control, index),
             Menu::Video | Menu::Audio => {
@@ -2263,6 +2483,9 @@ impl Player {
                     self.attach_menu_parent(parent);
                 }
             }
+            Menu::VideoRoutes => self.choose_video_route(index),
+            Menu::AudioRoutes => self.choose_audio_route(index),
+            Menu::Translation => self.choose_translation(index),
         }
         self.reveal();
     }

@@ -281,6 +281,15 @@ fn apply_colors(theme: &mut Theme, palette: Palette) {
             .opacity(if palette.is_dark() { 0.26 } else { 0.38 })
             .into();
         colors.switch_thumb = rgb(palette.background).into();
+    } else {
+        colors.switch = colors.background.blend(colors.foreground.alpha(0.24));
+        colors.switch_thumb = if palette.follows_wallpaper() {
+            rgb(palette.on_accent()).into()
+        } else if palette.is_dark() {
+            ink
+        } else {
+            background
+        };
     }
     colors.primary_hover = rgb(palette.primary_hover).into();
     colors.primary_active = rgb(palette.primary_active).into();

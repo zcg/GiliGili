@@ -27,9 +27,8 @@ impl PageRail {
         active: Primary,
         busy: impl Fn() -> bool + 'static,
     ) -> Self {
-        let browser = browser.filter(|b| b.shell.family == UiFamily::LargeScreen);
         let focus = signal(None);
-        if let Some(b) = browser {
+        if let Some(b) = browser.filter(|b| b.shell.family == UiFamily::LargeScreen) {
             effect(move || {
                 if !b.shell.keys.get() {
                     focus.set(None);
@@ -42,6 +41,16 @@ impl PageRail {
             focus,
             busy: computed(busy),
         }
+    }
+
+    pub(in crate::features) fn has_browser(self) -> bool {
+        self.browser.is_some()
+    }
+
+    fn rail_browser(self) -> Option<Browser> {
+        self.browser
+            .map(|browser| browser.get())
+            .filter(|b| b.shell.family == UiFamily::LargeScreen)
     }
 
     pub(in crate::features) fn open_history(self) {
@@ -60,12 +69,17 @@ impl PageRail {
         let Some(browser) = self.browser else { return };
         let browser = browser.get();
         browser.sheet.set(None);
-        browser.go(Browse::Creator(Query::mine(uid, Shelf::Account(section))));
+        let route = Browse::Creator(Query::mine(uid, Shelf::Account(section)));
+        if browser.shell.family == UiFamily::Phone {
+            browser.open_grid(route, None);
+        } else {
+            browser.go(route);
+        }
     }
 
     pub(in crate::features) fn content_width(self, ctx: UiContext) -> f32 {
         ctx.content_width()
-            - if self.browser.is_some() {
+            - if self.rail_browser().is_some() {
                 ctx.rail_width()
             } else {
                 0.
@@ -78,7 +92,7 @@ impl PageRail {
         content: View,
         covered: impl Fn() -> bool + Copy + 'static,
     ) -> View {
-        let Some(b) = self.browser.map(|browser| browser.get()) else {
+        let Some(b) = self.rail_browser() else {
             return content.pl(move || px(ctx.get().overscan_padding().left));
         };
         crate::kit::navigation::workspace_body(
@@ -92,7 +106,7 @@ impl PageRail {
     }
 
     pub(in crate::features) fn key(self, key: &str, at_back: bool) -> bool {
-        let Some(b) = self.browser.map(|browser| browser.get()) else {
+        let Some(b) = self.rail_browser() else {
             return false;
         };
         let key = if key == "left" && at_back && !self.focused() {
@@ -104,7 +118,7 @@ impl PageRail {
     }
 
     pub(in crate::features) fn select(self, item: Primary) {
-        let Some(b) = self.browser.map(|browser| browser.get()) else {
+        let Some(b) = self.rail_browser() else {
             return;
         };
         if self.busy.get_untracked() {
@@ -142,12 +156,12 @@ pub(super) struct Chrome {
 impl Chrome {
     pub(super) fn new(
         prefs: &Navigation,
-        family: UiFamily,
+        experience: crate::policy::Experience,
         supported: impl Fn(Primary) -> bool,
     ) -> Self {
-        let desktop = family == UiFamily::LargeScreen;
-        let (tabs, primary) = if desktop {
-            (
+        use crate::policy::Experience;
+        let (tabs, primary) = match experience {
+            Experience::Tablet => (
                 prefs.tabs().map(Tab::Feed).collect(),
                 prefs
                     .primary()
@@ -162,21 +176,46 @@ impl Chrome {
                     })
                     .chain([Primary::Notifications, Primary::Settings, Primary::Mine])
                     .collect(),
-            )
-        } else {
-            (
+            ),
+            Experience::Tv => (
+                Navigation::TABS.into_iter().map(Tab::Feed).collect(),
+                [
+                    Primary::Home,
+                    Primary::Social,
+                    Primary::Live,
+                    Primary::Anime,
+                    Primary::Film,
+                ]
+                .into_iter()
+                .filter(|&item| supported(item))
+                .chain([Primary::Settings, Primary::Mine])
+                .collect(),
+            ),
+            Experience::Phone => (
                 PHONE_TABS.to_vec(),
                 vec![Primary::Home, Primary::Social, Primary::Mine],
-            )
+            ),
         };
+        let desktop = experience != Experience::Phone;
         let start = if !desktop && CHARTS.contains(&prefs.home_start) {
             Home::Popular
         } else {
             prefs.home_start
         };
+        let home = match experience {
+            Experience::Tablet => prefs.home_tab(),
+            Experience::Tv => {
+                if Navigation::TABS.contains(&start) {
+                    start
+                } else {
+                    Home::Recommended
+                }
+            }
+            Experience::Phone => start,
+        };
         Self {
             start,
-            home: if desktop { prefs.home_tab() } else { start },
+            home,
             layout: prefs.layout,
             primary,
             tabs,
@@ -358,6 +397,10 @@ impl Browser {
         }
         let target = match self.rail_origin.get() {
             Focus::Card(i) => Focus::Card(i.min(self.count.get_untracked().saturating_sub(1))),
+            Focus::Continue(i) => self
+                .continue_watching
+                .resolve_focus(i)
+                .unwrap_or_else(|| self.top_focus()),
             other => other,
         };
         self.focus.set(target);
@@ -366,7 +409,7 @@ impl Browser {
 
     pub(super) fn grid_top(self) {
         if self.away.get_untracked() || self.shell.tv {
-            self.focus.set(Focus::Card(0));
+            self.focus.set(self.top_focus());
             self.anchor.replace(0);
             self.list.scroll_to_offset(px(0.), !reduce_motion());
         }
@@ -481,12 +524,16 @@ impl Browser {
             }
             Primary::Search => self.search.set(true),
             Primary::History => self.go(Browse::History(String::new())),
-            Primary::Live if self.shell.policy_untracked().is_tablet() => {
+            Primary::Live if self.shell.family == UiFamily::LargeScreen => {
                 if !matches!(self.route.get_untracked(), Browse::Live(..)) {
-                    let tab = self
-                        .shell
-                        .preferences
-                        .with_untracked(|p| p.navigation.live_start)
+                    let tablet = self.shell.policy_untracked().is_tablet();
+                    let tab = tablet
+                        .then(|| {
+                            self.shell
+                                .preferences
+                                .with_untracked(|p| p.navigation.live_start)
+                        })
+                        .flatten()
                         .or_else(|| {
                             self.previous.with(|stack| {
                                 stack.iter().find_map(|page| match page.grid.route {
@@ -495,21 +542,24 @@ impl Browser {
                                 })
                             })
                         })
-                        .unwrap_or_default();
+                        .unwrap_or(if tablet {
+                            ui_model::navigation::LiveTab::default()
+                        } else {
+                            ui_model::navigation::LiveTab::Hot
+                        });
                     self.go(channels::live_route(self, tab));
                 }
-            }
-            Primary::Live if matches!(self.route.get_untracked(), Browse::Live(..)) => {
-                self.sheet.set(Some(Sheet::Areas))
             }
             Primary::Live => self.go(Browse::Live(
                 mobile_client::live::Browse::Hot,
                 "热门".into(),
             )),
             Primary::Social => self.social_page(),
-            Primary::Downloads => self.sheet.set(Some(Sheet::Downloads)),
+            Primary::Downloads if self.shell.offline => self.sheet.set(Some(Sheet::Downloads)),
+            Primary::Downloads => {}
             Primary::Account => self.sheet.set(Some(Sheet::Account)),
-            Primary::Notifications => self.sheet.set(Some(Sheet::Notifications)),
+            Primary::Notifications if !self.shell.tv => self.sheet.set(Some(Sheet::Notifications)),
+            Primary::Notifications => {}
             Primary::Settings => self.sheet.set(Some(Sheet::Settings)),
         }
     }
@@ -654,8 +704,7 @@ impl Browser {
                 };
                 RailItem {
                     value,
-                    profile: (value == Primary::Mine && self.shell.family == UiFamily::LargeScreen)
-                        .then(|| self.mine_state.rail_profile()),
+                    profile: (value == Primary::Mine).then(|| self.mine_state.rail_profile()),
                     unread: (value == Primary::Notifications).then_some(self.notices.total),
                     reselect: (reselect
                         && matches!(
@@ -716,7 +765,7 @@ impl Browser {
             },
         )
         .when(
-            !horizontal && self.shell.family == UiFamily::LargeScreen,
+            !horizontal && self.shell.policy_untracked().is_tablet(),
             |rail| rail.child(crate::sidebar::Sidebar::Navigation.divider(self.shell)),
         )
     }
@@ -790,7 +839,7 @@ mod tests {
         prefs.toggle_destination(Primary::History);
         prefs.move_home(Home::Film, Home::Recommended);
         prefs.toggle_home(Home::Weekly);
-        let chrome = Chrome::new(&prefs, UiFamily::LargeScreen, |p| {
+        let chrome = Chrome::new(&prefs, crate::policy::Experience::Tablet, |p| {
             !matches!(p, Primary::Account | Primary::Downloads | Primary::Search)
         });
         assert_eq!(
@@ -806,17 +855,36 @@ mod tests {
                 Primary::Mine
             ]
         );
+        let tv_chrome = Chrome::new(&prefs, crate::policy::Experience::Tv, |p| {
+            !matches!(
+                p,
+                Primary::Account | Primary::Downloads | Primary::Search | Primary::Notifications
+            )
+        });
+        assert_eq!(
+            tv_chrome.primary,
+            [
+                Primary::Home,
+                Primary::Social,
+                Primary::Live,
+                Primary::Anime,
+                Primary::Film,
+                Primary::Settings,
+                Primary::Mine
+            ]
+        );
+        assert!(tv_chrome.visible(&Browse::Home(Home::Weekly)));
         let tv = ctx(DeviceKind::AndroidTv, 960., 540., Some(540.));
         assert_eq!(
-            chrome.adjacent(Focus::Rail(Primary::Home), true),
+            tv_chrome.adjacent(Focus::Rail(Primary::Home), true),
             Focus::Rail(Primary::Social)
         );
         assert_eq!(
-            chrome.adjacent(Focus::Rail(Primary::Live), false),
+            tv_chrome.adjacent(Focus::Rail(Primary::Live), false),
             Focus::Rail(Primary::Social)
         );
         assert_eq!(
-            chrome.focus(tv, Primary::History),
+            tv_chrome.focus(tv, Primary::History),
             Focus::Rail(Primary::Mine)
         );
         assert!(!chrome.visible(&Browse::Home(Home::Weekly)));
@@ -829,7 +897,9 @@ mod tests {
         let full = ctx(DeviceKind::Handheld, 1280., 800., Some(800.));
         let split = ctx(DeviceKind::Handheld, 390., 800., Some(800.));
         let desktop = |prefs: &Navigation| {
-            Chrome::new(prefs, UiFamily::LargeScreen, |item| item != Primary::Search)
+            Chrome::new(prefs, crate::policy::Experience::Tablet, |item| {
+                item != Primary::Search
+            })
         };
         let default = desktop(&prefs);
         assert!(default.uses_rail(full) && default.uses_rail(split));
@@ -852,18 +922,22 @@ mod tests {
         for chart in CHARTS {
             prefs.home_start = chart;
             assert_eq!(
-                Chrome::new(&prefs, UiFamily::Phone, |_| true).start,
+                Chrome::new(&prefs, crate::policy::Experience::Phone, |_| true).start,
                 Home::Popular
             );
             assert_eq!(
-                Chrome::new(&prefs, UiFamily::LargeScreen, |_| true).start,
+                Chrome::new(&prefs, crate::policy::Experience::Tablet, |_| true).start,
+                chart
+            );
+            assert_eq!(
+                Chrome::new(&prefs, crate::policy::Experience::Tv, |_| true).start,
                 chart
             );
         }
         prefs.toggle_destination(Primary::Social);
         prefs.move_home(Home::Film, Home::Recommended);
         prefs.toggle_home(Home::Weekly);
-        let nav = Chrome::new(&prefs, UiFamily::Phone, |_| true);
+        let nav = Chrome::new(&prefs, crate::policy::Experience::Phone, |_| true);
         assert_eq!(nav.start, Home::Popular);
         assert_eq!(nav.tabs, PHONE_TABS);
         assert!(nav.visible(&Browse::Home(Home::Weekly)));

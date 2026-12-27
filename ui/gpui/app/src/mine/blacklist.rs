@@ -7,10 +7,9 @@ use gpui_kit::{
     assets::IconName,
     base::input::{InputEvent, InputState},
     component::{
-        Disableable, Sizable, WindowExt,
-        button::{Button, ButtonVariants},
+        Disableable, WindowExt,
+        button::ButtonVariants,
         checkbox::Checkbox,
-        input::Input,
         menu::{DropdownMenu, PopupMenuItem},
     },
     div,
@@ -223,17 +222,15 @@ impl MainView {
             let busy = self.blacklist.dialog.is_some();
             header = header
                 .tool(
-                    Input::new(&self.blacklist.input)
+                    ui::settings::inset_input(&self.blacklist.input, cx)
                         .accessibility_id("blacklist-uids")
                         .cleanable(true)
-                        .small()
                         .w(rems(14.))
                         .max_w_full(),
                 )
                 .tool(
-                    Button::new("blacklist-import-text")
+                    ui::action_button("blacklist-import-text")
                         .primary()
-                        .small()
                         .label("添加")
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.import_blacklist_input(window, cx);
@@ -295,18 +292,16 @@ impl MainView {
                 let input = &self.blacklist.search_input;
                 header = header
                     .tool(
-                        Input::new(input)
+                        ui::settings::inset_input(input, cx)
                             .accessibility_id("search-block-uid")
                             .cleanable(true)
-                            .small()
                             .w(rems(12.))
                             .max_w_full()
                             .disabled(busy),
                     )
                     .tool(
-                        Button::new("add-search-block")
+                        ui::action_button("add-search-block")
                             .primary()
-                            .small()
                             .label("添加")
                             .disabled(busy || input.read(cx).value().trim().is_empty())
                             .on_click(
@@ -323,58 +318,33 @@ impl MainView {
                 );
                 match result {
                     Ok(users) => self.blocked_users(users.clone(), width, palette, window, cx),
-                    Err(error) => div()
-                        .child(empty_state(
-                            IconName::CircleAlert,
-                            "无法读取搜索黑名单",
-                            Some(error),
-                            palette,
-                        ))
-                        .child(
-                            Button::new("retry-search-blocks")
-                                .secondary()
-                                .small()
-                                .label("重试")
+                    Err(error) => {
+                        ui::status(palette, ui::Notice::Error, "无法读取搜索黑名单", Some(error)).child(
+                            ui::button("retry-search-blocks", "重试", true)
                                 .on_click(cx.listener(|view, _, _, cx| view.load_search_blocks(cx))),
-                        ),
+                        )
+                    }
                 }
             }
             Tab::Platform { list, .. } => match list {
-                PlatformList::SignIn => div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .child(empty_state(IconName::Shield, "登录主账号以查看平台黑名单", None, palette))
-                    .child(
-                        Button::new("blacklist-sign-in")
-                            .secondary()
-                            .outline()
-                            .small()
-                            .label("账号与登录")
-                            .on_click(cx.listener(|view, _, window, cx| {
+                PlatformList::SignIn => {
+                    ui::status(palette, ui::Notice::SignIn, "登录主账号以查看平台黑名单", None).child(
+                        ui::button("blacklist-sign-in", "账号与登录", true).on_click(cx.listener(
+                            |view, _, window, cx| {
                                 view.open_settings(OpenSettings::Section(Section::Accounts), window, cx);
-                            })),
-                    ),
-                PlatformList::Failed(error) => div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .child(empty_state(
-                        IconName::CircleAlert,
-                        "无法读取平台黑名单",
-                        Some(error),
-                        palette,
-                    ))
-                    .child(
-                        Button::new("retry-platform-blacklist")
-                            .secondary()
-                            .outline()
-                            .small()
-                            .label("重试")
-                            .on_click(cx.listener(|view, _, window, cx| {
+                            },
+                        )),
+                    )
+                }
+                PlatformList::Failed(error) => {
+                    ui::status(palette, ui::Notice::Error, "无法读取平台黑名单", Some(error)).child(
+                        ui::button("retry-platform-blacklist", "重试", true).on_click(cx.listener(
+                            |view, _, window, cx| {
                                 view.show_platform_blacklist(window, cx);
-                            })),
-                    ),
+                            },
+                        )),
+                    )
+                }
                 PlatformList::Users(view, _events) => {
                     let (button, bar, status) = view.update(cx, |view, cx| {
                         view.set_user_card_layout(width, palette, window, cx);
@@ -402,12 +372,9 @@ impl MainView {
     fn blacklist_transfer_menu(&self, cx: &Context<Self>) -> impl IntoElement {
         let weak = cx.weak_entity();
         let busy = self.blacklist.dialog.is_some();
-        Button::new("blacklist-transfer")
-            .secondary()
-            .outline()
-            .small()
+        ui::secondary_button("blacklist-transfer")
             .label("导入 / 导出")
-            .icon(IconName::ChevronDown)
+            .child(IconName::ChevronDown)
             .dropdown_menu_with_anchor(Anchor::TopCenter, move |menu, _, _| {
                 let paste = weak.clone();
                 let import = weak.clone();

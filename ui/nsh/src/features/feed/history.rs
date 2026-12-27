@@ -109,6 +109,8 @@ impl Manager {
                     let mut updated = false;
                     for card in &mut rows.items {
                         if let Some(update) = changes.take(card) {
+                            rows.keys.remove(&card.target.key());
+                            rows.keys.insert(update.target.key());
                             *card = Rc::new(update);
                             updated = true;
                         }

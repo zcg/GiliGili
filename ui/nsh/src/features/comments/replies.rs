@@ -495,6 +495,12 @@ impl Panel {
     }
 
     pub(super) fn apply(self, change: &Change) {
+        if let Change::Deleted { id, .. } = change
+            && *id == self.root_id
+        {
+            self.discussion.close_replies();
+            return;
+        }
         self.thread.with(|thread| {
             if let Some(thread) = thread {
                 thread.apply(change);
@@ -505,7 +511,7 @@ impl Panel {
                 root: Some(root),
                 row: Some(row),
             } if *root == self.root_id => Some(row.id),
-            Change::Vote { .. } => None,
+            Change::Vote { .. } | Change::Pinned { .. } | Change::Deleted { .. } => None,
             _ => return,
         };
         if let Some(id) = posted {
@@ -515,6 +521,17 @@ impl Panel {
         self.rebuild();
         if posted.is_some() || self.shell.policy_untracked().shows_focus_ring() {
             self.reveal();
+        }
+    }
+
+    pub(super) fn remove_author(self, uid: NonZeroU64) {
+        let changed = self.thread.with(|thread| {
+            thread
+                .as_mut()
+                .is_some_and(|thread| thread.remove_author(uid))
+        });
+        if changed {
+            self.rebuild();
         }
     }
 
@@ -922,12 +939,18 @@ impl Panel {
 
     fn choices(self, full: &Full) -> bool {
         let author = &full.row.author;
+        let mut extra = self.discussion.copy_actions(&full.row, Some(self.root_id));
+        extra.extend(self.discussion.management_actions(
+            &full.row,
+            Some(self.root_id),
+            move || self.login(),
+        ));
         self.discussion.links.content_menu(
             &full.body.choices,
             author.id.map(|id| (id, author.name.as_str())),
             &full.photos,
             None,
-            self.discussion.copy_actions(&full.row, Some(self.root_id)),
+            extra,
         )
     }
 
@@ -945,10 +968,11 @@ impl Panel {
         let tv = self.shell.tv;
         let font = if tv { 19. } else { 16. };
         let has_menu = self.discussion.sharing.is_some()
+            || self.writable()
             || !full.photos.is_empty()
             || !full.body.choices.is_empty()
             || (self.discussion.links.follow && row.author.id.is_some());
-        let menu_label = if self.discussion.sharing.is_some() {
+        let menu_label = if self.discussion.sharing.is_some() || self.writable() {
             "评论操作"
         } else {
             "相关内容"

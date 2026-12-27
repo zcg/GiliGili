@@ -48,12 +48,12 @@ fn phone_charts_restore_the_popular_list_after_a_weekly_visit() -> Result<(), St
     ui.press("id:chart-title")?;
     expect(&mut ui, "text:最新一期")?;
     assert!(ui.screen().id("id:weekly-search").is_err());
-    key(&mut ui, "back")?;
+    ui.back()?;
     ui.press("id:play-list")?;
     expect(&mut ui, "text:顺序播放")?;
-    key(&mut ui, "back")?;
+    ui.back()?;
     expect(&mut ui, "id:weekly-caption")?;
-    key(&mut ui, "back")?;
+    ui.back()?;
     ui.wait_until("restore popular offset", Duration::from_secs(3), |screen| {
         screen
             .layout("id:video-card-0")

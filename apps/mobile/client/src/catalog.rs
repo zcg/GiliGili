@@ -2,7 +2,7 @@ pub mod channels;
 mod clip;
 pub mod engagement;
 pub use clip::Clip;
-mod feed;
+pub mod feed;
 mod local_history;
 pub(crate) use feed::home_page;
 pub use local_history::{HistoryChanges, history, history_changes};
@@ -244,10 +244,7 @@ impl Card {
                 part: None,
                 start: None,
             }),
-            CardTarget::Season(url) => Target::series_at(
-                SeasonLink::from_url(&url).filter(|link| !link.is_course())?,
-                &url,
-            )?,
+            CardTarget::Season(url) => Target::series_at(SeasonLink::from_url(&url)?, &url)?,
             CardTarget::Dynamic(url) => {
                 Target::Reading(crate::article::Source::from_url(&url)?.as_post())
             }
@@ -357,6 +354,7 @@ impl Browse {
 pub struct Loaded {
     pub bios: search::Bios,
     pub favorite_ids: library::ResourceIds,
+    pub watch_later_aids: library::WatchLaterIds,
     pub issue: Option<app_core::feed::WeeklyIssue>,
     pub weekly_issues: Vec<app_core::feed::WeeklyIssue>,
     pub page: Page,
@@ -369,6 +367,7 @@ impl From<Page> for Loaded {
         Self {
             bios: Default::default(),
             favorite_ids: Default::default(),
+            watch_later_aids: Default::default(),
             page,
             identity: None,
             issue: None,
@@ -508,6 +507,7 @@ fn browse_content(
             let page = library::page(app, query, cursor)?;
             return Ok(Loaded {
                 favorite_ids: page.resources,
+                watch_later_aids: page.watch_later_aids,
                 ..Loaded::owned(
                     Page {
                         items: page.items,
@@ -633,15 +633,62 @@ impl Detail {
         }
     }
 
+    pub fn is_anime(&self) -> bool {
+        self.series()
+            .is_some_and(|series| series.info.kind == app_core::pgc::SeasonKind::Anime)
+    }
+
+    pub fn is_course(&self) -> bool {
+        self.series()
+            .is_some_and(|series| series.info.kind == app_core::pgc::SeasonKind::Course)
+    }
+
     pub(crate) fn stream_catalog(
         &self,
         app: &Application,
         clip: &Clip,
     ) -> Result<StreamCatalog, RequestError> {
+        self.stream_catalog_with_translation(app, clip, None)
+    }
+
+    pub(crate) fn stream_catalog_with_translation(
+        &self,
+        app: &Application,
+        clip: &Clip,
+        translation: Option<app_core::streams::AudioTranslation>,
+    ) -> Result<StreamCatalog, RequestError> {
         let cid = clip.cid(self)?;
         match &self.content {
-            Content::Upload => streams(app, &self.video, cid),
-            Content::Series(data) => series::streams(app, &data.info, data.selected),
+            Content::Upload => {
+                if self.video.redirected_episode.is_some() {
+                    return Err(RequestError::Unavailable("此投稿需要番剧播放入口。".into()));
+                }
+                CatalogRequest {
+                    bvid: self.video.bvid.clone(),
+                    cid,
+                    episode: None,
+                    episode_restriction: None,
+                    account: app.playback_account()?,
+                    translation,
+                }
+                .fetch(app.streams())
+            }
+            Content::Series(data) => {
+                if translation.is_none() {
+                    return series::streams(app, &data.info, data.selected);
+                }
+                let episode = series::episode(&data.info, data.selected)?;
+                let playback_episode = episode.playback(data.info.kind);
+                CatalogRequest {
+                    bvid: self.video.bvid.clone(),
+                    cid,
+                    episode: playback_episode,
+                    episode_restriction: episode.restriction,
+                    account: app.playback_account()?,
+                    translation,
+                }
+                .fetch(app.streams())
+            }
             Content::Offline(_) => Err(RequestError::Unavailable(
                 "离线分集不请求网络播放地址。".into(),
             )),
@@ -691,6 +738,57 @@ impl Detail {
             recording: history.map(|session| session.recording),
             history,
         })
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub fn upload_fixture(video: VideoDetail) -> Self {
+        let requested = VideoLink {
+            id: VideoId::Bv(video.bvid.clone()),
+            part: video.parts.first().map(|part| part.number),
+            start: None,
+        };
+        Self {
+            description: crate::rich::Prose::description(&video, true),
+            content: Content::Upload,
+            video,
+            requested,
+            resume: None,
+            collection_history: Default::default(),
+            part_history: Default::default(),
+            history: None,
+            recording: None,
+        }
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub fn for_series_test(
+        info: Season,
+        selected: NonZeroU64,
+        video: VideoDetail,
+        requested: VideoLink,
+    ) -> Self {
+        let order = info
+            .sections
+            .iter()
+            .enumerate()
+            .flat_map(|(s, section)| (0..section.episodes.len()).map(move |i| (s, i)))
+            .collect();
+        let description = crate::rich::Prose::description(&video, false);
+        Self {
+            content: Content::Series(Box::new(Series {
+                info,
+                selected,
+                order,
+            })),
+            video,
+            description,
+            requested,
+            resume: None,
+            collection_history: Default::default(),
+            part_history: Default::default(),
+            history: None,
+            recording: None,
+        }
     }
 }
 
@@ -760,7 +858,7 @@ fn season_detail(
     remember: bool,
 ) -> Result<Detail, RequestError> {
     let episode = match target {
-        SeasonLink::Episode(id) => series::episode(&info, id)?,
+        SeasonLink::Episode(id) | SeasonLink::Lesson(id) => series::episode(&info, id)?,
         _ => series::selected(&info)
             .ok_or_else(|| RequestError::Unavailable("作品暂无可选分集。".into()))?,
     };
@@ -785,6 +883,16 @@ fn season_detail(
     Detail::online(app, content, video, requested, remember, false)
 }
 
+pub fn online_total(
+    app: &Application,
+    bvid: &app_core::links::Bvid,
+    cid: NonZeroU64,
+) -> Result<String, RequestError> {
+    let account = app.playback_account()?;
+    app.video_actions()
+        .video_online_total(bvid, cid, account.cookie.as_ref())
+}
+
 pub fn related(
     app: &Application,
     video: &VideoDetail,
@@ -799,25 +907,6 @@ pub fn related(
             .collect(),
         next: None,
     })
-}
-
-fn streams(
-    app: &Application,
-    video: &VideoDetail,
-    cid: NonZeroU64,
-) -> Result<StreamCatalog, RequestError> {
-    if video.redirected_episode.is_some() {
-        return Err(RequestError::Unavailable("此投稿需要番剧播放入口。".into()));
-    }
-    CatalogRequest {
-        bvid: video.bvid.clone(),
-        cid,
-        episode: None,
-        episode_restriction: None,
-        account: app.playback_account()?,
-        translation: None,
-    }
-    .fetch(app.streams())
 }
 
 pub fn selection(
@@ -1202,5 +1291,73 @@ mod tests {
         };
         assert!(validate_selection(&catalog, stale_video).is_err());
         assert!(validate_selection(&catalog, stale_audio).is_err());
+    }
+
+    #[test]
+    fn course_cards_and_details_use_lesson_identity_and_share_links() -> Result<(), &'static str> {
+        let url =
+            url::Url::parse("https://www.bilibili.com/cheese/play/ep123").map_err(|_| "url")?;
+        let lesson = NonZeroU64::new(123).ok_or("lesson")?;
+        let course = NonZeroU64::new(9).ok_or("course")?;
+        let card = Card::feed(app_core::feed::Card {
+            target: CardTarget::Season(url),
+            title: "Rust 实战课".into(),
+            cover: None,
+            owner: "讲师".into(),
+            owner_id: None,
+            aid: None,
+            cid: None,
+            duration: None,
+            views: None,
+            danmaku: None,
+            likes: None,
+            published: None,
+            categories: vec![],
+            reason: None,
+            badge: Some("课堂".into()),
+            followed: false,
+            app_feedback: None,
+        })
+        .ok_or("course card")?;
+        assert_eq!(card.target, Target::Series(SeasonLink::Lesson(lesson)));
+
+        let mut detail = fixture_detail();
+        detail.content = Content::Series(Box::new(Series {
+            info: Season {
+                id: course,
+                kind: app_core::pgc::SeasonKind::Course,
+                category: None,
+                media_id: None,
+                title: "Rust 实战课".into(),
+                subtitle: None,
+                description: String::new(),
+                cover: None,
+                areas: vec![],
+                styles: vec![],
+                rating: None,
+                stats: Default::default(),
+                update: None,
+                published: None,
+                seasons: vec![],
+                sections: vec![],
+                selected: None,
+                viewing: Default::default(),
+                resume: None,
+                owner: None,
+            },
+            selected: lesson,
+            order: vec![],
+        }));
+        assert!(detail.is_course());
+        assert_eq!(
+            detail.share_address(NonZeroU32::MIN, None).as_deref(),
+            Some("https://www.bilibili.com/cheese/play/ep123")
+        );
+        assert!(
+            detail
+                .share_address(NonZeroU32::MIN, Some(Duration::from_secs(10)))
+                .is_none()
+        );
+        Ok(())
     }
 }

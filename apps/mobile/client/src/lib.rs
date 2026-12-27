@@ -3,8 +3,10 @@ pub mod article;
 pub mod backup;
 pub mod blocks;
 pub mod captions;
+pub mod cast;
 pub mod catalog;
 pub mod comments;
+pub mod continue_watching;
 pub mod creator;
 pub mod downloads;
 pub mod history;
@@ -29,8 +31,9 @@ pub mod sponsor;
 pub mod subjects;
 pub mod timeline;
 pub mod watch;
+pub mod watched;
 
-pub use downloads::{NetworkKind, NetworkState};
+pub use downloads::{BackgroundProgress, NetworkKind, NetworkState};
 use preferences::Preferences;
 use std::{
     path::PathBuf,
@@ -47,6 +50,13 @@ use storage::{backup::MobileWebDav, cache::Cache, offline::LocalFiles, snapshots
 
 type Job = Box<dyn FnOnce(&Application) + Send>;
 
+#[cfg(feature = "test-fixtures")]
+const FOREGROUND_WORKERS: usize = 8;
+#[cfg(not(feature = "test-fixtures"))]
+const FOREGROUND_WORKERS: usize = 2;
+#[cfg(feature = "test-fixtures")]
+const FOREGROUND_QUEUE_CAPACITY: usize = 256;
+#[cfg(not(feature = "test-fixtures"))]
 const FOREGROUND_QUEUE_CAPACITY: usize = 32;
 const PLAYBACK_QUEUE_CAPACITY: usize = 16;
 
@@ -161,6 +171,26 @@ pub fn set_roots(files: PathBuf, cache: PathBuf) -> std::io::Result<()> {
     storage::set_roots(files.join("giligili"), cache.join("giligili"))
 }
 
+static PROCESS: Mutex<Option<Client>> = Mutex::new(None);
+
+pub fn suspend_background_downloads() {
+    let downloads = PROCESS
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().and_then(Client::downloads));
+    if let Some(queue) = downloads {
+        let _ = queue.suspend_background();
+    }
+}
+
+pub struct BackgroundDownloadStream(async_channel::Receiver<BackgroundProgress>);
+
+impl BackgroundDownloadStream {
+    pub async fn next(&self) -> Option<BackgroundProgress> {
+        self.0.recv().await.ok()
+    }
+}
+
 impl Client {
     pub async fn open(files: PathBuf, cache: PathBuf, offline: bool) -> Result<Self, RequestError> {
         let (tx, rx) = bounded(1);
@@ -176,17 +206,21 @@ impl Client {
     fn connect(files: PathBuf, cache: PathBuf, offline: bool) -> Result<Self, RequestError> {
         set_roots(files, cache)
             .map_err(|_| RequestError::Unavailable("无法打开应用私有目录。".to_owned()))?;
-        // Android can recreate the Activity while the process and queue lock survive.
-        // Keep one set of worker pools and a single writer for the private store.
-        static PROCESS: Mutex<Option<Client>> = Mutex::new(None);
         let mut process = PROCESS.lock().map_err(|_| failure())?;
         if let Some(client) = process.as_ref() {
             return Ok(client.clone());
         }
+        maintenance::install_diagnostics();
+        if let Err(error) = maintenance::run_pending_reset() {
+            log::warn!("pending reset incomplete ({error})");
+        }
         #[expect(deprecated, reason = "Keep the mobile ring provider shared with NSH")]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let preferences = Preferences::load().unwrap_or_else(|_| {
-            log::warn!("using safe defaults for unreadable preferences");
+            maintenance::warn(
+                "mobile_client::preferences",
+                "using safe defaults for unreadable preferences",
+            );
             Preferences {
                 muted: true,
                 autoplay: false,
@@ -209,11 +243,17 @@ impl Client {
                 downloads::Downloads::open(app.clone())
                     .inspect(|queue| {
                         if let Err(error) = queue.set_wifi_only(preferences.wifi_only_download) {
-                            log::warn!("offline wifi policy ({})", error.diagnostic());
+                            maintenance::warn(
+                                "mobile_client::downloads",
+                                format!("offline wifi policy ({})", error.diagnostic()),
+                            );
                         }
                     })
                     .map_err(|error| {
-                        log::warn!("offline queue unavailable ({})", error.diagnostic());
+                        maintenance::warn(
+                            "mobile_client::downloads",
+                            format!("offline queue unavailable ({})", error.diagnostic()),
+                        );
                     })
                     .ok()
             })
@@ -228,12 +268,18 @@ impl Client {
                         if let Some(network) = network
                             && let Err(e) = queue.set_network(network)
                         {
-                            log::warn!("offline network ({})", e.diagnostic());
+                            maintenance::warn(
+                                "mobile_client::downloads",
+                                format!("offline network ({})", e.diagnostic()),
+                            );
                         }
                         if let Some(visible) = visible
                             && let Err(e) = queue.set_foreground(visible)
                         {
-                            log::warn!("offline lifecycle ({})", e.diagnostic());
+                            maintenance::warn(
+                                "mobile_client::downloads",
+                                format!("offline lifecycle ({})", e.diagnostic()),
+                            );
                         }
                     }
                 })
@@ -249,7 +295,12 @@ impl Client {
             downloads,
             network: Arc::new(Mutex::new(NetworkState::default())),
             queue_control,
-            foreground: workers(&app, "giligili-browse", 2, FOREGROUND_QUEUE_CAPACITY)?,
+            foreground: workers(
+                &app,
+                "giligili-browse",
+                FOREGROUND_WORKERS,
+                FOREGROUND_QUEUE_CAPACITY,
+            )?,
             playback: workers(&app, "giligili-playback", 1, PLAYBACK_QUEUE_CAPACITY)?,
             background: workers(&app, "giligili-prefetch", 1, 6)?,
             writes: workers(&app, "giligili-save", 1, 32)?,
@@ -280,6 +331,12 @@ impl Client {
     ) -> Result<Preferences, RequestError> {
         let state = self.preferences.clone();
         self.write(move |_| apply_layout_patch(&state, update, Preferences::save))
+            .await
+    }
+
+    pub async fn set_audio_delay_ms(&self, ms: i32) -> Result<Preferences, RequestError> {
+        let state = self.preferences.clone();
+        self.write(move |_| apply_audio_delay_patch(&state, ms, Preferences::save))
             .await
     }
 
@@ -319,7 +376,10 @@ impl Client {
                 && let Some(queue) = &downloads
                 && let Err(error) = queue.set_wifi_only(value.wifi_only_download)
             {
-                log::warn!("offline wifi policy ({})", error.diagnostic());
+                maintenance::warn(
+                    "mobile_client::downloads",
+                    format!("offline wifi policy ({})", error.diagnostic()),
+                );
             }
             if expected.remember() != value.remember() {
                 value.apply_history(app);
@@ -371,6 +431,54 @@ impl Client {
         self.downloads.clone()
     }
 
+    pub fn set_background_downloads(&self, supported: bool) {
+        if let Some(queue) = &self.downloads
+            && let Err(error) = queue.set_background_supported(supported)
+        {
+            maintenance::warn(
+                "mobile_client::downloads",
+                format!("offline background policy ({})", error.diagnostic()),
+            );
+        }
+    }
+
+    pub fn suspend_background_downloads(&self) {
+        if let Some(queue) = &self.downloads
+            && let Err(error) = queue.suspend_background()
+        {
+            maintenance::warn(
+                "mobile_client::downloads",
+                format!("offline background suspend ({})", error.diagnostic()),
+            );
+        }
+    }
+
+    pub fn sponsor_endpoint(&self) -> Option<url::Url> {
+        self.preferences().sponsor.settings().configured_server()
+    }
+
+    pub fn set_background_download_observer(
+        &self,
+        observer: Arc<dyn Fn(BackgroundProgress) + Send + Sync>,
+    ) {
+        if let Some(queue) = &self.downloads
+            && let Err(error) = queue.set_background_observer(observer)
+        {
+            maintenance::warn(
+                "mobile_client::downloads",
+                format!("offline background observer ({})", error.diagnostic()),
+            );
+        }
+    }
+
+    pub fn background_download_stream(&self) -> BackgroundDownloadStream {
+        let (tx, rx) = bounded(8);
+        self.set_background_download_observer(Arc::new(move |progress| {
+            let _ = tx.try_send(progress);
+        }));
+        BackgroundDownloadStream(rx)
+    }
+
     pub fn set_visible(&self, visible: bool) {
         if let Some(control) = &self.queue_control {
             control.0.set_visible(visible);
@@ -396,6 +504,27 @@ impl Client {
 
     pub fn user_agent(&self) -> &'static str {
         self.user_agent
+    }
+
+    pub async fn check_update(
+        &self,
+        current_version: String,
+        platform: app_core::updates::UpdatePlatform,
+        channel: app_core::updates::UpdateChannel,
+        package: Option<app_core::updates::PackageKind>,
+    ) -> Result<app_core::updates::Check, String> {
+        self.read(Priority::Interactive, move |app| {
+            app_core::updates::check_update(
+                app.updates(),
+                &current_version,
+                platform,
+                channel,
+                package,
+            )
+            .map_err(RequestError::Retryable)
+        })
+        .await
+        .map_err(|error| error.to_string())
     }
 
     pub async fn read<T: Send + 'static>(
@@ -424,6 +553,36 @@ impl Client {
         result
     }
 
+    pub async fn clear_all_data(&self) -> Result<(), RequestError> {
+        let preferences = self.preferences.clone();
+        let watch = self.watch.clone();
+        let sponsor = self.sponsor.clone();
+        let downloads = self.downloads.clone();
+        self.write(move |app| {
+            if let Some(queue) = &downloads {
+                let _ = queue.set_paused(true);
+                if let Ok(snapshot) = queue.snapshot("") {
+                    for row in snapshot.rows.into_iter().chain(snapshot.hidden_complete) {
+                        let _ = queue.remove(&row.key);
+                    }
+                }
+            }
+            maintenance::clear_all_data(app)?;
+            let defaults = Preferences::default();
+            let current = preferences
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            maintenance::apply(app, &current.network, &defaults.network);
+            watch.configure(&defaults);
+            sponsor.configure(&defaults.sponsor);
+            defaults.apply_history(app);
+            *preferences.lock().unwrap_or_else(|e| e.into_inner()) = defaults;
+            Ok(())
+        })
+        .await
+    }
+
     pub fn save(
         &self,
         write: impl FnOnce(&Application) -> Result<(), RequestError> + Send + 'static,
@@ -431,7 +590,10 @@ impl Client {
         self.writes
             .try_send(Box::new(move |app| {
                 if let Err(e) = write(app) {
-                    log::warn!("save failed ({})", e.diagnostic());
+                    maintenance::warn(
+                        "mobile_client::save",
+                        format!("save failed ({})", e.diagnostic()),
+                    );
                 }
             }))
             .map_err(|_| failure())
@@ -455,9 +617,61 @@ fn apply_layout_patch(
     Ok(next)
 }
 
+fn apply_audio_delay_patch(
+    state: &Mutex<Preferences>,
+    ms: i32,
+    persist: impl FnOnce(&Preferences) -> Result<(), RequestError>,
+) -> Result<Preferences, RequestError> {
+    let current = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut next = current.clone();
+    next.audio_delay_ms = media_core::playback::normalize_audio_delay_ms(ms);
+    if next != current {
+        persist(&next)?;
+        *state.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
+    }
+    Ok(next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_delay_patch_normalizes_and_skips_redundant_writes() {
+        let state = Mutex::new(Preferences::default());
+        let mut writes = 0;
+        let saved = apply_audio_delay_patch(&state, -163, |prefs| {
+            writes += 1;
+            assert_eq!(prefs.audio_delay_ms, -175);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(saved.audio_delay_ms, -175);
+        assert_eq!(writes, 1);
+
+        let unchanged = apply_audio_delay_patch(&state, -175, |_| {
+            writes += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(unchanged.audio_delay_ms, -175);
+        assert_eq!(writes, 1);
+
+        let clamped = apply_audio_delay_patch(&state, 9999, |prefs| {
+            writes += 1;
+            assert_eq!(
+                prefs.audio_delay_ms,
+                media_core::playback::AUDIO_DELAY_MAX_MS
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            clamped.audio_delay_ms,
+            media_core::playback::AUDIO_DELAY_MAX_MS
+        );
+        assert_eq!(writes, 2);
+    }
 
     #[test]
     fn queue_control_keeps_latest_visible_and_network_independently() {

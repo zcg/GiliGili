@@ -68,6 +68,7 @@ pub enum Action {
     Retry,
     Send(String),
     SendEmote(String),
+    Message(u64),
     Feedback(String),
 }
 

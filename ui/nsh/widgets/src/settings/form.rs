@@ -14,53 +14,88 @@ pub fn segments(
     enabled: impl Fn() -> bool + Copy + 'static,
     choose: impl Fn(usize, bool) + Copy + 'static,
 ) -> View {
-    let two_columns = stacked && swatch;
+    let two_columns = stacked && swatch && labels.len() > 3;
+    let fill_swatch = stacked && swatch && !two_columns;
+    let equal_width = stacked && !swatch && (2..=4).contains(&labels.len());
+    let len = labels.len();
     view()
         .flex_row()
         .items_center()
-        .flex_wrap()
+        .when(!equal_width, |v| v.flex_wrap())
         .when(stacked, |v| v.w_full())
         .when(!stacked, |v| v.max_w(px(430.)))
-        .rounded(px(10.))
-        .p(px(2.))
-        .bg(move || tokens::INK.rgba().opacity(0.04))
+        .rounded(px(tokens::radius::MD))
+        .p(px(3.))
+        .when(!two_columns, |v| v.gap(px(2.)))
+        .bg(tokens::SEGMENT_TROUGH)
         .children(labels.into_iter().enumerate().map(move |(i, label)| {
             let active = move || selected() == i;
             view()
+                .relative()
                 .flex_row()
                 .items_center()
                 .justify_center()
                 .when(two_columns, |v| v.w(relative(0.5)))
-                .px(px(if two_columns { 2. } else { 10. }))
-                .min_h(px(30.))
-                .gap(px(6.))
-                .rounded(px(8.))
+                .when(equal_width, |v| v.flex_1().min_w_0())
+                .when(fill_swatch, |v| v.flex_grow(1.))
+                .px(px(if two_columns {
+                    2.
+                } else if equal_width || fill_swatch {
+                    6.
+                } else if len >= 4 {
+                    7.
+                } else {
+                    9.
+                }))
+                .min_h(px(28.))
+                .gap(px(5.))
+                .rounded(px(tokens::radius::SM))
+                .when(!two_columns, |v| {
+                    v.hit_slop(EdgeInsets {
+                        top: px(8.),
+                        bottom: px(8.),
+                        left: px(2.),
+                        right: px(2.),
+                    })
+                })
                 .role(AccessibilityRole::Button)
                 .label(label.clone())
                 .accessibility_state(move || controls::selection(active()))
                 .disabled(move || !enabled())
-                .bg(move || {
-                    if active() {
-                        tokens::ACCENT.rgba().opacity(0.12)
-                    } else {
-                        tokens::transparent()
-                    }
+                .opacity(move || if enabled() { 1. } else { 0.45_f32 })
+                .hover(move |v| {
+                    v.bg(move || {
+                        if active() {
+                            tokens::transparent()
+                        } else {
+                            tokens::INK.rgba().opacity(0.04)
+                        }
+                    })
                 })
-                .hover(|v| v.bg(tokens::HOVER))
-                .active(|v| v.opacity(0.7))
+                .active(|v| v.opacity(0.76))
+                .child(when(active, || {
+                    controls::segment_thumb_layer(tokens::radius::SM)
+                }))
                 .children(swatch.then(|| sample(i)))
-                .child(
-                    text(label)
+                .child(dynamic(move || {
+                    let is_active = active();
+                    text(label.clone())
                         .number_of_lines(1)
                         .text_size(px(13.))
+                        .font_weight(if is_active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
                         .text_color(move || {
-                            if active() {
-                                tokens::ACCENT.rgba()
+                            (if is_active {
+                                tokens::ACCENT
                             } else {
-                                tokens::INK.rgba().opacity(0.78)
-                            }
-                        }),
-                )
+                                tokens::MUTED
+                            })
+                            .rgba()
+                        })
+                }))
                 .test_id(&format!("{}-option-{i}", id))
                 .on_press(move || {
                     if enabled() {
@@ -189,14 +224,20 @@ pub fn field(
         .flex_1()
         .h(move || px(ctx.get().controls().scale.button))
         .px(px(tokens::space::MD))
-        .rounded(px(tokens::radius::MD))
-        .bg(tokens::RAISED)
-        .border(move || px(focus_border_width(ctx.get())))
+        .rounded(px(tokens::radius::SM))
+        .bg(tokens::SURFACE)
+        .border(move || {
+            px(if shows_focus(ctx.get(), focused()) {
+                focus_border_width(ctx.get())
+            } else {
+                1. / pixel_ratio().max(1.)
+            })
+        })
         .border_color(move || {
             if shows_focus(ctx.get(), focused()) {
                 tokens::FOCUS_RING.rgba()
             } else {
-                tokens::hairline()
+                tokens::BORDER.rgba()
             }
         })
         .placeholder(placeholder)
@@ -214,10 +255,16 @@ pub(super) fn slider_index(fraction: f32, count: usize) -> usize {
     (fraction.clamp(0., 1.) * count.saturating_sub(1) as f32).round() as usize
 }
 
+pub(super) fn slider_readout_min_width(compact: bool) -> f32 {
+    if compact { 58. } else { 64. }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn slider(
     title: &'static str,
     labels: Vec<String>,
     stacked: bool,
+    compact: bool,
     selected: impl Fn() -> usize + Copy + 'static,
     saved: impl Fn() -> String + Copy + 'static,
     enabled: impl Fn() -> bool + Copy + 'static,
@@ -256,9 +303,9 @@ pub fn slider(
     view()
         .flex_row()
         .items_center()
-        .gap(px(12.))
+        .gap(px(if compact && !stacked { 8. } else { 12. }))
         .when(stacked, |v| v.w_full())
-        .when(!stacked, |v| v.w(px(322.)))
+        .when(!stacked, |v| v.w(px(if compact { 184. } else { 322. })))
         .child(
             view()
                 .flex_1()
@@ -326,14 +373,22 @@ pub fn slider(
                 ),
         )
         .child(
-            text(move || {
-                draft
-                    .get()
-                    .and_then(|i| labels.get(i).cloned())
-                    .unwrap_or_else(saved)
-            })
-            .w(px(64.))
-            .text_size(px(13.))
-            .text_color(tokens::INK),
+            view()
+                .test_id("settings-slider-readout")
+                .flex_none()
+                .min_w(px(slider_readout_min_width(compact)))
+                .items_end()
+                .child(
+                    text(move || {
+                        draft
+                            .get()
+                            .and_then(|i| labels.get(i).cloned())
+                            .unwrap_or_else(saved)
+                    })
+                    .when(compact, |t| t.font_family("monospace"))
+                    .text_size(px(12.5))
+                    .text_color(tokens::INK)
+                    .number_of_lines(1),
+                ),
         )
 }

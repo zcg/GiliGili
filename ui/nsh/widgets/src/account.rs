@@ -15,11 +15,21 @@ const GUEST: &str = "游客模式";
 pub struct Profile {
     pub uid: NonZeroU64,
     pub name: String,
+    pub status: Option<String>,
 }
 
 impl Profile {
     pub fn new(uid: NonZeroU64, name: String) -> Self {
-        Self { uid, name }
+        Self {
+            uid,
+            name,
+            status: None,
+        }
+    }
+
+    pub fn with_status(mut self, status: Option<String>) -> Self {
+        self.status = status;
+        self
     }
 }
 
@@ -103,10 +113,13 @@ fn choice(
 #[derive(Clone, Copy, PartialEq)]
 pub enum Command<P> {
     Login,
+    AuthorizeDevice,
     Scope(Option<P>),
     Select(Identity),
+    CheckSession(NonZeroU64),
     Remove(NonZeroU64),
-    ConfirmRemove(NonZeroU64),
+    ConfirmLocalRemove(NonZeroU64),
+    ConfirmCloudLogout(NonZeroU64),
 }
 
 #[derive(Clone)]
@@ -136,6 +149,7 @@ impl<P: Copy + Eq + 'static> Manager<P> {
         large: bool,
         loaded: bool,
         target: Option<&str>,
+        can_authorize: bool,
     ) -> Vec<Row<P>> {
         let empty = loaded && self.profiles.is_empty();
         let mut rows = vec![Row {
@@ -153,6 +167,14 @@ impl<P: Copy + Eq + 'static> Manager<P> {
             command: Command::Login,
             selected: false,
         }];
+        if can_authorize && loaded && !empty {
+            rows.push(Row {
+                label: "扫码授权其他设备".into(),
+                detail: "扫描桌面端、TV 或网页的登录二维码".into(),
+                command: Command::AuthorizeDevice,
+                selected: false,
+            });
+        }
         if large && empty {
             return rows;
         }
@@ -197,6 +219,76 @@ impl<P: Copy + Eq + 'static> Manager<P> {
                 detail: String::new(),
             });
             rows.push(Row {
+                label: "检查会话".into(),
+                detail: profile
+                    .status
+                    .clone()
+                    .unwrap_or_else(|| format!("检查 {} 的当前登录状态", profile.name)),
+                command: Command::CheckSession(uid),
+                selected: false,
+            });
+            if confirm {
+                rows.push(Row {
+                    label: "仅移除本机凭据".into(),
+                    detail: format!(
+                        "仅删除 {} 的本机凭据，相关用途切换到游客模式。",
+                        profile.name
+                    ),
+                    command: Command::ConfirmLocalRemove(uid),
+                    selected: true,
+                });
+                rows.push(Row {
+                    label: "同步云端登出".into(),
+                    detail: format!("注销 {} 的哔哩哔哩登录会话并移除本机凭据。", profile.name),
+                    command: Command::ConfirmCloudLogout(uid),
+                    selected: true,
+                });
+            } else {
+                rows.push(Row {
+                    label: format!("移除或登出 {}", profile.name),
+                    detail: "可选择仅移除本机凭据或同步云端登出".into(),
+                    command: Command::Remove(uid),
+                    selected: false,
+                });
+            }
+        }
+        rows
+    }
+
+    pub fn family_rows(&self, remove: Identity, loaded: bool) -> Vec<Row<P>> {
+        let empty = loaded && self.profiles.is_empty();
+        let selected = |uid: Identity| {
+            loaded && !self.roles.is_empty() && self.roles.iter().all(|r| r.selected == uid)
+        };
+        let mut rows = vec![
+            Row {
+                label: if empty {
+                    "扫码登录哔哩哔哩"
+                } else {
+                    "扫码添加家庭成员"
+                }
+                .into(),
+                detail: "使用手机哔哩哔哩扫码登录，随时切换成员或游客".into(),
+                command: Command::Login,
+                selected: false,
+            },
+            Row {
+                label: GUEST.into(),
+                detail: "不登录浏览公开内容，保留已保存的家庭成员".into(),
+                command: Command::Select(None),
+                selected: selected(None),
+            },
+        ];
+        for profile in &self.profiles {
+            let uid = profile.uid;
+            let confirm = remove == Some(uid);
+            rows.push(Row {
+                command: Command::Select(Some(uid)),
+                selected: selected(Some(uid)),
+                label: profile.name.clone(),
+                detail: String::new(),
+            });
+            rows.push(Row {
                 label: format!(
                     "{} {}",
                     if confirm {
@@ -207,12 +299,12 @@ impl<P: Copy + Eq + 'static> Manager<P> {
                     profile.name
                 ),
                 detail: if confirm {
-                    "删除本机凭据，相关用途切换到游客模式。".into()
+                    "删除本机凭据，若正在使用将切回游客模式。".into()
                 } else {
                     String::new()
                 },
                 command: if confirm {
-                    Command::ConfirmRemove(uid)
+                    Command::ConfirmLocalRemove(uid)
                 } else {
                     Command::Remove(uid)
                 },
@@ -249,7 +341,11 @@ impl<P: Copy + 'static> Row<P> {
             ),
             _ => grouped_row(
                 ctx,
-                (large && matches!(self.command, Command::Login)).then_some(icons::PLUS),
+                match self.command {
+                    Command::Login if large => Some(icons::PLUS),
+                    Command::AuthorizeDevice => Some(icons::CAMERA),
+                    _ => None,
+                },
                 self.label,
                 (!self.detail.is_empty()).then(|| self.detail.into()),
                 view(),
@@ -260,5 +356,55 @@ impl<P: Copy + 'static> Row<P> {
             )
             .disabled(move || !enabled()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_expose_session_check_and_local_vs_cloud_logout_choices() -> Result<(), &'static str> {
+        let uid = NonZeroU64::new(42).ok_or("uid")?;
+        let manager = Manager {
+            profiles: vec![
+                Profile::new(uid, "测试账号".into()).with_status(Some("登录会话有效".into())),
+            ],
+            roles: vec![Role {
+                key: 0u8,
+                label: "主账号",
+                selected: Some(uid),
+            }],
+        };
+
+        let normal = manager.rows(None, None, false, true, None, false);
+        let check = normal
+            .iter()
+            .find(|r| r.command == Command::CheckSession(uid))
+            .ok_or("check session row")?;
+        assert_eq!(check.label, "检查会话");
+        assert_eq!(check.detail, "登录会话有效");
+        assert!(
+            normal
+                .iter()
+                .any(|r| r.command == Command::Remove(uid) && r.label.contains("移除或登出"))
+        );
+        assert!(!normal.iter().any(|r| matches!(
+            r.command,
+            Command::ConfirmLocalRemove(_) | Command::ConfirmCloudLogout(_)
+        )));
+
+        let expanded = manager.rows(None, Some(uid), false, true, None, false);
+        let local = expanded
+            .iter()
+            .find(|r| r.command == Command::ConfirmLocalRemove(uid))
+            .ok_or("local remove choice")?;
+        assert_eq!(local.label, "仅移除本机凭据");
+        let cloud = expanded
+            .iter()
+            .find(|r| r.command == Command::ConfirmCloudLogout(uid))
+            .ok_or("cloud logout choice")?;
+        assert_eq!(cloud.label, "同步云端登出");
+        Ok(())
     }
 }

@@ -186,6 +186,9 @@ pub fn toolbar_at(
     let right = signal(0.);
     let shift = computed(move || {
         let p = ctx.get();
+        if p.is_phone() {
+            return 0.;
+        }
         let align = tablet || align_content();
         let offset = if align && !tablet { p.rail_width() } else { 0. };
         let minimum = if !p.is_phone() && align {
@@ -313,7 +316,18 @@ impl SectionBar {
         let row = view()
             .border_b_1()
             .border_color(tokens::hairline)
-            .h(move || px(if ctx.get().is_tv() { 54. } else { 47. }));
+            .h(move || {
+                let p = ctx.get();
+                px(if p.is_tv() {
+                    54.
+                } else if p.is_phone() && p.viewport.height.0 < 500. {
+                    38.
+                } else if p.is_phone() {
+                    42.
+                } else {
+                    47.
+                })
+            });
         let row = if let Some(actions) = actions {
             row.flex_row()
                 .items_center()

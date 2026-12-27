@@ -11,6 +11,7 @@ const MAX_RELATED: usize = 128;
 
 pub(super) struct Bookmark {
     pub target: Target,
+    pub watch_later: bool,
     pub data: Arc<Detail>,
     pub player: player::Checkpoint,
     pub queue: Option<Queue>,
@@ -54,15 +55,17 @@ pub(crate) enum LaunchMode {
     Fresh {
         start_audio: bool,
         follow: Option<FollowResume>,
+        watch_later: bool,
     },
     Transfer(Rc<RefCell<Option<player::Transfer>>>),
 }
 
 impl LaunchMode {
-    fn fresh(start_audio: bool, follow: Option<FollowResume>) -> Self {
+    fn fresh(start_audio: bool, follow: Option<FollowResume>, watch_later: bool) -> Self {
         Self::Fresh {
             start_audio,
             follow,
+            watch_later,
         }
     }
 
@@ -85,12 +88,10 @@ pub(crate) enum DetailRoute {
         target: Target,
         launch: LaunchMode,
         queue: Rc<RefCell<Option<Queue>>>,
-        skip_progress: bool,
     },
     Restoring {
         target: Target,
         previous: RestorePayload,
-        skip_progress: bool,
     },
 }
 
@@ -120,7 +121,6 @@ impl DetailRoute {
 #[derive(Default)]
 pub(crate) struct ReturnPath {
     parents: VecDeque<Previous>,
-    skip_progress: bool,
 }
 
 impl ReturnPath {
@@ -225,7 +225,16 @@ impl Navigation {
     pub fn start(self, target: Target) {
         self.begin(
             target,
-            LaunchMode::fresh(false, None),
+            LaunchMode::fresh(false, None, false),
+            ReturnPath::default(),
+            None,
+        );
+    }
+
+    pub fn start_watch_later(self, target: Target) {
+        self.begin(
+            target,
+            LaunchMode::fresh(false, None, true),
             ReturnPath::default(),
             None,
         );
@@ -234,7 +243,7 @@ impl Navigation {
     pub fn resume_season(self, id: NonZeroU64, resume: FollowResume) {
         self.begin(
             Target::Series(SeasonLink::Season(id)),
-            LaunchMode::fresh(false, Some(resume)),
+            LaunchMode::fresh(false, Some(resume), false),
             ReturnPath::default(),
             None,
         );
@@ -243,22 +252,8 @@ impl Navigation {
     pub fn listen(self, target: Target) {
         self.begin(
             target,
-            LaunchMode::fresh(true, None),
+            LaunchMode::fresh(true, None, false),
             ReturnPath::default(),
-            None,
-        );
-    }
-
-    /// The whole detail path, including re-tries, next episodes, related
-    /// links and returning from an author page, shares the launch choice.
-    pub fn without_progress(self, target: Target) {
-        self.begin(
-            target,
-            LaunchMode::fresh(false, None),
-            ReturnPath {
-                skip_progress: true,
-                ..Default::default()
-            },
             None,
         );
     }
@@ -269,19 +264,13 @@ impl Navigation {
         })
     }
 
-    pub(super) fn skip_progress(self) -> bool {
-        self.path.with(|path| path.skip_progress)
-    }
-
     fn begin(self, target: Target, launch: LaunchMode, path: ReturnPath, queue: Option<Queue>) {
-        let skip_progress = path.skip_progress;
         self.playlist.queue.replace(None);
         self.path.replace(path);
         self.set_route(DetailRoute::Open {
             target,
             launch,
             queue: Rc::new(RefCell::new(queue)),
-            skip_progress,
         });
     }
 
@@ -292,16 +281,16 @@ impl Navigation {
         self.set_route(DetailRoute::Restoring {
             target: Target::Reading(source),
             previous: RestorePayload::new(Previous::Article(article::Location::start(document))),
-            skip_progress: false,
         });
     }
 
     pub fn start_queue(self, queue: Queue) {
         let start_audio = queue.start_audio();
+        let watch_later = queue.watch_later;
         let target = queue.target();
         self.begin(
             target,
-            LaunchMode::fresh(start_audio, None),
+            LaunchMode::fresh(start_audio, None, watch_later),
             ReturnPath::default(),
             Some(queue),
         );
@@ -310,9 +299,8 @@ impl Navigation {
     pub(super) fn replace(self, target: Target) {
         self.set_route(DetailRoute::Open {
             target,
-            launch: LaunchMode::fresh(false, None),
+            launch: LaunchMode::fresh(false, None, false),
             queue: Rc::new(RefCell::new(None)),
-            skip_progress: self.skip_progress(),
         });
     }
 
@@ -321,7 +309,6 @@ impl Navigation {
             target,
             launch: LaunchMode::transfer(transfer),
             queue: Rc::new(RefCell::new(None)),
-            skip_progress: self.skip_progress(),
         });
     }
 
@@ -352,13 +339,7 @@ impl Navigation {
     }
 
     pub fn pop(self) {
-        let (mut resume, skip_progress) = self.path.with(|history| {
-            let item = history.parents.pop_back();
-            if item.is_none() {
-                history.skip_progress = false;
-            }
-            (item, history.skip_progress)
-        });
+        let mut resume = self.path.with(|history| history.parents.pop_back());
         let (target, queue) = match &mut resume {
             Some(Previous::Video(bookmark)) => {
                 (Some(bookmark.target.clone()), bookmark.queue.take())
@@ -373,7 +354,6 @@ impl Navigation {
             (Some(target), Some(previous)) => DetailRoute::Restoring {
                 target,
                 previous: RestorePayload::new(previous),
-                skip_progress,
             },
             _ => DetailRoute::Closed,
         };
@@ -411,6 +391,7 @@ impl Details {
         });
         let state = Bookmark {
             target,
+            watch_later: self.watch_later,
             data,
             player: self.player.checkpoint(),
             queue: self.nav.playlist.queue.replace(None),
@@ -643,9 +624,8 @@ mod tests {
         let target = Target::Series(SeasonLink::Season(NonZeroU64::MIN));
         let open = DetailRoute::Open {
             target: target.clone(),
-            launch: LaunchMode::fresh(true, None),
+            launch: LaunchMode::fresh(true, None, false),
             queue: Rc::new(RefCell::new(None)),
-            skip_progress: true,
         };
         assert!(open.is_open());
         assert!(open.target().is_some());
@@ -654,7 +634,6 @@ mod tests {
         let restoring = DetailRoute::Restoring {
             target,
             previous: RestorePayload(Rc::new(RefCell::new(None))),
-            skip_progress: false,
         };
         assert!(restoring.is_open());
         assert!(restoring.target().is_some());

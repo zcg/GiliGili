@@ -380,7 +380,6 @@ impl SettingsView {
                     shown,
                     palette,
                 )
-                .w(rems(4.5))
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.edit_settings(window, cx, |settings| {
                         let blocked = &mut settings.danmaku.blocked;

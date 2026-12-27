@@ -11,6 +11,14 @@ final class GiliGiliApplication: UIResponder, UIApplicationDelegate {
     }
     #endif
 
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        BackgroundDownloads.shared.register()
+        return true
+    }
+
     func application(_ application: UIApplication,
         configurationForConnecting session: UISceneSession,
         options: UIScene.ConnectionOptions) -> UISceneConfiguration {
@@ -27,12 +35,46 @@ final class GiliGiliScene: UIResponder, UIWindowSceneDelegate {
                options connectionOptions: UIScene.ConnectionOptions) {
         guard let scene = scene as? UIWindowScene else { return }
         let window = GiliGiliWindow(windowScene: scene)
-        window.rootViewController = GiliGiliController()
+        let controller = GiliGiliController()
+        #if os(iOS)
+        for context in connectionOptions.urlContexts {
+            controller.receiveIncomingURL(context.url)
+        }
+        for activity in connectionOptions.userActivities
+            where activity.activityType == NSUserActivityTypeBrowsingWeb {
+            if let url = activity.webpageURL {
+                controller.receiveIncomingURL(url)
+            }
+        }
+        #endif
+        window.rootViewController = controller
         self.window = window
         window.makeKeyAndVisible()
     }
 
     #if os(iOS)
+    func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
+        guard let controller = window?.rootViewController as? GiliGiliController else { return }
+        for context in URLContexts {
+            controller.receiveIncomingURL(context.url)
+        }
+    }
+
+    func scene(_ scene: UIScene, continue userActivity: NSUserActivity) {
+        guard userActivity.activityType == NSUserActivityTypeBrowsingWeb,
+              let url = userActivity.webpageURL,
+              let controller = window?.rootViewController as? GiliGiliController else { return }
+        controller.receiveIncomingURL(url)
+    }
+
+    func sceneDidEnterBackground(_ scene: UIScene) {
+        (window?.rootViewController as? GiliGiliController)?.beginBackgroundGrace()
+    }
+
+    func sceneWillEnterForeground(_ scene: UIScene) {
+        (window?.rootViewController as? GiliGiliController)?.endBackgroundGrace()
+    }
+
     @available(iOS 26.0, *)
     func windowScene(
         _ windowScene: UIWindowScene,
@@ -97,11 +139,21 @@ final class GiliGiliWindow: UIWindow {
         case .select: return "ok"
         case .menu where controller.handlesBack: return "back"
         case .playPause: return "toggle"
+        #if os(tvOS)
+        case .pageUp: return "pageUp"
+        case .pageDown: return "pageDown"
+        #endif
         default: return nil
         }
     }
 
     override func sendEvent(_ event: UIEvent) {
+        #if os(iOS)
+        guard UIDevice.current.userInterfaceIdiom != .phone else {
+            super.sendEvent(event)
+            return
+        }
+        #endif
         guard let presses = event as? UIPressesEvent,
               let controller = rootViewController as? GiliGiliController,
               !controller.editingText else {
@@ -111,7 +163,18 @@ final class GiliGiliWindow: UIWindow {
         var handled = false
         for press in presses.allPresses {
             guard let key = action(press, controller) else { continue }
-            if press.phase == .began { controller.route(key) }
+            if press.phase == .began {
+                #if os(tvOS)
+                if press.type == .playPause
+                    && !SystemPlaybackCoordinator.shared.acceptHardwarePlayPause(
+                        now: ProcessInfo.processInfo.systemUptime
+                    ) {
+                    handled = true
+                    continue
+                }
+                #endif
+                controller.route(key)
+            }
             if key == "right" || key == "ok" {
                 if press.phase == .ended { controller.route(key == "right" ? "rightUp" : "okUp") }
                 if press.phase == .cancelled { controller.route("cancelKeys") }
@@ -131,6 +194,9 @@ final class GiliGiliController: UIViewController {
     private var overriddenOrientation = false
     private var lastCanRotate: Bool?
     private var inPiP = false
+    private var pendingURLs: [URL] = []
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private var backgroundGraceTimer: Task<Void, Never>?
     #endif
     #if targetEnvironment(simulator) && GILIGILI_TESTS
     private var testInput: DispatchSourceFileSystemObject?
@@ -200,8 +266,32 @@ final class GiliGiliController: UIViewController {
             return
         }
         #endif
-        let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        host = directory.path.withCString { giligili_install(Unmanaged.passUnretained(view).toOpaque(), $0) }
+        let files: URL
+        let cache: URL
+        #if os(iOS)
+        let fileManager = FileManager.default
+        files = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        cache = fileManager.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        try? fileManager.createDirectory(at: files, withIntermediateDirectories: true)
+        var offlineDir = files.appendingPathComponent("giligili/data/offline", isDirectory: true)
+        try? fileManager.createDirectory(at: offlineDir, withIntermediateDirectories: true)
+        var excluded = URLResourceValues()
+        excluded.isExcludedFromBackup = true
+        try? offlineDir.setResourceValues(excluded)
+        #else
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        files = caches.appendingPathComponent("giligili/library", isDirectory: true)
+        cache = caches.appendingPathComponent("giligili/cache", isDirectory: true)
+        #endif
+        GiliGiliVideoSource.configureLocalRoot(files.appendingPathComponent("giligili", isDirectory: true))
+        host = files.path.withCString { filesPtr in
+            cache.path.withCString { cachePtr in
+                giligili_install(Unmanaged.passUnretained(view).toOpaque(), filesPtr, cachePtr)
+            }
+        }
+        #if os(iOS)
+        deliverPendingURLs()
+        #endif
         #if os(tvOS)
         for direction: UISwipeGestureRecognizer.Direction in [.left, .right, .up, .down] {
             let gesture = UISwipeGestureRecognizer(target: self, action: #selector(swipe(_:)))
@@ -226,7 +316,7 @@ final class GiliGiliController: UIViewController {
                     for key in value.split(whereSeparator: { $0.isWhitespace }) {
                         if key == "okDown" { self?.route("ok") }
                         if key == "rightDown" { self?.route("right") }
-                        if ["up","down","left","right","ok","back","toggle","play","pause","menu","search","rightUp","okUp","cancelKeys"].contains(String(key)) {
+                        if ["up","down","left","right","ok","back","toggle","play","pause","previous","next","rewind","forward","pageUp","pageDown","menu","search","rightUp","okUp","cancelKeys"].contains(String(key)) {
                             self?.route(String(key))
                             if key == "right" { self?.route("rightUp") }
                             if key == "ok" { self?.route("okUp") }
@@ -256,7 +346,14 @@ final class GiliGiliController: UIViewController {
     }
 
     @objc private func privacy(_ note: Notification) {
-        if let open = note.object as? Bool { accountOpen = open }
+        if let open = note.object as? Bool {
+            accountOpen = open
+            #if os(iOS)
+            if open {
+                GiliGiliVideoSurface.stopAllPiP(in: view)
+            }
+            #endif
+        }
         var hide = note.name == UIApplication.willResignActiveNotification || UIApplication.shared.applicationState != .active
         #if os(iOS)
         hide = hide || view.window?.screen.isCaptured == true
@@ -288,7 +385,78 @@ final class GiliGiliController: UIViewController {
     func setPiPActive(_ active: Bool) {
         guard inPiP != active else { return }
         inPiP = active
+        if let host {
+            giligili_pip_mode(host, active)
+        }
         updateRotationAvailability()
+    }
+
+    func handlePiPRequest(id: UInt64, active: Bool) {
+        if !active {
+            GiliGiliVideoSurface.stopAllPiP(in: view)
+            giligili_pip_result(id, true)
+            return
+        }
+        guard !accountOpen,
+              let surface = GiliGiliVideoSurface.pipCandidate(in: view) else {
+            giligili_pip_result(id, false)
+            return
+        }
+        surface.requestPictureInPicture(controller: self) { ok in
+            giligili_pip_result(id, ok)
+        }
+    }
+
+    func receiveIncomingURL(_ url: URL) {
+        if host != nil {
+            deliverIncomingURL(url)
+        } else if pendingURLs.count < 8 {
+            pendingURLs.append(url)
+        }
+    }
+
+    private func deliverPendingURLs() {
+        guard host != nil, !pendingURLs.isEmpty else { return }
+        let queued = pendingURLs
+        pendingURLs.removeAll()
+        for url in queued {
+            deliverIncomingURL(url)
+        }
+    }
+
+    private func deliverIncomingURL(_ url: URL) {
+        guard let host, let resolved = IncomingLink.resolve(url) else { return }
+        resolved.withCString { giligili_open_url(host, $0) }
+    }
+
+    func beginBackgroundGrace() {
+        endBackgroundGrace()
+        if BackgroundDownloads.shared.enterBackground() {
+            return
+        }
+        let id = UIApplication.shared.beginBackgroundTask(withName: "giligili.background.grace") { [weak self] in
+            Task { @MainActor in
+                self?.endBackgroundGrace()
+            }
+        }
+        guard id != .invalid else { return }
+        backgroundTask = id
+        backgroundGraceTimer = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.endBackgroundGrace()
+        }
+    }
+
+    func endBackgroundGrace() {
+        BackgroundDownloads.shared.enterForeground()
+        backgroundGraceTimer?.cancel()
+        backgroundGraceTimer = nil
+        if backgroundTask != .invalid {
+            let id = backgroundTask
+            backgroundTask = .invalid
+            UIApplication.shared.endBackgroundTask(id)
+        }
     }
 
     func updateRotationAvailability() {
@@ -475,4 +643,51 @@ func requestAppRotation(_ id: UInt64, _ parent: UInt, _ bytes: UnsafePointer<UIn
     _ = (parent, mode)
     giligili_rotate_result(id, false)
     #endif
+}
+
+@_cdecl("giligili_pip_request")
+func requestAppPiP(_ id: UInt64, _ parent: UInt, _ active: Bool) {
+    #if os(iOS)
+    DispatchQueue.main.async {
+        guard let controller = GiliGiliController.find(parent: parent) else {
+            giligili_pip_result(id, false)
+            return
+        }
+        controller.handlePiPRequest(id: id, active: active)
+    }
+    #else
+    _ = (parent, active)
+    giligili_pip_result(id, false)
+    #endif
+}
+
+@_cdecl("giligili_clear_app_data")
+func clearAppData(_ id: UInt64, _ files: UnsafePointer<CChar>, _ cache: UnsafePointer<CChar>) {
+    let filesPath = String(cString: files)
+    let cachePath = String(cString: cache)
+    DispatchQueue.global(qos: .userInitiated).async {
+        let credentialsCleared = clearCredentials()
+        URLCache.shared.removeAllCachedResponses()
+        HTTPCookieStorage.shared.removeCookies(since: .distantPast)
+        let manager = FileManager.default
+        let cacheURL = URL(fileURLWithPath: cachePath, isDirectory: true)
+        if let items = try? manager.contentsOfDirectory(
+            at: cacheURL,
+            includingPropertiesForKeys: nil
+        ) {
+            for item in items where item.lastPathComponent != "giligili" {
+                try? manager.removeItem(at: item)
+            }
+        }
+        let filesURL = URL(fileURLWithPath: filesPath, isDirectory: true)
+        if let items = try? manager.contentsOfDirectory(
+            at: filesURL,
+            includingPropertiesForKeys: nil
+        ) {
+            for item in items where item.lastPathComponent != "giligili" {
+                try? manager.removeItem(at: item)
+            }
+        }
+        giligili_clear_app_data_result(id, credentialsCleared)
+    }
 }

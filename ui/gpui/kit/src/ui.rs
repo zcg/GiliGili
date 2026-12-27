@@ -76,6 +76,8 @@ pub use theme::Palette;
 
 const BASE_REM_PX: f32 = 14.;
 pub const BASE_REM_SIZE: Pixels = px(BASE_REM_PX);
+pub const CONTROL_HEIGHT: Rems = rem(28.);
+pub const CONTROL_RADIUS_PX: f32 = 6.;
 
 pub const fn rem(px_at_default: f32) -> Rems {
     rems(px_at_default / BASE_REM_PX)
@@ -775,10 +777,6 @@ pub fn comment_avatar(url: Option<&String>, diameter: Pixels, window: &Window) -
     sized_cover_with_radius(url, size, px(64.))
 }
 
-pub fn original_avatar(url: Option<&String>) -> Div {
-    display_cover(url.map(String::as_str), ObjectFit::Contain, px(64.))
-}
-
 fn cover_image(source: Option<CoverSource>, fit: ObjectFit, radius: gpui_kit::Pixels) -> Div {
     let image = source.map(move |source| {
         cover_picture(
@@ -813,6 +811,18 @@ pub fn tabular_numbers() -> FontFeatures {
     TABULAR.clone()
 }
 
+pub fn action_style(button: Button) -> Button {
+    button.small().h(CONTROL_HEIGHT).px_2p5().rounded(px(CONTROL_RADIUS_PX))
+}
+
+pub fn action_button(id: impl Into<ElementId>) -> Button {
+    action_style(Button::new(id))
+}
+
+pub fn secondary_button(id: impl Into<ElementId>) -> Button {
+    action_button(id).secondary().outline()
+}
+
 pub fn button(id: impl Into<ElementId>, label: &str, primary: bool) -> Button {
     Button::new(id)
         .label(label.to_owned())
@@ -843,8 +853,24 @@ pub fn chip(
         })
 }
 
+pub fn composer_tool(
+    id: &'static str,
+    icon: &'static str,
+    label: &'static str,
+    active: bool,
+    palette: Palette,
+) -> Button {
+    chip(id, "", active, palette)
+        .size(CONTROL_HEIGHT)
+        .px_0()
+        .when(!active, |button| button.text_color(rgb(palette.muted)))
+        .child(Icon::empty().path(format!("iconoir/{icon}.svg")).size(rem(15.)))
+        .tooltip(label)
+        .accessibility_label(label)
+}
+
 pub fn submit_button(id: &'static str, label: &str, disabled: bool) -> Button {
-    Button::new(id).label(label.to_owned()).primary().disabled(disabled)
+    action_button(id).label(label.to_owned()).primary().disabled(disabled)
 }
 
 pub fn badge(

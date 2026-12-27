@@ -1,11 +1,7 @@
 use gpui_kit::{
     Context, Div, Entity, EventEmitter, Stateful, Window,
     base::input::TextareaState,
-    component::{
-        ActiveTheme, Disableable, Sizable,
-        button::{Button, ButtonVariants},
-        input::Textarea,
-    },
+    component::{ActiveTheme, Disableable, button::ButtonVariants, input::Textarea},
     div,
     prelude::*,
     rems,
@@ -62,7 +58,7 @@ pub(super) fn rows<V: EventEmitter<SettingsEvent> + 'static>(
                 "copy-environment",
                 "复制信息",
                 platform::diagnostic_environment().to_owned(),
-                |button| button.secondary().outline(),
+                |button| ui::action_style(button).secondary().outline(),
             );
             (
                 Card::Diagnostics,
@@ -77,10 +73,7 @@ impl SettingsView {
         let opts = &self.error_log;
         let (label, can_clear) = log_usage(local_data(cx).error_log_size().ok());
         let actions = choices([
-            Button::new("open-error-log-directory")
-                .secondary()
-                .outline()
-                .small()
+            crate::controls::secondary_button("open-error-log-directory")
                 .label(OPEN)
                 .on_click(cx.listener(|view, _, _, cx| match local_data(cx).error_log_directory() {
                     Ok(path) => cx.open_with_system(&path),
@@ -89,11 +82,10 @@ impl SettingsView {
                         cx.notify();
                     }
                 })),
-            Button::new("clear-error-log")
+            crate::controls::action_button("clear-error-log")
                 .when(can_clear, |button| button.danger())
                 .when(!can_clear, |button| button.secondary())
                 .outline()
-                .small()
                 .disabled(!can_clear)
                 .label(CLEAR)
                 .on_click(cx.listener(|view, _, window, cx| match local_data(cx).clear_error_log() {

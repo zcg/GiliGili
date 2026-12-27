@@ -3,11 +3,7 @@ use std::path::PathBuf;
 use gpui_kit::{
     App, Context, Div, Entity, ObjectFit, Subscription, Task, Window,
     base::slider::{SliderEvent, SliderState},
-    component::{
-        Disableable, Sizable,
-        button::{Button, ButtonVariants},
-        slider::Slider,
-    },
+    component::{Disableable, slider::Slider},
     div, img,
     prelude::*,
     rems, rgb,
@@ -303,11 +299,7 @@ impl WallpaperEditor {
                     .object_fit(ObjectFit::Cover)
             }))
             .child(
-                Button::new("choose-wallpaper")
-                    .small()
-                    .secondary()
-                    .outline()
-                    .h(CONTROL_HEIGHT)
+                crate::controls::secondary_button("choose-wallpaper")
                     .label(if configured { "更换" } else { "选择图片…" })
                     .disabled(self.loading.is_some())
                     .on_click(cx.listener(|view, _, window, cx| {
@@ -316,11 +308,7 @@ impl WallpaperEditor {
             )
             .when(configured, |row| {
                 row.child(
-                    Button::new("remove-wallpaper")
-                        .small()
-                        .secondary()
-                        .outline()
-                        .h(CONTROL_HEIGHT)
+                    crate::controls::secondary_button("remove-wallpaper")
                         .label("移除")
                         .accessibility_label("移除背景图片")
                         .on_click(cx.listener(|view, _, window, cx| {
@@ -370,10 +358,7 @@ impl WallpaperEditor {
         }
         if self.displayed.is_none() && self.loading.is_none() {
             return action_flow().child(hint("壁纸不可用，暂用原配色", cx)).child(
-                Button::new("replace-wallpaper")
-                    .small()
-                    .secondary()
-                    .outline()
+                crate::controls::secondary_button("replace-wallpaper")
                     .label("选择图片…")
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.choose_wallpaper(Load::Follow, window, cx)

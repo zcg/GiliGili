@@ -98,6 +98,64 @@ impl Player {
         }
     }
 
+    #[cfg(test)]
+    pub(in crate::features) fn set_danmaku_rows_for_test(self, rows: Arc<[Comment]>) {
+        self.layers.browsing.replace(None);
+        self.layers.rows.set(rows);
+        self.layers.timeline.set(Timeline::Ready);
+    }
+
+    #[cfg(test)]
+    pub(in crate::features) fn set_danmaku_loading_for_test(self) {
+        self.layers.browsing.replace(None);
+        self.layers.rows.set(Arc::default());
+        self.layers.timeline.set(Timeline::Loading);
+    }
+
+    #[cfg(test)]
+    pub(in crate::features) fn set_danmaku_unavailable_for_test(self) {
+        self.layers.browsing.replace(None);
+        self.layers.rows.set(Arc::default());
+        self.layers.timeline.set(Timeline::Unavailable);
+    }
+
+    #[cfg(test)]
+    pub(in crate::features) fn set_danmaku_enabled_for_test(self, enabled: bool) {
+        if self.danmaku.get_untracked().enabled() != enabled {
+            self.danmaku.update(|d| d.toggle());
+        }
+    }
+
+    pub(in crate::features) fn recall_danmaku_local(self, id: std::num::NonZeroU64) {
+        let layers = self.layers;
+        if let Some(loader) = layers.loader.get()
+            && let Ok(mut guard) = loader.lock()
+        {
+            guard.recall(id);
+        }
+        if let Some(window) = layers.comments.get() {
+            layers
+                .comments
+                .replace(Some(Arc::new(window.with_recalled(id))));
+        }
+        layers.browsing.replace(None);
+        layers.drawn.replace(None);
+        self.draw_layers(self.position());
+    }
+
+    pub(in crate::features) fn record_sent_danmaku(self, row: app_core::danmaku::Danmaku) {
+        let layers = self.layers;
+        if let Some(loader) = layers.loader.get()
+            && let Ok(mut guard) = loader.lock()
+        {
+            guard.record_sent(row);
+        }
+        layers.browsing.replace(None);
+        layers.requested.replace(None);
+        layers.drawn.replace(None);
+        self.check_layers(self.position());
+    }
+
     pub(super) fn prepare_layers(self) {
         let layers = self.layers;
         layers.draw.cancel();
@@ -225,6 +283,7 @@ impl Player {
             settings: self.danmaku.get_untracked(),
             cloud: self.shell.cloud.rules.get_untracked(),
             fullscreen: self.is_fullscreen_untracked(),
+            advanced: !self.shell.policy_untracked().is_phone(),
             offset_ms: self.captions.delay.get_untracked(),
             caption_scale: self.captions.scale(),
             caption_style: self.shell.preferences.with_untracked(|p| p.caption_style),
@@ -253,7 +312,7 @@ impl Player {
                             frame.comments.len(),
                             frame.captions
                         );
-                        if self.shell.family == UiFamily::LargeScreen && ready {
+                        if ready {
                             layers.rows.set(frame.comments);
                             layers.timeline.set(Timeline::Ready);
                         }

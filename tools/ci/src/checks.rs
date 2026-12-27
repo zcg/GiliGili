@@ -14,7 +14,7 @@ pub struct Snapshot<'a> {
     root: &'a Path,
     work: &'a Path,
     cache: &'a Path,
-    path: std::ffi::OsString,
+    toolchain: &'a Path,
     git_vars: &'a str,
 }
 
@@ -26,9 +26,18 @@ pub fn check(group: &str, mode: &str, snapshot: Option<&Snapshot<'_>>) -> Result
             for key in snapshot.git_vars.lines() {
                 command.env_remove(key);
             }
+            for (name, dir) in [
+                ("PATH", "bin"),
+                #[cfg(target_os = "macos")]
+                ("DYLD_FALLBACK_LIBRARY_PATH", "lib"),
+            ] {
+                let existing = env::var_os(name);
+                let paths = std::iter::once(snapshot.toolchain.join(dir))
+                    .chain(existing.iter().flat_map(env::split_paths));
+                command.env(name, env::join_paths(paths)?);
+            }
             command
                 .current_dir(snapshot.work)
-                .env("PATH", &snapshot.path)
                 .env("CARGO_TARGET_DIR", snapshot.cache.join(group));
             if group == "mobile" {
                 command.env("CARGO_HOME", snapshot.root.join("outputs/mobile/toolchains/cargo"));
@@ -199,15 +208,12 @@ pub fn pre_push() -> Result<()> {
         run(sync.arg(snapshot.join("")).arg(&work))?;
         let cargo = output(Command::new("rustup").args(["which", "cargo"]).current_dir(&work))?;
         let cargo = PathBuf::from(String::from_utf8(cargo)?.trim());
-        let path = env::join_paths(
-            std::iter::once(cargo.parent().context("Missing cargo directory")?.to_owned())
-                .chain(env::split_paths(&env::var_os("PATH").unwrap_or_default())),
-        )?;
+        let toolchain = cargo.ancestors().nth(2).context("Missing Rust toolchain directory")?;
         let snapshot = Snapshot {
             root,
             work: &work,
             cache: &cache,
-            path,
+            toolchain,
             git_vars: &git_vars,
         };
         for mode in ["fmt", "clippy"] {

@@ -1,83 +1,30 @@
-#[cfg(unix)]
-use std::os::unix::ffi::OsStrExt;
+#[cfg(test)]
+use std::{fs, path::Path};
 use std::{
     ffi::CString,
-    fs,
-    path::Path,
-    ptr, thread,
+    thread,
     time::{Duration, Instant},
 };
 
 use libmpv2::{Mpv, events::Event};
 use libmpv2_sys as sys;
 use media_core::playback::{
-    Enhancement, EnhancementPipeline as Pipeline, EnhancementState, EnhancementTier, PerformanceMonitor,
-    SuperResolution, VideoCapabilities as Capabilities, FrameBackend, HdrOutput,
+    Enhancement, EnhancementPipeline as Pipeline, EnhancementState, FrameBackend, HdrOutput,
+    PerformanceMonitor, SuperResolution, VideoCapabilities as Capabilities,
 };
+#[cfg(any(target_os = "macos", test))]
+use media_core::playback::EnhancementTier;
+#[cfg(test)]
+use media_mpv::shaders::{ART, ART_FRAGMENT, CAS, CFL, DEBAND, FSRCNNX, stages};
+#[cfg(any(target_os = "macos", test))]
+pub(super) use media_mpv::shaders::{MEDIUM, RESTORE_M, RESTORE_S, SMALL};
+use media_mpv::shaders::{apply_glsl_shaders, shader_cpath, stage_pipeline};
 use tempfile::TempDir;
 
 #[cfg(target_os = "macos")]
 use super::macos::{Anime4k, Mode, Prepared};
 use super::check;
 use crate::playback::dimensions;
-
-type Shader = (&'static str, &'static [u8]);
-
-macro_rules! shader {
-    ($path:literal) => {
-        ($path, include_bytes!(concat!("shaders/", $path)) as &[u8])
-    };
-}
-
-pub(super) const SMALL: Shader = shader!("Anime4K_Upscale_CNN_x2_S.glsl");
-pub(super) const MEDIUM: Shader = shader!("Anime4K_Upscale_CNN_x2_M.glsl");
-pub(super) const RESTORE_S: Shader = shader!("Anime4K_Restore_CNN_Soft_S.glsl");
-pub(super) const RESTORE_M: Shader = shader!("Anime4K_Restore_CNN_M.glsl");
-const FSRCNNX: Shader = shader!("fsrcnnx/FSRCNNX_x2_8-0-4-1.glsl");
-const CAS: Shader = shader!("CAS.glsl");
-const DEBAND: Shader = shader!("Deband.glsl");
-const CFL: Shader = shader!("CfL_Prediction.glsl");
-const ART: Shader = shader!("ArtCNN_C4F16.glsl");
-
-const ART_FRAGMENT: Shader = shader!("ArtCNN_C4F16_Fragment.glsl");
-
-fn stages(pipeline: Pipeline, compute: bool) -> &'static [Shader] {
-    use SuperResolution::*;
-
-    match pipeline {
-        Pipeline::Anime4kRestore(plan) => match (plan.tier, plan.upscale) {
-            (EnhancementTier::Performance, false) => &[RESTORE_S],
-            (EnhancementTier::Quality, false) => &[RESTORE_M],
-            (EnhancementTier::Performance, true) => &[RESTORE_S, SMALL],
-            (EnhancementTier::Quality, true) => &[RESTORE_M, MEDIUM],
-        },
-        Pipeline::Cas => &[CAS],
-        Pipeline::CasDeband => &[DEBAND, CAS],
-        Pipeline::CasCflDeband => &[DEBAND, CAS, CFL],
-        Pipeline::Anime4kSCfl => &[CFL, SMALL],
-        Pipeline::Anime4kMCfl => &[CFL, MEDIUM],
-        Pipeline::FsrcnnxCfl => &[CFL, FSRCNNX],
-        Pipeline::ArtCnnCfl if compute => &[CFL, ART],
-        Pipeline::ArtCnnCfl => &[CFL, ART_FRAGMENT],
-        Pipeline::Preset(ArtCnnC4F16) if compute => &[ART],
-        Pipeline::Preset(ArtCnnC4F16) => &[ART_FRAGMENT],
-        Pipeline::Preset(Fsr) => &[shader!("fsr/FSR_EASU.glsl"), shader!("fsr/FSR_RCAS.glsl")],
-        Pipeline::Preset(Fsrcnnx) => &[FSRCNNX],
-        Pipeline::Preset(Anime4kS) => &[SMALL],
-        Pipeline::Preset(Anime4kM) => &[MEDIUM],
-        Pipeline::Preset(Off | Apple | Automatic | Eco | ClassicAnime(_))
-        | Pipeline::Bilinear
-        | Pipeline::D3d11
-        | Pipeline::Spatial(_)
-        | Pipeline::MetalFsr
-        | Pipeline::MetalCas(_)
-        | Pipeline::MetalFsrcnnx
-        | Pipeline::MetalArtCnn
-        | Pipeline::MetalAnime4kRestore(_)
-        | Pipeline::MetalAnime4kS
-        | Pipeline::MetalAnime4kM => &[],
-    }
-}
 
 struct Shaders {
     directory: TempDir,
@@ -104,43 +51,10 @@ impl Shaders {
         pipeline: Pipeline,
         compute: bool,
     ) -> Result<Vec<CString>, String> {
-        let write = |name: &str, bytes: &[u8]| -> std::io::Result<_> {
-            let path = directory.path().join(name);
-            if !path.exists() {
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::write(&path, bytes)?;
-            }
-            Ok(path)
-        };
-        let notices: &[Shader] = match pipeline {
-            Pipeline::FsrcnnxCfl | Pipeline::Preset(SuperResolution::Fsrcnnx) => {
-                &[shader!("fsrcnnx/COPYING"), shader!("fsrcnnx/COPYING.LESSER")]
-            }
-            Pipeline::Preset(SuperResolution::Fsr) => &[shader!("fsr/LICENSE.AMD")],
-            Pipeline::Cas | Pipeline::CasDeband | Pipeline::CasCflDeband => &[shader!("LICENSE.CAS")],
-            _ => &[],
-        };
-        for &(name, bytes) in notices {
-            write(name, bytes).map_err(|e| e.to_string())?;
-        }
-        let mut paths = Vec::new();
-        if let Pipeline::Anime4kRestore(plan) = pipeline
-            && let Some([w, h]) = plan.downscale
-        {
-            let name = format!("resize-{w}x{h}.glsl");
-            let shader = format!(
-                "//!HOOK MAIN\n//!BIND HOOKED\n//!WIDTH {w}\n//!HEIGHT {h}\nvec4 hook() {{ return HOOKED_tex(HOOKED_pos); }}\n"
-            );
-            let path = write(&name, shader.as_bytes()).map_err(|e| e.to_string())?;
-            paths.push(shader_path(&path)?);
-        }
-        for &(name, bytes) in stages(pipeline, compute) {
-            let path = write(name, bytes).map_err(|e| e.to_string())?;
-            paths.push(shader_path(&path)?);
-        }
-        Ok(paths)
+        stage_pipeline(directory.path(), pipeline, compute)?
+            .iter()
+            .map(|path| shader_cpath(path))
+            .collect()
     }
 
     fn drain_errors(&self) -> bool {
@@ -1085,40 +999,8 @@ pub(super) fn configure_color(mpv: &Mpv, pq: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn shader_path(path: &Path) -> Result<CString, String> {
-    #[cfg(unix)]
-    let bytes = path.as_os_str().as_bytes();
-    #[cfg(windows)]
-    let bytes = path.to_str().ok_or("播放器无法识别 shader 路径")?.as_bytes();
-    CString::new(bytes).map_err(|error| error.to_string())
-}
-
 fn submit(mpv: &Mpv, paths: &[CString]) -> Result<(), String> {
-    let mut values: Vec<_> = paths
-        .iter()
-        .map(|path| sys::mpv_node {
-            u: sys::mpv_node__bindgen_ty_1 { string: path.as_ptr().cast_mut() },
-            format: sys::mpv_format_MPV_FORMAT_STRING,
-        })
-        .collect();
-    let mut list = sys::mpv_node_list {
-        num: values.len() as i32,
-        values: values.as_mut_ptr(),
-        keys: ptr::null_mut(),
-    };
-    let mut node = sys::mpv_node {
-        u: sys::mpv_node__bindgen_ty_1 { list: &mut list },
-        format: sys::mpv_format_MPV_FORMAT_NODE_ARRAY,
-    };
-    check(unsafe {
-        sys::mpv_set_property(
-            mpv.ctx.as_ptr(),
-            c"glsl-shaders".as_ptr(),
-            sys::mpv_format_MPV_FORMAT_NODE,
-            ptr::from_mut(&mut node).cast(),
-        )
-    })?;
-    Ok(())
+    apply_glsl_shaders(mpv, paths)
 }
 
 #[cfg(test)]

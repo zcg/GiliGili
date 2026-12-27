@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
@@ -41,7 +42,8 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
     private static native void control(long handle, int command, long value);
     private static native String poll(long handle);
 
-    private static final int CLOSE = 0, PAUSE = 1, SEEK = 2, RATE = 3, VOLUME = 4;
+    private static final int CLOSE = 0, PAUSE = 1, SEEK = 2, RATE = 3, VOLUME = 4, AUDIO_DELAY = 5, RESIZE = 6;
+    private static final int AUDIO_DELAY_MIN_MS = -2000, AUDIO_DELAY_MAX_MS = 2000;
     private static final Commands COMMANDS = new Commands.Builder().addAll(COMMAND_PLAY_PAUSE,
             COMMAND_PREPARE, COMMAND_RELEASE, COMMAND_SET_VIDEO_SURFACE, COMMAND_SET_VOLUME,
             COMMAND_SET_SPEED_AND_PITCH, COMMAND_GET_CURRENT_MEDIA_ITEM,
@@ -162,11 +164,13 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
     private AudioFocusState audioFocus = AudioFocusState.UNFOCUSED;
     private EngineState engine = EngineState.Idle.INSTANCE;
     private OutputTarget output = OutputTarget.None.INSTANCE;
+    private int surfaceWidth, surfaceHeight;
     private long surfaceGeneration;
     private boolean background, playing, first, seekable;
     private long position, duration, buffered;
     private int state = STATE_IDLE;
     private float volume;
+    private int audioDelayMs;
     private PlaybackParameters speed;
     private VideoSize size = VideoSize.UNKNOWN;
     private String ca;
@@ -182,8 +186,12 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
         }
     }
 
+    static int clampAudioDelayMs(int ms) {
+        return Math.max(AUDIO_DELAY_MIN_MS, Math.min(AUDIO_DELAY_MAX_MS, ms));
+    }
+
     MpvPlayer(Context app, VideoSurface.Source source, int candidate, long position,
-              boolean playing, float rate, float volume) {
+              boolean playing, float rate, float volume, int audioDelayMs) {
         super(Looper.getMainLooper());
         context = app;
         this.source = source;
@@ -192,6 +200,7 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
         this.playing = playing;
         this.speed = new PlaybackParameters(rate);
         this.volume = volume;
+        this.audioDelayMs = clampAudioDelayMs(audioDelayMs);
         audio = app.getSystemService(AudioManager.class);
         focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(new android.media.AudioAttributes.Builder()
@@ -339,7 +348,15 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
                     .put("ca", ca).put("position", source.live() ? 0 : position).put("paused", paused)
                     .put("buffer", new JSONObject().put("mib", source.output().mib()).put("seconds", source.output().seconds()))
                     .put("volumeGainDb", source.output().gainDb())
+                    .put("audioDelayMs", audioDelayMs)
+                    .put("hardware", source.output().hardwareDecode())
+                    .put("superResolution", source.output().superResolution())
+                    .put("hdr", source.output().hdr())
+                    .put("shaderDir", new File(context.getCacheDir(), "mpv-shaders").getPath())
                     .put("rate", Math.round(speed.speed * 100)).put("volume", Math.round(volume * 100));
+            if (!source.audioOnly() && surfaceWidth > 0 && surfaceHeight > 0) {
+                request.put("surfaceSize", new JSONArray().put(surfaceWidth).put(surfaceHeight));
+            }
             long opened = open(targetSurface, request.toString());
             if (opened == 0) main.post(this::fail);
             else {
@@ -409,10 +426,28 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
     String decoder() { return snapshot.isNull("decoder") ? "" : snapshot.optString("decoder"); }
     String audioDecoder() { return snapshot.isNull("audioCodec") ? "" : snapshot.optString("audioCodec"); }
     long dropped() { return snapshot.optLong("droppedFrames"); }
+    double sourceFps() { return snapshot.isNull("sourceFps") ? 0 : snapshot.optDouble("sourceFps", 0); }
+    String dynamicRange() { return snapshot.isNull("range") ? "" : snapshot.optString("range"); }
+    boolean isHdr() {
+        String range = snapshot.isNull("range") ? "" : snapshot.optString("range");
+        return "pq".equals(range) || "hlg".equals(range) || "dv".equals(range);
+    }
+
+    static long packSize(int width, int height) {
+        return (((long) Math.max(0, width)) << 32) | (Math.max(0, height) & 0xffffffffL);
+    }
+
+    private void notifySurfaceSize(int width, int height) {
+        surfaceWidth = Math.max(0, width);
+        surfaceHeight = Math.max(0, height);
+        if (engine instanceof EngineState.Running running && surfaceWidth > 0 && surfaceHeight > 0) {
+            control(running.handle, RESIZE, packSize(surfaceWidth, surfaceHeight));
+        }
+    }
 
     void statistics(Map<String, Object> out) {
         for (String field : List.of("videoCodec", "audioCodec", "sourceFps", "primaries", "range",
-                "channels", "sampleRate", "videoBitrate", "audioBitrate", "bitDepth", "bufferMs")) {
+                "channels", "sampleRate", "videoBitrate", "audioBitrate", "bitDepth", "bufferMs", "decoderKind")) {
             if (!snapshot.isNull(field)) out.put(field, snapshot.opt(field));
         }
     }
@@ -463,6 +498,15 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
         }
         applyPlayback();
         return Futures.immediateVoidFuture();
+    }
+
+    void setAudioDelayMs(int ms) {
+        int clamped = clampAudioDelayMs(ms);
+        if (audioDelayMs == clamped) return;
+        audioDelayMs = clamped;
+        if (engine instanceof EngineState.Running running) {
+            control(running.handle, AUDIO_DELAY, audioDelayMs);
+        }
     }
 
     private void detach() {
@@ -532,6 +576,11 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
         if (!(output instanceof OutputTarget.Holder current) || current.holder() != target) return;
         if (current.surface() != null) detach();
         ++surfaceGeneration;
+        Rect frame = target.getSurfaceFrame();
+        if (frame != null && frame.width() > 0 && frame.height() > 0) {
+            surfaceWidth = frame.width();
+            surfaceHeight = frame.height();
+        }
         output = new OutputTarget.Holder(target, target.getSurface());
         start();
     }
@@ -539,12 +588,18 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
     @Override public void surfaceDestroyed(SurfaceHolder target) {
         if (output instanceof OutputTarget.Holder current && current.holder() == target) detach();
     }
-    @Override public void surfaceChanged(SurfaceHolder target, int format, int w, int h) {}
+    @Override public void surfaceChanged(SurfaceHolder target, int format, int w, int h) {
+        if (output instanceof OutputTarget.Holder current && current.holder() == target) {
+            notifySurfaceSize(w, h);
+        }
+    }
 
     @Override public void onSurfaceTextureAvailable(SurfaceTexture target, int width, int height) {
         if (!(output instanceof OutputTarget.Texture current)) return;
         if (current.surface() != null) detach();
         ++surfaceGeneration;
+        surfaceWidth = Math.max(0, width);
+        surfaceHeight = Math.max(0, height);
         output = new OutputTarget.Texture(current.view(), new Surface(target));
         start();
     }
@@ -552,7 +607,11 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
         if (output instanceof OutputTarget.Texture) detach();
         return true;
     }
-    @Override public void onSurfaceTextureSizeChanged(SurfaceTexture target, int width, int height) {}
+    @Override public void onSurfaceTextureSizeChanged(SurfaceTexture target, int width, int height) {
+        if (output instanceof OutputTarget.Texture) {
+            notifySurfaceSize(width, height);
+        }
+    }
     @Override public void onSurfaceTextureUpdated(SurfaceTexture target) {}
 
     @Override protected ListenableFuture<?> handleRelease() {

@@ -42,12 +42,17 @@ fn phone_settings_switch_commits_once_and_restores_saved_state() -> Result<(), S
     assert!(!Preferences::load().map_err(|_| "load autoplay")?.autoplay);
     key(&mut ui, "down")?;
     key(&mut ui, "ok")?;
+    assert_eq!(
+        ui.screen().accessibility_state(muted)?.checked,
+        Some(Checked::False)
+    );
+    ui.press(muted)?;
     ui.wait_until("saved mute", Duration::from_secs(4), |s| {
         s.accessibility_state(muted)
             .is_ok_and(|a| a.checked == Some(Checked::True))
     })?;
     assert!(Preferences::load().map_err(|_| "load mute")?.muted);
-    key(&mut ui, "back")?;
+    ui.back()?;
     ui.press("id:mine-settings")?;
     expect(&mut ui, autoplay)?;
     assert_eq!(
@@ -63,8 +68,8 @@ fn phone_settings_switch_commits_once_and_restores_saved_state() -> Result<(), S
         s.accessibility_state(muted)
             .is_ok_and(|a| a.checked == Some(Checked::False))
     })?;
-    key(&mut ui, "down")?;
-    open_setting(&mut ui, "id:settings-feed")?;
+    ui.press("id:settings-content")?;
+    ui.press("id:settings-feed")?;
     let keep = "label:刷新时保留推荐";
     expect(&mut ui, keep)?;
     let before = ui
@@ -79,38 +84,9 @@ fn phone_settings_switch_commits_once_and_restores_saved_state() -> Result<(), S
     })?;
     let prefs = Preferences::load().map_err(|_| "load recommendations")?;
     assert_eq!(prefs.feed.keep_on_refresh, before == Checked::False);
-    key(&mut ui, "back")?;
-    ui.press("id:settings-viewing")?;
-    ui.press("id:settings-cat-2")?;
-    let target = "id:settings-dm-colored";
-    for _ in 0..40 {
-        if ui
-            .screen()
-            .accessibility_state("id:settings-dm-scroll")
-            .is_ok_and(|a| a.selected)
-        {
-            break;
-        }
-        key(&mut ui, "down")?;
-    }
-    for _ in 0..3 {
-        key(&mut ui, "right")?;
-    }
-    ui.wait_until(
-        "keyboard reaches last switch",
-        Duration::from_secs(2),
-        |s| {
-            s.accessibility_state(target).is_ok_and(|a| a.selected)
-                && s.layout(target)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|l| !l.clipped && !l.hidden)
-        },
-    )?;
-    key(&mut ui, "back")?;
-    ui.press("id:mine-settings")?;
-    key(&mut ui, "down")?;
-    open_setting(&mut ui, "id:settings-navigation")?;
+    ui.back()?;
+    ui.press("id:settings-cat-1")?;
+    ui.press("id:settings-navigation")?;
     expect(&mut ui, "text:启动时打开")?;
     assert!(ui.screen().id("id:nav-tab-1").is_err());
     ui.press("text:热门")?;

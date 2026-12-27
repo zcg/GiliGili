@@ -71,6 +71,7 @@ impl Search {
             }
         }
         self.tabs.with(|tabs| {
+            let voice = self.can_voice_search();
             if self.shell.policy().is_tablet() && self.history.with_untracked(Vec::is_empty) {
                 let visible = tabs.strip_prefix(&[Tab::History]).unwrap_or(tabs);
                 let current = if tab == Tab::History {
@@ -78,9 +79,9 @@ impl Search {
                 } else {
                     Some(tab)
                 };
-                return step(focus, key, current, n, visible);
+                return step(focus, key, current, n, visible, voice);
             }
-            step(focus, key, Some(tab), n, tabs)
+            step(focus, key, Some(tab), n, tabs, voice)
         })
     }
 
@@ -154,12 +155,28 @@ impl Search {
                         .element_ref(&self.input)
                         .test_id("search-input")
                         .auto_focus(self.auto_focus())
-                        .disabled(move || self.confirm.get() || self.pending.get())
+                        .disabled(move || {
+                            self.confirm.get() || self.pending.get() || self.listening.get()
+                        })
                         .value(move || self.term.get())
                         .on_focus(move || self.focused.set(Item::Field))
                         .on_change(move |s: &str| self.edit(s))
                         .on_submit(move |s: &str| self.submit(s)),
-                    ),
+                    )
+                    .children(self.can_voice_search().then(|| {
+                        chrome::toolbar_button(
+                            ctx,
+                            MICROPHONE,
+                            "语音搜索",
+                            move || self.active(Item::Voice),
+                            move || self.listening.get(),
+                            move || {
+                                self.shell.note_touch_input();
+                                self.activate(Item::Voice);
+                            },
+                        )
+                        .test_id("search-voice")
+                    })),
             ),
             chrome::actions().child(ctx.get_untracked().is_tablet().then(|| {
                 chrome::actions()
@@ -216,11 +233,17 @@ impl Search {
                             .max_w(px(1120.))
                             .gap(px(12.))
                             .child(when(
-                                move || self.pending.get() || !self.error.get().is_empty(),
+                                move || {
+                                    self.listening.get()
+                                        || self.pending.get()
+                                        || !self.error.get().is_empty()
+                                },
                                 move || {
                                     label(
                                         move || {
-                                            if self.pending.get() {
+                                            if self.listening.get() {
+                                                "正在聆听…".into()
+                                            } else if self.pending.get() {
                                                 "正在处理…".into()
                                             } else {
                                                 self.error.get()

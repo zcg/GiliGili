@@ -6,8 +6,7 @@ use gpui_kit::{
     assets::IconName,
     base::input::InputState,
     component::{
-        ActiveTheme, Disableable, Sizable,
-        button::{Button, ButtonVariants},
+        ActiveTheme, Disableable,
         menu::{DropdownMenu, PopupMenuItem},
     },
     div,
@@ -46,9 +45,10 @@ impl SettingsView {
     pub(crate) fn cache_path_controls(&self, cx: &Context<Self>) -> (Div, Div) {
         let editor = &self.maintenance.cache_path;
         let root = downloads::global(cx).read(cx).root().cloned();
-        let location = root
-            .as_ref()
-            .map_or_else(|error| (*error).to_owned(), |path| path.display().to_string());
+        let (location, full) = match &root {
+            Ok(path) => (ui::export::display_path(path), path.display().to_string()),
+            Err(error) => ((*error).to_owned(), (*error).to_owned()),
+        };
         let root = root.ok();
         let weak = cx.weak_entity();
         let customized = self.settings.offline_cache_path.is_some();
@@ -88,14 +88,14 @@ impl SettingsView {
         let actions = ui::settings::action_flow()
             .justify_end()
             .child(
-                hint(location.clone(), cx)
+                hint(location, cx)
                     .id("cache-location")
                     .font_family(cx.theme().mono_font_family.clone())
                     .max_w(rems(20.))
                     .whitespace_nowrap()
                     .text_ellipsis_middle()
                     .managed_tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(location.clone()).build(window, cx)
+                        gpui_kit::component::tooltip::Tooltip::new(full.clone()).build(window, cx)
                     }),
             )
             .child(
@@ -119,10 +119,7 @@ impl SettingsView {
                         ),
                     )
                     .child(
-                        Button::new("cancel-cache-path")
-                            .secondary()
-                            .outline()
-                            .small()
+                        crate::controls::secondary_button("cancel-cache-path")
                             .label("取消")
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.maintenance.cache_path.editing = false;
@@ -131,10 +128,7 @@ impl SettingsView {
                             })),
                     )
                     .child(
-                        Button::new("apply-cache-path")
-                            .secondary()
-                            .outline()
-                            .small()
+                        crate::controls::secondary_button("apply-cache-path")
                             .label("应用路径")
                             .disabled(DataWork::busy(cx))
                             .on_click(cx.listener(|view, _, window, cx| {

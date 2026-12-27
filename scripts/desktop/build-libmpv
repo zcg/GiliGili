@@ -41,8 +41,10 @@ case $(uname -s) in
         ;;
     Linux)
         gl=disabled
+        export CFLAGS="${CFLAGS:-} -ffunction-sections -fdata-sections"
+        export CXXFLAGS="${CXXFLAGS:-} -ffunction-sections -fdata-sections"
         placebo+=(-Dvulkan=enabled -Dvk-proc-addr=enabled -Dglslang=enabled -Dprefer_static=true -Dvulkan-sdk="$prefix")
-        ffmpeg=(--enable-gnutls --enable-vaapi --enable-vdpau --enable-filter=scale_vaapi)
+        ffmpeg=(--optflags=-O2 --enable-gnutls --enable-vaapi --enable-vdpau --enable-filter=scale_vaapi)
         mpv=(-Dgpl=true -Ddrm=enabled -Dx11=enabled -Dvulkan=enabled
             -Dvdpau=enabled -Dvaapi=enabled
             -Dvaapi-drm=enabled -Dvaapi-x11=enabled -Dalsa=enabled -Dpulse=enabled -Dpipewire=disabled -Djack=disabled)
@@ -201,7 +203,7 @@ build dav1d --default-library=static -Denable_tools=false -Denable_tests=false
 
 if [[ $OSTYPE == linux* ]]; then
     cmake -S glslang -B glslang-build -G Ninja -DCMAKE_INSTALL_PREFIX="$prefix" \
-        -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
         -DENABLE_OPT=OFF -DENABLE_GLSLANG_BINARIES=OFF -DENABLE_HLSL=OFF -DGLSLANG_TESTS=OFF
     cmake --build glslang-build --parallel "$jobs" --target install
     export CFLAGS="${CFLAGS:-} -I$prefix/include" CXXFLAGS="${CXXFLAGS:-} -I$prefix/include"

@@ -745,7 +745,7 @@ impl DetailView {
                 .px(px(BUTTON_PAD))
                 .flex_none()
                 .child(icon)
-                .when(!compact, |button| button.child(label))
+                .when(!compact || (!fullscreen && count.is_none()), |button| button.child(label))
                 .when(!compact || !fullscreen, |button| {
                     button.children(count.map(|count| {
                         reaction_count(count, &visual.effect, rgb(self.palette.muted).into(), accent)

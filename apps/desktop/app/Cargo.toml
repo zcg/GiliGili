@@ -12,6 +12,7 @@ workspace = true
 
 [features]
 playback-test = ["app-ui/playback-test", "media-mpv-desktop/playback-test"]
+screenshots = ["playback-test", "app-ui/screenshots", "adapter/memory-soak"]
 driver = ["platform/driver"]
 memory-soak = ["adapter/memory-soak", "app-ui/memory-soak", "media-mpv-desktop/memory-soak"]
 

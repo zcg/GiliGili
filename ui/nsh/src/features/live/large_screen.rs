@@ -21,13 +21,23 @@ impl Room {
             anchor,
             title,
             back: has_parent,
-            width: if self.shell.tv { 330. } else { 270. },
+            width: if self.shell.tv {
+                if kind == LiveMenuKind::AudioDelay {
+                    380.
+                } else {
+                    330.
+                }
+            } else {
+                270.
+            },
             rows,
         }
         .view_with_row_height(
             self.shell.ui_ctx,
             (!self.shell.tv).then_some(match kind {
-                LiveMenuKind::Volume => self.shell.ui_ctx.get_untracked().sheet_row_height(),
+                LiveMenuKind::Volume | LiveMenuKind::AudioDelay => {
+                    self.shell.ui_ctx.get_untracked().sheet_row_height()
+                }
                 LiveMenuKind::Quality => 36.,
             }),
             body,

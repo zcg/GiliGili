@@ -12,6 +12,8 @@ use ui_model::messages as labels;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Item {
+    SystemNotifications,
+    NotificationPreview,
     Refresh,
     RefreshWords,
     Toggle(Toggle),
@@ -22,6 +24,13 @@ pub(super) enum Item {
 
 use Setting::Message;
 pub(super) const INBOX: &[Group] = &[
+    (
+        "本机系统通知",
+        &[
+            Message(Item::SystemNotifications),
+            Message(Item::NotificationPreview),
+        ],
+    ),
     ("主账号", &[Message(Item::Refresh)]),
     (
         labels::INTERACTION_REMINDERS,
@@ -51,6 +60,8 @@ pub(super) const WORDS: &[Group] = &[
 impl Item {
     pub(super) fn info(self) -> (&'static str, &'static str) {
         match self {
+            Self::SystemNotifications => ("settings-system-notifications", "开启系统消息通知"),
+            Self::NotificationPreview => ("settings-notification-preview", "通知显示消息正文"),
             Self::Refresh => ("settings-inbox-refresh", "刷新消息设置"),
             Self::RefreshWords => ("settings-words-refresh", "刷新消息屏蔽词"),
             Self::Add => ("settings-inbox-add", "添加消息屏蔽词"),
@@ -90,6 +101,8 @@ impl Item {
 
     pub(super) fn help(self) -> &'static str {
         match self {
+            Self::SystemNotifications => "有新私信、回复、@、点赞或系统通知时推送系统提醒。",
+            Self::NotificationPreview => "关闭后系统通知仅提示消息类型，不显示正文内容。",
             Self::Toggle(key) => Self::label(key).1,
             Self::Refresh => "设置保存在哔哩哔哩主账号，其他设备也会生效。",
             Self::RefreshWords => "屏蔽词保存在哔哩哔哩主账号，与本机评论和动态过滤相互独立。",
@@ -122,8 +135,9 @@ impl Panel {
         self.data.with(|s| s.as_ref()?.as_ref().ok().cloned())
     }
 
-    pub(super) fn available(self, item: Item) -> bool {
+    pub(super) fn available(self, item: Item, tv: bool) -> bool {
         match item {
+            Item::SystemNotifications | Item::NotificationPreview => !tv,
             Item::Refresh | Item::RefreshWords => true,
             Item::Toggle(key) => self.current().is_some_and(|s| s.toggle(key).is_some()),
             Item::Audience(key) => self.current().is_some_and(|s| s.audience(key).is_some()),
@@ -201,7 +215,8 @@ impl Editor {
                 | Overlay::Text(_)
                 | Overlay::Search
                 | Overlay::Rules
-                | Overlay::Feed,
+                | Overlay::Feed
+                | Overlay::ErrorLog,
             )
             | None => {}
         }
@@ -224,7 +239,7 @@ impl Editor {
                 }
                 panel.data.set(Some(result));
                 if let FocusArea::Item(Message(item)) = self.focus.get_untracked() {
-                    let target = Message(if panel.available(item) {
+                    let target = Message(if panel.available(item, self.shell.tv) {
                         item
                     } else {
                         fallback
@@ -237,6 +252,50 @@ impl Editor {
     }
 
     pub(super) fn message_item(self, item: Item) {
+        if item == Item::NotificationPreview {
+            let mut prefs = self.shell.preferences.get_untracked();
+            prefs.badges.notification_preview = !prefs.badges.notification_preview;
+            self.persist(prefs);
+            return;
+        }
+        if item == Item::SystemNotifications {
+            let mut prefs = self.shell.preferences.get_untracked();
+            if prefs.system_notifications {
+                prefs.system_notifications = false;
+                close_all_notifications();
+                set_badge(0);
+                self.persist(prefs);
+            } else {
+                if self.busy.get_untracked() {
+                    return;
+                }
+                self.busy.set(true);
+                self.message.set(String::new());
+                let scope = Owner::current();
+                self.save.start(async move {
+                    let permission = request_notification_permission().await;
+                    if !scope.is_live() {
+                        return;
+                    }
+                    self.busy.set(false);
+                    match permission {
+                        nsh_core::notifications::NotificationPermission::Granted
+                        | nsh_core::notifications::NotificationPermission::Default => {
+                            let mut next = self.shell.preferences.get_untracked();
+                            next.system_notifications = true;
+                            self.persist(next);
+                        }
+                        nsh_core::notifications::NotificationPermission::Denied => {
+                            self.message.set("请在系统设置中开启通知权限".into());
+                        }
+                        nsh_core::notifications::NotificationPermission::Unavailable => {
+                            self.message.set("当前设备不支持系统通知".into());
+                        }
+                    }
+                });
+            }
+            return;
+        }
         let panel = self.messages;
         if matches!(item, Item::Refresh | Item::RefreshWords) {
             if panel
@@ -382,7 +441,12 @@ impl Editor {
                     panel.remove.set(Some(text.clone()));
                 }
             }
-            Item::Toggle(_) | Item::Add | Item::Refresh | Item::RefreshWords => {}
+            Item::SystemNotifications
+            | Item::NotificationPreview
+            | Item::Toggle(_)
+            | Item::Add
+            | Item::Refresh
+            | Item::RefreshWords => {}
         }
     }
 
@@ -444,5 +508,26 @@ impl Editor {
                 )
             }
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_notification_settings_are_hidden_on_tv_and_visible_on_mobile() {
+        assert_eq!(
+            Item::SystemNotifications.info(),
+            ("settings-system-notifications", "开启系统消息通知")
+        );
+        assert_eq!(
+            Item::NotificationPreview.info(),
+            ("settings-notification-preview", "通知显示消息正文")
+        );
+        assert!(INBOX.iter().any(|(_, items)| {
+            items.contains(&Message(Item::SystemNotifications))
+                && items.contains(&Message(Item::NotificationPreview))
+        }));
     }
 }

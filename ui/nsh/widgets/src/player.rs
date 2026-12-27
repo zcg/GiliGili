@@ -84,11 +84,12 @@ fn hud_target(
     .on_press(on_press)
 }
 
-pub fn floating_pill_button(
+pub fn floating_icon_button(
     ctx: Memo<impl ControlContext>,
     glyph: &'static str,
     name: &'static str,
     focused: impl Fn() -> bool + Copy + 'static,
+    active: impl Fn() -> bool + Copy + 'static,
     on_press: impl Fn() + 'static,
 ) -> View {
     let size = move || px(ctx.get().controls().scale.button.max(44.));
@@ -97,7 +98,7 @@ pub fn floating_pill_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .rounded(px(100.))
+        .rounded_full()
         .bg(floating_btn_bg())
         .hover(|s| s.bg(rgb(0x292e34).opacity(0.86)))
         .active(|s| s.bg(rgb(PRESSED)))
@@ -105,17 +106,36 @@ pub fn floating_pill_button(
         .border_color(move || {
             if shows_focus(ctx.get(), focused()) {
                 tokens::FOCUS_RING.rgba()
+            } else if active() {
+                tokens::PLAYER_ACCENT.rgba().opacity(0.45)
             } else {
                 rgb(0xffffff).opacity(0.14)
             }
         })
         .role(AccessibilityRole::Button)
+        .accessibility_state(move || selection(shows_focus(ctx.get(), focused()) || active()))
         .label(name)
         .tooltip(icon_hint(name))
         .on_press(on_press)
         .child(dynamic(move || {
-            icon(glyph, ctx.get().controls().scale.icon, || rgb(INK))
+            icon(glyph, ctx.get().controls().scale.icon, move || {
+                if active() {
+                    tokens::PLAYER_ACCENT.rgba()
+                } else {
+                    rgb(INK)
+                }
+            })
         }))
+}
+
+pub fn floating_pill_button(
+    ctx: Memo<impl ControlContext>,
+    glyph: &'static str,
+    name: &'static str,
+    focused: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> View {
+    floating_icon_button(ctx, glyph, name, focused, || false, on_press)
 }
 
 pub fn floating_back_button(

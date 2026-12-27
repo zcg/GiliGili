@@ -41,6 +41,8 @@ impl Manager {
         let notice = move || {
             if self.waiting_for_wifi.get() {
                 Some("仅 Wi-Fi 下载已开启，等待 Wi-Fi 连接")
+            } else if running() && self.shell.background_download {
+                Some("支持后台继续下载")
             } else if running() {
                 Some("离开应用会暂停下载")
             } else {
@@ -110,6 +112,145 @@ impl Manager {
         self.modal.set(ManagerModal::Confirm(confirmation));
     }
 
+    pub(super) fn batch_bar(self) -> View {
+        let ctx = self.shell.ui_ctx;
+        let has_selected = move || self.selected.with(|s| !s.is_empty());
+        let has_complete = move || !self.selected_complete_keys(false).is_empty();
+        let has_complete_video = move || !self.selected_complete_keys(true).is_empty();
+        let busy = move || self.work.get().is_busy();
+        view()
+            .test_id("downloads-batch-bar")
+            .flex_none()
+            .px(px(tokens::space::MD))
+            .py(px(tokens::space::SM))
+            .gap(px(tokens::space::XS))
+            .bg(tokens::CHROME)
+            .border_b_1()
+            .border_color(tokens::hairline)
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(tokens::space::SM))
+                    .child(
+                        button(
+                            ctx,
+                            None,
+                            move || {
+                                if self.all_selected() {
+                                    "取消全选"
+                                } else {
+                                    "全选"
+                                }
+                            },
+                            ButtonVariant::Subtle,
+                            || false,
+                            || false,
+                            move || !busy(),
+                            move || {
+                                self.shell.note_touch_input();
+                                self.toggle_select_all();
+                            },
+                        )
+                        .test_id("downloads-select-all"),
+                    )
+                    .child(
+                        text(move || format!("已选 {} 项", self.selected.with(HashSet::len)))
+                            .text_size(move || px(TypeScale::for_distance(ctx.get().distance).meta))
+                            .text_color(tokens::MUTED)
+                            .flex_1(),
+                    )
+                    .child(
+                        button(
+                            ctx,
+                            None,
+                            "完成",
+                            ButtonVariant::Subtle,
+                            || false,
+                            || false,
+                            move || !busy(),
+                            move || {
+                                self.shell.note_touch_input();
+                                self.exit_select();
+                            },
+                        )
+                        .test_id("downloads-select-done"),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(tokens::space::XS))
+                    .child(
+                        button(
+                            ctx,
+                            None,
+                            "批量更新弹幕",
+                            ButtonVariant::Subtle,
+                            || false,
+                            || false,
+                            move || !busy() && has_complete(),
+                            move || {
+                                self.shell.note_touch_input();
+                                let keys = self.selected_complete_keys(false);
+                                self.batch_update(keys, UpdateKind::Danmaku);
+                            },
+                        )
+                        .test_id("downloads-batch-danmaku"),
+                    )
+                    .child(
+                        button(
+                            ctx,
+                            None,
+                            "批量更新字幕与分段",
+                            ButtonVariant::Subtle,
+                            || false,
+                            || false,
+                            move || !busy() && has_complete_video(),
+                            move || {
+                                self.shell.note_touch_input();
+                                let keys = self.selected_complete_keys(true);
+                                self.batch_update(keys, UpdateKind::PlayInfo);
+                            },
+                        )
+                        .test_id("downloads-batch-play-info"),
+                    )
+                    .child(
+                        button(
+                            ctx,
+                            None,
+                            "更多更新",
+                            ButtonVariant::Subtle,
+                            || false,
+                            || false,
+                            move || !busy() && has_complete(),
+                            move || {
+                                self.shell.note_touch_input();
+                                self.offer_batch_updates();
+                            },
+                        )
+                        .test_id("downloads-batch-more-update"),
+                    )
+                    .child(
+                        button(
+                            ctx,
+                            None,
+                            "批量删除",
+                            ButtonVariant::Destructive,
+                            || false,
+                            || false,
+                            move || !busy() && has_selected(),
+                            move || {
+                                self.shell.note_touch_input();
+                                self.confirm_batch_delete();
+                            },
+                        )
+                        .test_id("downloads-batch-delete"),
+                    ),
+            )
+    }
+
     pub(super) fn list(self) -> impl IntoElement {
         let ctx = self.shell.ui_ctx;
         downloads::tasks(
@@ -158,6 +299,10 @@ impl Manager {
                                 String::new()
                             },
                             cover: row.cover.as_ref().map(|c| c.uri().to_owned()),
+                            selected: self
+                                .selecting
+                                .get()
+                                .then(|| self.selected.with(|s| s.contains(&row.key))),
                         }
                     })
                 });

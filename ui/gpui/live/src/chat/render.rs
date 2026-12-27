@@ -262,7 +262,8 @@ impl LiveView {
                             medals_open,
                             palette,
                         )
-                        .rounded(px(6.))
+                        .h(ui::CONTROL_HEIGHT)
+                        .rounded(px(ui::CONTROL_RADIUS_PX))
                         .icon(IconName::Medal)
                         .tooltip("粉丝勋章")
                         .accessibility_label(worn.map_or_else(
@@ -281,12 +282,9 @@ impl LiveView {
                         })),
                     )
                     .child(
-                        Button::new("live-send")
-                            .small()
+                        ui::action_button("live-send")
                             .primary()
-                            .rounded(px(6.))
                             .min_w(ui::rem(60.))
-                            .h(ui::rem(26.))
                             .label(if state.send.is_some() {
                                 "发送中"
                             } else if state.send_confirmation.is_some() {
@@ -339,7 +337,7 @@ impl LiveView {
                             .bg(palette.soft_fill(0.15))
                             .text_color(rgb(palette.selection_ink()))
                     })
-                    .icon(IconName::Heart)
+                    .icon(Icon::new(IconName::Heart).size(ui::rem(18.)))
                     .on_click(cx.listener(|view, event, window, cx| {
                         focus_after_pointer(event, &view.focus, window, cx);
                         view.like_room(window, cx);

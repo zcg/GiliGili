@@ -79,7 +79,12 @@ impl Tail {
     }
 }
 
-fn feed(style: Style, rows: Memo<Rows>, tail: Signal<Tail>) -> View {
+fn feed(
+    style: Style,
+    rows: Memo<Rows>,
+    tail: Signal<Tail>,
+    send: impl Fn(Action) + Copy + 'static,
+) -> View {
     let visible = computed(move || tail.with(|t| t.visible(|| rows.get())));
     let scroll = element_ref();
     effect(move || {
@@ -96,9 +101,16 @@ fn feed(style: Style, rows: Memo<Rows>, tail: Signal<Tail>) -> View {
             });
             dynamic(move || {
                 let row = current.get()?;
+                let key = row.key;
                 Some(
                     line()
                         .items_start()
+                        .rounded(px(4.))
+                        .role(AccessibilityRole::Button)
+                        .bind_test_id(move || format!("live-row-{key}"))
+                        .on_press(move || send(Action::Message(key)))
+                        .on_long_press(move || send(Action::Message(key)))
+                        .on_context_menu(move |_: &ContextMenuEvent| send(Action::Message(key)))
                         .child(message(&row, style.get().typography.body)),
                 )
             })
@@ -342,8 +354,16 @@ fn composer(
         .min_w_0()
         .h(px(36.))
         .px(px(9.))
-        .rounded(px(6.))
-        .bg(INPUT)
+        .rounded(px(radius::SM))
+        .bg(CHROME)
+        .border(move || px(1. / pixel_ratio().max(1.)))
+        .border_color(move || {
+            if draft.focused.get() {
+                ACCENT.rgba()
+            } else {
+                BORDER.rgba()
+            }
+        })
         .text_color(INK)
         .text_size(px(14.))
         .placeholder_color(Hsla::from(MUTED.rgba()))
@@ -524,7 +544,7 @@ pub fn chat_panel(
                             )
                         },
                     )
-                    .otherwise(move || feed(style, rows, tail)),
+                    .otherwise(move || feed(style, rows, tail, send)),
                 )
                 .child(composer(style, compose, draft, send)),
             Tab::Online | Tab::Rank => view().flex_1().min_h_0().child(dynamic(move || {
@@ -532,19 +552,22 @@ pub fn chat_panel(
                 let mut body = view().flex_1().min_h_0();
                 if tab.get() == Tab::Rank {
                     body = body.child(
-                        line().flex_wrap().children(
-                            [(1, "日榜"), (2, "周榜"), (3, "月榜")]
-                                .into_iter()
-                                .map(|(i, s)| {
-                                    controls::check_button(
-                                        style,
-                                        s,
-                                        || false,
-                                        move || rank.period == i,
-                                        || true,
-                                        move || send(Action::Rank(i)),
-                                    )
-                                }),
+                        view().flex_none().px(px(8.)).py(px(6.)).child(
+                            controls::SegmentedControl::new()
+                                .equal_width(true)
+                                .full_width(true)
+                                .view(
+                                    style,
+                                    vec![
+                                        controls::SegmentedItem::new("日榜"),
+                                        controls::SegmentedItem::new("周榜"),
+                                        controls::SegmentedItem::new("月榜"),
+                                    ],
+                                    move || rank.period.checked_sub(1),
+                                    |_| false,
+                                    || true,
+                                    move |index| send(Action::Rank(index + 1)),
+                                ),
                         ),
                     );
                 }

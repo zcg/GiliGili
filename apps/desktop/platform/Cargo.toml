@@ -10,6 +10,11 @@ workspace = true
 
 [features]
 driver = ["gpui-kit/driver"]
+screenshots = [
+    "objc2-app-kit/NSAccessibilityProtocols",
+    "objc2-app-kit/NSAccessibilityElement",
+    "objc2-app-kit/NSAccessibilityConstants",
+]
 
 [dependencies]
 app-core.workspace = true

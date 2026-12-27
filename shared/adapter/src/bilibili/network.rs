@@ -140,7 +140,7 @@ impl From<serde_json::Error> for HttpError {
 pub(super) struct Transport {
     pub(super) guest: Option<Arc<dyn Fn() -> Option<HeaderValue> + Send + Sync>>,
     #[cfg(feature = "memory-soak")]
-    pub(super) replay: bool,
+    pub(super) replay: Option<super::soak::Replay>,
     clients: Arc<Clients>,
     revision: Arc<AtomicU64>,
     config: Arc<Mutex<Arc<Config>>>,
@@ -348,7 +348,7 @@ impl Transport {
             config: Arc::new(Mutex::new(Arc::new(Config::from(prefs)))),
             revision: Arc::default(),
             #[cfg(feature = "memory-soak")]
-            replay: false,
+            replay: None,
             guest: None,
             cooldowns: Arc::default(),
         }
@@ -598,7 +598,7 @@ impl Request<'_> {
 
     pub(super) fn update_response(self) -> Result<Response, HttpError> {
         #[cfg(feature = "memory-soak")]
-        if self.transport.replay {
+        if self.transport.replay.is_some() {
             return self.read(false, None).map(|(response, _)| response);
         }
         Ok(self.builder?.send()?)
@@ -627,8 +627,8 @@ impl Request<'_> {
     ) -> Result<(Response, Arc<[u8]>), HttpError> {
         let mut request = self.builder?.build()?;
         #[cfg(feature = "memory-soak")]
-        if self.transport.replay {
-            return super::soak::response(request.url());
+        if let Some(replay) = self.transport.replay {
+            return super::soak::response(request.url(), replay);
         }
         if asset.is_none()
             && request.url().scheme() == "https"
@@ -673,7 +673,7 @@ impl Request<'_> {
 
     fn execute(self, allow_not_found: bool) -> Result<Response, HttpError> {
         #[cfg(feature = "memory-soak")]
-        if self.transport.replay {
+        if self.transport.replay.is_some() {
             return self.read(allow_not_found, None).map(|(response, _)| response);
         }
         if self.buffered {

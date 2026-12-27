@@ -1,17 +1,37 @@
 use std::{
     collections::HashSet,
     num::{NonZeroU32, NonZeroU64},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
 use app_core::{
     Application, RequestError,
     accounts::Purpose,
-    streams::{Codec, LiveContainer, LiveQuality, LiveRoomInfo, LiveStream, quality_distance},
+    live_interaction::{
+        FanMedal, LiveInteraction, MedalDisplay, MedalDisplayOption, MedalPage, TraceSession,
+    },
+    streams::{
+        Codec, LiveArea as StreamArea, LiveContainer, LiveQuality, LiveRoomInfo, LiveStream,
+        quality_distance,
+    },
 };
 use url::Url;
 
 pub use app_core::live_browse::{LiveArea, LiveRoomCard, LiveSubarea};
+pub use app_core::live_interaction::{
+    MedalDisplayOption as MedalDisplaySetting, ReportReason, ShieldEdit, ShieldUser, Shields,
+};
+
+static AUTO_WEAR_MEDAL: AtomicBool = AtomicBool::new(false);
+
+pub fn auto_wear_enabled() -> bool {
+    AUTO_WEAR_MEDAL.load(Ordering::Acquire)
+}
+
+pub fn set_auto_wear_enabled(enabled: bool) {
+    AUTO_WEAR_MEDAL.store(enabled, Ordering::Release);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Browse {
@@ -148,19 +168,32 @@ pub struct Room {
 pub fn room(
     app: &Application,
     id: NonZeroU64,
-    mut policy: Quality,
+    policy: Quality,
     codecs: &[Codec],
     flv: bool,
 ) -> Result<Room, RequestError> {
+    room_with_mode(app, id, policy, codecs, flv, false)
+}
+
+pub fn room_with_mode(
+    app: &Application,
+    id: NonZeroU64,
+    mut policy: Quality,
+    codecs: &[Codec],
+    flv: bool,
+    audio_only: bool,
+) -> Result<Room, RequestError> {
     let account = app.playback_account()?;
     loop {
-        let room =
-            app.streams()
-                .live_room(id, policy.requested(), false, account.cookie.as_ref())?;
+        let requested = (!audio_only).then(|| policy.requested()).flatten();
+        let room = app
+            .streams()
+            .live_room(id, requested, audio_only, account.cookie.as_ref())?;
         let playback = room
             .stream
             .map(|stream| Playback::from_stream(stream, codecs));
-        if let Some(media) = &playback
+        if !audio_only
+            && let Some(media) = &playback
             && media.preferred(flv).is_none()
             && let Some(lower) = policy.lower(media)
         {
@@ -173,6 +206,462 @@ pub fn room(
             policy,
         });
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LikeDelivery {
+    #[default]
+    Idle,
+    Debouncing {
+        pending: u32,
+    },
+    Sending {
+        sending: u32,
+        queued: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LikeOutcome {
+    pub confirmed: Option<u32>,
+    pub restart_debounce: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LikeBatcher {
+    delivery: LikeDelivery,
+    confirmed_total: u32,
+}
+
+impl LikeBatcher {
+    pub fn tap(&mut self) -> bool {
+        match self.delivery {
+            LikeDelivery::Idle => {
+                self.delivery = LikeDelivery::Debouncing { pending: 1 };
+                true
+            }
+            LikeDelivery::Debouncing { pending } => {
+                self.delivery = LikeDelivery::Debouncing {
+                    pending: pending.saturating_add(1),
+                };
+                true
+            }
+            LikeDelivery::Sending { sending, queued } => {
+                self.delivery = LikeDelivery::Sending {
+                    sending,
+                    queued: queued.saturating_add(1),
+                };
+                false
+            }
+        }
+    }
+
+    pub fn take_ready(&mut self) -> Option<u32> {
+        match self.delivery {
+            LikeDelivery::Debouncing { pending } if pending > 0 => {
+                self.delivery = LikeDelivery::Sending {
+                    sending: pending,
+                    queued: 0,
+                };
+                Some(pending)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn finish(&mut self, succeeded: bool) -> LikeOutcome {
+        match self.delivery {
+            LikeDelivery::Sending { sending, queued } => {
+                let confirmed = if succeeded {
+                    self.confirmed_total = self.confirmed_total.saturating_add(sending);
+                    Some(sending)
+                } else {
+                    None
+                };
+                let restart_debounce = queued > 0;
+                self.delivery = if restart_debounce {
+                    LikeDelivery::Debouncing { pending: queued }
+                } else {
+                    LikeDelivery::Idle
+                };
+                LikeOutcome {
+                    confirmed,
+                    restart_debounce,
+                }
+            }
+            _ => LikeOutcome {
+                confirmed: None,
+                restart_debounce: false,
+            },
+        }
+    }
+
+    pub fn pending(&self) -> u32 {
+        match self.delivery {
+            LikeDelivery::Idle => 0,
+            LikeDelivery::Debouncing { pending } => pending,
+            LikeDelivery::Sending { sending, queued } => sending.saturating_add(queued),
+        }
+    }
+
+    pub fn total(&self) -> u32 {
+        self.confirmed_total.saturating_add(self.pending())
+    }
+
+    pub fn is_sending(&self) -> bool {
+        matches!(self.delivery, LikeDelivery::Sending { .. })
+    }
+
+    pub fn reset(&mut self) {
+        self.delivery = LikeDelivery::Idle;
+        self.confirmed_total = 0;
+    }
+}
+
+pub fn like(
+    app: &Application,
+    room: NonZeroU64,
+    anchor: Option<NonZeroU64>,
+    actor: NonZeroU64,
+    count: u32,
+) -> Result<(), RequestError> {
+    let live = app.live_client(Purpose::Main)?;
+    like_with(live.as_ref(), room, anchor, actor, count)
+}
+
+fn like_with(
+    live: &dyn LiveInteraction,
+    room: NonZeroU64,
+    anchor: Option<NonZeroU64>,
+    actor: NonZeroU64,
+    count: u32,
+) -> Result<(), RequestError> {
+    if count == 0 {
+        return Ok(());
+    }
+    if live.uid() != Some(actor) {
+        return Err(RequestError::SignIn("账号已变更".into()));
+    }
+    let send = live.prepare_like(room, anchor, count)?;
+    send()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MedalItem {
+    pub id: NonZeroU64,
+    pub anchor: Option<NonZeroU64>,
+    pub anchor_name: String,
+    pub name: String,
+    pub level: u32,
+    pub wearing: bool,
+}
+
+impl From<FanMedal> for MedalItem {
+    fn from(value: FanMedal) -> Self {
+        Self {
+            id: value.id,
+            anchor: value.anchor,
+            anchor_name: value.anchor_name,
+            name: value.name,
+            level: value.level,
+            wearing: value.wearing,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MedalDisplayState {
+    pub hide_profile: Option<bool>,
+    pub only_wearing: Option<bool>,
+}
+
+impl From<MedalDisplay> for MedalDisplayState {
+    fn from(value: MedalDisplay) -> Self {
+        Self {
+            hide_profile: value.hide_profile,
+            only_wearing: value.only_wearing,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MedalPageResult {
+    pub items: Vec<MedalItem>,
+    pub has_more: bool,
+}
+
+impl From<MedalPage> for MedalPageResult {
+    fn from(value: MedalPage) -> Self {
+        Self {
+            items: value.items.into_iter().map(Into::into).collect(),
+            has_more: value.has_more,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MedalListState {
+    pub items: Vec<MedalItem>,
+    pub next_page: Option<u32>,
+    pub display: Option<MedalDisplayState>,
+}
+
+impl MedalListState {
+    pub fn apply_page(&mut self, page: u32, data: MedalPageResult) {
+        if page <= 1 {
+            self.items = data.items;
+        } else {
+            for medal in data.items {
+                if self.items.iter().all(|existing| existing.id != medal.id) {
+                    self.items.push(medal);
+                }
+            }
+        }
+        self.next_page = data.has_more.then_some(page.saturating_add(1));
+    }
+
+    pub fn set_wearing(&mut self, id: Option<NonZeroU64>, candidate: Option<MedalItem>) {
+        if let Some(mut candidate) = candidate
+            && self.items.iter().all(|item| item.id != candidate.id)
+        {
+            candidate.wearing = Some(candidate.id) == id;
+            self.items.insert(0, candidate);
+        }
+        for item in &mut self.items {
+            item.wearing = Some(item.id) == id;
+        }
+    }
+
+    pub fn wearing(&self) -> Option<&MedalItem> {
+        self.items.iter().find(|item| item.wearing)
+    }
+
+    pub fn apply_display(&mut self, option: MedalDisplayOption, value: bool) {
+        let display = self.display.get_or_insert_with(MedalDisplayState::default);
+        match option {
+            MedalDisplayOption::HideProfile => display.hide_profile = Some(value),
+            MedalDisplayOption::OnlyWearing => display.only_wearing = Some(value),
+        }
+    }
+}
+
+pub fn medals(
+    app: &Application,
+    room: NonZeroU64,
+    anchor: Option<NonZeroU64>,
+    page: u32,
+) -> Result<MedalPageResult, RequestError> {
+    let live = app.live_client(Purpose::Main)?;
+    if live.uid().is_none() {
+        return Err(RequestError::SignIn("登录主账号后可管理粉丝勋章。".into()));
+    }
+    live.medals(room, anchor, page).map(Into::into)
+}
+
+pub fn wear_medal(
+    app: &Application,
+    room: NonZeroU64,
+    actor: NonZeroU64,
+    medal: Option<NonZeroU64>,
+) -> Result<(), RequestError> {
+    let live = app.live_client(Purpose::Main)?;
+    wear_medal_with(live.as_ref(), room, actor, medal)
+}
+
+fn wear_medal_with(
+    live: &dyn LiveInteraction,
+    room: NonZeroU64,
+    actor: NonZeroU64,
+    medal: Option<NonZeroU64>,
+) -> Result<(), RequestError> {
+    if live.uid() != Some(actor) {
+        return Err(RequestError::SignIn("账号已变更".into()));
+    }
+    live.wear(room, medal)
+}
+
+pub fn auto_wear_medal(
+    app: &Application,
+    room: NonZeroU64,
+    anchor: NonZeroU64,
+    actor: NonZeroU64,
+) -> Result<Option<MedalItem>, RequestError> {
+    let live = app.live_client(Purpose::Main)?;
+    auto_wear_medal_with(live.as_ref(), room, anchor, actor)
+}
+
+fn auto_wear_medal_with(
+    live: &dyn LiveInteraction,
+    room: NonZeroU64,
+    anchor: NonZeroU64,
+    actor: NonZeroU64,
+) -> Result<Option<MedalItem>, RequestError> {
+    if live.uid() != Some(actor) {
+        return Err(RequestError::SignIn("账号已变更".into()));
+    }
+    let mut page = 1u32;
+    const MAX_AUTO_WEAR_PAGES: u32 = 20;
+    while page <= MAX_AUTO_WEAR_PAGES {
+        let list = live.medals(room, Some(anchor), page)?;
+        if let Some(medal) = list
+            .items
+            .into_iter()
+            .find(|item| item.anchor == Some(anchor))
+        {
+            if medal.wearing {
+                return Ok(None);
+            }
+            live.wear(room, Some(medal.id))?;
+            let mut worn: MedalItem = medal.into();
+            worn.wearing = true;
+            return Ok(Some(worn));
+        }
+        if !list.has_more {
+            break;
+        }
+        page = page.saturating_add(1);
+    }
+    Ok(None)
+}
+
+pub fn medal_display(
+    app: &Application,
+    room: NonZeroU64,
+) -> Result<MedalDisplayState, RequestError> {
+    let live = app.live_client(Purpose::Main)?;
+    if live.uid().is_none() {
+        return Err(RequestError::SignIn("登录主账号后可管理粉丝勋章。".into()));
+    }
+    live.medal_display(room).map(Into::into)
+}
+
+pub fn set_medal_display(
+    app: &Application,
+    room: NonZeroU64,
+    actor: NonZeroU64,
+    option: MedalDisplayOption,
+    value: bool,
+) -> Result<(), RequestError> {
+    let live = app.live_client(Purpose::Main)?;
+    if live.uid() != Some(actor) {
+        return Err(RequestError::SignIn("账号已变更".into()));
+    }
+    live.set_medal_display(room, option, value)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TraceTarget {
+    pub room: NonZeroU64,
+    pub anchor: NonZeroU64,
+    pub parent_area: NonZeroU64,
+    pub area_id: NonZeroU64,
+}
+
+impl TraceTarget {
+    pub fn from_info(info: &LiveRoomInfo) -> Option<Self> {
+        let area = info.area?;
+        Some(Self {
+            room: info.id,
+            anchor: info.anchor?,
+            parent_area: area.parent_id,
+            area_id: area.id,
+        })
+    }
+
+    pub fn area(self) -> StreamArea {
+        StreamArea {
+            parent_id: self.parent_area,
+            id: self.area_id,
+        }
+    }
+}
+
+pub fn should_trace(
+    is_tv: bool,
+    playing: bool,
+    remember: bool,
+    foreground_or_continuing: bool,
+    target: Option<TraceTarget>,
+) -> Option<TraceTarget> {
+    if is_tv || !playing || !remember || !foreground_or_continuing {
+        return None;
+    }
+    target
+}
+
+pub struct WatchTrace {
+    session: Box<dyn TraceSession>,
+    recording: crate::history::Recording,
+    uid: NonZeroU64,
+}
+
+impl WatchTrace {
+    pub fn step(self, app: &Application) -> Result<Option<(Self, Duration)>, RequestError> {
+        if !self.recording.is_current() {
+            return Ok(None);
+        }
+        let current_uid = app.live_client(Purpose::History)?.uid();
+        self.step_with(current_uid)
+    }
+
+    fn step_with(
+        self,
+        current_uid: Option<NonZeroU64>,
+    ) -> Result<Option<(Self, Duration)>, RequestError> {
+        if !self.recording.is_current() || current_uid != Some(self.uid) {
+            return Ok(None);
+        }
+        let pending = self.session.prepare()?;
+        if !self.recording.is_current() {
+            return Ok(None);
+        }
+        let (next, interval) = pending()?;
+        if !self.recording.is_current() {
+            return Ok(None);
+        }
+        Ok(Some((
+            Self {
+                session: next,
+                recording: self.recording,
+                uid: self.uid,
+            },
+            interval,
+        )))
+    }
+}
+
+pub fn begin_trace(
+    app: &Application,
+    target: TraceTarget,
+    remember: bool,
+) -> Result<Option<WatchTrace>, RequestError> {
+    let Some(recording) = crate::history::recording(remember) else {
+        return Ok(None);
+    };
+    let live = app.live_client(Purpose::History)?;
+    begin_trace_with(live.as_ref(), target, recording)
+}
+
+fn begin_trace_with(
+    live: &dyn LiveInteraction,
+    target: TraceTarget,
+    recording: crate::history::Recording,
+) -> Result<Option<WatchTrace>, RequestError> {
+    if !recording.is_current() {
+        return Ok(None);
+    }
+    let Some(uid) = live.uid() else {
+        return Ok(None);
+    };
+    let session = live.begin_trace(target.room, target.anchor, target.area())?;
+    if !recording.is_current() {
+        return Ok(None);
+    }
+    Ok(Some(WatchTrace {
+        session,
+        recording,
+        uid,
+    }))
 }
 
 pub struct Playback {
@@ -841,5 +1330,327 @@ mod tests {
         assert!(unsupported.transports().is_empty());
         assert!(unsupported.source(Transport::Hls).is_err());
         assert!(unsupported.source(Transport::Flv).is_err());
+    }
+
+    struct MockLive {
+        uid: Option<NonZeroU64>,
+        likes: std::sync::Mutex<Vec<(NonZeroU64, Option<NonZeroU64>, u32)>>,
+        worn: std::sync::Mutex<Vec<Option<NonZeroU64>>>,
+        medals: std::sync::Mutex<Vec<MedalPage>>,
+        trace_steps: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl MockLive {
+        fn new(uid: Option<u64>) -> Self {
+            Self {
+                uid: uid.and_then(NonZeroU64::new),
+                likes: Default::default(),
+                worn: Default::default(),
+                medals: Default::default(),
+                trace_steps: Default::default(),
+            }
+        }
+    }
+
+    struct MockTrace {
+        steps: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl TraceSession for MockTrace {
+        fn prepare(
+            self: Box<Self>,
+        ) -> Result<app_core::live_interaction::PendingTrace, RequestError> {
+            let steps = self.steps.clone();
+            Ok(Box::new(move || {
+                steps.fetch_add(1, Ordering::AcqRel);
+                Ok((self, Duration::from_secs(60)))
+            }))
+        }
+    }
+
+    impl LiveInteraction for MockLive {
+        fn uid(&self) -> Option<NonZeroU64> {
+            self.uid
+        }
+        fn emotes(
+            &self,
+            _: NonZeroU64,
+        ) -> Result<Vec<app_core::live_interaction::LiveEmote>, RequestError> {
+            Ok(Vec::new())
+        }
+        fn send(
+            &self,
+            _: NonZeroU64,
+            _: app_core::live_interaction::OutgoingDanmaku<'_>,
+        ) -> Result<(), RequestError> {
+            Ok(())
+        }
+        fn shields(&self, _: NonZeroU64) -> Result<Shields, RequestError> {
+            Ok(Shields {
+                keywords: Vec::new(),
+                users: Vec::new(),
+            })
+        }
+        fn edit_shield(
+            &self,
+            _: NonZeroU64,
+            _: &ShieldEdit,
+        ) -> Result<Option<ShieldUser>, RequestError> {
+            Ok(None)
+        }
+        fn report(
+            &self,
+            _: NonZeroU64,
+            _: &app_core::live_events::LiveDanmaku,
+            _: ReportReason,
+        ) -> Result<(), RequestError> {
+            Ok(())
+        }
+        fn medals(
+            &self,
+            _: NonZeroU64,
+            _: Option<NonZeroU64>,
+            page: u32,
+        ) -> Result<MedalPage, RequestError> {
+            let pages = self.medals.lock().unwrap();
+            let index = page.saturating_sub(1) as usize;
+            if let Some(p) = pages.get(index) {
+                Ok(MedalPage {
+                    items: p
+                        .items
+                        .iter()
+                        .map(|m| FanMedal {
+                            id: m.id,
+                            anchor: m.anchor,
+                            anchor_name: m.anchor_name.clone(),
+                            name: m.name.clone(),
+                            level: m.level,
+                            wearing: m.wearing,
+                        })
+                        .collect(),
+                    has_more: p.has_more,
+                })
+            } else {
+                Ok(MedalPage {
+                    items: Vec::new(),
+                    has_more: false,
+                })
+            }
+        }
+        fn wear(&self, _: NonZeroU64, medal: Option<NonZeroU64>) -> Result<(), RequestError> {
+            self.worn.lock().unwrap().push(medal);
+            Ok(())
+        }
+        fn medal_display(&self, _: NonZeroU64) -> Result<MedalDisplay, RequestError> {
+            Ok(MedalDisplay {
+                hide_profile: Some(false),
+                only_wearing: Some(true),
+            })
+        }
+        fn set_medal_display(
+            &self,
+            _: NonZeroU64,
+            _: MedalDisplayOption,
+            _: bool,
+        ) -> Result<(), RequestError> {
+            Ok(())
+        }
+        fn ranking(
+            &self,
+            _: NonZeroU64,
+            _: NonZeroU64,
+            _: app_core::live_interaction::RankPeriod,
+        ) -> Result<Vec<app_core::live_interaction::RankEntry>, RequestError> {
+            Ok(Vec::new())
+        }
+        fn prepare_like(
+            &self,
+            room: NonZeroU64,
+            anchor: Option<NonZeroU64>,
+            count: u32,
+        ) -> Result<app_core::live_interaction::LiveLike, RequestError> {
+            self.likes.lock().unwrap().push((room, anchor, count));
+            Ok(Box::new(|| Ok(())))
+        }
+        fn begin_trace(
+            &self,
+            _: NonZeroU64,
+            _: NonZeroU64,
+            _: StreamArea,
+        ) -> Result<Box<dyn TraceSession>, RequestError> {
+            Ok(Box::new(MockTrace {
+                steps: self.trace_steps.clone(),
+            }))
+        }
+    }
+
+    #[test]
+    fn like_batcher_coalesces_taps_and_queues_during_inflight_send() {
+        let mut batcher = LikeBatcher::default();
+        assert_eq!(batcher.total(), 0);
+        assert!(batcher.tap());
+        assert!(batcher.tap());
+        assert!(batcher.tap());
+        assert_eq!(batcher.pending(), 3);
+        assert_eq!(batcher.total(), 3);
+
+        assert_eq!(batcher.take_ready(), Some(3));
+        assert!(batcher.is_sending());
+        assert!(!batcher.tap());
+        assert!(!batcher.tap());
+        assert_eq!(batcher.pending(), 5);
+        assert_eq!(batcher.total(), 5);
+
+        let outcome = batcher.finish(true);
+        assert_eq!(
+            outcome,
+            LikeOutcome {
+                confirmed: Some(3),
+                restart_debounce: true,
+            }
+        );
+        assert_eq!(batcher.pending(), 2);
+        assert_eq!(batcher.total(), 5);
+
+        assert_eq!(batcher.take_ready(), Some(2));
+        let failed = batcher.finish(false);
+        assert_eq!(
+            failed,
+            LikeOutcome {
+                confirmed: None,
+                restart_debounce: false,
+            }
+        );
+        assert_eq!(batcher.total(), 3);
+        batcher.reset();
+        assert_eq!(batcher.total(), 0);
+    }
+
+    #[test]
+    fn like_with_enforces_actor_and_sends_batched_count() {
+        let mock = MockLive::new(Some(7));
+        let room = NonZeroU64::new(100).unwrap();
+        let anchor = NonZeroU64::new(200);
+        assert!(like_with(&mock, room, anchor, NonZeroU64::new(8).unwrap(), 5).is_err());
+        like_with(&mock, room, anchor, NonZeroU64::new(7).unwrap(), 5).unwrap();
+        assert_eq!(*mock.likes.lock().unwrap(), vec![(room, anchor, 5)]);
+    }
+
+    #[test]
+    fn medal_list_state_and_auto_wear_handle_pagination_and_takeoff() {
+        let mock = MockLive::new(Some(9));
+        let room = NonZeroU64::new(100).unwrap();
+        let anchor = NonZeroU64::new(500).unwrap();
+        let actor = NonZeroU64::new(9).unwrap();
+        *mock.medals.lock().unwrap() = vec![
+            MedalPage {
+                items: vec![FanMedal {
+                    id: NonZeroU64::new(1).unwrap(),
+                    anchor: NonZeroU64::new(400),
+                    anchor_name: "甲".into(),
+                    name: "星".into(),
+                    level: 5,
+                    wearing: true,
+                }],
+                has_more: true,
+            },
+            MedalPage {
+                items: vec![FanMedal {
+                    id: NonZeroU64::new(2).unwrap(),
+                    anchor: Some(anchor),
+                    anchor_name: "乙".into(),
+                    name: "月".into(),
+                    level: 12,
+                    wearing: false,
+                }],
+                has_more: false,
+            },
+        ];
+        let worn = auto_wear_medal_with(&mock, room, anchor, actor)
+            .unwrap()
+            .unwrap();
+        assert_eq!(worn.id.get(), 2);
+        assert!(worn.wearing);
+        assert_eq!(*mock.worn.lock().unwrap(), vec![NonZeroU64::new(2)]);
+
+        let mut state = MedalListState::default();
+        state.apply_page(
+            1,
+            MedalPageResult {
+                items: vec![MedalItem {
+                    id: NonZeroU64::new(1).unwrap(),
+                    anchor: NonZeroU64::new(400),
+                    anchor_name: "甲".into(),
+                    name: "星".into(),
+                    level: 5,
+                    wearing: true,
+                }],
+                has_more: true,
+            },
+        );
+        assert_eq!(state.next_page, Some(2));
+        state.set_wearing(Some(worn.id), Some(worn.clone()));
+        assert_eq!(state.wearing().map(|m| m.id), Some(worn.id));
+        state.set_wearing(None, None);
+        assert!(state.wearing().is_none());
+        state.apply_display(MedalDisplayOption::HideProfile, true);
+        state.apply_display(MedalDisplayOption::OnlyWearing, false);
+        assert_eq!(
+            state.display,
+            Some(MedalDisplayState {
+                hide_profile: Some(true),
+                only_wearing: Some(false),
+            })
+        );
+    }
+
+    #[test]
+    fn watch_trace_respects_incognito_pause_and_privacy_revocation() {
+        let target = TraceTarget {
+            room: NonZeroU64::new(42).unwrap(),
+            anchor: NonZeroU64::new(88).unwrap(),
+            parent_area: NonZeroU64::new(1).unwrap(),
+            area_id: NonZeroU64::new(2).unwrap(),
+        };
+        assert_eq!(should_trace(true, true, true, true, Some(target)), None);
+        assert_eq!(should_trace(false, false, true, true, Some(target)), None);
+        assert_eq!(should_trace(false, true, false, true, Some(target)), None);
+        assert_eq!(should_trace(false, true, true, false, Some(target)), None);
+        assert_eq!(
+            should_trace(false, true, true, true, Some(target)),
+            Some(target)
+        );
+
+        crate::history::set_remember(false);
+        assert!(crate::history::recording(true).is_none());
+
+        crate::history::set_remember(true);
+        assert!(crate::history::recording(false).is_none());
+        let recording = crate::history::recording(true).unwrap();
+
+        let guest = MockLive::new(None);
+        assert!(
+            begin_trace_with(&guest, target, recording)
+                .unwrap()
+                .is_none()
+        );
+
+        let signed = MockLive::new(Some(11));
+        let trace = begin_trace_with(&signed, target, recording)
+            .unwrap()
+            .unwrap();
+        let (trace, interval) = trace.step_with(NonZeroU64::new(11)).unwrap().unwrap();
+        assert_eq!(interval, Duration::from_secs(60));
+        assert_eq!(signed.trace_steps.load(Ordering::Acquire), 1);
+
+        crate::history::set_remember(false);
+        assert!(trace.step_with(NonZeroU64::new(11)).unwrap().is_none());
+        assert_eq!(signed.trace_steps.load(Ordering::Acquire), 1);
+
+        crate::history::set_remember(true);
+        let fresh = crate::history::recording(true).unwrap();
+        let trace2 = begin_trace_with(&signed, target, fresh).unwrap().unwrap();
+        assert!(trace2.step_with(NonZeroU64::new(99)).unwrap().is_none());
+        assert_eq!(signed.trace_steps.load(Ordering::Acquire), 1);
     }
 }

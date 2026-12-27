@@ -454,8 +454,10 @@ impl Downloads {
             .store
             .enqueue(batch.episodes, batch.options, batch.identity, &self.0.root)
             .map_err(queue_error)?;
+        let notification = queue.take_notification(false);
         drop(queue);
         self.0.shared.wake.notify_one();
+        super::emit_background(notification);
         Ok(count)
     }
 }

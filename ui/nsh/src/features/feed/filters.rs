@@ -13,6 +13,14 @@ use mobile_client::search::Query;
 type ResultTab = ui_nsh_widgets::search::ResultTab<Category>;
 pub(super) const CATEGORIES: [ResultTab; 7] = ResultTab::items(Category::ALL);
 
+fn categories(tv: bool) -> &'static [ResultTab] {
+    if tv {
+        &CATEGORIES[..6]
+    } else {
+        &CATEGORIES[..]
+    }
+}
+
 pub(super) fn tab(q: &Query) -> ResultTab {
     ResultTab::selected(q.category, Category::All, q.filters.order.is_some())
 }
@@ -37,7 +45,7 @@ fn can_reset(ctx: UiContext, query: &Query) -> bool {
 }
 
 pub(super) fn last(ctx: UiContext, query: &Query) -> usize {
-    CATEGORIES.len() - 1
+    categories(ctx.is_tv()).len() - 1
         + if quick(ctx) {
             Group::direct(query.category).len() + usize::from(can_reset(ctx, query))
         } else {
@@ -46,7 +54,8 @@ pub(super) fn last(ctx: UiContext, query: &Query) -> usize {
 }
 
 pub(super) fn select(b: Browser, query: Query, index: usize) {
-    if let Some(&target) = CATEGORIES.get(index) {
+    let available = categories(b.shell.tv);
+    if let Some(&target) = available.get(index) {
         if target == tab(&query) {
             return;
         }
@@ -81,7 +90,7 @@ pub(super) fn select(b: Browser, query: Query, index: usize) {
         b.go(Browse::Search(query.category(category)));
     } else if configurable(query.category) {
         let ctx = b.shell.policy_untracked();
-        let group = index - CATEGORIES.len();
+        let group = index - available.len();
         let count = Group::direct(query.category).len();
         if !quick(ctx) {
             b.sheet.set(Some(Sheet::Filters(None)));
@@ -249,7 +258,7 @@ fn large_toolbar(b: Browser) -> View {
             let tight = compact && reset;
             let mut actions = None;
             let mut line = bar.line();
-            for (i, category) in CATEGORIES.iter().copied().enumerate() {
+            for (i, category) in categories(b.shell.tv).iter().copied().enumerate() {
                 line = line.child(ui_nsh_widgets::browse::tab(
                     ctx,
                     &ResultTab::id(i),
@@ -302,7 +311,7 @@ fn large_toolbar(b: Browser) -> View {
                     ) => "默认排序",
                     _ => group.current_label(&query),
                 };
-                let idx = CATEGORIES.len() + i;
+                let idx = categories(b.shell.tv).len() + i;
                 let focused = move || b.focused(Focus::Filter(idx));
                 let anchor = b.filter_anchors[i];
                 effect(move || {
@@ -603,11 +612,9 @@ pub(super) fn page(browser: Browser, direct: Option<usize>) -> View {
         back();
         true
     });
-    on_host_event("giligili.key", move |e| {
-        if let Some(key) = e.as_str() {
-            panel.picker.key(key, back, choose)
-        }
-    });
+    browser
+        .shell
+        .on_key(move |key| panel.picker.key(key, back, choose));
     panel.picker.view(back, choose)
 }
 
@@ -622,10 +629,11 @@ fn quick_options(browser: Browser, query: Query, index: usize, group: Group) -> 
     let focus = signal(selected);
     let close = move || browser.sheet.set(None);
     let viewport = ctx.get_untracked().viewport;
+    let offset = categories(browser.shell.tv).len();
     effect(move || {
         if ctx.get().viewport != viewport {
             close();
-            browser.focus.set(Focus::Filter(CATEGORIES.len() + index));
+            browser.focus.set(Focus::Filter(offset + index));
         }
     });
     let draft = stored(query);
@@ -638,18 +646,16 @@ fn quick_options(browser: Browser, query: Query, index: usize, group: Group) -> 
             let mut query = draft.get();
             v.apply(&mut query);
             browser.go(Browse::Search(query));
-            browser.focus.set(Focus::Filter(CATEGORIES.len() + index));
+            browser.focus.set(Focus::Filter(offset + index));
         }
     };
     on_back_press(move || {
         close();
         true
     });
-    on_host_event("giligili.key", move |event| {
-        if let Some(key) = event.as_str() {
-            browser.shell.note_key_event(key);
-            sheet_key(key, focus, count, close, choose);
-        }
+    browser.shell.on_key(move |key| {
+        browser.shell.note_key_event(key);
+        sheet_key(key, focus, count, close, choose);
     });
     let rows =
         scroll()

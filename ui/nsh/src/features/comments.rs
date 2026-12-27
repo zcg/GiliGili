@@ -156,7 +156,7 @@ pub(super) struct Discussion {
     thread: Signal<Option<replies::Panel>>,
     epoch: EpochGate,
     bound: Signal<Option<Topic>>,
-    total: Signal<Option<u64>>,
+    pub(super) total: Signal<Option<u64>>,
     phone: phone::Controls,
 }
 
@@ -280,6 +280,121 @@ impl Discussion {
         })
     }
 
+    pub(super) fn management_actions(
+        self,
+        row: &Comment,
+        root: Option<NonZeroU64>,
+        login: impl Fn() + Copy + 'static,
+    ) -> Vec<CommentAction> {
+        let mut actions: Vec<CommentAction> = Vec::new();
+        let writable = self.topic.is_some_and(Topic::phone_interactions);
+        let current_uid = self
+            .bound
+            .get_untracked()
+            .and_then(Topic::expected)
+            .and_then(|identity| match identity {
+                Identity::Saved(uid) => Some(uid),
+                Identity::Guest => None,
+            });
+        let owner = self.topic.and_then(Topic::owner);
+        let is_owner = current_uid.is_some() && current_uid == owner;
+        let is_author = current_uid.is_some() && current_uid == row.author.id;
+        let is_top_level = root.is_none() || root == Some(row.id);
+        let id = row.id;
+
+        if writable && is_top_level && is_owner {
+            let pinned = row.pin == Some(app_core::comments::Pin::Owner);
+            actions.push((
+                if pinned {
+                    "取消置顶"
+                } else {
+                    "置顶评论"
+                },
+                Rc::new(move || {
+                    self.write(
+                        mobile_client::replies::Edit::Pin {
+                            id,
+                            pinned: !pinned,
+                        },
+                        None,
+                        login,
+                    )
+                }),
+            ));
+        }
+
+        if writable && (is_author || is_owner) {
+            let delete_root = root.filter(|&r| r != id);
+            let message = row.message.clone();
+            actions.push((
+                "删除评论",
+                Rc::new(move || self.open_delete_modal(id, delete_root, &message, login)),
+            ));
+        }
+
+        if writable && !is_author {
+            let author_name = row.author.name.clone();
+            actions.push((
+                "举报评论",
+                Rc::new(move || self.open_report_modal(id, author_name.clone(), login)),
+            ));
+        }
+
+        if !self.shell.tv
+            && let Some(uid) = row.author.id
+            && !is_author
+        {
+            let author_name = row.author.name.clone();
+            actions.push((
+                "屏蔽该作者",
+                Rc::new(move || self.block_author(uid, author_name.clone())),
+            ));
+        }
+
+        actions
+    }
+
+    pub(super) fn block_author(self, uid: NonZeroU64, name: String) {
+        let client = self.shell.client.get();
+        let epoch = self.epoch.current();
+        let saved_name = name.clone();
+        Owner::detached().run(|| {
+            spawn(async move {
+                let result = client
+                    .write(move |app| mobile_client::creator::hide(app, uid, &saved_name))
+                    .await;
+                if self.shell.identity_epoch.get_untracked() != epoch {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        self.rows
+                            .update(|rows| rows.retain(|row| row.author.id != Some(uid)));
+                        let close_root = self.replying.with_untracked(|root| {
+                            root.as_ref().is_some_and(|row| row.author.id == Some(uid))
+                        });
+                        if close_root {
+                            self.close_replies();
+                        } else if let Some(panel) = self.thread.get_untracked() {
+                            panel.remove_author(uid);
+                        }
+                        self.phone
+                            .message
+                            .set(format!("已屏蔽 {name}，其评论将不再显示"));
+                    }
+                    Err(error) => {
+                        log::warn!("block comment author: {}", error.diagnostic());
+                        self.phone.message.set(describe(&error));
+                    }
+                }
+            });
+        });
+    }
+
+    pub(super) fn has_modal(self) -> bool {
+        self.phone.modal.with(Option::is_some)
+    }
+
     fn item(
         self,
         row: &Comment,
@@ -318,7 +433,7 @@ impl Discussion {
         if row.author.vip {
             card.badges.push("大会员".to_owned());
         }
-        if !row.folded && !row.pictures.is_empty() {
+        if !self.shell.tv && !row.folded && !row.pictures.is_empty() {
             card.media = Some(self.links.gallery_grid(&prose::pictures(row), 76.));
         }
         card
@@ -625,6 +740,9 @@ impl Discussion {
             self.load(true);
             return;
         }
+        if self.shell.tv {
+            return;
+        }
         if let Some(comment) = self.rows.with_untracked(|rows| rows.get(index).cloned()) {
             self.phone.back(false);
             if self.in_replies() {
@@ -635,6 +753,12 @@ impl Discussion {
     }
 
     pub(super) fn key(self, key: &str) -> bool {
+        if self.phone.modal.with_untracked(Option::is_some) {
+            if matches!(key, "back" | "escape") {
+                self.phone.close_modal();
+            }
+            return true;
+        }
         if key == "back" && self.phone.back(self.replying.get_untracked().is_some()) {
             return true;
         }

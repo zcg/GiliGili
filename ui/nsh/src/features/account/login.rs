@@ -125,10 +125,15 @@ impl<C: Fn() + Copy + 'static> AccountPage<C> {
         if self.mode.with_untracked(AccountMode::is_busy) {
             return;
         }
+        let method = if self.shell.tv { Method::Qr } else { method };
         self.stop_qr();
         f.reset();
         f.method.set(method);
-        f.item.set(method.item());
+        f.item.set(if self.shell.tv {
+            Item::Refresh
+        } else {
+            method.item()
+        });
         self.message.set(String::new());
         if method == Method::Qr {
             self.begin_qr();
@@ -324,6 +329,13 @@ impl<C: Fn() + Copy + 'static> AccountPage<C> {
         if self.mode.with_untracked(AccountMode::is_busy) {
             return;
         }
+        if self.shell.tv {
+            f.item.set(Item::Refresh);
+            if key == "ok" {
+                self.activate_login(Item::Refresh);
+            }
+            return;
+        }
         let confirming_phone = self.mode.with_untracked(|m| m.phone_confirm().is_some());
         let password_input = self.password_input();
         let mut items = self.methods().map(Method::item).to_vec();
@@ -454,6 +466,7 @@ impl<C: Fn() + Copy + 'static> AccountPage<C> {
                 AccountMode::Login(LoginState::Qr(QrStage::Expired)) => Qr::Expired,
                 AccountMode::Saving => Qr::Saving,
                 AccountMode::Directory { .. }
+                | AccountMode::Authorize
                 | AccountMode::Login(LoginState::Qr(QrStage::Idle) | LoginState::Native(_)) => {
                     Qr::Error(self.message.get())
                 }
@@ -522,7 +535,7 @@ impl<C: Fn() + Copy + 'static> AccountPage<C> {
                                     move || keyboard_height().0 == 0.,
                                     move || self.login_header(),
                                 ))
-                                .child(self.tabs())
+                                .child((!self.shell.tv).then(|| self.tabs()))
                                 .child(
                                     view()
                                         .flex_row()
@@ -532,7 +545,7 @@ impl<C: Fn() + Copy + 'static> AccountPage<C> {
                                         .items_center()
                                         .gap(move || px(if expanded() { 32. } else { 0. }))
                                         .child(when(
-                                            move || f.method.get() == Method::Qr,
+                                            move || self.shell.tv || f.method.get() == Method::Qr,
                                             move || self.login_qr(),
                                         ))
                                         .child(when(expanded, || {
@@ -540,7 +553,9 @@ impl<C: Fn() + Copy + 'static> AccountPage<C> {
                                         }))
                                         .child(when(
                                             move || {
-                                                self.wide_login() || f.method.get() != Method::Qr
+                                                !self.shell.tv
+                                                    && (self.wide_login()
+                                                        || f.method.get() != Method::Qr)
                                             },
                                             move || self.fields(),
                                         )),
@@ -548,7 +563,10 @@ impl<C: Fn() + Copy + 'static> AccountPage<C> {
                         )
                 },
             ))
-            .child(when(in_captcha, move || self.captcha_view()))
+            .child(when(
+                move || !self.shell.tv && in_captcha(),
+                move || self.captcha_view(),
+            ))
     }
 }
 

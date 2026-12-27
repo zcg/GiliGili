@@ -628,7 +628,6 @@ pub(super) fn is_frontmost(window: &Window) -> bool {
 }
 
 #[cfg(windows)]
-#[cfg(windows)]
 const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
 #[cfg(windows)]
 const DWMSBT_NONE: u32 = 1;
@@ -769,4 +768,53 @@ unsafe fn set_legacy_accent(
         cb_data: std::mem::size_of::<AccentPolicy>(),
     };
     let _ = unsafe { set_attribute(hwnd, &mut data) };
+}
+
+#[cfg(all(target_os = "macos", feature = "screenshots"))]
+#[derive(Debug)]
+pub struct Control {
+    pub role: String,
+    pub label: String,
+    pub selected: Option<bool>,
+    pub enabled: bool,
+    pub bounds: Bounds<Pixels>,
+}
+
+#[cfg(all(target_os = "macos", feature = "screenshots"))]
+pub fn window_controls(window: &Window) -> Vec<Control> {
+    use objc2_app_kit::{NSAccessibility, NSAccessibilityElement};
+    fn collect(
+        node: &(impl NSAccessibility + objc2::Message),
+        origin: gpui_kit::Point<Pixels>,
+        controls: &mut Vec<Control>,
+    ) {
+        let Some(children) = node.accessibilityChildren() else {
+            return;
+        };
+        for i in 0..children.count() {
+            let child = children.objectAtIndex(i);
+            let Some(child) = child.downcast_ref::<NSAccessibilityElement>() else {
+                continue;
+            };
+            let mut bounds = appkit_bounds(child.accessibilityFrame());
+            bounds.origin -= origin;
+            controls.push(Control {
+                role: child.accessibilityRole().map(|s| s.to_string()).unwrap_or_default(),
+                label: child.accessibilityTitle().map(|s| s.to_string()).unwrap_or_default(),
+                selected: child.accessibilityValue().and_then(|value| {
+                    value
+                        .downcast_ref::<objc2_foundation::NSNumber>()
+                        .map(|number| number.boolValue())
+                }),
+                enabled: child.isAccessibilityEnabled(),
+                bounds,
+            });
+            collect(child, origin, controls);
+        }
+    }
+    let mut controls = Vec::new();
+    if let Some(view) = ns_window(window).and_then(|window| window.contentView()) {
+        collect(&*view, appkit_bounds(view.accessibilityFrame()).origin, &mut controls);
+    }
+    controls
 }

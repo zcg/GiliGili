@@ -18,6 +18,7 @@ impl Details {
                     }
                 };
                 let item = view()
+                    .bind_test_id(move || format!("danmaku-row-{}", at.index()))
                     .role(AccessibilityRole::Button)
                     .min_h(px(if self.shell.tv { 48. } else { 40. }))
                     .px(px(6.))
@@ -53,16 +54,30 @@ impl Details {
                         .text_color(tokens::INK)
                         .text_size(px(scale.body)),
                     );
-                let item = if let Some(panel) = self
-                    .workspace
-                    .actions()
-                    .filter(|_| self.shell.policy_untracked().is_tablet())
+                let item = if let Some(panel) = self.workspace.actions().filter(|_| !self.shell.tv)
                 {
                     let more = move || panel.row_menu(self, at.index());
-                    item.on_long_press(more).child(
-                        icon_button(ctx, MORE_HORIZ, "弹幕操作", || false, || false, more)
-                            .bind_test_id(move || format!("danmaku-more-{}", at.index())),
-                    )
+                    item.on_long_press(more)
+                        .child(when(
+                            move || rows().get(at.index()).is_some_and(|row| row.own),
+                            move || {
+                                kit::controls::button(
+                                    ctx,
+                                    None,
+                                    "撤回",
+                                    kit::controls::ButtonVariant::Ghost,
+                                    || false,
+                                    || false,
+                                    || true,
+                                    move || panel.request_recall(self, at.index()),
+                                )
+                                .bind_test_id(move || format!("danmaku-recall-{}", at.index()))
+                            },
+                        ))
+                        .child(
+                            icon_button(ctx, MORE_HORIZ, "弹幕操作", || false, || false, more)
+                                .bind_test_id(move || format!("danmaku-more-{}", at.index())),
+                        )
                 } else {
                     item
                 };

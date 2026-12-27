@@ -15,7 +15,7 @@ pub fn input(
         .flex_1()
         .h(move || px(ctx.get().controls().scale.button))
         .px(px(tokens::space::MD))
-        .rounded(px(tokens::radius::MD))
+        .rounded(px(tokens::radius::SM))
         .bg(tokens::CHROME)
         .select_text_on_focus(true)
         .max_length(limit)
@@ -64,13 +64,8 @@ pub fn words(
         .children(terms.iter().cloned().enumerate().map(|(i, s)| render(i, s)))
 }
 
-fn chip_radius(ctx: Memo<impl ControlContext>) -> f32 {
-    let style = ctx.get().controls();
-    if style.layout == ControlLayout::Desktop {
-        style.radii.medium
-    } else {
-        tokens::radius::PILL
-    }
+fn chip_radius(_ctx: Memo<impl ControlContext>) -> f32 {
+    tokens::radius::SM
 }
 
 pub struct Word {

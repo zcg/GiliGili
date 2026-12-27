@@ -7,7 +7,10 @@ impl Details {
     }
 
     pub(super) fn split_recommendations(self) -> bool {
-        self.inline.get().two_pane && !self.tablet_upload() && self.data.get().local().is_none()
+        !self.shell.tv
+            && self.inline.get().two_pane
+            && !self.tablet_upload()
+            && self.data.get().local().is_none()
     }
 
     pub(super) fn observe_episode(self) {
@@ -44,7 +47,12 @@ impl Details {
             let wide = self.inline.get().two_pane;
             let visible = !self.player.fills_window();
             untracked(|| {
-                if wide && visible && !self.tablet_upload() && self.comments_enabled() {
+                if wide
+                    && visible
+                    && !self.tablet_upload()
+                    && self.comments_enabled()
+                    && !self.data.get().is_course()
+                {
                     self.discussion.show();
                 }
                 let focus = self.focus.get_untracked();
@@ -129,7 +137,9 @@ impl Details {
         }
         self.player.reload_video();
         self.focus.set(Focus::Refresh);
-        if self.comments_enabled() {
+        if self.comments_enabled()
+            && (!self.data.get().is_course() || self.course_comments_opened.get_untracked())
+        {
             self.discussion
                 .activate(CommentTool::Refresh, self.main_comments);
         }
@@ -137,6 +147,7 @@ impl Details {
             panel.refresh(self);
         }
         if self.data.get().local().is_none() {
+            self.load_online_viewers();
             self.load_related();
         }
     }
@@ -229,15 +240,18 @@ impl Details {
                 actions.push(Focus::Action(Button::Follow));
             }
         }
+        let course = self.data.get().is_course();
         if let Some(series) = self.data.get().series()
+            && !course
             && self.workspace.actions().is_some()
         {
             actions.push(Focus::Action(Button::Subscribe));
-            if series.info.media_id.is_some() {
+            if !self.shell.tv && series.info.media_id.is_some() {
                 actions.push(Focus::Action(Button::Reviews));
             }
         }
-        if self.workspace.actions().is_some() && self.data.get().video.target().is_some() {
+        if !course && self.workspace.actions().is_some() && self.data.get().video.target().is_some()
+        {
             actions.extend([Button::Like, Button::Coin, Button::Favorite].map(Focus::Action));
         }
         if self.can_download() {
@@ -284,7 +298,11 @@ impl Details {
         if self.tab.get_untracked() == Tab::Notes {
             let tabs = self.tabs.get_untracked();
             let prev = self.before_notes.get();
-            self.switch(if tabs.contains(&prev) { prev } else { tabs[0] });
+            self.switch(if tabs.contains(&prev) {
+                prev
+            } else {
+                tabs.first().copied().unwrap_or(Tab::Related)
+            });
             self.focus.set(Focus::Notes);
         } else {
             self.before_notes.replace(self.tab.get_untracked());
@@ -297,13 +315,16 @@ impl Details {
         let focus = self.focus.get_untracked();
         let key = step_key(key, false);
         let tab = self.tab.get_untracked();
-        let active = self
-            .tabs
-            .get_untracked()
-            .iter()
-            .position(|t| *t == tab)
-            .unwrap_or(0);
-        let side = Focus::Tab(active);
+        let tabs = self.tabs.get_untracked();
+        let active = tabs.iter().position(|t| *t == tab).unwrap_or(0);
+        let related = self.count_for(Tab::Related);
+        let side = if !tabs.is_empty() {
+            Focus::Tab(active)
+        } else if related > 0 {
+            Focus::Recommendation(0)
+        } else {
+            Focus::Player
+        };
         let actions = self.workspace_actions();
         let Some(&first) = actions.first() else {
             return false;
@@ -328,7 +349,6 @@ impl Details {
             return true;
         }
         let comments = self.discussion.len();
-        let related = self.count_for(Tab::Related);
         let next = match (focus, key) {
             (Focus::Player, "down") => first,
             (Focus::Player, "right") => side,

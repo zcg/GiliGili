@@ -230,7 +230,7 @@ async fn search(main: &WeakEntity<MainView>, cx: &mut AsyncWindowContext) -> gpu
     let (send, requests) = async_channel::bounded(1);
     let executor = cx.background_executor().clone();
     let search = main.update_in(cx, |main, window, cx| {
-        cx.set_global(ui_search::SearchFixture(Box::new(move |term| {
+        cx.set_global(ui_search::SearchFixture(Box::new(move |term, _| {
             let (reply, rx) = async_channel::bounded(1);
             let _ = send.try_send((term.to_owned(), reply));
             executor.spawn_read(Priority::Interactive, async move {

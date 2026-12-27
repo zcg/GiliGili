@@ -54,6 +54,7 @@ jobs:
           BEFORE: ${{ github.event.before }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
+          scripts/ci version check
           scripts/ci scope >> "$GITHUB_OUTPUT"
           cargo test --locked --manifest-path tools/ci/Cargo.toml --bins
       - name: Select local runners

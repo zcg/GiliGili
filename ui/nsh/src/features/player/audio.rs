@@ -7,6 +7,9 @@ use mobile_client::playback::Choice;
 pub(super) enum Item {
     Track(Choice),
     AudioMenu,
+    VideoRoutesMenu,
+    AudioRoutesMenu,
+    TranslationMenu,
 }
 
 impl Player {
@@ -40,6 +43,9 @@ impl Player {
                         .enumerate()
                         .map(|(index, label)| (label, Item::Track(Choice::Audio(index)))),
                 );
+                if playback.audio_routes().len() > 1 {
+                    items.push(("切换音频线路".into(), Item::AudioRoutesMenu));
+                }
             } else {
                 if self.shell.online_audio && playback.can_listen() {
                     items.push(("仅播放音频".into(), Item::Track(Choice::AudioOnly(true))));
@@ -59,6 +65,15 @@ impl Player {
                 );
                 if playback.multiple_audio_tracks() {
                     items.push(("选择音轨".into(), Item::AudioMenu));
+                }
+                if playback.video_routes().len() > 1 {
+                    items.push(("切换视频线路".into(), Item::VideoRoutesMenu));
+                }
+                if playback.audio_routes().len() > 1 {
+                    items.push(("切换音频线路".into(), Item::AudioRoutesMenu));
+                }
+                if !self.shell.tv && playback.has_translations() {
+                    items.push(("原声翻译".into(), Item::TranslationMenu));
                 }
             }
             items
@@ -95,6 +110,9 @@ impl Player {
         match self.stream_actions.with(|items| items.get(index).copied()) {
             Some(Item::Track(choice)) => self.change_stream(choice),
             Some(Item::AudioMenu) => self.show_menu(Menu::Audio),
+            Some(Item::VideoRoutesMenu) => self.show_menu(Menu::VideoRoutes),
+            Some(Item::AudioRoutesMenu) => self.show_menu(Menu::AudioRoutes),
+            Some(Item::TranslationMenu) => self.show_menu(Menu::Translation),
             None => self.message("播放轨道已经失效"),
         }
     }

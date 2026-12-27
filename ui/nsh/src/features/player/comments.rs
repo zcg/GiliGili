@@ -12,9 +12,17 @@ impl Player {
     }
 
     pub(super) fn menu_back(self, menu: Menu) {
+        if menu == Menu::AudioDelay {
+            self.flush_audio_delay();
+        }
         if menu == Menu::Time && self.close_time_action() {
             self.reveal();
-        } else if menu == Menu::Audio {
+        } else if menu == Menu::Audio
+            || (matches!(
+                menu,
+                Menu::VideoRoutes | Menu::AudioRoutes | Menu::Translation
+            ) && self.menu_parent_untracked().is_none())
+        {
             self.show_menu_at(Menu::Video, Some(self.triggers.parent.get()));
         } else if matches!(menu,Menu::Caption(c) if c!=captions::Panel::Tracks) {
             self.show_menu_at(

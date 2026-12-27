@@ -1078,12 +1078,13 @@ impl MainView {
         let list = self.pgc_library.list(kind);
         let message = match &list.load {
             FollowLoad::Failed { error, .. } => Some(
-                ui::notice(
+                ui::status(
                     palette,
+                    ui::Notice::Error,
                     &format!("{}加载失败", follow_label(kind)),
                     Some(&error.to_string()),
                 )
-                .child(ui::button("follow-retry", "重新加载", false).on_click(
+                .child(ui::button("follow-retry", "重新加载", !has_items).on_click(
                     cx.listener(move |view, _, _, cx| {
                         view.load_follow_library(kind, true, cx);
                     }),
@@ -1093,13 +1094,17 @@ impl MainView {
                 Some(ui::notice(palette, &format!("正在更新{}…", follow_label(kind)), None))
             }
             FollowLoad::Empty { .. } => Some(
-                ui::notice(palette, &format!("登录主账号后查看{}", follow_label(kind)), None).child(
-                    ui::button("follow-sign-in", "账号与登录", true).on_click(cx.listener(
-                        |view, _, window, cx| {
-                            view.open_settings(OpenSettings::Section(Section::Accounts), window, cx);
-                        },
-                    )),
-                ),
+                ui::status(
+                    palette,
+                    ui::Notice::SignIn,
+                    &format!("登录主账号后查看{}", follow_label(kind)),
+                    None,
+                )
+                .child(ui::button("follow-sign-in", "账号与登录", true).on_click(
+                    cx.listener(|view, _, window, cx| {
+                        view.open_settings(OpenSettings::Section(Section::Accounts), window, cx);
+                    }),
+                )),
             ),
             FollowLoad::Staged { .. } | FollowLoad::Ready { .. } if !has_items => {
                 let label = if self.pgc_library.updates_only {

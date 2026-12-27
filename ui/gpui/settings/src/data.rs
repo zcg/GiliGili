@@ -7,7 +7,7 @@ use gpui_kit::{
     Subscription, Window,
     base::input::{InputEvent, InputState, TextareaState},
     component::{
-        ActiveTheme, Disableable, Sizable,
+        ActiveTheme, Disableable,
         button::{Button, ButtonVariants},
         input::Textarea,
         menu::{DropdownMenu, PopupMenuItem},
@@ -217,10 +217,7 @@ impl SettingsView {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let view = cx.weak_entity();
-        Button::new(id)
-            .secondary()
-            .outline()
-            .small()
+        crate::controls::secondary_button(id)
             .w(BACKUP_BUTTON_WIDTH)
             .label(label)
             .dropdown_caret(true)
@@ -260,12 +257,14 @@ impl SettingsView {
                 view.save_backup(Format::Archive, window, cx);
             })
             .w(BACKUP_BUTTON_WIDTH)
+            .child(div().flex_1())
             .secondary()
             .outline(),
             self.data_button("open-data-archive", "导入", cx, |view, window, cx| {
                 view.open_backup(Format::Archive, window, cx);
             })
             .w(BACKUP_BUTTON_WIDTH)
+            .child(div().flex_1())
             .secondary()
             .outline(),
         ])
@@ -384,8 +383,7 @@ impl SettingsView {
         cx: &Context<Self>,
         run: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Button {
-        Button::new(id)
-            .small()
+        crate::controls::action_button(id)
             .label(label)
             .disabled(DataWork::busy(cx))
             .on_click(cx.listener(move |view, _, window, cx| {

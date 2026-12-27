@@ -55,6 +55,8 @@ struct Platform {
     #[serde(default)]
     offline: bool,
     #[serde(default)]
+    background_download: bool,
+    #[serde(default)]
     online_audio: bool,
     #[serde(default)]
     background_audio: bool,
@@ -78,6 +80,12 @@ struct Platform {
     incoming: bool,
     #[serde(default)]
     clipboard: bool,
+    #[serde(default)]
+    qr_scan: bool,
+    #[serde(default)]
+    voice_search: bool,
+    #[serde(default)]
+    screenshot: bool,
     #[serde(default)]
     fullscreen_input: bool,
 }
@@ -118,6 +126,7 @@ struct Shell {
     client: Stored<Client>,
     initial_page: Stored<Option<&'static str>>,
     offline: bool,
+    background_download: bool,
     online_audio: bool,
     background_audio: bool,
     system_media: bool,
@@ -133,7 +142,11 @@ struct Shell {
     orientation_epoch: Stored<u64>,
     incoming: bool,
     clipboard: bool,
+    qr_scan: bool,
+    voice_search: bool,
+    screenshot: bool,
     fullscreen_input: bool,
+    watched_epoch: Signal<u64>,
     in_pip: Signal<bool>,
     tv: bool,
     family: UiFamily,
@@ -199,14 +212,45 @@ impl Shell {
         self.ui_ctx.get_untracked()
     }
 
+    fn supports_keyboard_navigation(self) -> bool {
+        self.family != UiFamily::Phone
+    }
+
+    fn supports_playback_wheel(self) -> bool {
+        self.family != UiFamily::Phone
+    }
+
+    fn on_key(self, handler: impl Fn(&str) + 'static) {
+        if !self.supports_keyboard_navigation() {
+            return;
+        }
+        on_host_event("giligili.key", move |event| {
+            if let Some(key) = event.as_str() {
+                handler(key);
+            }
+        });
+    }
+
+    fn on_shortcut(self, handler: impl Fn(&str) + 'static) {
+        if !self.supports_keyboard_navigation() {
+            return;
+        }
+        on_host_event("giligili.shortcut", move |event| {
+            if let Some(key) = event.as_str() {
+                handler(key);
+            }
+        });
+    }
     fn note_key_input(self) {
-        self.keys.set(true);
+        if self.supports_keyboard_navigation() {
+            self.keys.set(true);
+        }
     }
 
     /// Update input mode for a raw host key event, ignoring system Back, Escape,
     /// and media-only keys so Touch devices never flash focus rings on dismiss.
     fn note_key_event(self, key: &str) {
-        if key_activates_focus_mode(key) {
+        if self.supports_keyboard_navigation() && key_activates_focus_mode(key) {
             self.keys.set(true);
         }
     }
@@ -236,13 +280,36 @@ impl Shell {
         source["skipSeconds"] = step.into();
     }
 
-    fn can_tune_playback(self) -> bool {
-        self.playback_tuning && self.policy_untracked().is_tablet()
+    fn can_balance_volume(self) -> bool {
+        playback_tuning_caps(self.playback_tuning, self.tv).0
+    }
+
+    fn can_tune_buffers(self) -> bool {
+        playback_tuning_caps(self.playback_tuning, self.tv).1
+    }
+
+    fn vod_tuning_options(self, source: &mut Value, media: &mobile_client::playback::Source) {
+        self.preferences.with_untracked(|p| {
+            apply_vod_tuning(
+                source,
+                self.can_balance_volume(),
+                self.can_tune_buffers(),
+                media,
+                p,
+            );
+        });
+    }
+
+    fn live_tuning_options(self, source: &mut Value) {
+        self.preferences.with_untracked(|p| {
+            apply_live_tuning(source, self.can_tune_buffers(), p);
+        });
     }
 
     fn supports(self, item: Primary) -> bool {
         match item {
             Primary::Search | Primary::Downloads | Primary::History => false,
+            Primary::Notifications => !self.tv,
             Primary::Account => self.secure_storage,
             _ => true,
         }
@@ -367,6 +434,35 @@ impl Shell {
     }
 }
 
+fn playback_tuning_caps(playback_tuning: bool, tv: bool) -> (bool, bool) {
+    (playback_tuning, playback_tuning && !tv)
+}
+
+fn apply_vod_tuning(
+    props: &mut Value,
+    balance_volume: bool,
+    tune_buffers: bool,
+    source: &mobile_client::playback::Source,
+    prefs: &mobile_client::preferences::Preferences,
+) {
+    if balance_volume {
+        props["volumeGainDb"] = serde_json::json!(source.volume_gain(prefs.volume_balance));
+    }
+    if tune_buffers {
+        props["buffer"] = serde_json::json!(prefs.vod_buffer);
+    }
+}
+
+fn apply_live_tuning(
+    props: &mut Value,
+    tune_buffers: bool,
+    prefs: &mobile_client::preferences::Preferences,
+) {
+    if tune_buffers {
+        props["buffer"] = serde_json::json!(prefs.live_buffer);
+    }
+}
+
 // Position::index can synchronously reconcile the list and read its length.
 // Resolve it before borrowing the backing data, even in a binding.
 fn list_item<T: Clone + 'static>(items: Signal<Vec<T>>, at: Position) -> Option<T> {
@@ -442,10 +538,15 @@ impl Drop for VisibleClient {
 
 async fn bootstrap(params: Value) -> Result<(Client, Platform), String> {
     let launch: Launch = serde_json::from_value(params).map_err(|_| "无法获取应用目录")?;
-    let client = Client::open(launch.files, launch.cache, launch.platform.offline)
+    let offline = launch.platform.offline && !launch.platform.device().is_tv();
+    let client = Client::open(launch.files, launch.cache, offline)
         .await
         .map_err(|e| describe(&e))?;
     Ok((client, launch.platform))
+}
+
+pub fn suspend_background_downloads() {
+    mobile_client::suspend_background_downloads();
 }
 
 /// HTTPS host claims shared by the Android root and headless input tests.
@@ -579,6 +680,7 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
                     report_home,
                     secure_storage,
                     offline,
+                    background_download,
                     online_audio,
                     background_audio,
                     system_media,
@@ -591,6 +693,9 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
                     can_rotate: initial_rotation,
                     incoming,
                     clipboard,
+                    qr_scan,
+                    voice_search,
+                    screenshot,
                     fullscreen_input,
                 } = platform;
                 let tv = device_kind.is_tv();
@@ -600,11 +705,11 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
                 if !tv {
                     theme::local::install(client.clone(), preferences);
                 }
-                theme::install(preferences);
+                theme::install(preferences, tv);
                 let sidebars = sidebar::Sidebars::new();
                 let ui_ctx = computed(move || {
                     let mut ctx = base.get();
-                    if !ctx.is_phone() {
+                    if ctx.is_tablet() {
                         ctx.sidebars = sidebars.widths(preferences);
                     }
                     ctx
@@ -634,6 +739,33 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
                         }
                     });
                 }
+                let background_download = background_download && offline && !tv;
+                if background_download {
+                    client.set_background_downloads(true);
+                    let updates = client.background_download_stream();
+                    spawn(async move {
+                        while let Some(progress) = updates.next().await {
+                            host_post(
+                                "giligili.backgroundDownload",
+                                serde_json::json!({
+                                    "active": progress.active,
+                                    "backgroundRunning": progress.background_running,
+                                    "waitingForWifi": progress.waiting_for_wifi,
+                                    "activeCount": progress.active_count,
+                                    "title": progress.current_title,
+                                    "bytes": progress.bytes,
+                                    "total": progress.total,
+                                }),
+                            );
+                        }
+                    });
+                    let control_client = client.clone();
+                    on_host_event("giligili.backgroundDownloadControl", move |value| {
+                        if matches!(value.as_str(), Some("pause" | "expire")) {
+                            control_client.suspend_background_downloads();
+                        }
+                    });
+                }
                 let guard = stored(VisibleClient(client.clone()));
                 let route = computed(|| map_network(network()));
                 effect(move || guard.with(|client| client.0.set_network(route.get())));
@@ -645,8 +777,9 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
                     preferences,
                     sidebars,
                     sleep: sleep_timer::Clock::new(),
-                    offline,
-                    online_audio,
+                    offline: offline && !tv,
+                    online_audio: online_audio && !tv,
+                    background_download: background_download && offline && !tv,
                     background_audio: background_audio && !tv,
                     system_media,
                     audio_disconnect,
@@ -660,7 +793,11 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
                     orientation_epoch,
                     incoming,
                     clipboard,
+                    qr_scan: qr_scan && !tv,
+                    voice_search: voice_search && tv,
+                    screenshot: screenshot && !tv,
                     fullscreen_input,
+                    watched_epoch: signal(0u64),
                     in_pip,
                     client: stored(client),
                     tv,
@@ -974,5 +1111,78 @@ mod tests {
                 "toggle", "lock", "lock", "unlock", "lock", "release", "lock", "lock"
             ]
         );
+    }
+
+    #[test]
+    fn playback_tuning_propagates_volume_balance_to_phone_tablet_tv_and_buffers_off_tv() {
+        use media_core::{
+            playback::Buffer,
+            source::{LocalMedia, LocalTracks, TrackVolume},
+        };
+        use mobile_client::{playback::Source, preferences::Preferences};
+
+        let sample_media = Source::local(
+            LocalMedia {
+                tracks: LocalTracks::Audio(PathBuf::from("/tmp/sample.m4a")),
+                volume: Some(TrackVolume {
+                    measured_i: -10.0,
+                    target_i: -16.0,
+                    measured_tp: -1.0,
+                    target_tp: -1.0,
+                }),
+            },
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+        let expected_gain = sample_media.volume_gain(true);
+        assert!(expected_gain < 0.);
+
+        let mut prefs = Preferences::default();
+        assert!(prefs.volume_balance);
+        prefs.vod_buffer = Buffer {
+            mib: 64,
+            seconds: 30,
+        };
+        prefs.live_buffer = Buffer {
+            mib: 16,
+            seconds: 10,
+        };
+
+        let (phone_vol, phone_buf) = playback_tuning_caps(true, false);
+        assert!(phone_vol && phone_buf);
+        let mut phone_vod = serde_json::json!({});
+        apply_vod_tuning(&mut phone_vod, phone_vol, phone_buf, &sample_media, &prefs);
+        assert_eq!(phone_vod["volumeGainDb"], expected_gain);
+        assert_eq!(phone_vod["buffer"], serde_json::json!(prefs.vod_buffer));
+        let mut phone_live = serde_json::json!({});
+        apply_live_tuning(&mut phone_live, phone_buf, &prefs);
+        assert!(phone_live.get("volumeGainDb").is_none());
+        assert_eq!(phone_live["buffer"], serde_json::json!(prefs.live_buffer));
+
+        let (tv_vol, tv_buf) = playback_tuning_caps(true, true);
+        assert!(tv_vol && !tv_buf);
+        let mut tv_vod = serde_json::json!({});
+        apply_vod_tuning(&mut tv_vod, tv_vol, tv_buf, &sample_media, &prefs);
+        assert_eq!(tv_vod["volumeGainDb"], expected_gain);
+        assert!(tv_vod.get("buffer").is_none());
+        let mut tv_live = serde_json::json!({});
+        apply_live_tuning(&mut tv_live, tv_buf, &prefs);
+        assert!(tv_live.get("volumeGainDb").is_none());
+        assert!(tv_live.get("buffer").is_none());
+
+        prefs.volume_balance = false;
+        let mut tv_vod_off = serde_json::json!({});
+        apply_vod_tuning(&mut tv_vod_off, tv_vol, tv_buf, &sample_media, &prefs);
+        assert_eq!(tv_vod_off["volumeGainDb"], 0.);
+
+        let (off_vol, off_buf) = playback_tuning_caps(false, false);
+        assert!(!off_vol && !off_buf);
+        let mut off_vod = serde_json::json!({});
+        apply_vod_tuning(&mut off_vod, off_vol, off_buf, &sample_media, &prefs);
+        assert!(off_vod.get("volumeGainDb").is_none());
+        assert!(off_vod.get("buffer").is_none());
+        let mut off_live = serde_json::json!({});
+        apply_live_tuning(&mut off_live, off_buf, &prefs);
+        assert!(off_live.get("buffer").is_none());
     }
 }

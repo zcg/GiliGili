@@ -7,6 +7,7 @@ use ui_model::format::format_bytes;
 pub(super) struct Panel {
     usage: Signal<Option<Result<maintenance::CacheUsage, ()>>>,
     media: Signal<Option<u64>>,
+    residual_offline: Signal<Option<u64>>,
     query: Task,
 }
 
@@ -15,6 +16,7 @@ impl Panel {
         Self {
             usage: signal(None),
             media: signal(None),
+            residual_offline: signal(None),
             query: Task::new(),
         }
     }
@@ -38,22 +40,39 @@ impl Panel {
         )
     }
 
+    pub(super) fn has_residual_offline(self) -> bool {
+        self.residual_offline.get().is_some()
+    }
+
+    pub(super) fn residual_offline_summary(self) -> String {
+        self.residual_offline.get().map_or_else(
+            || "清理".into(),
+            |bytes| format!("{} · 清理", format_bytes(bytes)),
+        )
+    }
+
     pub(super) fn enter(self, shell: Shell, page: Category) {
         self.query.cancel();
         if page == Category::Detail(Detail::Cache) {
             self.usage.set(None);
             self.media.set(None);
+            self.residual_offline.set(None);
             let downloads = shell.client.get().downloads();
+            let offline = shell.offline;
             shell.load(
                 self.query,
                 Priority::Interactive,
                 move |app| {
                     let bytes = downloads.and_then(|queue| queue.media_bytes().ok());
-                    Ok((maintenance::usage(app)?, bytes))
+                    let residual = (!offline)
+                        .then(maintenance::residual_offline_bytes)
+                        .flatten();
+                    Ok((maintenance::usage(app)?, bytes, residual))
                 },
                 move |result| {
-                    let stats = result.map(|(usage, bytes)| {
+                    let stats = result.map(|(usage, bytes, residual)| {
                         self.media.set(bytes);
+                        self.residual_offline.set(residual);
                         usage
                     });
                     self.usage.set(Some(stats.map_err(|_| ())));
@@ -79,7 +98,11 @@ impl Editor {
         if setting == Setting::Proxy && index == 2 {
             return self.edit_text(setting);
         }
-        let next = setting.apply(&self.shell.preferences.get_untracked(), index);
+        let next = setting.apply_for(
+            &self.shell.preferences.get_untracked(),
+            index,
+            self.shell.tv,
+        );
         if setting == Setting::Visual(Visual::Colors) {
             return self.choose_colors(next);
         }
@@ -114,6 +137,24 @@ impl Editor {
                 Ok(stats) => {
                     self.network.usage.set(Some(Ok(stats)));
                     self.message.set("已清理".into());
+                }
+                Err(_) => self.message.set("清理失败，请重试".into()),
+            }
+        });
+    }
+
+    pub(super) fn clear_residual_offline(self) {
+        self.network.query.cancel();
+        self.busy.set(true);
+        self.message.set("清理中…".into());
+        let client = self.shell.client.get();
+        self.save.start(async move {
+            let result = client.write(maintenance::clear_residual_offline).await;
+            self.busy.set(false);
+            match result {
+                Ok(()) => {
+                    self.network.residual_offline.set(None);
+                    self.message.set("已清理已有离线文件".into());
                 }
                 Err(_) => self.message.set("清理失败，请重试".into()),
             }

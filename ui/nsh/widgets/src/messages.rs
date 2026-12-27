@@ -80,7 +80,7 @@ impl Conversation {
                     )
                     .child((self.unread > 0 && !self.selected).then(|| {
                         view()
-                            .rounded_full()
+                            .rounded(px(radius::XS))
                             .px(px(5.))
                             .py(px(1.))
                             .bg(ACCENT)
@@ -96,6 +96,7 @@ impl Conversation {
 #[derive(Clone, Default, PartialEq)]
 pub struct Bubble<A> {
     pub outgoing: bool,
+    pub system: bool,
     pub name: Option<String>,
     pub timestamp: Option<String>,
     pub avatar: Option<String>,
@@ -111,9 +112,35 @@ impl<A: Clone + 'static> Bubble<A> {
         font: f32,
         send: impl Fn(A) + Copy + 'static,
     ) -> View {
-        let outgoing = self.outgoing;
         let meta = |s: String| text(s).text_size(px(font * 0.84)).text_color(MUTED);
+        if self.system {
+            return view()
+                .test_id("chat-system-notice")
+                .w_full()
+                .px(px(16.))
+                .py(px(8.))
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
+                .child(self.timestamp.clone().map(meta))
+                .child((!self.body.is_empty()).then(|| {
+                    view()
+                        .max_w(move || px((width() * 0.84).clamp(160., 520.)))
+                        .items_center()
+                        .child(
+                            rich_text::paragraph(self.body.clone(), font * 0.86, false, send)
+                                .text_color(MUTED)
+                                .text_center(),
+                        )
+                }));
+        }
+        let outgoing = self.outgoing;
         let bubble = view()
+            .test_id(if outgoing {
+                "chat-bubble-outgoing"
+            } else {
+                "chat-bubble-incoming"
+            })
             .min_w_0()
             .max_w(move || px((width() * 0.71).clamp(110., 540.)))
             .px(px(12.))
@@ -265,7 +292,8 @@ pub fn composer(
                     .test_id("message-input")
                     .w_full()
                     .min_w_0()
-                    .px(px(10.))
+                    .px(px(11.))
+                    .py(px(8.))
                     .bg(BG)
                     .rounded(px(6.))
                     .border_1()
@@ -292,7 +320,7 @@ pub fn composer(
                 .min_w(px(58.))
                 .items_center()
                 .justify_center()
-                .rounded(px(7.))
+                .rounded(px(radius::SM))
                 .disabled(move || !ready())
                 .bg(move || if ready() { ACCENT } else { HOVER }.rgba())
                 .on_press(move || {

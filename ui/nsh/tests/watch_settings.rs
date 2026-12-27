@@ -33,19 +33,18 @@ fn watch_sync_is_explicit_and_independent_from_local_history() -> Result<(), Str
         assert_eq!(saved.watch_sync, enabled);
         assert!(saved.remember());
     }
-    ui.press("id:settings-remember-option-2")?;
-    wait_selected(&mut ui, "id:settings-remember-option-2")?;
+    let remember = "id:settings-remember";
+    assert_eq!(
+        ui.screen().accessibility_state(remember)?.checked,
+        Some(Checked::True)
+    );
+    ui.press(remember)?;
+    ui.wait_until("disabled local history", Duration::from_secs(3), |s| {
+        s.accessibility_state(remember)
+            .is_ok_and(|v| v.checked == Some(Checked::False))
+    })?;
     let saved = Preferences::load().map_err(|_| "persistent privacy")?;
     assert!(!saved.remember() && !saved.watch_sync);
-    ui.press("id:settings-cat-4")?;
-    wait_selected(&mut ui, "id:settings-remember-option-2")?;
-    ui.press("id:settings-remember-option-1")?;
-    wait_selected(&mut ui, "id:settings-remember-option-1")?;
-    assert!(
-        Preferences::load()
-            .map_err(|_| "session privacy")?
-            .remember()
-    );
     ui.press("id:settings-search")?;
     ui.type_text("id:settings-query", "启动 无痕")?;
     let hit = "id:find-settings-remember";
@@ -53,9 +52,15 @@ fn watch_sync_is_explicit_and_independent_from_local_history() -> Result<(), Str
     assert_eq!(ui.screen().count(hit)?, 1);
     ui.press(hit)?;
     wait_selected(&mut ui, "id:settings-account")?;
-    wait_selected(&mut ui, "id:settings-remember-option-1")?;
-    ui.press("id:settings-remember-option-0")?;
-    wait_selected(&mut ui, "id:settings-remember-option-0")?;
+    assert_eq!(
+        ui.screen().accessibility_state(remember)?.checked,
+        Some(Checked::False)
+    );
+    ui.press(remember)?;
+    ui.wait_until("restored local history", Duration::from_secs(3), |s| {
+        s.accessibility_state(remember)
+            .is_ok_and(|v| v.checked == Some(Checked::True))
+    })?;
     assert!(Preferences::load().map_err(|_| "saved")?.remember());
     Ok(())
 }

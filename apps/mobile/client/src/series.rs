@@ -5,7 +5,7 @@ use app_core::{
     accounts::{Identity, PlaybackAccount, Purpose},
     feed::Reader,
     network::ReadContext,
-    pgc::{FollowStatus, Season, SeasonEpisode, SeasonKind, SeasonLink},
+    pgc::{FollowStatus, Season, SeasonEpisode, SeasonLink},
     pgc_browse::{
         AirDay, BrowseKind, CardPage, FollowFilter, FollowLibrary, FollowResume, IndexCategory,
         IndexFilters, PgcCard,
@@ -169,7 +169,7 @@ pub fn schedule(app: &Application) -> Result<Vec<AirDay>, RequestError> {
 
 pub fn direct(input: &str) -> Option<SeasonLink> {
     let input = input.trim();
-    let link = if let Ok(url) = Url::parse(input) {
+    if let Ok(url) = Url::parse(input) {
         SeasonLink::from_url(&url).or_else(|| SeasonLink::from_short_url(&url))
     } else if input.starts_with("ep") || input.starts_with("ss") {
         SeasonLink::from_url(
@@ -177,8 +177,7 @@ pub fn direct(input: &str) -> Option<SeasonLink> {
         )
     } else {
         None
-    }?;
-    (!link.is_course()).then_some(link)
+    }
 }
 
 pub fn selected(season: &Season) -> Option<&SeasonEpisode> {
@@ -217,6 +216,38 @@ pub fn reviews(
             .map_or(Identity::Guest, |v| Identity::Saved(v.mid())),
     )?;
     Ok(page)
+}
+
+pub fn own_short_review(
+    app: &Application,
+    media_id: NonZeroU64,
+) -> Result<Option<app_core::pgc_reviews::OwnShortReview>, RequestError> {
+    let viewer = VideoIdentity::required(app)?;
+    let review = app
+        .reviews()
+        .own_pgc_short_review(media_id, viewer.account().cookie)?;
+    app.verify_reader(Purpose::Main, Identity::Saved(viewer.mid()))?;
+    Ok(review)
+}
+
+pub fn submit_short_review(
+    app: &Application,
+    media_id: NonZeroU64,
+    action: app_core::pgc_reviews::ShortReviewAction,
+    score: app_core::pgc_reviews::ReviewScore,
+    content: String,
+) -> Result<Option<app_core::pgc_reviews::OwnShortReview>, RequestError> {
+    if content.chars().count() > app_core::pgc_reviews::SHORT_REVIEW_LIMIT {
+        return Err(RequestError::Unavailable(format!(
+            "短评不能超过 {} 个字。",
+            app_core::pgc_reviews::SHORT_REVIEW_LIMIT
+        )));
+    }
+    let viewer = VideoIdentity::required(app)?;
+    let account = viewer.account();
+    let csrf = account.csrf()?;
+    app.reviews()
+        .submit_pgc_short_review(media_id, action, score, content, account.cookie, csrf)
 }
 
 pub fn related(
@@ -274,9 +305,6 @@ fn request(
     id: NonZeroU64,
     account: PlaybackAccount,
 ) -> Result<CatalogRequest, RequestError> {
-    if season.kind == SeasonKind::Course {
-        return Err(RequestError::Unavailable("此入口仅支持番剧和影视。".into()));
-    }
     let episode = episode(season, id)?;
     Ok(CatalogRequest {
         bvid: episode
@@ -306,7 +334,7 @@ mod tests {
     use super::*;
     use app_core::{
         links::Bvid,
-        pgc::{EpisodeSection, PlaybackEpisode},
+        pgc::{EpisodeSection, PlaybackEpisode, SeasonKind},
         streams::PlaybackRestriction,
     };
 
@@ -359,7 +387,14 @@ mod tests {
         );
         assert!(direct("ep0").is_none());
         assert!(direct("https://example.invalid/bangumi/play/ep1").is_none());
-        assert!(direct("https://www.bilibili.com/cheese/play/ep1").is_none());
+        assert_eq!(
+            direct("https://www.bilibili.com/cheese/play/ep1"),
+            Some(SeasonLink::Lesson(NonZeroU64::MIN))
+        );
+        assert_eq!(
+            direct("https://www.bilibili.com/cheese/play/ss1"),
+            Some(SeasonLink::Course(NonZeroU64::MIN))
+        );
     }
 
     #[test]
@@ -434,6 +469,24 @@ mod tests {
             assert!(request.episode == Some(PlaybackEpisode::Bangumi(NonZeroU64::MIN)));
             assert_eq!(request.episode_restriction, Some(restriction));
         }
+        season.kind = SeasonKind::Course;
+        season.sections[0].episodes[0].restriction = None;
+        let course_request = request(
+            &season,
+            NonZeroU64::MIN,
+            PlaybackAccount {
+                authenticated: true,
+                uid: Some(NonZeroU64::MIN),
+                cookie: None,
+            },
+        )?;
+        assert!(
+            course_request.episode
+                == Some(PlaybackEpisode::Course {
+                    id: NonZeroU64::MIN,
+                    aid: NonZeroU64::MIN,
+                })
+        );
         Ok(())
     }
 }

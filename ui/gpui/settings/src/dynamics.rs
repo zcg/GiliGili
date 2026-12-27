@@ -1,5 +1,5 @@
 use app_core::dynamics::AttachmentKind;
-use gpui_kit::{Context, Div, prelude::*, rems};
+use gpui_kit::{Context, Div, prelude::*};
 
 use crate::{
     SettingsView,
@@ -39,7 +39,6 @@ impl SettingsView {
                 hidden.contains(&kind),
                 palette,
             )
-            .w(rems(if kind == AttachmentKind::Product { 5. } else { 7. }))
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.edit_settings(window, cx, |settings| {
                     let hidden = &mut settings.dynamics.filters.hidden_cards;

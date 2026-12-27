@@ -191,6 +191,29 @@ impl StreamsPort for Api {
         audio_only: bool,
         cookie: Option<&HeaderValue>,
     ) -> Result<LiveRoom, RequestError> {
+        #[cfg(feature = "memory-soak")]
+        if matches!(self.transport.replay, Some(super::soak::Replay::Screenshots)) {
+            let path = std::env::var("GILIGILI_SCREENSHOT_VIDEO")
+                .map_err(|_| RequestError::InvalidResponse("缺少本地视频".into()))?;
+            let media = Media {
+                audio_key: None,
+                volume: None,
+                candidates: vec![MediaCandidate { url: path, audio: None }],
+                referer: String::new(),
+            };
+            return Ok(LiveRoom {
+                info: LiveRoomInfo {
+                    id: room,
+                    title: "海岸观测站 · 镜头调试".into(),
+                    anchor: None,
+                    area: None,
+                    area_name: Some("自然".into()),
+                    popularity: Some(1234),
+                    cover: Some("https://i0.hdslb.com/bfs/archive/1.jpg".into()),
+                },
+                stream: Some(LiveStream::new(10000, vec![(10000, "原画".into())], media)),
+            });
+        }
         let referer = format!("{LIVE_SITE}/{room}");
         let mut params = vec![
             ("room_id", room.to_string()),

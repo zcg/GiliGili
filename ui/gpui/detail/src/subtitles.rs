@@ -20,7 +20,7 @@ use app_core::{
 };
 use gpui_kit::{Context, PathPromptOptions, Task, Window, component::WindowExt};
 
-use media_core::playback::{Status, SubtitleFile};
+use media_core::playback::{Status, SubtitleDelay, SubtitleFile};
 use media_output::{Backend, Command, Player};
 
 use super::DetailView;
@@ -58,6 +58,7 @@ pub(super) struct Subtitles {
     revision: u64,
     catalog: CatalogState,
     dialog: Option<Task<()>>,
+    delay_repeat: Option<Task<()>>,
     notice: Option<String>,
 }
 
@@ -74,6 +75,7 @@ struct Track {
     label: String,
     source: TrackSource,
     load: TrackLoad,
+    delay: SubtitleDelay,
 }
 
 #[derive(Clone)]
@@ -128,6 +130,10 @@ impl Track {
 }
 
 impl Subtitles {
+    pub(super) fn cancel_delay_repeat(&mut self) {
+        self.delay_repeat = None;
+    }
+
     fn allocate_track_id(&mut self) -> TrackId {
         self.next_track_id += 1;
         TrackId(self.next_track_id)
@@ -175,6 +181,7 @@ impl Subtitles {
             label,
             source: TrackSource::Local,
             load: TrackLoad::Ready(file),
+            delay: SubtitleDelay::default(),
         });
         id
     }
@@ -182,7 +189,13 @@ impl Subtitles {
     fn add_tracks(&mut self, tracks: impl Iterator<Item = (String, TrackSource, TrackLoad)>) {
         for (label, source, load) in tracks {
             let id = self.allocate_track_id();
-            self.tracks.push(Track { id, label, source, load });
+            self.tracks.push(Track {
+                id,
+                label,
+                source,
+                load,
+                delay: SubtitleDelay::default(),
+            });
         }
         self.tracks.sort_by_cached_key(|track| match &track.source {
             TrackSource::Local => (true, u8::MAX, false, String::new()),
@@ -209,16 +222,20 @@ impl Subtitles {
             let mut track = track.clone();
             let (label, automatic) = track_label(&track.label, track.automatic);
             track.automatic = automatic;
-            let reused = old_cached
+            let (id, delay) = old_cached
                 .iter()
                 .position(|old| old.label == label && old.automatic() == automatic)
-                .map(|index| old_cached.remove(index).id);
-            let id = reused.unwrap_or_else(|| self.allocate_track_id());
+                .map(|index| {
+                    let old = old_cached.remove(index);
+                    (old.id, old.delay)
+                })
+                .unwrap_or_else(|| (self.allocate_track_id(), SubtitleDelay::default()));
             next.push(Track {
                 id,
                 label: label.to_owned(),
                 source: TrackSource::Cached(track),
                 load: TrackLoad::Idle,
+                delay,
             });
         }
         next.sort_by_cached_key(|track| {
@@ -285,8 +302,10 @@ impl Subtitles {
 
     pub(super) fn restore(&self, player: &dyn Player) {
         if self.revision != 0 {
-            let file = self.active.and_then(|id| self.track(id)).and_then(Track::file).cloned();
-            player.send(Command::SetSubtitle { file, revision: self.revision });
+            let track = self.active.and_then(|id| self.track(id));
+            let file = track.and_then(Track::file).cloned();
+            let delay = track.map(|track| track.delay).unwrap_or_default();
+            player.send(Command::SetSubtitle { file, delay, revision: self.revision });
         }
     }
 
@@ -500,18 +519,18 @@ impl DetailView {
         self.select_subtitle(selection, cx);
     }
 
+    fn subtitle_error(&self) -> Option<&str> {
+        let active = self.playback.active()?;
+        self.subtitles.status(&active.status)?.subtitle_error.as_deref()
+    }
+
     fn select_subtitle(&mut self, selection: Selection, cx: &mut Context<Self>) {
         self.subtitles.selection = selection;
         self.subtitles.notice = None;
         if let Selection::Track(id) = selection {
             self.subtitles.retry_track(id);
         }
-        if let Some(active) = self.playback.active()
-            && self
-                .subtitles
-                .status(&active.status)
-                .is_some_and(|status| status.subtitle_error.is_some())
-        {
+        if self.subtitle_error().is_some() {
             self.apply_subtitle(None, cx);
         }
         self.sync_subtitles(cx);
@@ -519,10 +538,32 @@ impl DetailView {
     }
 
     fn apply_subtitle(&mut self, id: Option<TrackId>, cx: &mut Context<Self>) {
+        self.subtitles.cancel_delay_repeat();
         self.subtitles.active = id;
         self.subtitles.revision = self.subtitles.revision.wrapping_add(1);
         if let Some(active) = self.playback.active() {
             self.subtitles.restore(active.player.as_ref());
+        }
+        cx.notify();
+    }
+
+    fn set_subtitle_delay(&mut self, delay: SubtitleDelay, cx: &mut Context<Self>) {
+        let Some(id) = self.subtitles.active else { return };
+        let Some(track) = self.subtitles.track_mut(id) else {
+            return;
+        };
+        if track.delay == delay {
+            return;
+        }
+        track.delay = delay;
+        if let Some(active) = self.playback.active() {
+            active.player.send(Command::SetSubtitleDelay(delay));
+        }
+        if let Some(list) = &mut self.subtitles.list
+            && list.track == id
+        {
+            list.sync_sections(&self.timeline.chapters, delay);
+            self.follow_subtitle_position();
         }
         cx.notify();
     }
@@ -712,11 +753,15 @@ mod tests {
         state.replace_cached(&[cached("中文（自动生成）"), cached("英语")]);
         let auto_zh = state.tracks[0].id;
         state.selection = Selection::Track(auto_zh);
+        let delay = SubtitleDelay::default().step(media_core::playback::Direction::Forward);
+        state.tracks[0].delay = delay;
         let local = state.push_local_track("本地".into(), SubtitleFile::Local(PathBuf::from("a.vtt")));
         state.previous = Some(local);
         state.replace_cached(&[cached("中文"), cached("中文（自动生成）"), cached("英语")]);
         assert!(state.selection == Selection::Track(auto_zh));
         assert_eq!(state.tracks[1].id, auto_zh);
+        assert_eq!(state.tracks[1].delay, delay);
+        assert_eq!(state.tracks[0].delay, SubtitleDelay::default());
         assert_eq!(state.previous, Some(local));
         assert_eq!(state.tracks[3].id, local);
         state.replace_cached(&[cached("中文")]);

@@ -1,17 +1,7 @@
 use ui_core::services::DataWork;
 
 use app_core::{history::PlaybackSettings, system_media::MediaTrackButtons};
-use gpui_kit::{
-    App, Context, Div, Window,
-    assets::IconName,
-    component::{
-        ActiveTheme, Sizable,
-        button::{Button, ButtonVariants},
-    },
-    div,
-    prelude::*,
-    rems,
-};
+use gpui_kit::{App, Context, Div, Window, assets::IconName, component::ActiveTheme, div, prelude::*, rems};
 use media_core::playback::{DEFAULT_RATES, HoldRate, PlayerOptions};
 
 use ui_core::playlist::END_BEHAVIORS;
@@ -92,7 +82,6 @@ fn mini_player_controls<V: 'static>(
 ) -> Div {
     let chip = |id: &'static str, label, selected, field: MediaFlag| {
         toggle_chip(id, label, label, selected, palette)
-            .w(rems(8.))
             .debug_selector(move || label.to_owned())
             .on_click(cx.listener(move |view, _, window, cx| toggle(view, field, window, cx)))
     };
@@ -136,7 +125,7 @@ impl SettingsView {
                         },
                         cx,
                     )
-                    .dropdown(rems(5.5)),
+                    .dropdown(rems(6.)),
                 )
         });
         (
@@ -495,14 +484,14 @@ impl SettingsView {
                 toggle_group()
                     .gap_2()
                     .children(buttons.map(|(id, label, name, selected, field)| {
-                        toggle_chip(id, label, name, selected, palette).w(rems(5.)).on_click(
-                            cx.listener(move |view, _, _, cx| {
+                        toggle_chip(id, label, name, selected, palette).on_click(cx.listener(
+                            move |view, _, _, cx| {
                                 view.edit_player_options(cx, |options| {
                                     let enabled = field(options);
                                     *enabled = !*enabled;
                                 });
-                            }),
-                        )
+                            },
+                        ))
                     }))
                     .into_any_element(),
             ),
@@ -588,35 +577,30 @@ impl SettingsView {
     }
 
     fn custom_rates(&self, options: &PlayerOptions, cx: &Context<Self>) -> Div {
-        let add = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .when(options.rates != DEFAULT_RATES, |row| {
-                row.child(
-                    ui::page::RowActions::icon_button(
-                        "reset-speeds",
-                        IconName::RotateCcw,
-                        "恢复默认倍速列表",
+        let add =
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .when(options.rates != DEFAULT_RATES, |row| {
+                    row.child(
+                        ui::page::RowActions::icon_button(
+                            "reset-speeds",
+                            IconName::RotateCcw,
+                            "恢复默认倍速列表",
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.edit_player_options(cx, |o| o.rates = DEFAULT_RATES.to_vec());
+                        })),
                     )
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.edit_player_options(cx, |o| o.rates = DEFAULT_RATES.to_vec());
-                    })),
+                })
+                .child(
+                    numeric_input(&self.player_rate_input, "倍", cx)
+                        .w(rems(7.))
+                        .accessibility_id("custom-player-rate"),
                 )
-            })
-            .child(
-                numeric_input(&self.player_rate_input, "倍", cx)
-                    .w(rems(7.))
-                    .accessibility_id("custom-player-rate"),
-            )
-            .child(
-                Button::new("add-speed")
-                    .secondary()
-                    .outline()
-                    .small()
-                    .h(CONTROL_HEIGHT)
-                    .label("添加")
-                    .on_click(cx.listener(|view, _, window, cx| {
+                .child(crate::controls::secondary_button("add-speed").label("添加").on_click(
+                    cx.listener(|view, _, window, cx| {
                         let value = view.player_rate_input.read(cx).value();
                         let Some(rate) = value
                             .trim()
@@ -632,8 +616,8 @@ impl SettingsView {
                             view.player_rate_input
                                 .update(cx, |input, cx| input.set_value("", window, cx));
                         }
-                    })),
-            );
+                    }),
+                ));
         let rates = action_flow()
             .gap_1()
             .children(options.rates.iter().copied().map(|rate| {

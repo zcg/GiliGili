@@ -1,4 +1,5 @@
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io,
     num::NonZeroU64,
@@ -15,6 +16,49 @@ pub const MSIX_NAME: &str = "giligili-windows-x64.msix";
 
 pub(crate) const ARCH_BINARY: &str = "giligili-arch-x64.pkg.tar.zst";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum StagePlatform {
+    Desktop,
+    Android,
+    Ios,
+    Tvos,
+}
+
+impl StagePlatform {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "desktop" => Ok(Self::Desktop),
+            "android" => Ok(Self::Android),
+            "ios" => Ok(Self::Ios),
+            "tvos" => Ok(Self::Tvos),
+            _ => bail!("Unknown release platform: {value}"),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Android => "android",
+            Self::Ios => "ios",
+            Self::Tvos => "tvos",
+        }
+    }
+
+    fn meta_artifact(self) -> &'static str {
+        match self {
+            Self::Desktop => "giligili-build-desktop.json",
+            Self::Android => "giligili-build-android.json",
+            Self::Ios => "giligili-build-ios.json",
+            Self::Tvos => "giligili-build-tvos.json",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct BuildMeta {
+    build: NonZeroU64,
+}
+
 #[derive(Deserialize)]
 struct RunsPage {
     workflow_runs: Vec<Run>,
@@ -25,7 +69,7 @@ struct Repository {
     full_name: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Run {
     id: NonZeroU64,
     run_attempt: NonZeroU64,
@@ -36,6 +80,12 @@ struct Run {
     head_branch: Option<String>,
     head_sha: String,
     head_repository: Option<Repository>,
+}
+
+impl Clone for Repository {
+    fn clone(&self) -> Self {
+        Self { full_name: self.full_name.clone() }
+    }
 }
 
 impl Run {
@@ -58,7 +108,7 @@ struct ArtifactsPage {
     artifacts: Vec<Artifact>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Artifact {
     name: String,
     id: Option<NonZeroU64>,
@@ -136,7 +186,7 @@ impl<'a> GitHub<'a> {
         command
     }
 
-    fn latest_desktop_build(&self, commit: &str) -> Result<(Run, Vec<Artifact>)> {
+    fn successful_runs(&self, commit: &str) -> Result<Vec<Run>> {
         ensure!(valid_commit(commit), "Expected a Git commit SHA.");
         let mut command = self.api(&format!("actions/workflows/{WORKFLOW}/runs"));
         command.args([
@@ -160,13 +210,7 @@ impl<'a> GitHub<'a> {
             .filter(|run| run.head_sha == commit && run.matches(self.repository, self.branch))
             .collect();
         runs.sort_unstable_by_key(|run| std::cmp::Reverse(run.id));
-        for run in runs {
-            let artifacts = self.artifacts(&run)?;
-            if has_desktop_installers(&artifacts) {
-                return Ok((run, artifacts));
-            }
-        }
-        bail!("No successful full desktop build for {commit} on {}.", self.branch)
+        Ok(runs)
     }
 
     fn run(&self, id: NonZeroU64) -> Result<Run> {
@@ -230,30 +274,91 @@ fn json<T: DeserializeOwned>(command: Command, operation: &str) -> Result<T> {
         .with_context(|| format!("Invalid GitHub response when {operation}."))
 }
 
-fn has_desktop_installers(artifacts: &[Artifact]) -> bool {
-    include_str!("../../../.github/desktop-installers")
-        .lines()
-        .all(|name| artifacts.iter().any(|artifact| artifact.name == name))
+fn has_platform_installers(platform: StagePlatform, artifacts: &[Artifact]) -> bool {
+    match platform {
+        StagePlatform::Desktop => include_str!("../../../.github/desktop-installers")
+            .lines()
+            .all(|name| artifacts.iter().any(|artifact| artifact.name == name)),
+        StagePlatform::Android => artifacts.iter().any(|artifact| {
+            artifact.name.starts_with("giligili-android-") && artifact.name.ends_with(".apk")
+        }),
+        StagePlatform::Ios => artifacts.iter().any(|artifact| {
+            artifact.name == "giligili-ios-arm64.app.zip" || artifact.name == "giligili-ios-arm64.ipa"
+        }),
+        StagePlatform::Tvos => artifacts.iter().any(|artifact| {
+            artifact.name == "giligili-tvos-arm64.app.zip" || artifact.name == "giligili-tvos-arm64.ipa"
+        }),
+    }
 }
 
-fn artifact_directory(name: &str) -> Option<&'static str> {
+fn artifact_directory(platform: StagePlatform, name: &str) -> Option<&'static str> {
     if !name
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
     {
         return None;
     }
+    if name == platform.meta_artifact() {
+        return Some("meta");
+    }
     let (stem, extension) = name.split_once('.')?;
     let package = stem.strip_prefix("giligili-")?;
-    match extension {
-        "tar.gz" if matches!(package, "aur" | "bin-aur") => Some("aur"),
-        "msix" => None,
-        _ if package.contains('-') => Some("release"),
-        _ => None,
+    match platform {
+        StagePlatform::Desktop => match extension {
+            "tar.gz" if matches!(package, "aur" | "bin-aur") => Some("aur"),
+            "msix" => None,
+            _ if package.starts_with("linux-")
+                || package.starts_with("macos-")
+                || package.starts_with("windows-")
+                || package.starts_with("arch-") =>
+            {
+                Some("release")
+            }
+            _ => None,
+        },
+        StagePlatform::Android => {
+            (extension == "apk" && package.starts_with("android-")).then_some("release")
+        }
+        StagePlatform::Ios => {
+            (matches!(extension, "app.zip" | "ipa") && package.starts_with("ios-")).then_some("release")
+        }
+        StagePlatform::Tvos => {
+            (matches!(extension, "app.zip" | "ipa") && package.starts_with("tvos-")).then_some("release")
+        }
     }
 }
 
-pub fn stage(repository: &str, branch: &str, commit: &str, destination: &Path) -> Result<()> {
+fn parse_platforms(input: Option<&str>) -> Result<BTreeSet<StagePlatform>> {
+    let Some(raw) = input.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(BTreeSet::from([StagePlatform::Desktop]));
+    };
+    let mut platforms = BTreeSet::new();
+    for item in raw.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        platforms.insert(StagePlatform::parse(item)?);
+    }
+    ensure!(!platforms.is_empty(), "Specify at least one platform to stage.");
+    Ok(platforms)
+}
+
+fn read_build_meta(staging: &Path, platform: StagePlatform) -> Option<u64> {
+    let path = staging.join("meta").join(platform.meta_artifact());
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<BuildMeta>(&text)
+        .ok()
+        .map(|meta| meta.build.get())
+}
+
+pub fn stage(
+    repository: &str,
+    branch: &str,
+    commit: &str,
+    destination: &Path,
+    platforms_arg: Option<&str>,
+) -> Result<()> {
     fn check_destination(destination: &Path) -> Result<()> {
         match fs::symlink_metadata(destination) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -262,11 +367,41 @@ pub fn stage(repository: &str, branch: &str, commit: &str, destination: &Path) -
         }
     }
 
+    let platforms = parse_platforms(platforms_arg)?;
     ensure!(destination.file_name().is_some(), "Expected a staging destination directory.");
     check_destination(destination)?;
     let github = GitHub::new(repository, branch)?;
-    let (run, artifacts) = github.latest_desktop_build(commit)?;
-    eprintln!("Using build run {}, attempt {}, for {commit}.", run.id, run.run_attempt);
+    let runs = github.successful_runs(commit)?;
+
+    let mut artifact_cache: BTreeMap<NonZeroU64, Vec<Artifact>> = BTreeMap::new();
+    let mut selected: BTreeMap<StagePlatform, Run> = BTreeMap::new();
+    for &platform in &platforms {
+        for run in &runs {
+            let artifacts = match artifact_cache.entry(run.id) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(github.artifacts(run)?)
+                }
+            };
+            if has_platform_installers(platform, artifacts) {
+                eprintln!(
+                    "Using build run {}, attempt {}, for {} ({commit}).",
+                    run.id,
+                    run.run_attempt,
+                    platform.as_str()
+                );
+                selected.insert(platform, run.clone());
+                break;
+            }
+        }
+        ensure!(
+            selected.contains_key(&platform),
+            "No successful {} build for {commit} on {}.",
+            platform.as_str(),
+            branch
+        );
+    }
+
     let parent = destination
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -275,24 +410,61 @@ pub fn stage(repository: &str, branch: &str, commit: &str, destination: &Path) -
         .prefix(".giligili-release-")
         .tempdir_in(parent)?;
     let staging = temp.path().join("packages");
-    let store = artifacts.iter().any(|artifact| artifact.name == MSIX_NAME);
-    for artifact in artifacts {
-        let name = &artifact.name;
-        let Some(directory) = artifact_directory(name) else {
+    let mut store = false;
+    let mut confirmed_runs = BTreeSet::new();
+
+    for (&platform, run) in &selected {
+        let Some(artifacts) = artifact_cache.get(&run.id) else {
             continue;
         };
-        let folder = staging.join(directory);
-        fs::create_dir_all(&folder)?;
-        github.download(name, &folder.join(name), artifact.metadata()?)?;
+        if platform == StagePlatform::Desktop {
+            store = artifacts.iter().any(|artifact| artifact.name == MSIX_NAME);
+        }
+        for artifact in artifacts {
+            let name = &artifact.name;
+            let Some(directory) = artifact_directory(platform, name) else {
+                continue;
+            };
+            let folder = staging.join(directory);
+            fs::create_dir_all(&folder)?;
+            let target = folder.join(name);
+            if !target.exists() {
+                github.download(name, &target, artifact.metadata()?)?;
+            }
+        }
+        if confirmed_runs.insert(run.id) {
+            github.confirm(run)?;
+        }
     }
-    ensure!(staging.join("release").is_dir(), "No release packages in run {}.", run.id);
-    github.confirm(&run)?;
+
+    ensure!(staging.join("release").is_dir(), "No release packages staged for {commit}.");
     check_destination(destination)?;
     fs::rename(&staging, destination)
         .with_context(|| format!("Staging packages in {}.", destination.display()))?;
-    println!("build_run={}:{}", run.id, run.run_attempt);
+
+    let platform_list: Vec<_> = platforms.iter().map(|p| p.as_str()).collect();
+    println!("platforms={}", platform_list.join(","));
+    for platform in [
+        StagePlatform::Desktop,
+        StagePlatform::Android,
+        StagePlatform::Ios,
+        StagePlatform::Tvos,
+    ] {
+        println!("{}={}", platform.as_str(), platforms.contains(&platform));
+        if let Some(build) = read_build_meta(destination, platform) {
+            println!("{}_build={build}", platform.as_str());
+        } else {
+            println!("{}_build=", platform.as_str());
+        }
+    }
+    if let Some(desktop_run) = selected.get(&StagePlatform::Desktop) {
+        println!("build_run={}:{}", desktop_run.id, desktop_run.run_attempt);
+    } else {
+        println!("build_run=");
+    }
     println!("store={store}");
-    let aur = destination.join("release").join(ARCH_BINARY).is_file()
+    let aur = platforms.contains(&StagePlatform::Desktop)
+        && destination.join("release").join(ARCH_BINARY).is_file()
         && ["giligili", "giligili-bin"]
             .iter()
             .all(|name| destination.join("aur").join(format!("{name}-aur.tar.gz")).is_file());
@@ -324,4 +496,39 @@ pub fn fetch_msix(
     let mut command = github.api(&format!("contents/Cargo.toml?ref={}", run.head_sha));
     command.args(["-H", "Accept: application/vnd.github.raw+json"]);
     output(command, "reading the build workspace manifest")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn platform_artifact_routing_isolates_desktop_and_mobile_packages() {
+        assert_eq!(
+            artifact_directory(StagePlatform::Desktop, "giligili-macos-arm64.dmg"),
+            Some("release")
+        );
+        assert_eq!(artifact_directory(StagePlatform::Desktop, "giligili-aur.tar.gz"), Some("aur"));
+        assert_eq!(artifact_directory(StagePlatform::Desktop, "giligili-windows-x64.msix"), None);
+        assert_eq!(
+            artifact_directory(StagePlatform::Desktop, "giligili-android-universal.apk"),
+            None
+        );
+        assert_eq!(
+            artifact_directory(StagePlatform::Android, "giligili-android-universal.apk"),
+            Some("release")
+        );
+        assert_eq!(
+            artifact_directory(StagePlatform::Android, "giligili-build-android.json"),
+            Some("meta")
+        );
+        assert_eq!(
+            artifact_directory(StagePlatform::Ios, "giligili-ios-arm64.app.zip"),
+            Some("release")
+        );
+        assert_eq!(
+            artifact_directory(StagePlatform::Tvos, "giligili-tvos-arm64.ipa"),
+            Some("release")
+        );
+    }
 }

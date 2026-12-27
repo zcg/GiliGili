@@ -32,7 +32,7 @@ use crate::{
         Palette,
         settings::{
             input_surface, CONTROL_HEIGHT, CONTROL_RADIUS, SECTION_GAP, RowLayout, SettingRow, hint,
-            row_inset, section, settings_switch,
+            row_inset, section, status_row, settings_switch,
         },
     },
 };
@@ -46,9 +46,6 @@ use ui_core::message_settings::{
 };
 
 pub(super) const UNREAD_BADGES: &str = "未读红点标记";
-
-#[cfg(target_os = "linux")]
-pub(super) const NOTIFICATION_PREVIEW: &str = "预览消息正文";
 
 pub(crate) struct MessageSettings {
     client: Result<MessagesClient, RequestError>,
@@ -282,21 +279,27 @@ impl MessageSettings {
     }
 
     fn controls(&self, cx: &Context<Self>) -> Div {
+        let status = |row| match self.panel {
+            Some(panel) => section(panel.title(), None, [row], cx),
+            None => row,
+        };
         if let Err(error) = &self.client {
-            return row_inset().child(hint(error.to_string(), cx));
+            return status(status_row(hint(error.to_string(), cx)));
         }
         if self.needs_login() {
-            return row_inset()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(hint("主账号登录已过期", cx))
-                .child(login_button(
-                    "renew-message-account",
-                    Purpose::Main,
-                    cx,
-                    Self::reload_after_login,
-                ));
+            return status(
+                row_inset()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(hint("主账号登录已过期", cx))
+                    .child(login_button(
+                        "renew-message-account",
+                        Purpose::Main,
+                        cx,
+                        Self::reload_after_login,
+                    )),
+            );
         }
         if let Some(panel) = self.panel {
             return div()
@@ -378,7 +381,7 @@ impl MessageSettings {
                 );
             }
         };
-        section(ACCOUNT_SETTINGS, None, [row_inset().child(status)], cx)
+        section(ACCOUNT_SETTINGS, None, [status_row(status)], cx)
     }
 
     fn toggle_row(
@@ -496,11 +499,8 @@ impl MessageSettings {
             .gap_2()
             .child(hint(error.to_string(), cx))
             .child(
-                Button::new(id)
+                crate::controls::secondary_button(id)
                     .label("重试加载")
-                    .secondary()
-                    .outline()
-                    .small()
                     .disabled(self.busy())
                     .on_click(cx.listener(|view, _, window, cx| view.load_settings(window, cx))),
             )
@@ -520,8 +520,6 @@ impl gpui_kit::Render for MessageSettings {
 fn badge_chip(source: BadgeSource, checked: bool, palette: Palette) -> Button {
     let label = source.label();
     toggle_chip(label, source.short_label(), label, checked, palette)
-        .compact()
-        .w(crate::ui::rem(53.))
 }
 
 impl SettingsView {

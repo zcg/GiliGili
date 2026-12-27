@@ -1,6 +1,67 @@
 use super::*;
-use crate::policy::DeviceKind;
+use crate::{
+    kit::{
+        controls::{ButtonVariant, button},
+        sheet::{SheetConfig, adaptive_sheet},
+    },
+    policy::DeviceKind,
+};
+use mobile_client::maintenance;
 use nsh_core::element::ClipboardWrite;
+use ui_model::format::format_bytes;
+
+#[derive(Clone, Copy)]
+pub(super) struct Panel {
+    size: Signal<Option<Result<u64, ()>>>,
+    content: Signal<Option<Result<String, ()>>>,
+    query: Task,
+    viewer: Task,
+}
+
+impl Panel {
+    pub(super) fn new() -> Self {
+        Self {
+            size: signal(None),
+            content: signal(None),
+            query: Task::new(),
+            viewer: Task::new(),
+        }
+    }
+
+    pub(super) fn size_summary(self) -> String {
+        match self.size.get() {
+            None => "正在读取".into(),
+            Some(Err(())) => "读取失败".into(),
+            Some(Ok(bytes)) => format_bytes(bytes),
+        }
+    }
+
+    pub(super) fn clear_state(self) {
+        self.query.cancel();
+        self.viewer.cancel();
+        self.size.set(Some(Ok(0)));
+        self.content.set(Some(Ok(String::new())));
+    }
+
+    pub(super) fn reset_viewer(self) {
+        self.viewer.cancel();
+    }
+
+    pub(super) fn enter(self, shell: Shell, page: Category) {
+        self.query.cancel();
+        if page == Category::Detail(Detail::Diagnostics) && !shell.tv {
+            self.size.set(None);
+            shell.load(
+                self.query,
+                Priority::Interactive,
+                |_| maintenance::error_log_size(),
+                move |result| {
+                    self.size.set(Some(result.map_err(|_| ())));
+                },
+            );
+        }
+    }
+}
 
 impl Editor {
     fn environment(self) -> [(&'static str, String); 7] {
@@ -52,6 +113,241 @@ impl Editor {
             .child(settings_card(dynamic(move || {
                 settings::diagnostics(ctx, self.environment())
             })))
+    }
+
+    pub(super) fn open_error_log(self) {
+        if self.shell.tv || self.busy.get_untracked() {
+            return;
+        }
+        let panel = self.diagnostics;
+        panel.content.set(None);
+        self.open_overlay(Overlay::ErrorLog);
+        self.shell.load(
+            panel.viewer,
+            Priority::Interactive,
+            |_| {
+                Ok((
+                    maintenance::error_log_size()?,
+                    maintenance::read_error_log()?,
+                ))
+            },
+            move |result| match result {
+                Ok((bytes, text)) => {
+                    panel.size.set(Some(Ok(bytes)));
+                    panel.content.set(Some(Ok(text)));
+                }
+                Err(_) => {
+                    panel.content.set(Some(Err(())));
+                }
+            },
+        );
+    }
+
+    pub(super) fn clear_error_log(self) {
+        if self.shell.tv || self.busy.get_untracked() {
+            return;
+        }
+        self.busy.set(true);
+        self.message.set("清理中…".into());
+        let client = self.shell.client.get();
+        let panel = self.diagnostics;
+        self.save.start(async move {
+            let result = client.write(|_| maintenance::clear_error_log()).await;
+            self.busy.set(false);
+            match result {
+                Ok(()) => {
+                    panel.size.set(Some(Ok(0)));
+                    panel.content.set(Some(Ok(String::new())));
+                    self.message.set("已清理运行日志".into());
+                }
+                Err(_) => self.message.set("清理运行日志失败，请重试".into()),
+            }
+        });
+    }
+
+    pub(super) fn copy_error_log(self) {
+        if !self.shell.clipboard {
+            return;
+        }
+        let data = self
+            .diagnostics
+            .content
+            .with_untracked(|entry| match entry {
+                Some(Ok(text)) if !text.is_empty() => Some(text.clone()),
+                _ => None,
+            });
+        let Some(data) = data else {
+            return;
+        };
+        let answer = set_clipboard_text(data);
+        spawn(async move {
+            let message = match answer.await {
+                ClipboardWrite::Written => "运行日志已复制",
+                ClipboardWrite::Requested => "已请求复制运行日志",
+                ClipboardWrite::Failed => "无法复制运行日志",
+            };
+            self.message.set(message.into());
+        });
+    }
+
+    pub(super) fn error_log_key(self, key: &str) {
+        if key == "back" {
+            self.dismiss_overlay();
+        }
+    }
+
+    pub(super) fn error_log_view(self) -> View {
+        let ctx = self.shell.ui_ctx;
+        let panel = self.diagnostics;
+        let dismiss = move || {
+            self.shell.note_touch_input();
+            self.dismiss_overlay();
+        };
+        let has_content = move || {
+            panel
+                .content
+                .with(|entry| matches!(entry, Some(Ok(text)) if !text.is_empty()))
+        };
+        let has_bytes = move || {
+            panel
+                .size
+                .with(|entry| matches!(entry, Some(Ok(n)) if *n > 0))
+        };
+        let actions = view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(tokens::space::SM))
+            .px(px(tokens::space::MD))
+            .py(px(tokens::space::SM))
+            .child(
+                text(move || {
+                    let size = panel.size_summary();
+                    let note = self.message.get();
+                    if note.is_empty() {
+                        format!("日志占用：{size}")
+                    } else {
+                        format!("日志占用：{size} · {note}")
+                    }
+                })
+                .min_w_0()
+                .flex_shrink(1.)
+                .number_of_lines(1)
+                .text_size(move || px(TypeScale::for_distance(ctx.get().distance).meta))
+                .text_color(tokens::MUTED),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(tokens::space::XS))
+                    .children(self.shell.clipboard.then(|| {
+                        button(
+                            ctx,
+                            None,
+                            "复制日志",
+                            ButtonVariant::Outlined,
+                            || false,
+                            || false,
+                            move || !self.busy.get() && has_content(),
+                            move || {
+                                self.shell.note_touch_input();
+                                self.copy_error_log();
+                            },
+                        )
+                        .h(px(34.))
+                        .test_id("settings-copy-error-log")
+                    }))
+                    .child(
+                        button(
+                            ctx,
+                            None,
+                            "清理运行日志",
+                            ButtonVariant::Destructive,
+                            || false,
+                            || false,
+                            move || !self.busy.get() && (has_bytes() || has_content()),
+                            move || {
+                                self.shell.note_touch_input();
+                                self.clear_error_log();
+                            },
+                        )
+                        .h(px(34.))
+                        .test_id("settings-sheet-clear-error-log"),
+                    ),
+            );
+        let body = view()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(actions)
+            .child(settings_divider())
+            .child(
+                scroll()
+                    .flex_1()
+                    .min_h_0()
+                    .on_scroll_drag_start(move |_: &Point<Points>| self.shell.note_touch_input())
+                    .child(
+                        view().w_full().p(px(tokens::space::MD)).child(dynamic(
+                            move || match panel.content.get() {
+                                None => view()
+                                    .py(px(tokens::space::LG))
+                                    .items_center()
+                                    .child(
+                                        text("正在读取运行日志…")
+                                            .text_size(move || {
+                                                px(TypeScale::for_distance(ctx.get().distance).body)
+                                            })
+                                            .text_color(tokens::MUTED),
+                                    )
+                                    .into_element(),
+                                Some(Err(())) => view()
+                                    .py(px(tokens::space::LG))
+                                    .items_center()
+                                    .child(
+                                        text("无法读取运行日志，请稍后重试。")
+                                            .text_size(move || {
+                                                px(TypeScale::for_distance(ctx.get().distance).body)
+                                            })
+                                            .text_color(tokens::MUTED),
+                                    )
+                                    .into_element(),
+                                Some(Ok(content)) if content.is_empty() => view()
+                                    .test_id("settings-error-log-empty")
+                                    .py(px(tokens::space::LG))
+                                    .items_center()
+                                    .child(
+                                        text("暂无运行日志记录")
+                                            .text_size(move || {
+                                                px(TypeScale::for_distance(ctx.get().distance).body)
+                                            })
+                                            .text_color(tokens::MUTED),
+                                    )
+                                    .into_element(),
+                                Some(Ok(content)) => view()
+                                    .test_id("settings-error-log-content")
+                                    .w_full()
+                                    .p(px(tokens::space::MD))
+                                    .rounded(px(tokens::radius::MD))
+                                    .bg(tokens::SURFACE)
+                                    .child(
+                                        text(content)
+                                            .text_size(move || {
+                                                px(TypeScale::for_distance(ctx.get().distance).meta)
+                                            })
+                                            .text_color(tokens::INK),
+                                    )
+                                    .into_element(),
+                            },
+                        )),
+                    ),
+            );
+        adaptive_sheet(
+            ctx,
+            SheetConfig::new("settings-error-log-sheet", "运行日志"),
+            dismiss,
+            body,
+        )
     }
 
     pub(super) fn copy_info(self) {

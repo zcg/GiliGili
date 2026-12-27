@@ -607,6 +607,9 @@ impl DetailView {
     }
 
     fn control_panel_closed(&mut self, panel: Option<ControlPanel>) {
+        if panel == Some(ControlPanel::Subtitles) {
+            self.subtitles.cancel_delay_repeat();
+        }
         if panel == Some(ControlPanel::DanmakuStyle) {
             self.discard_color_editor();
         }

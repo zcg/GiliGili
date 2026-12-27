@@ -17,7 +17,7 @@ pub fn tile_title(
     color: impl IntoReactive<AdaptiveColor>,
 ) -> Text {
     title
-        .number_of_lines(2)
+        .number_of_lines(move || if metrics().single_line { 1_u32 } else { 2 })
         .h(move || {
             let metrics = metrics();
             px(metrics.line_height * if metrics.single_line { 1. } else { 2. })

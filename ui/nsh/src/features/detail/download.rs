@@ -145,10 +145,8 @@ pub(super) fn page(detail: Details) -> View {
         panel.back();
         true
     });
-    on_host_event("giligili.key", move |event| {
-        if let Some(key) = event.as_str() {
-            panel.key(key);
-        }
+    detail.shell.on_key(move |key| {
+        panel.key(key);
     });
     effect(move || {
         if lifecycle() == Lifecycle::Background && !panel.committing.get_untracked() {

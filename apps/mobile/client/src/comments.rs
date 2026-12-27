@@ -3,11 +3,29 @@
 pub mod cloud;
 mod controls;
 
+use app_core::{Application, RequestError, links::Bvid};
 pub use controls::Control;
 pub use danmaku_core::preferences::{Rule, RuleKind, matching_rules};
 use danmaku_core::{Filter, RuleError, preferences::Prefs};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::{fmt, sync::Arc};
+use std::{fmt, num::NonZeroU64, sync::Arc};
+
+pub fn recall_danmaku(
+    app: &Application,
+    bvid: &Bvid,
+    cid: NonZeroU64,
+    id: NonZeroU64,
+    expected: NonZeroU64,
+) -> Result<app_core::danmaku::ActionResult, RequestError> {
+    crate::catalog::engagement::react_to_danmaku(
+        app,
+        bvid,
+        cid,
+        id,
+        app_core::danmaku::Action::Recall,
+        expected,
+    )
+}
 
 #[derive(Clone)]
 pub struct Comments {

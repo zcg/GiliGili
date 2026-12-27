@@ -183,9 +183,38 @@ impl ScrollableTabs {
                                 .items_center()
                                 .gap(gap)
                                 .when(sliding && !self.leading, |row| {
-                                    row.p(px(2.))
+                                    let target = move || {
+                                        selected().and_then(|index| {
+                                            self.items.with(|refs| refs.get(index).copied())
+                                        })
+                                    };
+                                    row.p(px(3.))
                                         .rounded(move || px(ctx.get().controls().radii.medium))
-                                        .bg(move || tokens::INK.rgba().opacity(0.055))
+                                        .bg(tokens::SEGMENT_TROUGH)
+                                        .child(dynamic(move || {
+                                            let shadow = tokens::segment_thumb_shadow();
+                                            view()
+                                                .absolute()
+                                                .pointer_events(PointerEvents::None)
+                                                .follow(target)
+                                                .follow_transition(move || {
+                                                    (!reduce_motion()).then(|| {
+                                                        nsh_core::LayoutTransition::new(
+                                                            nsh_core::LayoutCurve::EaseOut,
+                                                            160.,
+                                                        )
+                                                    })
+                                                })
+                                                .top(px(3.))
+                                                .bottom(px(3.))
+                                                .rounded(move || {
+                                                    px(ctx.get().controls().radii.small)
+                                                })
+                                                .bg(tokens::SEGMENT_THUMB)
+                                                .border(move || px(1. / pixel_ratio().max(1.)))
+                                                .border_color(tokens::SEGMENT_THUMB_BORDER)
+                                                .shadow([shadow])
+                                        }))
                                 })
                                 .children(tabs.into_iter().enumerate().map(move |(index, item)| {
                                     self.render_tab(ctx, index, item, selected, focused, on_select)
@@ -200,37 +229,30 @@ impl ScrollableTabs {
                                             })
                                         })
                                 }))
-                                .when(sliding, |row| {
+                                .when(sliding && self.leading, |row| {
                                     let target = move || {
                                         selected().and_then(|index| {
                                             self.items.with(|refs| refs.get(index).copied())
                                         })
                                     };
-                                    let indicator = view()
-                                        .absolute()
-                                        .pointer_events(PointerEvents::None)
-                                        .follow(target)
-                                        .follow_transition(move || {
-                                            (!reduce_motion()).then(|| {
-                                                nsh_core::LayoutTransition::new(
-                                                    nsh_core::LayoutCurve::EaseOut,
-                                                    160.,
-                                                )
+                                    row.child(
+                                        view()
+                                            .absolute()
+                                            .pointer_events(PointerEvents::None)
+                                            .follow(target)
+                                            .follow_transition(move || {
+                                                (!reduce_motion()).then(|| {
+                                                    nsh_core::LayoutTransition::new(
+                                                        nsh_core::LayoutCurve::EaseOut,
+                                                        160.,
+                                                    )
+                                                })
                                             })
-                                        });
-                                    row.child(if self.leading {
-                                        indicator
                                             .mx(px(tokens::space::MD))
                                             .bottom_0()
                                             .h(px(2.))
-                                            .bg(tokens::ACCENT)
-                                    } else {
-                                        indicator
-                                            .top(px(2.))
-                                            .bottom(px(2.))
-                                            .rounded(move || px(ctx.get().controls().radii.small))
-                                            .bg(move || tokens::INK.rgba().opacity(0.11))
-                                    })
+                                            .bg(tokens::ACCENT),
+                                    )
                                 })
                         })),
                 ),
@@ -295,7 +317,19 @@ impl ScrollableTabs {
                             tokens::transparent()
                         }
                     })
-                    .hover(|s| s.bg(move || tokens::HOVER.rgba().opacity(0.65)))
+                    .hover(move |s| {
+                        s.bg(move || {
+                            if layout == ControlLayout::Desktop && !self.leading {
+                                if is_selected() {
+                                    tokens::transparent()
+                                } else {
+                                    tokens::INK.rgba().opacity(0.04)
+                                }
+                            } else {
+                                tokens::HOVER.rgba().opacity(0.65)
+                            }
+                        })
+                    })
                     .active(|s| s.opacity(0.75))
             })
             .role(AccessibilityRole::Tab)
@@ -321,7 +355,10 @@ impl ScrollableTabs {
                         text(label_text.clone())
                             .text_size(move || px(ctx.get().tabs().font))
                             .text_color(move || {
-                                (if layout == ControlLayout::Tv && is_selected() {
+                                (if (layout == ControlLayout::Tv
+                                    || (layout == ControlLayout::Desktop && !self.leading))
+                                    && is_selected()
+                                {
                                     tokens::ACCENT
                                 } else if is_selected() || is_focused() {
                                     tokens::INK

@@ -50,16 +50,22 @@ fn main() -> Result<()> {
             interpolation::pack(Path::new(binary), Path::new(source), Path::new(target))
         }
         [operation] if operation == "store" => store::run(),
-        [operation, repository, branch, commit, destination] if operation == "stage" => {
+        [operation, repository, branch, commit, destination, rest @ ..]
+            if operation == "stage" && rest.len() <= 1 =>
+        {
             let (Some(repository), Some(branch), Some(commit)) =
                 (repository.to_str(), branch.to_str(), commit.to_str())
             else {
                 bail!("Repository, branch and commit must be UTF-8.")
             };
-            github::stage(repository, branch, commit, Path::new(destination))
+            let platforms = match rest.first() {
+                Some(value) => Some(value.to_str().context("Platforms must be UTF-8.")?),
+                None => None,
+            };
+            github::stage(repository, branch, commit, Path::new(destination), platforms)
         }
         _ => bail!(
-            "Usage: xtask perf ... | xtask mpv apple <arch> | xtask stage <repository> <branch> <commit> <destination> | xtask store | xtask aur ... | xtask bundle ... | xtask build-libmpv <directory> | xtask pack-rife <binary> <source> <target>"
+            "Usage: xtask perf ... | xtask mpv apple <arch> | xtask stage <repository> <branch> <commit> <destination> [platforms] | xtask store | xtask aur ... | xtask bundle ... | xtask build-libmpv <directory> | xtask pack-rife <binary> <source> <target>"
         ),
     }
 }

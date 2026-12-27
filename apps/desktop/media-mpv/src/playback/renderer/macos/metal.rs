@@ -78,9 +78,16 @@ fn pipeline(
         .map_err(|e| e.to_string())
 }
 
+fn create_device() -> Option<Object<dyn MTLDevice>> {
+    MTLCopyAllDevices()
+        .iter()
+        .min_by_key(|device| (device.isRemovable(), !device.isLowPower()))
+        .or_else(|| MTLCreateSystemDefaultDevice())
+}
+
 impl Metal {
     pub(super) fn new() -> Result<Self, String> {
-        let device = MTLCreateSystemDefaultDevice().ok_or("Metal 设备不可用")?;
+        let device = create_device().ok_or("Metal 设备不可用")?;
         let queue = device.newCommandQueue().ok_or("Metal 指令队列不可用")?;
         let library = device
             .newLibraryWithSource_options_error(&NSString::from_str(include_str!("video.metal")), None)
@@ -495,13 +502,14 @@ fn dispatch(encoder: &Encoder, pipeline: &Pipeline, textures: &[&Texture], grid:
     for (index, texture) in textures.iter().copied().chain([grid]).enumerate() {
         unsafe { encoder.setTexture_atIndex(Some(texture), index) };
     }
-    encoder.dispatchThreads_threadsPerThreadgroup(
+    const GROUP: MTLSize = MTLSize { width: 16, height: 8, depth: 1 };
+    encoder.dispatchThreadgroups_threadsPerThreadgroup(
         MTLSize {
-            width: grid.width(),
-            height: grid.height(),
+            width: grid.width().div_ceil(GROUP.width),
+            height: grid.height().div_ceil(GROUP.height),
             depth: 1,
         },
-        MTLSize { width: 16, height: 8, depth: 1 },
+        GROUP,
     );
 }
 
@@ -650,9 +658,9 @@ impl LumaNetwork {
 
 fn luma_weights(quality: bool) -> Option<Vec<Vec<half::f16>>> {
     let source = if quality {
-        include_str!("../shaders/ArtCNN_C4F16_Fragment.glsl")
+        media_mpv::shaders::ART_FRAGMENT_SOURCE
     } else {
-        include_str!("../shaders/fsrcnnx/FSRCNNX_x2_8-0-4-1.glsl")
+        media_mpv::shaders::FSRCNNX_SOURCE
     };
     let n = if quality { 4 } else { 2 };
     let mut layers = Vec::new();
@@ -1439,6 +1447,20 @@ mod tests {
             let mirror = render(&mut metal, &source, Filter::General { quality }, true);
             assert_eq!(mirror.capture().unwrap().into_bgra(), expected);
         }
+    }
+
+    #[test]
+    fn non_multiple_grid_dimensions_transform_without_overrun() {
+        if create_device().is_none() {
+            return;
+        }
+        let mut metal = Metal::new().unwrap();
+        let source = pattern([18, 10], false, |x, _| if x < 9 { 64 } else { 192 });
+        let output =
+            render(&mut metal, &source, Filter::Transform { rotation: 0, tone_map: false }, true);
+        let mut expected = source.capture().unwrap().into_bgra();
+        image::imageops::flip_horizontal_in_place(&mut expected);
+        assert_eq!(output.capture().unwrap().into_bgra(), expected);
     }
 
     #[test]

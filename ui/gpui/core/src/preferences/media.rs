@@ -513,6 +513,7 @@ impl MediaPrefs {
             },
             buffer: if live { self.live_buffer } else { self.vod_buffer },
             volume: self.volume,
+            audio_delay_ms: 0,
         }
     }
 

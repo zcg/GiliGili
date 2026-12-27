@@ -199,7 +199,10 @@ pub fn video_info(mpv: &Mpv) -> VideoStreamInfo {
         resolution: dimensions("video-dec-params/w", "video-dec-params/h")
             .or_else(|| dimensions("current-tracks/video/demux-w", "current-tracks/video/demux-h")),
         codec: named(mpv, "current-tracks/video/codec"),
-        source_fps: finite(mpv, "current-tracks/video/demux-fps").filter(|fps| *fps > 0.),
+        source_fps: source_fps(
+            finite(mpv, "current-tracks/video/demux-fps"),
+            finite(mpv, "container-fps"),
+        ),
         color: VideoColor {
             primaries,
             transfer,
@@ -227,6 +230,12 @@ fn audio_info(mpv: &Mpv) -> AudioStreamInfo {
         channel_count: positive(mpv, "audio-params/channel-count")
             .or_else(|| positive(mpv, "current-tracks/audio/demux-channel-count")),
     }
+}
+
+fn source_fps(demux_fps: Option<f64>, container_fps: Option<f64>) -> Option<f64> {
+    demux_fps
+        .filter(|fps| fps.is_finite() && *fps > 0.)
+        .or_else(|| container_fps.filter(|fps| fps.is_finite() && *fps > 0.))
 }
 
 fn dynamic_range(

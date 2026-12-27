@@ -27,7 +27,7 @@ fn room_controls_keep_the_stream_and_ignore_horizontal_seek() -> Result<(), &'st
     let (_private, mut ui) = guest()?;
     expect(&mut ui, "id:rail-live")?;
     ui.press("id:rail-live").map_err(|_| "live")?;
-    expect(&mut ui, "id:live-heading")?;
+    expect(&mut ui, "id:channel-option-1")?;
     expect(&mut ui, "id:video-card-0")?;
     ui.press("id:video-card-0").map_err(|_| "room")?;
     expect(&mut ui, "id:live-room")?;
@@ -114,6 +114,120 @@ fn room_controls_keep_the_stream_and_ignore_horizontal_seek() -> Result<(), &'st
     assert!(ui.screen().id("id:media-statistics").is_err());
     assert_eq!(room_id(ui.screen()), Some(id));
     key(&mut ui, "back")?;
-    expect(&mut ui, "id:live-heading")?;
+    expect(&mut ui, "id:channel-option-1")?;
+    Ok(())
+}
+
+#[test]
+fn tv_live_toolbar_dpad_guest_following_and_back_restoration() -> Result<(), String> {
+    let (_private, mut ui) = guest_with_device(true, false, true, true, Some(540))?;
+    expect(&mut ui, "id:rail-live")?;
+    ui.press("id:rail-live")?;
+    expect(&mut ui, "id:channel-option-0")?;
+    expect(&mut ui, "id:channel-option-1")?;
+    expect(&mut ui, "id:channel-option-2")?;
+    assert!(ui.shows("全部分区") && ui.shows("热门") && ui.shows("关注"));
+    assert!(
+        ui.screen()
+            .accessibility_state("id:channel-option-1")?
+            .selected
+    );
+    assert!(ui.screen().id("id:live-heading").is_err());
+    assert!(ui.screen().id("id:live-open").is_err());
+    assert!(ui.screen().id("id:areas-open").is_err());
+    expect(&mut ui, "id:search-open")?;
+    expect(&mut ui, "id:refresh")?;
+    expect(&mut ui, "id:recording-mode")?;
+
+    ui.press("id:rail-live")?;
+    assert!(ui.screen().id("id:choices").is_err());
+    assert!(
+        ui.screen()
+            .accessibility_state("id:channel-option-1")?
+            .selected
+    );
+
+    key(&mut ui, "up")?;
+    assert!(
+        ui.screen()
+            .accessibility_state("id:channel-option-1")?
+            .selected
+    );
+    key(&mut ui, "right")?;
+    assert!(
+        ui.screen()
+            .accessibility_state("id:channel-option-2")?
+            .selected
+    );
+    key(&mut ui, "ok")?;
+    expect(&mut ui, "id:library-sign-in")?;
+    assert!(ui.shows("登录后查看关注的直播"));
+    assert!(ui.shows("登录主账号"));
+    assert!(
+        ui.screen()
+            .accessibility_state("id:channel-option-2")?
+            .selected
+    );
+    assert!(
+        ui.screen()
+            .accessibility_state("label:登录主账号")?
+            .selected
+    );
+
+    key(&mut ui, "ok")?;
+    expect(&mut ui, "id:account-back")?;
+    key(&mut ui, "back")?;
+    expect(&mut ui, "id:library-sign-in")?;
+    assert!(
+        ui.screen()
+            .accessibility_state("id:channel-option-2")?
+            .selected
+    );
+    assert!(
+        ui.screen()
+            .accessibility_state("label:登录主账号")?
+            .selected
+    );
+
+    ui.press("id:rail-home")?;
+    expect(&mut ui, "id:home-tab-0")?;
+    ui.press("id:rail-live")?;
+    expect(&mut ui, "id:library-sign-in")?;
+    assert!(
+        ui.screen()
+            .accessibility_state("id:channel-option-2")?
+            .selected
+    );
+
+    key(&mut ui, "up")?;
+    key(&mut ui, "left")?;
+    key(&mut ui, "left")?;
+    assert!(
+        ui.screen()
+            .accessibility_state("id:channel-option-0")?
+            .selected
+    );
+    key(&mut ui, "left")?;
+    key(&mut ui, "left")?;
+    assert!(ui.shows("首页") && ui.shows("直播"));
+    key(&mut ui, "right")?;
+    assert!(!ui.shows("首页"));
+    assert!(
+        ui.screen()
+            .accessibility_state("id:workspace-back")?
+            .selected
+    );
+
+    key(&mut ui, "back")?;
+    expect(&mut ui, "id:home-tab-0")?;
+    key(&mut ui, "back")?;
+    expect(&mut ui, "id:library-sign-in")?;
+    key(&mut ui, "back")?;
+    expect(&mut ui, "id:channel-option-1")?;
+    assert!(
+        ui.screen()
+            .accessibility_state("id:channel-option-1")?
+            .selected
+    );
     Ok(())
 }

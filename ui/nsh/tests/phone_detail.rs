@@ -47,7 +47,7 @@ fn phone_overview_keeps_two_tabs_and_restores_the_player() -> Result<(), String>
     ui.press("id:detail-intro-toggle")?;
     ui.press("id:detail-parts")?;
     expect(&mut ui, "id:find-episode")?;
-    key(&mut ui, "back")?;
+    ui.back()?;
     expect(&mut ui, "id:detail-overview-feed")?;
     ui.press("id:detail-tab-1")?;
     ui.press("id:detail-tab-1")?;
@@ -56,7 +56,7 @@ fn phone_overview_keeps_two_tabs_and_restores_the_player() -> Result<(), String>
     ui.press("id:detail-tab-0")?;
     ui.press("id:detail-share")?;
     expect(&mut ui, "id:video-share")?;
-    key(&mut ui, "back")?;
+    ui.back()?;
     ui.wait_until("share closed", Duration::from_secs(2), |s| {
         s.id("id:video-share").is_err()
     })?;
@@ -64,7 +64,7 @@ fn phone_overview_keeps_two_tabs_and_restores_the_player() -> Result<(), String>
     ui.press("id:detail-coin")?;
     expect(&mut ui, "id:detail-actions-menu")?;
     assert!(ui.shows("登录主账号"));
-    key(&mut ui, "back")?;
+    ui.back()?;
     assert_eq!(media_id(ui.screen()), Some(id));
     Ok(())
 }

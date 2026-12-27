@@ -12,7 +12,7 @@ use gpui_kit::{
     prelude::*,
     px, rgb,
 };
-use media_core::subtitles::Transcript;
+use media_core::{playback::SubtitleDelay, subtitles::Transcript};
 use ui_kit::ui::{self, Palette};
 
 use super::{DetailView, SubtitleList};
@@ -22,6 +22,7 @@ use crate::{timeline::chapter_at, timestamp};
 pub(super) struct Sections {
     chapters: Arc<[Chapter]>,
     rows: Arc<[Header]>,
+    pub(super) delay: SubtitleDelay,
 }
 
 struct Header {
@@ -36,18 +37,18 @@ pub(super) enum Row {
 }
 
 impl Sections {
-    pub(super) fn new(chapters: &Arc<[Chapter]>, data: &Transcript) -> Self {
+    pub(super) fn new(chapters: &Arc<[Chapter]>, data: &Transcript, delay: SubtitleDelay) -> Self {
         let rows = chapters
             .iter()
             .enumerate()
             .map(|(index, chapter)| {
-                let before_cue = data
-                    .cues()
-                    .partition_point(|cue| cue.start().as_secs_f64() < chapter.start);
+                let before_cue = data.cues().partition_point(|cue| {
+                    delay.playback_time(cue.start()).as_secs_f64() < chapter.start
+                });
                 Header { row: index + before_cue, before_cue }
             })
             .collect();
-        Self { chapters: chapters.clone(), rows }
+        Self { chapters: chapters.clone(), rows, delay }
     }
 
     pub(super) fn matches(&self, chapters: &Arc<[Chapter]>) -> bool {
@@ -219,7 +220,7 @@ mod tests {
         let chapters = [(1., 4.), (4., 6.25), (6.25, 9.), (10., 14.)]
             .map(|(start, end)| Chapter { start, end, title: "标题".into() })
             .into();
-        let sections = Sections::new(&chapters, &data);
+        let sections = Sections::new(&chapters, &data, SubtitleDelay::default());
         let expected = [Cue(0), Heading(0), Heading(1), Heading(2), Cue(1), Heading(3)];
         for (index, row) in expected.into_iter().enumerate() {
             assert_eq!(sections.row(index), row);
@@ -230,6 +231,11 @@ mod tests {
         assert_eq!(sections.current(6.25), Some(2));
         assert_eq!(sections.current(9.), None);
         assert_eq!(sections.current(1.), Some(0));
+        let early = SubtitleDelay::default().step(media_core::playback::Direction::Backward);
+        let shifted = Sections::new(&chapters, &data, early);
+        assert_eq!(shifted.index(Cue(1)), 3);
+        assert_eq!(shifted.current(6.15), Some(1));
+        assert_eq!(shifted.current(6.25), Some(2));
         let hits = super::super::Matches::find(&data, "正文").unwrap();
         assert_eq!(sections.index(Cue(hits.rows[0])), 4);
         assert!(super::super::Matches::find(&data, "标题").unwrap().rows.is_empty());

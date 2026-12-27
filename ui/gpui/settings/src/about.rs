@@ -1,10 +1,7 @@
 use gpui_kit::{
     App, Div, FontWeight,
     assets::IconName,
-    component::{
-        ActiveTheme, Icon, Sizable,
-        button::{Button, ButtonVariants},
-    },
+    component::{ActiveTheme, Icon},
     div, img,
     prelude::*,
     rems,
@@ -40,6 +37,7 @@ pub(super) fn identity(version: String, cx: &App) -> Div {
         .child(
             div()
                 .px_1p5()
+                .line_height(rems(18. / 14.))
                 .rounded_sm()
                 .bg(cx.theme().muted)
                 .text_color(cx.theme().muted_foreground)
@@ -76,17 +74,11 @@ pub(super) fn repository_footer(cx: &App) -> Div {
                 ),
         );
     let actions = choices([
-        Button::new("repository-issues")
-            .secondary()
-            .outline()
-            .small()
+        crate::controls::secondary_button("repository-issues")
             .label(FEEDBACK)
             .child(IconName::ExternalLink)
             .on_click(|_, _, cx| cx.open_url(&format!("{REPOSITORY_URL}/issues"))),
-        Button::new(STAR_BUTTON)
-            .secondary()
-            .outline()
-            .small()
+        crate::controls::secondary_button(STAR_BUTTON)
             .group(STAR_BUTTON)
             .accessibility_label("在 GitHub 上点 Star")
             .child(star)

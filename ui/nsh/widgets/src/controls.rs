@@ -10,10 +10,15 @@ use crate::{
 };
 
 mod button;
+mod filter_strip;
+mod segmented;
+pub(crate) use button::phone_hit_slop;
 pub use button::{
     ButtonVariant, action_pill, button, check_button, checks_fit, icon_button, icon_button_base,
     icon_hint, pill_button, render_icon_button, sized_icon_button,
 };
+pub use filter_strip::{FilterItem, FilterStrip};
+pub use segmented::{SegmentedControl, SegmentedItem, segment_thumb_layer};
 
 /// Subtle bottom linear gradient scrim overlaid on video/live covers so duration
 /// badges remain legible over bright thumbnails.
@@ -119,6 +124,81 @@ pub fn switch_state(checked: bool, focused: bool, enabled: bool) -> Accessibilit
     }
 }
 
+pub const SPINNER_PERIOD_MS: f32 = 900.;
+
+pub fn switch_colors(
+    surface: Rgba,
+    accent: Rgba,
+    ink: Rgba,
+    checked: bool,
+    tv: bool,
+) -> (Rgba, Rgba) {
+    let track = if checked {
+        surface.blend(accent.opacity(0.72))
+    } else {
+        ink.opacity(if tv { 0.24 } else { 0.16 })
+    };
+    (track, rgb(0xffffff))
+}
+
+pub fn loading_spinner(size: f32, color: impl Fn() -> Rgba + Copy + 'static) -> View {
+    let angle = signal(-std::f32::consts::FRAC_PI_2);
+    let owner = Owner::current();
+    let running: Stored<Option<Spawned<()>>> = stored(None);
+    let cancel = move || {
+        if let Some(task) = running.replace(None) {
+            task.cancel();
+        }
+    };
+    cleanup(cancel);
+    effect(move || {
+        cancel();
+        if reduce_motion() {
+            angle.set(-std::f32::consts::FRAC_PI_2);
+            return;
+        }
+        let task = owner.run(|| {
+            spawn(async move {
+                let start = next_frame().await;
+                loop {
+                    let now = next_frame().await;
+                    let elapsed = now.saturating_duration_since(start).as_secs_f32();
+                    let turns = (elapsed * 1000. / SPINNER_PERIOD_MS).fract();
+                    angle.set(turns * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2);
+                }
+            })
+        });
+        running.replace(Some(task));
+    });
+    let center = size * 0.5;
+    let stroke = 1.75_f32;
+    let radius = (center - stroke).max(1.);
+    view()
+        .test_id("loading-spinner")
+        .size(px(size))
+        .flex_none()
+        .child(
+            canvas(move || {
+                let start = angle.get();
+                let end = start + 0.75 * std::f32::consts::TAU;
+                Painter::new()
+                    .stroke_color(color())
+                    .line_width(px(stroke))
+                    .line_cap(nsh_core::canvas::LineCap::Round)
+                    .begin_path()
+                    .arc(
+                        px(center),
+                        px(center),
+                        px(radius),
+                        radians(start),
+                        radians(end),
+                    )
+                    .stroke()
+            })
+            .size(px(size)),
+        )
+}
+
 pub fn switch_indicator(
     ctx: Memo<impl ControlContext>,
     checked: impl Fn() -> bool + Copy + 'static,
@@ -129,25 +209,29 @@ pub fn switch_indicator(
         ControlLayout::Desktop => 16.,
     };
     let desktop = move || ctx.get().controls().layout == ControlLayout::Desktop;
+    let tv = move || ctx.get().controls().layout == ControlLayout::Tv;
     let travel = move || if desktop() { 13. } else { height() * 0.8 };
+    let colors = move || {
+        switch_colors(
+            tokens::SURFACE.rgba(),
+            tokens::ACCENT.rgba(),
+            tokens::INK.rgba(),
+            checked(),
+            tv(),
+        )
+    };
     view()
         .flex_none()
         .w(move || px(height() + travel()))
         .h(move || px(height()))
         .rounded(px(tokens::radius::PILL))
-        .bg(move || {
-            if desktop() {
-                if checked() {
-                    tokens::ACCENT.rgba().opacity(0.6)
-                } else {
-                    tokens::INK.rgba().opacity(0.12)
-                }
-            } else if checked() {
-                tokens::ACCENT.rgba()
-            } else if ctx.get().controls().layout == ControlLayout::Tv {
-                tokens::MUTED.rgba().opacity(0.35)
+        .bg(move || colors().0)
+        .border(move || px(if checked() { 0. } else { 1. }))
+        .border_color(move || {
+            if checked() {
+                tokens::transparent()
             } else {
-                tokens::INPUT.rgba()
+                tokens::INK.rgba().opacity(0.08)
             }
         })
         .p(px(2.))
@@ -157,11 +241,13 @@ pub fn switch_indicator(
                 .size(move || px(height() - 4.))
                 .ml(move || px(if checked() { travel() } else { 0. }))
                 .rounded(px(tokens::radius::PILL))
-                .bg(move || {
-                    if desktop() || checked() {
-                        tokens::ON_ACCENT.rgba()
+                .bg(move || colors().1)
+                .border(move || px(if checked() { 0. } else { 0.5 }))
+                .border_color(move || {
+                    if checked() {
+                        tokens::transparent()
                     } else {
-                        tokens::INK.rgba()
+                        tokens::INK.rgba().opacity(0.10)
                     }
                 }),
         )
@@ -188,7 +274,15 @@ fn help_button(ctx: Memo<impl ControlContext>, id: &'static str, help: &'static 
             .py(px(9.))
             .bg(tokens::POPOVER)
             .rounded(px(9.))
-            .border(move || px(1. / pixel_ratio().max(1.)))
+            .shadow([BoxShadow {
+                offset_x: px(0.),
+                offset_y: px(4.),
+                blur: px(14.),
+                spread: px(0.),
+                color: rgb(0).opacity(0.16).to_packed(),
+                inset: false,
+            }])
+            .border_1()
             .border_color(tokens::hairline_strong)
             .child(
                 text(help)
@@ -278,7 +372,11 @@ pub fn control_row(
         .w_full()
         .when(!stacked, |v| v.flex_row().items_center())
         .when(stacked, |v| v.flex_col().items_start())
-        .gap(px(tokens::space::MD))
+        .gap(px(if stacked {
+            tokens::space::SM
+        } else {
+            tokens::space::SM + 2.
+        }))
         .min_h(move || {
             px(match ctx.get().controls().layout {
                 ControlLayout::Tv => 56.,
@@ -371,37 +469,21 @@ pub fn segmented(
     enabled: impl Fn() -> bool + Copy + 'static,
     choose: impl Fn(usize) + Copy + 'static,
 ) -> View {
-    view()
-        .flex_none()
-        .flex_row()
-        .bg(tokens::POPOVER)
-        .rounded(move || px(ctx.get().controls().radii.medium))
-        .border_1()
-        .border_color(tokens::hairline_strong)
-        .p(px(1.))
-        .children(labels.into_iter().enumerate().map(move |(index, label)| {
-            button(
-                ctx,
-                None,
-                label,
-                ButtonVariant::Subtle,
-                || false,
-                move || selected.get() == index,
-                enabled,
-                move || choose(index),
-            )
-            .min_w(px(48.))
-            .bg(move || {
-                if selected.get() == index {
-                    tokens::INK.rgba().opacity(0.08)
-                } else {
-                    tokens::transparent()
-                }
-            })
-            .min_h(px(32.))
-            .rounded(move || px(ctx.get().controls().radii.small))
-            .test_id(&format!("{id}-option-{index}"))
-        }))
+    let items = labels
+        .into_iter()
+        .enumerate()
+        .map(|(index, label)| {
+            SegmentedItem::new(label).with_test_id(format!("{id}-option-{index}"))
+        })
+        .collect();
+    SegmentedControl::new().view(
+        ctx,
+        items,
+        move || selected.get(),
+        |_| false,
+        enabled,
+        choose,
+    )
 }
 
 pub fn selection(selected: bool) -> AccessibilityState {
@@ -409,4 +491,136 @@ pub fn selection(selected: bool) -> AccessibilityState {
         selected,
         ..Default::default()
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn speed_chip_grid(
+    ctx: Memo<impl ControlContext>,
+    id_prefix: &'static str,
+    labels: Vec<String>,
+    selected: impl Fn(usize) -> bool + Copy + 'static,
+    focused: impl Fn(usize) -> bool + Copy + 'static,
+    enabled: impl Fn() -> bool + Copy + 'static,
+    choose: impl Fn(usize) + Copy + 'static,
+) -> View {
+    const COLS: usize = 4;
+    let rows: Vec<Vec<(usize, String)>> = labels
+        .into_iter()
+        .enumerate()
+        .collect::<Vec<_>>()
+        .chunks(COLS)
+        .map(|chunk| chunk.to_vec())
+        .collect();
+    view()
+        .test_id(&format!("{id_prefix}-grid"))
+        .w_full()
+        .flex_col()
+        .gap(px(tokens::space::SM))
+        .children(rows.into_iter().map(move |row| {
+            let pad = COLS.saturating_sub(row.len());
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap(px(tokens::space::SM))
+                .children(row.into_iter().map(move |(index, caption)| {
+                    let is_selected = move || selected(index);
+                    let is_focused = move || shows_focus(ctx.get(), focused(index));
+                    view()
+                        .test_id(&format!("{id_prefix}-{index}"))
+                        .flex_1()
+                        .min_w_0()
+                        .h(move || {
+                            px(if ctx.get().controls().layout == ControlLayout::Tv {
+                                42.
+                            } else {
+                                34.
+                            })
+                        })
+                        .hit_slop(move || {
+                            if ctx.get().controls().layout == ControlLayout::Phone {
+                                EdgeInsets {
+                                    top: px(5.),
+                                    bottom: px(5.),
+                                    left: px(2.),
+                                    right: px(2.),
+                                }
+                            } else {
+                                EdgeInsets::default()
+                            }
+                        })
+                        .rounded(px(tokens::radius::SM))
+                        .items_center()
+                        .justify_center()
+                        .border(move || {
+                            px(if is_focused() {
+                                focus_border_width(ctx.get())
+                            } else {
+                                1.
+                            })
+                        })
+                        .border_color(move || {
+                            if is_focused() {
+                                tokens::FOCUS_RING.rgba()
+                            } else if is_selected() {
+                                tokens::ACCENT.rgba().opacity(0.4)
+                            } else {
+                                tokens::BORDER.rgba()
+                            }
+                        })
+                        .bg(move || {
+                            if is_focused() {
+                                tokens::FOCUS_SURFACE.rgba()
+                            } else if is_selected() {
+                                tokens::active_fill_rgba()
+                            } else {
+                                tokens::SURFACE.rgba()
+                            }
+                        })
+                        .hover(move |s| {
+                            s.bg(move || {
+                                if is_selected() {
+                                    tokens::active_fill_rgba()
+                                } else {
+                                    tokens::HOVER.rgba()
+                                }
+                            })
+                        })
+                        .active(|s| s.opacity(0.76))
+                        .role(AccessibilityRole::Button)
+                        .label(caption.clone())
+                        .disabled(move || !enabled())
+                        .opacity(move || if enabled() { 1. } else { 0.45_f32 })
+                        .accessibility_state(move || AccessibilityState {
+                            disabled: !enabled(),
+                            ..selection(is_selected() || is_focused())
+                        })
+                        .on_press(move || {
+                            if enabled() {
+                                choose(index);
+                            }
+                        })
+                        .child(dynamic(move || {
+                            let active = is_selected();
+                            text(caption.clone())
+                                .font_family("monospace")
+                                .text_size(px(13.5))
+                                .font_weight(if active {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(move || {
+                                    (if active || is_focused() {
+                                        tokens::ACCENT
+                                    } else {
+                                        tokens::INK
+                                    })
+                                    .rgba()
+                                })
+                                .number_of_lines(1)
+                        }))
+                }))
+                .children((0..pad).map(|_| view().flex_1().min_w_0()))
+        }))
 }

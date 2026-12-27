@@ -12,7 +12,8 @@ use app_core::{
     Application, RequestError,
     segments::Clips,
     streams::{
-        AudioQualityPreference, Codec, PlaybackAccess, StreamCatalog, VideoQualityPreference,
+        AudioQualityPreference, AudioTranslation, Codec, PlaybackAccess, StreamCatalog,
+        TranslationLanguage, VideoQualityPreference,
     },
 };
 
@@ -37,6 +38,8 @@ pub struct Playback {
     interactive: bool,
     codecs: Vec<Codec>,
     routes: Routes,
+    video_host: Option<String>,
+    audio_host: Option<String>,
     bandwidth: app_core::offline::OnlinePlayback,
 }
 
@@ -57,6 +60,7 @@ pub struct Source {
     volume: Option<TrackVolume>,
     pub access: PlaybackAccess,
     pub position: Duration,
+    pub hdr: bool,
 }
 
 impl Source {
@@ -116,6 +120,7 @@ impl Source {
             volume,
             access: PlaybackAccess::Full,
             position,
+            hdr: false,
         })
     }
 }
@@ -158,8 +163,146 @@ impl Playback {
             catalog,
             codecs,
             routes: Routes::default(),
+            video_host: None,
+            audio_host: None,
             bandwidth,
         })
+    }
+
+    pub fn fetch_translation(
+        app: &Application,
+        detail: &catalog::Detail,
+        clip: &catalog::Clip,
+        translation: AudioTranslation,
+    ) -> Result<StreamCatalog, RequestError> {
+        detail.stream_catalog_with_translation(app, clip, Some(translation))
+    }
+
+    pub fn is_limited(&self) -> bool {
+        self.catalog.access.is_limited()
+    }
+
+    pub fn current_video_quality(&self) -> Option<u32> {
+        self.catalog
+            .video
+            .get(self.plan.tracks.video)
+            .map(|track| track.quality)
+    }
+
+    pub fn video_routes(&self) -> Vec<String> {
+        self.catalog.cdn_hosts(self.plan.tracks)
+    }
+
+    pub fn audio_routes(&self) -> Vec<String> {
+        self.catalog.audio_cdn_hosts(self.plan.tracks)
+    }
+
+    pub fn video_route(&self) -> Option<&str> {
+        self.video_host.as_deref()
+    }
+
+    pub fn audio_route(&self) -> Option<&str> {
+        self.audio_host.as_deref()
+    }
+
+    pub fn set_video_route(
+        &mut self,
+        host: Option<String>,
+        position: Duration,
+    ) -> Result<Option<Source>, RequestError> {
+        if self.video_host == host {
+            return Ok(None);
+        }
+        let previous = std::mem::replace(&mut self.video_host, host);
+        match self.apply(self.plan, position) {
+            Ok(source) => Ok(Some(source)),
+            Err(error) => {
+                self.video_host = previous;
+                Err(error)
+            }
+        }
+    }
+
+    pub fn set_audio_route(
+        &mut self,
+        host: Option<String>,
+        position: Duration,
+    ) -> Result<Option<Source>, RequestError> {
+        if self.audio_host == host {
+            return Ok(None);
+        }
+        let previous = std::mem::replace(&mut self.audio_host, host);
+        match self.apply(self.plan, position) {
+            Ok(source) => Ok(Some(source)),
+            Err(error) => {
+                self.audio_host = previous;
+                Err(error)
+            }
+        }
+    }
+
+    pub fn has_translations(&self) -> bool {
+        !self.catalog.translations.is_empty()
+    }
+
+    pub fn translations(&self) -> &[TranslationLanguage] {
+        &self.catalog.translations
+    }
+
+    pub fn translation(&self) -> &AudioTranslation {
+        &self.catalog.translation
+    }
+
+    pub fn apply_translation(
+        &mut self,
+        mut catalog: StreamCatalog,
+        position: Duration,
+    ) -> Result<Source, RequestError> {
+        let moved_translations = catalog.translations.is_empty();
+        if moved_translations {
+            catalog.translations = std::mem::take(&mut self.catalog.translations);
+        }
+        catalog
+            .video
+            .retain(|track| track.codec.is_none_or(|c| self.codecs.contains(&c)));
+        let selected = match catalog::selection(
+            &catalog,
+            VideoQualityPreference::Automatic,
+            AudioQualityPreference::Automatic,
+            &self.codecs,
+        ) {
+            Ok(selected) => selected,
+            Err(error) => {
+                if moved_translations {
+                    self.catalog.translations = catalog.translations;
+                }
+                return Err(error);
+            }
+        };
+        let saved = self.plan.choices(&self.catalog);
+        let mut plan = Plan::new(
+            &catalog,
+            selected,
+            &self.codecs,
+            VideoQualityPreference::Automatic,
+            Some(saved),
+        );
+        if self.interactive {
+            plan.audio_only = false;
+        }
+        let previous_catalog = std::mem::replace(&mut self.catalog, catalog);
+        let previous_plan = self.plan;
+        match self.apply(plan, position) {
+            Ok(source) => Ok(source),
+            Err(error) => {
+                let mut failed = std::mem::replace(&mut self.catalog, previous_catalog);
+                if moved_translations {
+                    self.catalog.translations = std::mem::take(&mut failed.translations);
+                }
+                self.plan = previous_plan;
+                Err(error)
+            }
+        }
     }
 
     pub fn clip(&self) -> &catalog::Clip {
@@ -311,9 +454,13 @@ impl Playback {
         if plan.audio_only && (self.interactive || !plan.independent_audio(&self.catalog)) {
             return Err(RequestError::Unavailable("本集不支持独立音轨。".into()));
         }
-        let media = self
-            .app
-            .vod_media(&self.catalog, plan.tracks, None, plan.audio_only);
+        let media = self.app.vod_media_with_hosts(
+            &self.catalog,
+            plan.tracks,
+            self.video_host.as_deref(),
+            self.audio_host.as_deref(),
+            plan.audio_only,
+        );
         let unavailable = || RequestError::Unavailable("没有可用的播放地址。".into());
         let first = media
             .candidates
@@ -353,6 +500,17 @@ impl Playback {
                 self.catalog.video[plan.tracks.video].label.clone(),
             )
         };
+        let hdr = !plan.audio_only
+            && matches!(
+                app_core::streams::VideoQuality::from_code(
+                    self.catalog.video[plan.tracks.video].quality
+                ),
+                Some(
+                    app_core::streams::VideoQuality::Hdr
+                        | app_core::streams::VideoQuality::DolbyVision
+                        | app_core::streams::VideoQuality::HdrVivid
+                )
+            );
         let source = Source {
             segments: vec![],
             video,
@@ -366,6 +524,7 @@ impl Playback {
                 .access
                 .start_position(Some(position))
                 .unwrap_or_default(),
+            hdr,
         };
         self.routes = Routes::from_source(&source, &self.catalog.video[plan.tracks.video]);
         self.plan = plan;

@@ -1,7 +1,7 @@
 use super::*;
 use crate::kit::player_chrome::{
-    floating_back_button, floating_pill_button, hud_bar_container, hud_icon_button,
-    orientation_lock_button, status_overlay, top_scrim,
+    floating_back_button, floating_icon_button, floating_pill_button, hud_bar_container,
+    hud_icon_button, orientation_lock_button, status_overlay, top_scrim,
 };
 use crate::tokens::TypeScale;
 
@@ -75,7 +75,9 @@ impl Player {
                     .inset_0()
                     .label("播放区域")
                     .test_id("player-stage")
-                    .on_wheel(move |e: &WheelEvent| self.wheel(e, height.get_untracked()))
+                    .when(self.shell.supports_playback_wheel(), |v| {
+                        v.on_wheel(move |e: &WheelEvent| self.wheel(e, height.get_untracked()))
+                    })
                     .on_context_menu(move |_: &ContextMenuEvent| {
                         if !self.is_locked_untracked() && !self.shell.in_pip.get_untracked() {
                             self.shell.note_touch_input();
@@ -388,20 +390,53 @@ impl Player {
                                     || self.width.get() < COMPACT_WIDTH)
                         },
                         move || {
-                            hud_icon_button(
-                                ctx,
-                                PICTURE,
-                                "画中画",
-                                move || focused(Tool::Picture),
-                                || false,
-                                move || touch(Tool::Picture),
-                            )
-                            .test_id("player-pip")
+                            dynamic(move || {
+                                if !is_full() && self.shell.family == UiFamily::Phone {
+                                    floating_icon_button(
+                                        ctx,
+                                        PICTURE,
+                                        "画中画",
+                                        move || focused(Tool::Picture),
+                                        || false,
+                                        move || touch(Tool::Picture),
+                                    )
+                                } else {
+                                    hud_icon_button(
+                                        ctx,
+                                        PICTURE,
+                                        "画中画",
+                                        move || focused(Tool::Picture),
+                                        || false,
+                                        move || touch(Tool::Picture),
+                                    )
+                                }
+                                .test_id("player-pip")
+                            })
                         },
                     ))
                     .child(when(
                         move || self.width.get() < COMPACT_WIDTH,
-                        move || self.more_button(),
+                        move || {
+                            dynamic(move || {
+                                if !is_full()
+                                    && self.shell.family == UiFamily::Phone
+                                    && !self.audio_only()
+                                {
+                                    floating_icon_button(
+                                        ctx,
+                                        SETTINGS,
+                                        "更多工具",
+                                        move || self.hud_focused(Tool::More),
+                                        move || self.more_open(),
+                                        move || self.hud_press(Tool::More),
+                                    )
+                                    .element_ref(&self.triggers.more)
+                                    .test_id("player-more")
+                                } else {
+                                    self.more_button()
+                                }
+                            })
+                        },
                     )),
             )
     }

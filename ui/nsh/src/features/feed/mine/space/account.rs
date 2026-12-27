@@ -2,10 +2,117 @@ use super::*;
 use crate::kit::status::Notice;
 use app_core::space::account::{OwnSpace, PrivacySetting, ProfileFields, Sex};
 
-enum Data {
+#[derive(Clone, Debug)]
+pub(in crate::features::feed) enum RecordRow {
+    Header(&'static str),
+    Entry {
+        title: String,
+        details: String,
+        trailing: Option<(String, tokens::Tone)>,
+    },
+}
+
+pub(in crate::features::feed) enum Data {
     Profile(ProfileFields),
     Privacy(Vec<PrivacySetting>),
-    Records(Vec<(String, String)>),
+    Records(Vec<RecordRow>),
+}
+
+pub(in crate::features::feed) fn security_rows(
+    devices: Result<Vec<app_core::space::account::LoginDevice>, RequestError>,
+    history: Result<Vec<app_core::space::account::LoginRecord>, RequestError>,
+) -> Result<Vec<RecordRow>, RequestError> {
+    let (devices, history) = match (devices, history) {
+        (Err(err), Err(_)) => return Err(err),
+        pair => pair,
+    };
+    let mut rows = vec![RecordRow::Header("已登录设备")];
+    match devices {
+        Ok(list) if list.is_empty() => rows.push(RecordRow::Entry {
+            title: "暂无记录".into(),
+            details: String::new(),
+            trailing: None,
+        }),
+        Ok(list) => rows.extend(list.into_iter().map(|d| {
+            RecordRow::Entry {
+                title: d
+                    .device_name
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "未知设备".into()),
+                details: [d.source, d.latest_login_at]
+                    .into_iter()
+                    .flatten()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+                trailing: d
+                    .is_current_device
+                    .unwrap_or(false)
+                    .then(|| ("当前设备".into(), tokens::status::SUCCESS)),
+            }
+        })),
+        Err(e) => rows.push(RecordRow::Entry {
+            title: "登录设备".into(),
+            details: describe(&e),
+            trailing: None,
+        }),
+    }
+    rows.push(RecordRow::Header("近期登录记录"));
+    match history {
+        Ok(list) if list.is_empty() => rows.push(RecordRow::Entry {
+            title: "暂无记录".into(),
+            details: String::new(),
+            trailing: None,
+        }),
+        Ok(list) => rows.extend(list.into_iter().map(|h| {
+            RecordRow::Entry {
+                title: h
+                    .time_at
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "登录记录".into()),
+                details: [h.geo, h.ip]
+                    .into_iter()
+                    .flatten()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+                trailing: None,
+            }
+        })),
+        Err(e) => rows.push(RecordRow::Entry {
+            title: "登录记录".into(),
+            details: describe(&e),
+            trailing: None,
+        }),
+    }
+    Ok(rows)
+}
+
+pub(in crate::features::feed) fn balance_rows(
+    records: Vec<app_core::space::account::BalanceRecord>,
+) -> Vec<RecordRow> {
+    records
+        .into_iter()
+        .map(|r| {
+            let trailing = match r.delta.trim().parse::<f64>() {
+                Ok(value) if value > 0. => (
+                    if r.delta.trim().starts_with('+') {
+                        r.delta
+                    } else {
+                        format!("+{}", r.delta)
+                    },
+                    tokens::status::SUCCESS,
+                ),
+                Ok(value) if value < 0. => (r.delta, tokens::status::DANGER),
+                _ => (r.delta, tokens::MUTED),
+            };
+            RecordRow::Entry {
+                title: r.reason,
+                details: r.time,
+                trailing: Some(trailing),
+            }
+        })
+        .collect()
 }
 
 fn read(client: OwnSpace, section: AccountSection) -> Result<Data, RequestError> {
@@ -13,40 +120,7 @@ fn read(client: OwnSpace, section: AccountSection) -> Result<Data, RequestError>
         AccountSection::Profile => client.profile().map(|p| Data::Profile(p.fields)),
         AccountSection::Privacy => client.privacy().map(Data::Privacy),
         AccountSection::Security => {
-            let mut rows = vec![];
-            match client.devices() {
-                Ok(devices) => rows.extend(devices.into_iter().map(|d| {
-                    (
-                        d.device_name.unwrap_or_else(|| "登录设备".into()),
-                        [
-                            d.is_current_device
-                                .unwrap_or(false)
-                                .then(|| "当前设备".into()),
-                            d.source,
-                            d.latest_login_at,
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .collect::<Vec<_>>()
-                        .join(" · "),
-                    )
-                })),
-                Err(e) => rows.push(("登录设备".into(), describe(&e))),
-            }
-            match client.login_history() {
-                Ok(history) => rows.extend(history.into_iter().map(|h| {
-                    (
-                        h.time_at.unwrap_or_else(|| "登录记录".into()),
-                        [h.geo, h.ip]
-                            .into_iter()
-                            .flatten()
-                            .collect::<Vec<_>>()
-                            .join(" · "),
-                    )
-                })),
-                Err(e) => rows.push(("登录记录".into(), describe(&e))),
-            }
-            Ok(Data::Records(rows))
+            security_rows(client.devices(), client.login_history()).map(Data::Records)
         }
         AccountSection::Coins | AccountSection::Experience => {
             let records = if section == AccountSection::Coins {
@@ -54,12 +128,7 @@ fn read(client: OwnSpace, section: AccountSection) -> Result<Data, RequestError>
             } else {
                 client.experience_history()?
             };
-            Ok(Data::Records(
-                records
-                    .into_iter()
-                    .map(|r| (r.reason, format!("{}   {}", r.time, r.delta)))
-                    .collect(),
-            ))
+            Ok(Data::Records(balance_rows(records)))
         }
     }
 }
@@ -110,6 +179,7 @@ impl Form {
 
     fn submit(
         self,
+        id: &'static str,
         caption: &'static str,
         changed: impl Fn() -> bool + Copy + 'static,
         press: impl Fn() + 'static,
@@ -135,16 +205,19 @@ impl Form {
                 .flex_1()
                 .min_w_0(),
             )
-            .child(controls::button(
-                self.b.shell.ui_ctx,
-                None,
-                caption,
-                controls::ButtonVariant::Primary,
-                || false,
-                || false,
-                move || !self.busy.get() && changed(),
-                press,
-            ))
+            .child(
+                controls::button(
+                    self.b.shell.ui_ctx,
+                    None,
+                    caption,
+                    controls::ButtonVariant::Primary,
+                    || false,
+                    || false,
+                    move || !self.busy.get() && changed(),
+                    press,
+                )
+                .test_id(id),
+            )
     }
 
     fn profile(self, fields: &ProfileFields) -> View {
@@ -167,7 +240,10 @@ impl Form {
         };
         let original = stored(untracked(draft));
         let row = ui_nsh_widgets::relations::profile_field;
-        let field = |title: &'static str, placeholder: &'static str, value: Signal<String>| {
+        let field = |id: &'static str,
+                     title: &'static str,
+                     placeholder: &'static str,
+                     value: Signal<String>| {
             row(title).child(
                 view()
                     .flex_1()
@@ -179,6 +255,7 @@ impl Form {
                     .rounded(px(tokens::radius::SM))
                     .child(
                         nsh_core::element::input()
+                            .test_id(id)
                             .w_full()
                             .h(px(36.))
                             .text_color(tokens::INK)
@@ -201,47 +278,83 @@ impl Form {
             .child(
                 row("头像")
                     .child(crate::kit::media::avatar(avatar.as_deref(), 44.))
-                    .child(controls::button(
-                        ctx,
-                        None,
-                        "选择并更换头像",
-                        controls::ButtonVariant::Ghost,
-                        || false,
-                        || false,
-                        move || !self.busy.get() && original.with(|v| *v == draft()),
-                        move || {
-                            let mut request = nsh_core::picker::PickRequest::default();
-                            request.max_dimension = Some(DevicePixels(1024));
-                            let answer = nsh_core::element::pick_images(request);
-                            spawn(async move {
-                                if let Some(file) = answer.await.into_iter().next() {
-                                    self.save(move |client| {
-                                        client.upload_avatar_bytes(file.data.bytes())
-                                    });
-                                }
-                            });
-                        },
-                    )),
+                    .child(
+                        controls::button(
+                            ctx,
+                            None,
+                            "选择并更换头像",
+                            controls::ButtonVariant::Outlined,
+                            || false,
+                            || false,
+                            move || !self.busy.get() && original.with(|v| *v == draft()),
+                            move || {
+                                let mut request = nsh_core::picker::PickRequest::default();
+                                request.max_dimension = Some(DevicePixels(1024));
+                                let answer = nsh_core::element::pick_images(request);
+                                spawn(async move {
+                                    if let Some(file) = answer.await.into_iter().next() {
+                                        self.save(move |client| {
+                                            client.upload_avatar_bytes(file.data.bytes())
+                                        });
+                                    }
+                                });
+                            },
+                        )
+                        .test_id("space-profile-avatar"),
+                    ),
             )
-            .child(field("昵称", "输入昵称", name))
-            .child(field("个性签名", "输入个性签名", sign))
-            .child(row("性别").children(Sex::ALL.map(|s| {
-                controls::pill_button(
-                    ctx,
-                    None,
-                    s.label(),
-                    || false,
-                    move || sex.get() == s,
-                    move || {
-                        if !self.busy.get_untracked() {
-                            sex.set(s);
-                        }
-                    },
-                )
-            })))
-            .child(field("出生日期", "YYYY-MM-DD", date))
+            .child(field("space-profile-name", "昵称", "输入昵称", name))
+            .child(when(
+                move || original.with(|v| v.uname != name.get().trim()),
+                || {
+                    view().w_full().px(px(14.)).pb(px(4.)).child(
+                        label("修改昵称可能消耗 6 个硬币。", 12., tokens::MUTED)
+                            .test_id("space-profile-nick-hint"),
+                    )
+                },
+            ))
+            .child(field(
+                "space-profile-sign",
+                "个性签名",
+                "输入个性签名",
+                sign,
+            ))
+            .child(
+                row("性别").child(
+                    controls::SegmentedControl::new()
+                        .view(
+                            ctx,
+                            Sex::ALL
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, s)| {
+                                    controls::SegmentedItem::new(s.label())
+                                        .with_test_id(format!("space-profile-sex-{index}"))
+                                })
+                                .collect(),
+                            move || Sex::ALL.iter().position(|s| *s == sex.get()),
+                            |_| false,
+                            move || !self.busy.get(),
+                            move |index| {
+                                if let Some(&s) = Sex::ALL.get(index)
+                                    && !self.busy.get_untracked()
+                                {
+                                    sex.set(s);
+                                }
+                            },
+                        )
+                        .test_id("space-profile-sex"),
+                ),
+            )
+            .child(field(
+                "space-profile-birthday",
+                "出生日期",
+                "YYYY-MM-DD",
+                date,
+            ))
             .child(controls::divider())
             .child(self.submit(
+                "space-profile-save",
                 "保存资料",
                 move || original.with(|v| *v != draft()),
                 move || {
@@ -265,6 +378,7 @@ impl Form {
         view()
             .w_full()
             .child(self.submit(
+                "space-privacy-save",
                 "保存空间隐私",
                 move || original.with(|old| values.with(|v| old != v)),
                 move || {
@@ -306,7 +420,6 @@ impl Space {
         uid: NonZeroU64,
         section: AccountSection,
     ) -> View {
-        let ctx = b.shell.ui_ctx;
         let data = signal_with(None, SignalEquals::Never);
         let task = Task::new();
         effect(move || {
@@ -326,6 +439,16 @@ impl Space {
                 move |result| data.set(Some(Rc::new(result))),
             );
         });
+        self.render_account(b, uid, data)
+    }
+
+    pub(in crate::features::feed) fn render_account(
+        self,
+        b: Browser,
+        uid: NonZeroU64,
+        data: Signal<Option<Rc<Result<Data, RequestError>>>>,
+    ) -> View {
+        let ctx = b.shell.ui_ctx;
         view()
             .flex_1()
             .min_h_0()
@@ -349,19 +472,40 @@ impl Space {
                     }
                     Ok(Data::Records(items)) => {
                         let rows = stored(items.clone());
-                        return view().flex_1().child(
+                        let bottom = move || {
+                            let pad = ctx.get().overscan_padding().bottom;
+                            if ctx.get().is_phone() && !b.geometry.get().bottom {
+                                px(pad)
+                            } else {
+                                px(0.)
+                            }
+                        };
+                        return view().flex_1().min_h_0().pb(bottom).child(
                             list(
                                 move || rows.with(|v| v.len()),
                                 move |at| {
                                     let index = at.index();
-                                    let (title, desc) =
-                                        rows.with(|v| v.get(index).cloned().unwrap_or_default());
-                                    view().w_full().items_center().child(
-                                        ui_nsh_widgets::relations::record(title, desc)
-                                            .max_w(px(tokens::space::SETTINGS_MAX_WIDTH)),
-                                    )
+                                    let row = rows.with(|v| v.get(index).cloned());
+                                    let item = match row {
+                                        Some(RecordRow::Header(title)) => {
+                                            ui_nsh_widgets::relations::record_header(title)
+                                        }
+                                        Some(RecordRow::Entry {
+                                            title,
+                                            details,
+                                            trailing,
+                                        }) => ui_nsh_widgets::relations::record_entry(
+                                            title, details, trailing,
+                                        ),
+                                        None => view(),
+                                    };
+                                    view()
+                                        .w_full()
+                                        .items_center()
+                                        .child(item.max_w(px(tokens::space::SETTINGS_MAX_WIDTH)))
                                 },
                             )
+                            .scrollable(move || !b.covered())
                             .flex_1()
                             .estimated_item_size(px(64.)),
                         );
@@ -381,14 +525,38 @@ impl Space {
                         }
                     }
                 };
+                let bottom = move || {
+                    let pad = ctx.get().overscan_padding().bottom;
+                    let kb = keyboard_height().0;
+                    if ctx.get().is_phone() {
+                        if b.geometry.get().bottom && kb == 0. {
+                            px(0.)
+                        } else {
+                            px(pad.max(kb))
+                        }
+                    } else {
+                        px((kb - pad).max(0.))
+                    }
+                };
                 view().flex_1().min_h_0().child(
-                    scroll().flex_1().child(
-                        view()
-                            .w_full()
-                            .items_center()
-                            .p(px(16.))
-                            .child(controls::grouped_surface(ctx, content)),
-                    ),
+                    scroll()
+                        .scrollable(move || !b.covered())
+                        .flex_1()
+                        .pb(bottom)
+                        .child(
+                            view()
+                                .w_full()
+                                .items_center()
+                                .px(move || {
+                                    px(if ctx.get().safe_width() < 360. {
+                                        12.
+                                    } else {
+                                        16.
+                                    })
+                                })
+                                .py(px(16.))
+                                .child(controls::grouped_surface(ctx, content)),
+                        ),
                 )
             }))
     }

@@ -62,6 +62,16 @@ impl ControlLock {
         });
     }
 
+    #[cfg(test)]
+    pub(super) fn hide_hint(self) {
+        self.hide.cancel();
+        if matches!(self.state.get_untracked(), LockState::Locked { .. }) {
+            self.state.set(LockState::Locked {
+                hint_visible: false,
+            });
+        }
+    }
+
     pub fn intercept(self, key: &str, unlock: impl FnOnce()) -> bool {
         let hint_visible = match self.state.get_untracked() {
             LockState::Unlocked => return false,
@@ -96,7 +106,9 @@ impl ControlLock {
                         shell.note_touch_input();
                         self.reveal();
                     })
-                    .on_wheel(move |_: &WheelEvent| self.reveal()),
+                    .when(shell.supports_playback_wheel(), |v| {
+                        v.on_wheel(move |_: &WheelEvent| self.reveal())
+                    }),
             )
             .child(when(
                 move || matches!(self.state.get(), LockState::Locked { hint_visible: true }),

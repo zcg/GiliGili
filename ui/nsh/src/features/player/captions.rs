@@ -1,7 +1,11 @@
 //! Keep a named selection across qualities and related episodes. Resolved
 //! indices and text are local to a part and are never written to history.
-use mobile_client::captions::{Captions, Catalog, Choice, Selected, Selection};
+use mobile_client::captions::{
+    Captions, Catalog, Choice, MAX_LOCAL_SUBTITLE_BYTES, Selected, Selection, Track, Transcript,
+    parse_local_subtitle,
+};
 use mobile_client::preferences::{CAPTION_SCALES, CaptionPosition};
+use nsh_core::picker::{FilePickRequest, PickedStatus};
 
 use super::*;
 
@@ -42,8 +46,10 @@ pub(super) struct State {
     presentation: Signal<Presentation>,
     actions: Stored<Vec<Action>>,
     catalog: Signal<Option<Result<Arc<Catalog>, ()>>>,
+    local: Stored<Vec<(Track, Arc<Transcript>)>>,
     lookup: Task,
     load: Task,
+    import: Task,
 }
 
 impl State {
@@ -65,8 +71,10 @@ impl State {
             presentation,
             actions: stored(Vec::new()),
             catalog: signal_with(None, SignalEquals::Never),
+            local: stored(Vec::new()),
             lookup: Task::new(),
             load: Task::new(),
+            import: Task::new(),
         }
     }
 
@@ -79,7 +87,9 @@ impl State {
     pub(super) fn reset(self) {
         self.lookup.cancel();
         self.load.cancel();
+        self.import.cancel();
         self.catalog.set(None);
+        self.local.replace(Vec::new());
         self.active.set(None);
         self.content.set(None);
     }
@@ -88,44 +98,78 @@ impl State {
         self.catalog.get_untracked()?.ok()
     }
 
-    fn options(self, panel: Panel) -> Vec<(String, Action)> {
-        let Some(catalog) = self.ready() else {
+    fn all_tracks(self) -> Vec<Track> {
+        let mut tracks = self
+            .ready()
+            .map(|catalog| catalog.tracks().to_vec())
+            .unwrap_or_default();
+        self.local
+            .with(|local| tracks.extend(local.iter().map(|(track, _)| track.clone())));
+        tracks
+    }
+
+    fn local_transcript(self, index: usize) -> Option<Arc<Transcript>> {
+        let remote_len = self.ready().map_or(0, |catalog| catalog.tracks().len());
+        let local_index = index.checked_sub(remote_len)?;
+        self.local
+            .with(|local| local.get(local_index).map(|(_, doc)| doc.clone()))
+    }
+
+    fn has_local(self) -> bool {
+        self.local.with(|local| !local.is_empty())
+    }
+
+    fn options(self, panel: Panel, can_load_local: bool) -> Vec<(String, Action)> {
+        let tracks = self.all_tracks();
+        let failed = matches!(self.catalog.get_untracked(), Some(Err(())));
+        if tracks.is_empty() && failed && !can_load_local {
             return vec![("重新读取字幕目录".into(), Action::Retry)];
-        };
-        let tracks = catalog.tracks();
+        }
         let primary = self.active.get_untracked().map(|s| s.primary);
         let mut choices = vec![];
         match panel {
             Panel::Tracks => {
-                let label = primary
-                    .and_then(|i| tracks.get(i))
-                    .filter(|_| self.choice.get().primary == Choice::Default)
-                    .map_or_else(
-                        || "使用默认偏好".to_string(),
-                        |t| format!("默认  ·  {}", t.title()),
+                if !tracks.is_empty() {
+                    let label = primary
+                        .and_then(|i| tracks.get(i))
+                        .filter(|_| self.choice.get().primary == Choice::Default)
+                        .map_or_else(
+                            || "使用默认偏好".to_string(),
+                            |t| format!("默认  ·  {}", t.title()),
+                        );
+                    choices.push((label, Action::Default));
+                    choices.push(("关闭字幕".into(), Action::Off));
+                    choices.extend(
+                        tracks
+                            .iter()
+                            .enumerate()
+                            .map(|(i, track)| (track.title(), Action::Primary(i))),
                     );
-                choices.push((label, Action::Default));
-                choices.push(("关闭字幕".into(), Action::Off));
-                choices.extend(
-                    tracks
-                        .iter()
-                        .enumerate()
-                        .map(|(i, track)| (track.title(), Action::Primary(i))),
-                );
-                choices.push(("字幕文本与搜索".into(), Action::Reader));
-                if tracks.len() > 1 {
-                    choices.push(("第二字幕".into(), Action::SecondMenu));
+                } else if failed {
+                    choices.push(("重新读取字幕目录".into(), Action::Retry));
                 }
-                let offset = offset_label(self.delay.get_untracked());
-                choices.push((format!("时间校正  ·  {offset}"), Action::Open(Panel::Delay)));
-                choices.push((
-                    format!("字幕位置  ·  {}", self.position.get_untracked().label()),
-                    Action::Open(Panel::Position),
-                ));
-                choices.push((
-                    format!("字幕大小  ·  {}%", self.scale()),
-                    Action::Open(Panel::Size),
-                ));
+                if can_load_local {
+                    choices.push(("载入本地字幕".into(), Action::LoadLocal));
+                    if self.has_local() {
+                        choices.push(("清除本地字幕".into(), Action::ClearLocal));
+                    }
+                }
+                if !tracks.is_empty() {
+                    choices.push(("字幕文本与搜索".into(), Action::Reader));
+                    if tracks.len() > 1 {
+                        choices.push(("第二字幕".into(), Action::SecondMenu));
+                    }
+                    let offset = offset_label(self.delay.get_untracked());
+                    choices.push((format!("时间校正  ·  {offset}"), Action::Open(Panel::Delay)));
+                    choices.push((
+                        format!("字幕位置  ·  {}", self.position.get_untracked().label()),
+                        Action::Open(Panel::Position),
+                    ));
+                    choices.push((
+                        format!("字幕大小  ·  {}%", self.scale()),
+                        Action::Open(Panel::Size),
+                    ));
+                }
             }
             Panel::Second => {
                 choices.push(("关闭第二字幕".into(), Action::Second(None)));
@@ -160,15 +204,14 @@ impl State {
     pub(super) fn entry(self, index: usize) -> (bool, bool) {
         self.actions.with(|a| match a.get(index) {
             Some(Action::Reader) => (true, true),
+            Some(Action::LoadLocal) => (true, false),
             Some(Action::Open(_) | Action::SecondMenu) => (false, true),
             _ => (false, false),
         })
     }
 
-    pub(super) fn labels(self, panel: Panel) -> Vec<String> {
-        // Keep actions paired with the labels that were actually presented.
-        // A pending track may finish loading while the user navigates here.
-        let (labels, actions) = self.options(panel).into_iter().unzip();
+    pub(super) fn labels(self, panel: Panel, can_load_local: bool) -> Vec<String> {
+        let (labels, actions) = self.options(panel, can_load_local).into_iter().unzip();
         self.actions.replace(actions);
         labels
     }
@@ -213,6 +256,8 @@ enum Action {
     Open(Panel),
     Position(CaptionPosition),
     Size(u16),
+    LoadLocal,
+    ClearLocal,
     Retry,
 }
 
@@ -235,10 +280,11 @@ impl Player {
 
     pub(super) fn toggle_captions(self) {
         let state = self.captions;
-        let Some(catalog) = state.ready().filter(|c| !c.tracks().is_empty()) else {
+        let tracks = state.all_tracks();
+        if tracks.is_empty() {
             self.subtitle_menu();
             return;
-        };
+        }
         if state.active.get_untracked().is_some() {
             state.previous.replace(Some(state.choice.get()));
             self.sync_captions(Selection {
@@ -250,15 +296,11 @@ impl Player {
             let prefs = self.shell.preferences.get_untracked();
             let mut choice = state.previous.get().unwrap_or_default();
             if choice
-                .resolve(
-                    catalog.tracks(),
-                    prefs.subtitle_policy,
-                    self.silent_untracked(),
-                )
+                .resolve(&tracks, prefs.subtitle_policy, self.silent_untracked())
                 .is_none()
             {
                 choice = Selection {
-                    primary: Choice::Named(catalog.tracks()[0].clone()),
+                    primary: Choice::Named(tracks[0].clone()),
                     secondary: None,
                 };
             }
@@ -267,6 +309,10 @@ impl Player {
     }
 
     pub(super) fn subtitle_menu(self) {
+        if !self.shell.tv {
+            self.show_menu(Menu::Caption(Panel::Tracks));
+            return;
+        }
         match self.captions.catalog.get_untracked() {
             None => self.message("正在读取字幕目录"),
             Some(Ok(catalog)) if catalog.tracks().is_empty() => {
@@ -287,6 +333,8 @@ impl Player {
             .with_untracked(|c| c.as_ref().map(|c| c.primary.clone()))
         {
             self.open_reader(doc);
+        } else if let Some(doc) = state.local_transcript(0) {
+            self.open_reader(doc);
         } else if let Some(catalog) = state.ready().filter(|c| !c.tracks().is_empty()) {
             self.shell.load(
                 self.reader.load,
@@ -300,16 +348,86 @@ impl Player {
         }
     }
 
+    fn load_local_subtitle(self) {
+        let state = self.captions;
+        let client = self.shell.client.get();
+        state.import.start(async move {
+            let request = FilePickRequest::default()
+                .max_size(MAX_LOCAL_SUBTITLE_BYTES as u64)
+                .filter(FileFilter::new(
+                    "字幕文件",
+                    ["vtt", "srt", "ass", "ssa", "json", "bcc", "subtitle"],
+                ));
+            let Some(file) = pick_files(request).await.into_iter().next() else {
+                return;
+            };
+            if file.status != PickedStatus::Read {
+                self.message("请选择 4 MiB 以内的可读字幕文件");
+                return;
+            }
+            let name = file.name.clone();
+            let result = client
+                .read(Priority::Interactive, move |app| {
+                    parse_local_subtitle(app, &name, file.data.bytes())
+                })
+                .await;
+            match result {
+                Ok((track, doc)) => {
+                    state.local.with(|local| {
+                        local.retain(|(existing, _)| existing != &track);
+                        local.push((track.clone(), doc));
+                    });
+                    let mut choice = state.choice.get();
+                    choice.primary = Choice::Named(track.clone());
+                    if choice.secondary.as_ref() == Some(&track) {
+                        choice.secondary = None;
+                    }
+                    self.sync_captions(choice);
+                    self.message(format!("已载入本地字幕：{}", track.label));
+                }
+                Err(error) => self.message(describe(&error)),
+            }
+        });
+    }
+
+    fn clear_local_subtitles(self) {
+        let state = self.captions;
+        if !state.has_local() {
+            return;
+        }
+        state.local.replace(Vec::new());
+        let mut choice = state.choice.get();
+        if matches!(&choice.primary, Choice::Named(track) if track.local) {
+            choice.primary = Choice::Default;
+        }
+        if choice.secondary.as_ref().is_some_and(|track| track.local) {
+            choice.secondary = None;
+        }
+        state.active.set(None);
+        state.content.set(None);
+        self.sync_captions(choice);
+        self.message("已清除本地字幕");
+    }
+
     pub(super) fn choose_caption(self, index: usize) {
         let state = self.captions;
         let Some(action) = state.actions.with(|a| a.get(index).copied()) else {
             return;
         };
         let mut choice = state.choice.get();
+        let tracks = state.all_tracks();
         match action {
             Action::Retry => {
                 self.read_tracks();
                 self.message("正在重新读取字幕目录");
+                return;
+            }
+            Action::LoadLocal => {
+                self.load_local_subtitle();
+                return;
+            }
+            Action::ClearLocal => {
+                self.clear_local_subtitles();
                 return;
             }
             Action::Default => choice = Selection::default(),
@@ -320,7 +438,7 @@ impl Player {
                 }
             }
             Action::Primary(n) => {
-                let Some(track) = state.ready().and_then(|c| c.tracks().get(n).cloned()) else {
+                let Some(track) = tracks.get(n).cloned() else {
                     return;
                 };
                 choice.primary = Choice::Named(track.clone());
@@ -329,7 +447,7 @@ impl Player {
                 }
             }
             Action::Second(n) => {
-                choice.secondary = n.and_then(|i| state.ready()?.tracks().get(i).cloned());
+                choice.secondary = n.and_then(|i| tracks.get(i).cloned());
             }
             Action::SecondMenu => {
                 if state.active.get_untracked().is_none() {
@@ -373,18 +491,13 @@ impl Player {
 
     fn sync_captions(self, choice: Selection) {
         let state = self.captions;
-        let Some(catalog) = state.ready() else { return };
-        let prefs = self.shell.preferences.get_untracked();
-        let selected = choice.resolve(
-            catalog.tracks(),
-            prefs.subtitle_policy,
-            self.silent_untracked(),
-        );
-        state.load.cancel();
-        if selected == state.active.get_untracked() {
-            state.choice.replace(choice);
+        let tracks = state.all_tracks();
+        if tracks.is_empty() && state.ready().is_none() {
             return;
         }
+        let prefs = self.shell.preferences.get_untracked();
+        let selected = choice.resolve(&tracks, prefs.subtitle_policy, self.silent_untracked());
+        state.load.cancel();
         let Some(selected) = selected else {
             state.choice.replace(choice);
             state.active.set(None);
@@ -392,15 +505,44 @@ impl Player {
             self.draw_layers(self.position());
             return;
         };
+        let primary_local = state.local_transcript(selected.primary);
+        let secondary_local = selected.secondary.and_then(|i| state.local_transcript(i));
+        let catalog = state.ready();
+        if let Some(ref primary) = primary_local
+            && (selected.secondary.is_none() || secondary_local.is_some())
+        {
+            if state
+                .active
+                .get_untracked()
+                .is_some_and(|s| s.primary != selected.primary)
+            {
+                self.close_reader();
+            }
+            state.choice.replace(choice);
+            state.active.set(Some(selected));
+            state.content.set(Some(Captions {
+                primary: primary.clone(),
+                secondary: secondary_local,
+            }));
+            self.draw_layers(self.position());
+            return;
+        }
+        let Some(catalog) = catalog else {
+            return;
+        };
         self.shell.load(
             state.load,
             Priority::Interactive,
             move |app| {
-                let primary = catalog.fetch(app, selected.primary)?;
-                let secondary = selected
-                    .secondary
-                    .map(|i| catalog.fetch(app, i))
-                    .transpose();
+                let primary = match primary_local {
+                    Some(doc) => doc,
+                    None => catalog.fetch(app, selected.primary)?,
+                };
+                let secondary = match (selected.secondary, secondary_local) {
+                    (Some(_), Some(doc)) => Ok(Some(doc)),
+                    (Some(i), None) => catalog.fetch(app, i).map(Some),
+                    (None, _) => Ok(None),
+                };
                 Ok((primary, secondary))
             },
             move |result| {

@@ -15,10 +15,9 @@ use gpui_kit::{
 
 use crate::{InterfaceFonts, SettingsView, preferences::Settings};
 
-use super::controls::choice;
+use super::controls::{LAYOUT_CONTROL_WIDTH, choice, secondary_button};
 
 type FontAction = fn(&mut SettingsView, &mut gpui_kit::Window, &mut Context<SettingsView>);
-use crate::ui::settings::CONTROL_HEIGHT;
 
 impl SettingsView {
     pub(super) fn scale_controls(&self, cx: &Context<Self>) -> Div {
@@ -74,16 +73,12 @@ impl SettingsView {
             },
             cx,
         )
-        .searchable(rems(200. / 14.), "搜索字体");
+        .searchable(LAYOUT_CONTROL_WIDTH, "搜索字体");
         let action = if let Some(file) = fonts.stored_font() {
             let view = cx.weak_entity();
-            Button::new("manage-font-file")
-                .small()
+            secondary_button("manage-font-file")
                 .label("本地字体")
                 .tooltip(file.name.clone())
-                .secondary()
-                .outline()
-                .h(CONTROL_HEIGHT)
                 .disabled(DataWork::busy(cx))
                 .dropdown_caret(true)
                 .dropdown_menu_with_anchor(Anchor::TopCenter, move |menu, _, _| {
@@ -107,17 +102,17 @@ impl SettingsView {
                 .tooltip("导入 .ttf 或 .otf 字体")
                 .secondary()
                 .outline()
-                .h(CONTROL_HEIGHT)
                 .into_any_element()
         };
         div()
+            .w(LAYOUT_CONTROL_WIDTH)
             .max_w_full()
             .flex()
             .flex_wrap()
             .items_center()
             .justify_end()
             .gap_2()
-            .child(select)
+            .child(div().flex_1().min_w(rems(9.)).max_w_full().child(select))
             .child(action)
     }
 }

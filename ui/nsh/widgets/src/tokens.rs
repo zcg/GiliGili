@@ -1,4 +1,4 @@
-pub use crate::palette::{Tone, UiPalette, provide_palette};
+pub use crate::palette::{Tone, UiPalette, palette_is_dark as is_dark, provide_palette};
 use nsh_core::prelude::*;
 
 /// Ergonomic viewing distance driving typography and control sizing scales.
@@ -16,8 +16,9 @@ pub use Tone::{
     Accent as ACCENT, AccentActive as ACCENT_ACTIVE, AccentHover as ACCENT_HOVER, Background as BG,
     Border as BORDER, Chrome as CHROME, Divider as HAIRLINE_COLOR, Hover as HOVER, Ink as INK,
     Input as INPUT, Meta as META, Muted as MUTED, OnAccent as ON_ACCENT,
-    PlayerAccent as PLAYER_ACCENT, Popover as POPOVER, Pressed as PRESSED, Selection as SELECTION,
-    Surface as SURFACE,
+    PlayerAccent as PLAYER_ACCENT, Popover as POPOVER, Pressed as PRESSED,
+    SegmentThumb as SEGMENT_THUMB, SegmentThumbBorder as SEGMENT_THUMB_BORDER,
+    SegmentTrough as SEGMENT_TROUGH, Selection as SELECTION, Surface as SURFACE,
 };
 pub const TITLE_WEIGHT: FontWeight = FontWeight(500);
 pub const RAISED: Tone = POPOVER;
@@ -47,8 +48,8 @@ pub mod focus {
 /// Semantic status colors (matching desktop `StatusColors::DARK`).
 pub mod status {
     pub use super::Tone::{
-        Danger as DANGER, DangerTint as DANGER_TINT, InfoTint as INFO_TINT, Warning as WARNING,
-        WarningTint as WARNING_TINT,
+        Danger as DANGER, DangerTint as DANGER_TINT, InfoTint as INFO_TINT, Success as SUCCESS,
+        Warning as WARNING, WarningTint as WARNING_TINT,
     };
 }
 
@@ -166,7 +167,7 @@ impl ControlScale {
     pub const HANDHELD: Self = Self {
         button: 42.,
         icon: 20.,
-        pill_height: 36.,
+        pill_height: 32.,
         tab_height: 40.,
         focus_border: focus::POINTER_BORDER,
     };
@@ -262,6 +263,19 @@ pub fn active_fill_rgba() -> Rgba {
 
 pub fn transparent() -> Rgba {
     rgb(0).opacity(0.)
+}
+
+pub fn segment_thumb_shadow() -> BoxShadow {
+    BoxShadow {
+        offset_x: px(0.),
+        offset_y: px(1.),
+        blur: px(2.),
+        spread: px(0.),
+        color: rgb(0x000000)
+            .opacity(if is_dark() { 0.24 } else { 0.08 })
+            .to_packed(),
+        inset: false,
+    }
 }
 
 #[cfg(test)]

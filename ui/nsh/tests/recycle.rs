@@ -34,7 +34,7 @@ fn remote_and_touch_after_many_rows() -> Result<(), &'static str> {
         key(&mut ui, "pageDown")?;
     }
     key(&mut ui, "down")?;
-    focused(&mut ui, "id:settings-dm-colored")?;
+    focused(&mut ui, "id:settings-dm-advanced")?;
     for action in ["left", "down", "right", "ok", "down"] {
         key(&mut ui, action)?;
     }
@@ -51,20 +51,20 @@ fn remote_and_touch_after_many_rows() -> Result<(), &'static str> {
     focused(&mut ui, "id:settings-muted")?;
     open_setting(&mut ui, "id:settings-rate")?;
     expect(&mut ui, "id:settings-picker")?;
-    for _ in 0..8 {
+    for _ in 0..6 {
         key(&mut ui, "down")?;
     }
-    let choice = "id:setting-choice-8";
+    let choice = "id:setting-choice-6";
     focused(&mut ui, choice)?;
     assert!(
         ui.screen()
-            .matches("id:setting-choice-8 >> text:3.00×")
+            .matches("id:setting-choice-6 >> text:3×")
             .map_err(|_| "last rate")?
     );
     ui.press(choice).map_err(|_| "rate")?;
     ui.wait_until("changed", Duration::from_secs(3), |s| {
         s.id("id:settings-picker").is_err()
-            && s.matches("id:settings-rate >> text:3.00×").unwrap_or(false)
+            && s.matches("id:settings-rate >> text:3×").unwrap_or(false)
     })
     .map_err(|_| "incorrect saved speed")?;
     Ok(())

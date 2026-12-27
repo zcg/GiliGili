@@ -173,6 +173,7 @@ impl Details {
                     }))
                 })
                 .element_ref(&self.panel)
+                .scrollable(move || !self.modal_open())
                 .on_scroll(move |event: &ScrollEvent| {
                     self.scroll.replace(*event);
                 })

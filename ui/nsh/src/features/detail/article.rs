@@ -1,12 +1,23 @@
 //! Native document reader. Paragraphs and pictures are virtual rows. On wide
 //! screens, discussion and the document have independent scroll positions.
-use app_core::article::TextKind;
-use mobile_client::article::{self as service, Block, Document, Run};
-use mobile_client::catalog::engagement;
+use std::rc::Rc;
+
+use app_core::{
+    article::TextKind,
+    dynamics::{DynamicAction, Reservation, plain_text},
+};
+use mobile_client::{
+    article::{self as service, Block, Document, Run},
+    catalog::engagement,
+    social,
+};
 use ui_nsh_widgets::{article as reader, rich_text::Run as RichRun};
 
 use super::*;
-use crate::picker::{Choice, Picker};
+use crate::{
+    features::feed::social::modals::{self, DynamicCallbacks, DynamicModal},
+    picker::{Choice, Picker},
+};
 
 #[derive(Clone)]
 pub(super) struct Location {
@@ -46,8 +57,16 @@ enum Entry {
     Scale(usize),
     Author,
     Copy,
+    ShareDm,
     Web,
     Post,
+    Reactions,
+    Repost,
+    ExportImage,
+    Edit,
+    Pin(bool),
+    Delete,
+    Report,
     Section(usize),
     Link(usize),
     Pictures,
@@ -103,6 +122,7 @@ struct Reader {
     shell: Shell,
     nav: Navigation,
     grid_link: GridLink,
+    reload: Stored<Rc<dyn Fn()>>,
     document: Stored<Arc<Document>>,
     scale: Signal<usize>,
     list: ElementRef,
@@ -122,6 +142,12 @@ struct Reader {
     comments: Signal<bool>,
     discussion: Discussion,
     panel: ElementRef,
+    modal: Signal<Option<DynamicModal>>,
+    share_dm: Signal<bool>,
+    pinned: Signal<bool>,
+    reservation: Signal<Option<Reservation>>,
+    reservation_busy: Signal<bool>,
+    forwards: Signal<u64>,
 }
 
 pub(super) fn page(
@@ -162,11 +188,11 @@ pub(super) fn page(
         nav.pop();
         true
     });
-    on_host_event("giligili.key", move |value| {
+    shell.on_key(move |key| {
         if !active() {
-            match value.as_str() {
-                Some("back") => nav.pop(),
-                Some("ok") => match state.get_untracked() {
+            match key {
+                "back" => nav.pop(),
+                "ok" => match state.get_untracked() {
                     Some(Err((_, true))) => load(),
                     Some(Err((_, false))) => nav.pop(),
                     _ => {}
@@ -181,7 +207,9 @@ pub(super) fn page(
         .inset_0()
         .bg(BG)
         .child(dynamic(move || match state.get() {
-            Some(Ok(saved)) => untracked(|| Reader::new(shell, nav, grid_link, saved).render()),
+            Some(Ok(saved)) => {
+                untracked(|| Reader::new(shell, nav, grid_link, Rc::new(load), saved).render())
+            }
             pending => view()
                 .flex_1()
                 .pt(move || safe_area().top)
@@ -209,13 +237,21 @@ pub(super) fn page(
 }
 
 impl Reader {
-    fn new(shell: Shell, nav: Navigation, grid_link: GridLink, location: Location) -> Self {
+    fn new(
+        shell: Shell,
+        nav: Navigation,
+        grid_link: GridLink,
+        reload: Rc<dyn Fn()>,
+        location: Location,
+    ) -> Self {
+        let meta = location.document.dynamic.clone();
         let document = stored(location.document);
         let links = rich::Links::new(shell, true, || {});
         let this = Self {
             shell,
             nav,
             grid_link,
+            reload: stored(reload),
             document,
             scale: signal(location.scale),
             list: element_ref(),
@@ -235,7 +271,19 @@ impl Reader {
             comments: signal(false),
             discussion: Discussion::new(shell, document.get().topic, links),
             panel: element_ref(),
+            modal: signal_with(None, SignalEquals::Never),
+            share_dm: signal(false),
+            pinned: signal(meta.as_ref().is_some_and(|d| d.pinned)),
+            reservation: signal_with(
+                meta.as_ref().and_then(|d| d.reservation.clone()),
+                SignalEquals::Never,
+            ),
+            reservation_busy: signal(false),
+            forwards: signal(meta.as_ref().map_or(0, |d| d.forwards)),
         };
+        if let Some(comments) = document.get().comments {
+            this.discussion.total.set(Some(comments));
+        }
         if !shell.tv && shell.secure_storage && document.get().author.is_some() {
             effect(move || {
                 shell.identity_epoch.get();
@@ -261,11 +309,9 @@ impl Reader {
             this.key("back");
             true
         });
-        on_host_event("giligili.key", move |key| {
-            if let Some(key) = key.as_str() {
-                this.shell.note_key_event(key);
-                this.key(key);
-            }
+        shell.on_key(move |key| {
+            this.shell.note_key_event(key);
+            this.key(key);
         });
         this
     }
@@ -332,6 +378,34 @@ impl Reader {
                     add(Entry::Author, author.name.clone(), "作者主页", false);
                 }
                 if !self.shell.tv {
+                    if let Some(meta) = &doc.dynamic {
+                        add(Entry::Reactions, "赞转名单".into(), "", false);
+                        if self.shell.secure_storage {
+                            add(Entry::Repost, "转发动态".into(), "", false);
+                        }
+                        add(Entry::ExportImage, "保存动态长图".into(), "", false);
+                        if meta.owned && self.shell.secure_storage {
+                            add(Entry::Edit, "编辑动态".into(), "", false);
+                            let pinned = self.pinned.get_untracked();
+                            add(
+                                Entry::Pin(!pinned),
+                                if pinned {
+                                    "取消置顶"
+                                } else {
+                                    "置顶动态"
+                                }
+                                .into(),
+                                "",
+                                false,
+                            );
+                            add(Entry::Delete, "删除动态".into(), "", false);
+                        } else if doc.author.is_some() && self.shell.secure_storage {
+                            add(Entry::Report, "举报动态".into(), "", false);
+                        }
+                    }
+                    if self.shell.secure_storage && doc.share_card.is_some() {
+                        add(Entry::ShareDm, "通过私信分享".into(), "", false);
+                    }
                     if self.shell.clipboard {
                         add(Entry::Copy, "复制链接".into(), "", false);
                     }
@@ -383,7 +457,20 @@ impl Reader {
             }
             Entry::Section(row) => self.go_to(row),
             Entry::Post => self.follow(Target::Reading(self.document.get().source.as_post())),
+            Entry::Reactions => self.open_reactions(),
+            Entry::Repost => self.open_repost(),
+            Entry::ExportImage => self.export_image(),
+            Entry::Edit => self.open_edit(),
+            Entry::Pin(pinned) => self.toggle_pin(pinned),
+            Entry::Delete => {
+                if let Some(meta) = &self.document.get().dynamic {
+                    self.modal
+                        .set(Some(DynamicModal::DeleteConfirm { id: meta.id }));
+                }
+            }
+            Entry::Report => self.open_report(),
             Entry::Copy => self.copy_link(),
+            Entry::ShareDm => self.share_dm.set(true),
             Entry::Web => {
                 let url = self.document.get().source.url();
                 spawn(async move {
@@ -470,6 +557,9 @@ impl Reader {
     }
 
     fn key(self, key: &str) {
+        if self.share_dm.get_untracked() || self.modal.get_untracked().is_some() {
+            return;
+        }
         if self.links.key(key) {
             return;
         }
@@ -649,6 +739,21 @@ impl Reader {
                         (!doc.body.headings.is_empty())
                             .then(|| tool(2, "目录", "article-contents")),
                     )
+                    .child((!self.shell.tv && doc.dynamic.is_some()).then(|| {
+                        crate::kit::controls::sized_icon_button(
+                            self.shell.ui_ctx,
+                            MORE_HORIZ,
+                            "更多操作",
+                            size,
+                            || false,
+                            || false,
+                            move || {
+                                self.shell.note_touch_input();
+                                self.open_menu(Menu::Contents);
+                            },
+                        )
+                        .test_id("article-more")
+                    }))
                     .child((self.shell.tv && doc.topic.is_some()).then(|| {
                         crate::kit::controls::sized_icon_button(
                             self.shell.ui_ctx,
@@ -689,7 +794,13 @@ impl Reader {
         } else {
             0.61
         };
-        let hidden = move || self.links.visible() || self.menu.get().is_some();
+        let hidden = move || {
+            self.links.visible()
+                || self.menu.get().is_some()
+                || self.modal.get().is_some()
+                || self.discussion.has_modal()
+                || self.share_dm.get()
+        };
         view()
             .absolute()
             .inset_0()
@@ -728,6 +839,37 @@ impl Reader {
                         .view(move || self.menu.set(None), move |i| self.choose(i))
                 },
             ))
+            .child(dynamic(move || {
+                let modal = self.modal.get()?;
+                let cb = DynamicCallbacks {
+                    on_close: Rc::new(move || self.modal.set(None)),
+                    on_feedback: Rc::new(move |msg| self.feedback.set(msg)),
+                    on_open_target: Rc::new(move |target| self.follow(target)),
+                    on_published: Rc::new(move || {
+                        self.forwards.update(|v| *v = v.saturating_add(1));
+                    }),
+                    on_edited: Rc::new(move |_| {
+                        let reload = self.reload.get();
+                        reload();
+                    }),
+                    on_deleted: Rc::new(move |_| self.nav.pop()),
+                };
+                Some(untracked(|| modals::render_modal(self.shell, modal, cb)))
+            }))
+            .child(dynamic(move || {
+                if !self.share_dm.get() {
+                    return None;
+                }
+                let card = self.document.get().share_card.clone()?;
+                Some(untracked(move || {
+                    crate::features::feed::notifications::share_modal(
+                        self.shell,
+                        card,
+                        move || self.share_dm.set(false),
+                        move |msg| self.feedback.set(msg.to_owned()),
+                    )
+                }))
+            }))
             .child(self.links.layer())
     }
 
@@ -1016,86 +1158,342 @@ impl Reader {
             self.feedback.set(copy.await.into());
         });
     }
+    fn open_reactions(self) {
+        if let Some(meta) = &self.document.get().dynamic {
+            self.modal.set(Some(DynamicModal::Reactions {
+                id: meta.id,
+                initial: social::ReactionKind::Likes,
+            }));
+        }
+    }
+
+    fn open_repost(self) {
+        if !self.shell.secure_storage {
+            self.feedback.set("登录主账号后可转发动态".into());
+            return;
+        }
+        let doc = self.document.get();
+        if let Some(meta) = &doc.dynamic {
+            let author = doc
+                .author
+                .as_ref()
+                .map(|a| a.name.clone())
+                .unwrap_or_default();
+            let snippet = if !doc.title.is_empty() {
+                doc.title.clone()
+            } else {
+                plain_text(&meta.post)
+            };
+            self.modal.set(Some(DynamicModal::Repost {
+                id: meta.id,
+                author,
+                snippet,
+            }));
+        }
+    }
+
+    fn open_edit(self) {
+        if !self.shell.secure_storage {
+            self.feedback.set("登录主账号后可编辑动态".into());
+            return;
+        }
+        if let Some(meta) = &self.document.get().dynamic {
+            self.modal.set(Some(DynamicModal::Compose {
+                edit: Some((meta.id, meta.post.clone())),
+                initial_topic: None,
+            }));
+        }
+    }
+
+    fn open_report(self) {
+        if !self.shell.secure_storage {
+            self.feedback.set("登录主账号后可举报动态".into());
+            return;
+        }
+        let doc = self.document.get();
+        if let (Some(meta), Some(author)) = (&doc.dynamic, &doc.author) {
+            self.modal.set(Some(DynamicModal::Report {
+                id: meta.id,
+                author: author.id,
+                author_name: author.name.clone(),
+            }));
+        }
+    }
+
+    fn export_image(self) {
+        if let Some(meta) = &self.document.get().dynamic {
+            modals::export_long_image(self.shell, meta.post.clone(), move |msg| {
+                self.feedback.set(msg);
+            });
+        }
+    }
+
+    fn toggle_pin(self, pinned: bool) {
+        if self.working.get_untracked() {
+            return;
+        }
+        let Some(meta) = &self.document.get().dynamic else {
+            return;
+        };
+        let id = meta.id;
+        self.working.set(true);
+        self.feedback.set(String::new());
+        let client = self.shell.client.get();
+        let epoch = self.shell.identity_epoch.get_untracked();
+        spawn(async move {
+            let result = client
+                .write(move |app| social::action(app, id, DynamicAction::Pin(pinned)))
+                .await;
+            if self.working.try_get().is_none()
+                || self.shell.identity_epoch.try_get() != Some(epoch)
+            {
+                return;
+            }
+            self.working.set(false);
+            match result {
+                Ok(()) => {
+                    self.pinned.set(pinned);
+                    self.feedback.set(
+                        if pinned {
+                            "已置顶动态"
+                        } else {
+                            "已取消置顶"
+                        }
+                        .into(),
+                    );
+                }
+                Err(error) => self.feedback.set(modals::dynamic_error(&error)),
+            }
+        });
+    }
+
+    fn toggle_reservation(self, reservation: Reservation) {
+        if !self.shell.secure_storage {
+            self.feedback.set("登录主账号后可预约直播".into());
+            return;
+        }
+        if self.reservation_busy.get_untracked() {
+            return;
+        }
+        let Some(meta) = &self.document.get().dynamic else {
+            return;
+        };
+        let id = meta.id;
+        self.reservation_busy.set(true);
+        self.feedback.set(String::new());
+        let client = self.shell.client.get();
+        let epoch = self.shell.identity_epoch.get_untracked();
+        spawn(async move {
+            let result = client
+                .write(move |app| social::toggle_reservation(app, id, &reservation))
+                .await;
+            if self.reservation_busy.try_get().is_none()
+                || self.shell.identity_epoch.try_get() != Some(epoch)
+            {
+                return;
+            }
+            self.reservation_busy.set(false);
+            match result {
+                Ok(update) => {
+                    self.reservation.update(|current| {
+                        if let Some(res) = current.as_mut() {
+                            social::apply_reservation_update(res, &update);
+                        }
+                    });
+                    self.feedback.set("已更新直播预约状态".into());
+                }
+                Err(error) => self.feedback.set(modals::dynamic_error(&error)),
+            }
+        });
+    }
+
     fn interactions(self) -> View {
         use app_core::article::ArticleUpdate;
         use reader::Action;
+        use ui_nsh_widgets::dynamics::Tool;
         #[derive(Clone, Copy)]
         enum Command {
             Update(ArticleUpdate),
+            Repost,
+            Reactions,
+            ExportImage,
             Copy,
+            ShareDm,
             Comments,
+            More,
         }
-        view().w_full().child(dynamic(move || {
-            let doc = self.document.get();
-            let ready = !self.working.get();
-            let mut items = doc
-                .interaction_state()
-                .actions()
-                .map(|(update, stat)| {
-                    let kind = match update {
-                        ArticleUpdate::Like(..) => Action::Like,
-                        ArticleUpdate::Favorite(..) => Action::Favorite,
-                    };
-                    kind.tool(stat.count.map(number), stat.active, Command::Update(update))
-                        .enabled(ready)
+        view()
+            .w_full()
+            .gap(px(10.))
+            .child(dynamic(move || {
+                let doc = self.document.get();
+                let meta = doc.dynamic.as_ref()?;
+                let vote = meta.vote.clone();
+                let reservation = self.reservation.get();
+                if vote.is_none() && reservation.is_none() {
+                    return None;
+                }
+                let post_id = meta.id;
+                let busy = self.reservation_busy.get();
+                Some(
+                    view()
+                        .w_full()
+                        .gap(px(8.))
+                        .child(vote.map(|(vote_id, title)| {
+                            let open_title = title.clone();
+                            modals::vote_card("detail", title.as_deref(), move || {
+                                self.modal.set(Some(DynamicModal::Vote {
+                                    post: post_id,
+                                    vote: vote_id,
+                                    title: open_title.clone(),
+                                }));
+                            })
+                        }))
+                        .child(reservation.map(|res| {
+                            let toggle_res = res.clone();
+                            modals::reservation_card(
+                                "detail",
+                                &res,
+                                busy,
+                                move || self.toggle_reservation(toggle_res.clone()),
+                                move |url| {
+                                    if let Some(target) = app_core::links::LinkTarget::parse(&url)
+                                        .and_then(Target::from_link)
+                                    {
+                                        self.follow(target);
+                                    } else {
+                                        spawn(async move {
+                                            if !open_url(url).await {
+                                                self.feedback.set("无法打开链接".into());
+                                            }
+                                        });
+                                    }
+                                },
+                            )
+                        })),
+                )
+            }))
+            .child(dynamic(move || {
+                let doc = self.document.get();
+                let ready = !self.working.get();
+                let mut items = doc
+                    .interaction_state()
+                    .actions()
+                    .map(|(update, stat)| {
+                        let kind = match update {
+                            ArticleUpdate::Like(..) => Action::Like,
+                            ArticleUpdate::Favorite(..) => Action::Favorite,
+                        };
+                        kind.tool(stat.count.map(number), stat.active, Command::Update(update))
+                            .enabled(ready)
+                    })
+                    .collect::<Vec<_>>();
+                if doc.dynamic.is_some() && !self.shell.tv {
+                    let forwards = self.forwards.get();
+                    items.push(
+                        Tool::new(format!("转发 {}", number(forwards)), Command::Repost)
+                            .icon(REPEAT, false)
+                            .enabled(ready),
+                    );
+                    items.push(Tool::new("赞转名单", Command::Reactions).icon(LIST, false));
+                    items
+                        .push(Tool::new("保存长图", Command::ExportImage).icon(MEDIA_IMAGE, false));
+                }
+                if !self.shell.tv && self.shell.secure_storage && doc.share_card.is_some() {
+                    items.push(Tool::new("私信分享", Command::ShareDm).icon(CHAT, false));
+                }
+                if self.shell.clipboard {
+                    items.push(Action::Share.tool(None, false, Command::Copy));
+                }
+                if doc.topic.is_some() {
+                    items.push(Action::Comments.tool(
+                        doc.comments.map(number),
+                        false,
+                        Command::Comments,
+                    ));
+                }
+                if doc.dynamic.is_some() && !self.shell.tv {
+                    items.push(Tool::new("更多", Command::More).icon(MORE_HORIZ, false));
+                }
+                reader::actions(&items, move |command| match command {
+                    Command::Copy => self.copy_link(),
+                    Command::ShareDm => self.share_dm.set(true),
+                    Command::Update(update) => self.update(update),
+                    Command::Repost => self.open_repost(),
+                    Command::Reactions => self.open_reactions(),
+                    Command::ExportImage => self.export_image(),
+                    Command::Comments => self.toggle_comments(),
+                    Command::More => self.open_menu(Menu::Contents),
                 })
-                .collect::<Vec<_>>();
-            if self.shell.clipboard {
-                items.push(Action::Share.tool(None, false, Command::Copy));
-            }
-            if doc.topic.is_some() {
-                items.push(Action::Comments.tool(
-                    doc.comments.map(number),
-                    false,
-                    Command::Comments,
-                ));
-            }
-            reader::actions(&items, move |command| match command {
-                Command::Copy => self.copy_link(),
-                Command::Update(update) => self.update(update),
-                Command::Comments => self.toggle_comments(),
-            })
-        }))
+            }))
     }
 
     fn title(self) -> View {
         let doc = self.document.get();
         let tv = self.shell.tv;
-        let mut info = vec![];
-        if let Some(date) = &doc.published {
-            info.push(date.to_owned());
-        }
-        let interactive = !tv;
-        let interactions = doc.interaction_state();
-        if (!interactive
-            || !interactions
-                .actions()
-                .any(|(a, _)| matches!(a, app_core::article::ArticleUpdate::Like(..))))
-            && let Some(likes) = interactions.like_count()
-        {
-            info.push(format!("{} 赞", number(likes)));
-        }
-        if let Some(comments) = doc.comments {
-            info.push(format!("{} 评论", number(comments)));
-        }
+        let topic = doc.dynamic.as_ref().and_then(|d| d.topic.clone());
         let uid = doc.author.as_ref().map(|a| a.id);
-        reader::Header {
-            title: doc.title.clone(),
-            author: doc
-                .author
-                .as_ref()
-                .map(|a| (a.name.clone(), a.avatar.clone())),
-            meta: info.join("  ·  "),
-        }
-        .render(
-            tv,
-            move || {
-                if let Some(uid) = uid {
-                    self.follow(Target::Creator(uid.into()));
+        view()
+            .w_full()
+            .gap(px(8.))
+            .child(dynamic(move || {
+                let doc = self.document.get();
+                let mut info = vec![];
+                if self.pinned.get() {
+                    info.push("置顶".to_owned());
                 }
-            },
-            interactive.then(|| self.author_button()),
-        )
+                if let Some(date) = &doc.published {
+                    info.push(date.to_owned());
+                }
+                let interactive = !tv;
+                let interactions = doc.interaction_state();
+                if (!interactive
+                    || !interactions
+                        .actions()
+                        .any(|(a, _)| matches!(a, app_core::article::ArticleUpdate::Like(..))))
+                    && let Some(likes) = interactions.like_count()
+                {
+                    info.push(format!("{} 赞", number(likes)));
+                }
+                if let Some(comments) = doc.comments {
+                    info.push(format!("{} 评论", number(comments)));
+                }
+                reader::Header {
+                    title: doc.title.clone(),
+                    author: doc
+                        .author
+                        .as_ref()
+                        .map(|a| (a.name.clone(), a.avatar.clone())),
+                    meta: info.join("  ·  "),
+                }
+                .render(
+                    tv,
+                    move || {
+                        if let Some(uid) = uid {
+                            self.follow(Target::Creator(uid.into()));
+                        }
+                    },
+                    interactive.then(|| self.author_button()),
+                )
+            }))
+            .child(topic.map(|tag| {
+                let topic_id = tag.id;
+                let label = format!("#{}#", tag.name.trim_matches('#'));
+                view().flex_row().child(
+                    view()
+                        .test_id("article-topic-chip")
+                        .px(px(10.))
+                        .py(px(4.))
+                        .rounded_full()
+                        .bg(tokens::SELECTION)
+                        .role(AccessibilityRole::Button)
+                        .label(label.clone())
+                        .on_press(move || {
+                            self.follow(Target::Social(social::Link::Topic(topic_id)));
+                        })
+                        .child(text(label).text_size(px(12.)).text_color(tokens::ACCENT)),
+                )
+            }))
     }
 
     fn block(self, block: Option<&Block>) -> View {
@@ -1113,7 +1511,7 @@ impl Reader {
             Some(Block::Tag(label)) => view().flex_row().child(
                 view()
                     .bg(RAISED)
-                    .rounded_full()
+                    .rounded(px(tokens::radius::SM))
                     .px(px(9.))
                     .py(px(3.))
                     .child(text(label.clone()).text_size(px(12.)).text_color(MUTED)),

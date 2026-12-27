@@ -1,7 +1,25 @@
 use media_core::subtitles::{Cue, TextFormat, Transcript, TranscriptFormat, render};
 use std::time::Duration;
 
-use media_core::playback::SubtitlePolicy;
+use media_core::playback::{Direction, SubtitleDelay, SubtitlePolicy};
+
+#[test]
+fn subtitle_delay_maps_cues_in_both_directions_and_stops_at_the_limits() {
+    let zero = SubtitleDelay::default();
+    let later = zero.step(Direction::Forward);
+    let earlier = zero.step(Direction::Backward);
+    let start = Duration::from_millis(100);
+    assert_eq!(later.playback_time(Duration::ZERO), start);
+    assert_eq!(later.subtitle_time(start), Some(Duration::ZERO));
+    assert_eq!(later.subtitle_time(Duration::ZERO), None);
+    assert_eq!(earlier.playback_time(Duration::from_millis(50)), Duration::ZERO);
+    assert_eq!(earlier.subtitle_time(Duration::ZERO), Some(start));
+    assert_eq!(earlier.step(Direction::Forward), zero);
+    for (direction, limit) in [(Direction::Backward, -10.), (Direction::Forward, 10.)] {
+        let delay = (0..110).fold(zero, |delay, _| delay.step(direction));
+        assert_eq!(delay.seconds(), limit);
+    }
+}
 
 #[test]
 fn default_policy_selects_against_the_available_tracks_and_volume() {

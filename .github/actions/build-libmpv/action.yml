@@ -43,7 +43,7 @@ runs:
       run: brew install autoconf automake libtool pkgconf ninja
 
     - name: Cache libmpv sources
-      if: steps.library.outputs.cache-hit != 'true'
+      if: steps.library.outputs.cache-hit != 'true' && runner.environment == 'github-hosted'
       uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
       with:
         path: ${{ runner.temp }}/mpv-sources
@@ -52,10 +52,11 @@ runs:
 
     - name: Build playback library
       if: steps.library.outputs.cache-hit != 'true'
-      env:
-        GILIGILI_SOURCE_CACHE: ${{ runner.temp }}/mpv-sources
       shell: bash
       run: |
+        if [[ $RUNNER_ENVIRONMENT == github-hosted ]]; then
+          export GILIGILI_SOURCE_CACHE="$RUNNER_TEMP/mpv-sources"
+        fi
         args=()
         if [[ $RUNNER_OS == macOS ]]; then args=(--target "$RUST_TARGET"); fi
         cargo run --locked -p xtask "${args[@]}" -- build-libmpv "${{ steps.playback-deps.outputs.root }}"

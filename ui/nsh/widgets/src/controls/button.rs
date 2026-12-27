@@ -1,9 +1,10 @@
 use super::*;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonVariant {
     Ghost,
     Subtle,
+    Quiet,
     Outlined,
     Primary,
     Destructive,
@@ -64,6 +65,19 @@ pub fn checks_fit<'a>(
         <= available
 }
 
+pub(crate) fn phone_hit_slop(ctx: impl ControlContext) -> EdgeInsets {
+    if ctx.controls().layout == ControlLayout::Phone {
+        EdgeInsets {
+            top: px(6.),
+            bottom: px(6.),
+            left: px(4.),
+            right: px(4.),
+        }
+    } else {
+        EdgeInsets::default()
+    }
+}
+
 pub fn check_button(
     ctx: Memo<impl ControlContext>,
     caption: &'static str,
@@ -89,6 +103,7 @@ pub fn check_button(
         .min_w(px(48.))
         .h(px(30.))
         .px(px(CHECK_PADDING))
+        .hit_slop(move || phone_hit_slop(ctx.get()))
         .when(desktop, |button| {
             button.px(px(6.)).gap(px(CHECK_GAP)).child(
                 view().size(px(CHECK_ICON)).child(when(checked, move || {
@@ -103,10 +118,9 @@ pub fn check_button(
                 .number_of_lines(1)
                 .text_color(ink),
         );
-    let radius = if desktop { tokens::radius::SM } else { 15. };
-    focus_chrome(base, ctx, focused, checked, radius).bg(move || {
+    focus_chrome(base, ctx, focused, checked, tokens::radius::SM).bg(move || {
         if checked() {
-            tokens::ACCENT.rgba().opacity(0.12)
+            tokens::active_fill_rgba()
         } else {
             tokens::INK.rgba().opacity(0.05)
         }
@@ -216,7 +230,7 @@ pub fn button(
             tokens::status::DANGER
         } else if ring() || active() {
             tokens::ACCENT
-        } else if variant == ButtonVariant::Subtle {
+        } else if matches!(variant, ButtonVariant::Subtle | ButtonVariant::Quiet) {
             tokens::MUTED
         } else {
             tokens::INK
@@ -233,6 +247,7 @@ pub fn button(
             })
         })
         .gap(px(tokens::space::SM))
+        .hit_slop(move || phone_hit_slop(ctx.get()))
         .label(move || label.get())
         .children(glyph.map(|source| {
             dynamic(move || icon(source, ctx.get().controls().scale.icon * 0.82, ink))
@@ -246,58 +261,57 @@ pub fn button(
         );
     if matches!(variant, ButtonVariant::Ghost | ButtonVariant::Subtle) {
         return focus_chrome(base, ctx, focused, active, move || {
-            ctx.get().controls().radii.medium
+            ctx.get().controls().radii.small
         });
     }
     let primary = variant == ButtonVariant::Primary;
-    base.rounded(move || {
-        px(
-            if !primary && ctx.get().controls().layout == ControlLayout::Phone {
-                tokens::radius::PILL
+    let quiet = variant == ButtonVariant::Quiet;
+    base.rounded(move || px(ctx.get().controls().radii.small))
+        .border(move || {
+            px(if ring() {
+                focus_border_width(ctx.get())
             } else {
-                ctx.get().controls().radii.small
-            },
-        )
-    })
-    .border(move || {
-        px(if ring() {
-            focus_border_width(ctx.get())
-        } else {
-            1.
+                1.
+            })
         })
-    })
-    .border_color(move || {
-        if ring() && primary {
-            tokens::INK.rgba()
-        } else if ring() {
-            tokens::FOCUS_RING.rgba()
-        } else if primary {
-            tokens::transparent()
-        } else if active() {
-            tokens::ACCENT.rgba().opacity(0.24)
-        } else {
-            tokens::hairline()
-        }
-    })
-    .bg(move || {
-        if primary {
-            tokens::ACCENT.rgba()
-        } else if ring() {
-            tokens::FOCUS_SURFACE.rgba()
-        } else if active() {
-            tokens::active_fill_rgba()
-        } else {
-            tokens::SURFACE.rgba()
-        }
-    })
-    .hover(move |s| {
-        s.bg(if primary {
-            tokens::ACCENT_HOVER
-        } else {
-            tokens::HOVER
+        .border_color(move || {
+            if ring() && primary {
+                tokens::INK.rgba()
+            } else if ring() {
+                tokens::FOCUS_RING.rgba()
+            } else if primary {
+                tokens::transparent()
+            } else if quiet {
+                if active() {
+                    tokens::ACCENT.rgba().opacity(0.28)
+                } else {
+                    tokens::hairline()
+                }
+            } else {
+                tokens::BORDER.rgba()
+            }
         })
-    })
-    .active(|s| s.opacity(0.76))
+        .bg(move || {
+            if primary {
+                tokens::ACCENT.rgba()
+            } else if ring() {
+                tokens::FOCUS_SURFACE.rgba()
+            } else if active() {
+                tokens::active_fill_rgba()
+            } else if quiet {
+                tokens::transparent()
+            } else {
+                tokens::SURFACE.rgba()
+            }
+        })
+        .hover(move |s| {
+            s.bg(if primary {
+                tokens::ACCENT_HOVER
+            } else {
+                tokens::HOVER
+            })
+        })
+        .active(|s| s.opacity(0.76))
 }
 
 pub fn pill_button(

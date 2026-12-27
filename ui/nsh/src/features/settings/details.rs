@@ -82,7 +82,10 @@ impl Detail {
                 ("管理规则", &[CloudCopy, CloudUpload, CloudRemove]),
             ],
             Self::Sponsor => sponsor::GROUPS,
-            Self::Diagnostics => &[("反馈问题", &[CopyInfo])],
+            Self::Diagnostics => &[
+                ("运行日志", &[ErrorLog, ClearErrorLog]),
+                ("反馈问题", &[CopyInfo]),
+            ],
             Self::Backup => &[
                 ("本地文件", &[Export, Import]),
                 (
@@ -96,7 +99,7 @@ impl Detail {
                         WebRestore,
                     ],
                 ),
-                ("重置", &[Reset]),
+                ("重置", &[Reset, ClearAllData]),
             ],
             Self::Network => &[
                 ("接口请求", &[Proxy, Http2]),
@@ -106,7 +109,10 @@ impl Detail {
             Self::Cdn => &[("测速目标", &[CdnVideo, CdnStart])],
             Self::Cache => &[
                 ("请求与页面缓存", &[CacheUsage, CacheLimit, ClearCache]),
-                ("本机数据", &[OfflineMedia, LocalHistory, ClearSearch]),
+                (
+                    "本机数据",
+                    &[OfflineMedia, ClearOfflineFiles, LocalHistory, ClearSearch],
+                ),
             ],
             Self::Typeface => &[
                 (
@@ -397,6 +403,7 @@ impl Editor {
             .with_untracked(|prefs| match setting {
                 Setting::SponsorServer => sponsor::address(prefs).into(),
                 Setting::SponsorMinimum => prefs.sponsor.minimum().to_string(),
+                Setting::SponsorUserId => prefs.sponsor.user_id().to_owned(),
                 Setting::CardWidth(list) => prefs.card_width(list).to_string(),
                 Setting::WebAddress => self.backup.address.get_untracked(),
                 Setting::WebUser => self.backup.user.get_untracked(),
@@ -457,11 +464,15 @@ impl Editor {
             }
             return;
         }
-        if matches!(setting, Setting::SponsorServer | Setting::SponsorMinimum) {
-            let change = if setting == Setting::SponsorServer {
-                prefs.sponsor.set_address(value)
-            } else {
-                prefs.sponsor.set_minimum(value)
+        if matches!(
+            setting,
+            Setting::SponsorServer | Setting::SponsorMinimum | Setting::SponsorUserId
+        ) {
+            let change = match setting {
+                Setting::SponsorServer => prefs.sponsor.set_address(value),
+                Setting::SponsorMinimum => prefs.sponsor.set_minimum(value),
+                Setting::SponsorUserId => prefs.sponsor.set_user_id(value),
+                _ => Ok(()),
             };
             match change {
                 Ok(()) => self.persist_then(prefs, move || self.close_text()),
@@ -566,6 +577,11 @@ impl Editor {
                 "单位为秒。更短的片段仅做标记。",
                 12,
             ),
+            Setting::SponsorUserId => (
+                "settings-sponsor-user-id-input",
+                "至少 30 个字符且不含空白。留空可清除。",
+                128,
+            ),
             Setting::WebAddress => (
                 "settings-webdav-address-input",
                 "如 https://example.org/dav/。HTTP 连接会明文传输凭据和文件。",
@@ -611,6 +627,7 @@ impl Editor {
             }
             Setting::CdnVideo
             | Setting::SponsorServer
+            | Setting::SponsorUserId
             | Setting::WebAddress
             | Setting::WebUser
             | Setting::Proxy => Prompt::Credential(setting.title(), limit, self.text.input, false),

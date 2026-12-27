@@ -423,3 +423,34 @@ fn tablet_search_chips_fit_their_column_without_shortening_the_query() -> Result
     assert!(ui.shows("移除"));
     Ok(())
 }
+
+#[component]
+fn PhoneSettingsHeaderFixture() -> impl IntoElement {
+    let keys = signal(false);
+    let ctx = reactive_context(DeviceKind::Handheld, keys, Some(412.));
+    view().size_full().child(toolbar(
+        ctx,
+        toolbar_button(ctx, icons::BACK, "返回", || false, || false, || {}).test_id("back"),
+        text("设置").test_id("title"),
+        actions()
+            .child(text("已保存"))
+            .child(search_trigger(ctx, || false, || {})),
+    ))
+}
+
+#[test]
+fn phone_landscape_toolbar_keeps_title_next_to_back_button() -> Result<(), String> {
+    let mut cfg = EngineConfig::new(windowed_root::<PhoneSettingsHeaderFixture>());
+    cfg.environment.os = Os::Android;
+    cfg.viewport = Size {
+        width: px(915.),
+        height: px(412.),
+    };
+    let mut ui = Headless::start(cfg).map_err(|e| e.to_string())?;
+    ui.first_render()?;
+    let back = ui.screen().layout("id:back")?.ok_or("back")?.bounds;
+    let title = ui.screen().layout("id:title")?.ok_or("title")?.bounds;
+    let gap = title.origin.x.0 - back.right().0;
+    assert!((0. ..=12.).contains(&gap), "unexpected header gap: {gap}");
+    Ok(())
+}

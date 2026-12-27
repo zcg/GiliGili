@@ -92,6 +92,10 @@ pub fn configure(
             }
         }
     }
+    let audio_delay_ms = media_core::playback::clamp_audio_delay_ms(output.audio_delay_ms);
+    if audio_delay_ms != 0 {
+        init.set_option("audio-delay", f64::from(audio_delay_ms) / 1000.)?;
+    }
     if gain != 0. {
         match init.set_option("volume-gain", gain) {
             Ok(()) => {}

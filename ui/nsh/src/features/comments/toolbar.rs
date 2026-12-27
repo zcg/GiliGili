@@ -1,6 +1,5 @@
 use super::*;
 use ui_nsh_widgets::comments::{self as widgets, Tool as Filter};
-pub(super) use widgets::sort_button;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::features) enum Tool {
@@ -21,6 +20,11 @@ impl From<Tool> for Filter {
 }
 
 impl Discussion {
+    #[cfg(test)]
+    pub(in crate::features) fn test_set_total(self, total: Option<u64>) {
+        self.total.set(total);
+    }
+
     pub(in crate::features) fn title(self, label: &str) -> String {
         self.total
             .get()
@@ -70,12 +74,29 @@ impl Discussion {
         focus: impl Fn() -> Option<Tool> + Copy + 'static,
         press: impl Fn(Tool) + Copy + 'static,
     ) -> View {
+        self.toolbar_with_count(true, focus, press)
+    }
+
+    pub(in crate::features) fn toolbar_without_count(
+        self,
+        focus: impl Fn() -> Option<Tool> + Copy + 'static,
+        press: impl Fn(Tool) + Copy + 'static,
+    ) -> View {
+        self.toolbar_with_count(false, focus, press)
+    }
+
+    fn toolbar_with_count(
+        self,
+        show_count: bool,
+        focus: impl Fn() -> Option<Tool> + Copy + 'static,
+        press: impl Fn(Tool) + Copy + 'static,
+    ) -> View {
         widgets::toolbar(
             self.shell.ui_ctx,
             move || self.selected().into(),
             move || self.sent.with(|s| !s.is_empty()),
             move || {
-                if self.mine.get() {
+                if !show_count || self.mine.get() {
                     String::new()
                 } else {
                     self.total.get().map(number).unwrap_or_default()

@@ -69,12 +69,14 @@ impl Player {
     }
 
     pub(super) fn buffering_message(self) -> impl IntoElement {
+        const WAIT_DELAY: Duration = Duration::from_millis(200);
         let loading = computed(move || {
             self.session.with(|state| match state {
                 SessionState::Idle | SessionState::Failed { .. } => false,
                 SessionState::CheckingResume { .. } | SessionState::Resolving { .. } => true,
                 SessionState::Active { native, .. } => {
                     !native.is_released()
+                        && !native.is_ended()
                         && !native.output_ready()
                         && !matches!(native.state, NativeState::Error { .. })
                 }
@@ -85,8 +87,29 @@ impl Player {
                 s.is_some_and(|s| s.output_ready() && matches!(s.state, NativeState::Buffering))
             })
         });
+        let pending = computed(move || {
+            (loading.get() || buffering.get()) && self.scrub.with(Option::is_none)
+        });
+        let visible = signal(false);
+        let delay = Task::new();
+        cleanup(move || delay.cancel());
+        effect(move || {
+            if pending.get() {
+                if !visible.get_untracked() {
+                    delay.start(async move {
+                        timer(WAIT_DELAY).await;
+                        if pending.get_untracked() {
+                            visible.set(true);
+                        }
+                    });
+                }
+            } else {
+                delay.cancel();
+                visible.set(false);
+            }
+        });
         when(
-            move || (loading.get() || buffering.get()) && self.scrub.with(Option::is_none),
+            move || visible.get() && pending.get(),
             move || {
                 ui_nsh_widgets::player::buffering_message(
                     buffering,
@@ -101,7 +124,7 @@ impl Player {
         self.active_menu().and_then(|menu| self.menu_tool(menu)) == Some(tool)
     }
 
-    fn hud_focused(self, tool: Tool) -> bool {
+    pub(super) fn hud_focused(self, tool: Tool) -> bool {
         self.tool.get() == Some(tool)
             && (self.shell.family == UiFamily::Phone
                 || (self.active_menu().is_none() && !self.more_open()))
@@ -339,9 +362,168 @@ impl Player {
             .child(view().w_full().px(px(7.)).child(self.progress_bar()))
             .child(row)
     }
+    pub(super) fn centered_danmaku_compose(self) -> bool {
+        self.centered_danmaku_compose_for(self.toolbar())
+    }
+
+    fn centered_danmaku_compose_for(self, bar: Toolbar) -> bool {
+        bar.phone
+            && bar.full
+            && !bar.offline
+            && !bar.audio_only
+            && self.compose.get().is_some()
+            && self.width.get() >= 560.
+    }
+
+    fn danmaku_compose_pill(self) -> View {
+        let ctx = self.shell.ui_ctx;
+        let tv = self.shell.tv;
+        let enabled = move || self.danmaku.get().enabled();
+        let focused = move || self.hud_focused(Tool::Danmaku);
+        let toggle = self.menu_trigger(
+            view()
+                .test_id("player-danmaku")
+                .h_full()
+                .px(px(10.))
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .bg(move || {
+                    if enabled() {
+                        tokens::PLAYER_ACCENT.rgba().opacity(0.18)
+                    } else {
+                        tokens::transparent()
+                    }
+                })
+                .hover(|s| s.bg(rgb(0xffffff).opacity(0.12)))
+                .active(|s| s.bg(rgb(0xffffff).opacity(0.18)))
+                .role(AccessibilityRole::Switch)
+                .label("弹幕")
+                .accessibility_state(move || {
+                    ui_nsh_widgets::controls::switch_state(
+                        enabled(),
+                        crate::kit::focus::shows_focus(ctx.get(), focused()),
+                        true,
+                    )
+                })
+                .on_press(move || self.hud_press(Tool::Danmaku))
+                .on_long_press(move || {
+                    if !tv {
+                        self.shell.note_touch_input();
+                        self.tool.set(None);
+                    }
+                    self.show_menu(Menu::Comments(None));
+                })
+                .child(dynamic(move || {
+                    let on = enabled();
+                    icon(if on { CHAT } else { CHAT_OFF }, 17., move || {
+                        if on {
+                            tokens::PLAYER_ACCENT.rgba()
+                        } else {
+                            rgb(tokens::player::INK).opacity(0.65)
+                        }
+                    })
+                })),
+            Tool::Danmaku,
+            Menu::Comments(None),
+        );
+        let settings_active = move || self.menu_active(Tool::DanmakuSettings);
+        let settings = self.menu_trigger(
+            view()
+                .test_id("player-danmaku-settings")
+                .h_full()
+                .px(px(8.))
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .bg(move || {
+                    if settings_active() {
+                        tokens::PLAYER_ACCENT.rgba().opacity(0.18)
+                    } else {
+                        tokens::transparent()
+                    }
+                })
+                .hover(|s| s.bg(rgb(0xffffff).opacity(0.12)))
+                .active(|s| s.bg(rgb(0xffffff).opacity(0.18)))
+                .role(AccessibilityRole::Button)
+                .label("弹幕设置")
+                .tooltip(crate::kit::controls::icon_hint("弹幕设置"))
+                .accessibility_state(move || crate::kit::controls::selection(settings_active()))
+                .on_press(move || self.hud_press(Tool::DanmakuSettings))
+                .child(icon(FILTER, 16., move || {
+                    if settings_active() {
+                        tokens::PLAYER_ACCENT.rgba()
+                    } else {
+                        rgb(tokens::player::INK).opacity(0.82)
+                    }
+                })),
+            Tool::DanmakuSettings,
+            Menu::Comments(None),
+        );
+        let compose = view()
+            .test_id("player-compose")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .px(px(10.))
+            .flex_row()
+            .items_center()
+            .hover(|s| s.bg(rgb(0xffffff).opacity(0.08)))
+            .active(|s| s.bg(rgb(0xffffff).opacity(0.14)))
+            .role(AccessibilityRole::Button)
+            .label("发送弹幕")
+            .on_press(move || {
+                if let Some(open) = self.compose.get() {
+                    open();
+                }
+            })
+            .child(
+                text("输入弹幕…")
+                    .text_size(px(12.5))
+                    .text_color(rgb(tokens::player::INK).opacity(0.68))
+                    .number_of_lines(1)
+                    .flex_1()
+                    .min_w_0(),
+            );
+        view()
+            .flex_1()
+            .min_w_0()
+            .h(px(44.))
+            .px(px(4.))
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .child(
+                view()
+                    .test_id("player-danmaku-pill")
+                    .flex_1()
+                    .min_w(px(120.))
+                    .max_w(px(300.))
+                    .h(px(32.))
+                    .rounded(px(tokens::radius::SM))
+                    .bg(rgb(0xffffff).opacity(0.12))
+                    .border_1()
+                    .border_color(rgb(0xffffff).opacity(0.14))
+                    .flex_row()
+                    .items_center()
+                    .overflow_hidden()
+                    .child(toggle)
+                    .child(settings)
+                    .child(
+                        view()
+                            .w(px(1.))
+                            .h(px(16.))
+                            .flex_none()
+                            .bg(rgb(0xffffff).opacity(0.14)),
+                    )
+                    .child(compose),
+            )
+    }
+
     pub(super) fn playback_actions(self, row: View, bar: Memo<Toolbar>) -> View {
         let ctx = self.shell.ui_ctx;
         let tv = self.shell.tv;
+        let centered_compose = move || self.centered_danmaku_compose_for(bar.get());
         let spacing = move || {
             px(
                 if ctx.get().is_tablet() && !self.is_fullscreen() && self.width.get() >= 680. {
@@ -363,8 +545,9 @@ impl Player {
                     .pointer_events(PointerEvents::None)
             },
         ))
+        .child(when(centered_compose, move || self.danmaku_compose_pill()))
         .child(when(
-            move || bar.get().visible(Tool::Danmaku),
+            move || !centered_compose() && bar.get().visible(Tool::Danmaku),
             move || {
                 let enabled = move || self.danmaku.get().enabled();
                 self.menu_trigger(
@@ -406,7 +589,8 @@ impl Player {
         .child(when(
             move || {
                 let bar = bar.get();
-                !bar.tv
+                !centered_compose()
+                    && !bar.tv
                     && (!bar.compact || bar.phone)
                     && !bar.offline
                     && !bar.audio_only
@@ -429,7 +613,7 @@ impl Player {
             },
         ))
         .child(when(
-            move || !bar.get().compact,
+            move || !centered_compose() && !bar.get().compact,
             || {
                 view()
                     .flex_1()
@@ -550,6 +734,31 @@ impl Player {
         ))
     }
 
+    pub(super) fn capture_screenshot(self) {
+        if !self.shell.screenshot || self.audio_only() {
+            return;
+        }
+        let Some(id) = self.session_id() else {
+            self.message("开始播放后可截图");
+            return;
+        };
+        let ready = self.with_native_untracked(|s| {
+            s.is_some_and(|s| s.first_frame && !s.is_released() && !s.is_error())
+        });
+        if !ready {
+            self.message("画面加载完成后可截图");
+            return;
+        }
+        self.message("正在截图…");
+        self.video.command(
+            "captureFrame",
+            json!({
+                "id": id,
+                "title": self.playback_title(),
+            }),
+        );
+    }
+
     pub(super) fn played_fraction(self) -> f32 {
         self.session.with(|state| {
             let duration = state.duration_ms();
@@ -593,6 +802,7 @@ impl Player {
             .child(
                 self.progress_track()
                     .h(px(3.))
+                    .child(self.watched_marks())
                     .child(self.credit_marks())
                     .child(self.chapter_ticks())
                     .child(

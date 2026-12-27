@@ -1,4 +1,4 @@
-use crate::{output, run};
+use crate::{output, run, version::Platform};
 use anyhow::{Result, bail};
 use std::{
     collections::BTreeSet,
@@ -8,11 +8,16 @@ use std::{
 };
 
 pub type Jobs = BTreeSet<&'static str>;
+pub type PreviewPlatforms = BTreeSet<Platform>;
 pub const DESKTOP: [&str; 3] = ["linux", "macos", "windows"];
 const MOBILE: [&str; 2] = ["mobile", "apple"];
 
 fn all() -> Jobs {
     DESKTOP.into_iter().chain(MOBILE).collect()
+}
+
+fn all_previews() -> PreviewPlatforms {
+    Platform::ALL.into_iter().collect()
 }
 
 fn affected(path: &str) -> Jobs {
@@ -46,7 +51,7 @@ fn affected(path: &str) -> Jobs {
     if path.starts_with("tools/ci/") {
         return all();
     }
-    if path.starts_with("tools/bench/src/platform/macos/") {
+    if under(&["tools/bench/src/platform/macos/", "tools/bench/src/adapters/chrome/"]) {
         return Jobs::from(["macos"]);
     }
     if path.starts_with("tools/bench/") {
@@ -89,8 +94,10 @@ fn affected(path: &str) -> Jobs {
     all()
 }
 
-fn classify(path: &str) -> (Jobs, bool) {
+fn classify(path: &str) -> (Jobs, PreviewPlatforms) {
     let jobs = affected(path);
+    let mut previews = PreviewPlatforms::new();
+
     let desktop_input = [
         ".cargo/",
         "apps/desktop/",
@@ -116,11 +123,47 @@ fn classify(path: &str) -> (Jobs, bool) {
                 | "scripts/desktop/linux/AppRun"
                 | "scripts/desktop/linux/giligili.desktop"
         );
-    let preview = desktop_input && DESKTOP.iter().any(|job| jobs.contains(job));
-    (jobs, preview)
+    if desktop_input && DESKTOP.iter().any(|job| jobs.contains(job)) {
+        previews.insert(Platform::Desktop);
+    }
+
+    let mobile_test_only = [
+        "apps/android/app/src/androidTest/",
+        "apps/android/app/src/patchedAndroidTest/",
+        "apps/android/app/src/upstreamAndroidTest/",
+        "apps/tvos/Tests/",
+        "apps/tvos/UITests/",
+        "ui/nsh/tests/",
+    ]
+    .iter()
+    .any(|prefix| path.starts_with(prefix));
+
+    if !mobile_test_only {
+        let shared_mobile_input = [
+            "apps/mobile/",
+            "ui/nsh/",
+            "patches/nsh/",
+            "assets/brand/mobile/",
+            "shared/",
+            "vendor/libmpv2-sys/",
+        ]
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+            || matches!(path, "Cargo.toml" | "rust-toolchain.toml" | "scripts/mobile/nsh.rev");
+
+        if shared_mobile_input || path.starts_with("apps/android/") || path == "scripts/mobile/dev" {
+            previews.insert(Platform::Android);
+        }
+        if shared_mobile_input || path.starts_with("apps/tvos/") || path == "scripts/mobile/tvos" {
+            previews.insert(Platform::Ios);
+            previews.insert(Platform::Tvos);
+        }
+    }
+
+    (jobs, previews)
 }
 
-pub fn changes(base: &str, head: &str, pre_push: bool) -> Result<(Jobs, bool)> {
+pub fn changes(base: &str, head: &str, pre_push: bool) -> Result<(Jobs, PreviewPlatforms)> {
     if base.trim_matches('0').is_empty()
         || !Command::new("git")
             .args(["cat-file", "-e", &format!("{base}^{{commit}}")])
@@ -128,7 +171,7 @@ pub fn changes(base: &str, head: &str, pre_push: bool) -> Result<(Jobs, bool)> {
             .status()?
             .success()
     {
-        return Ok((all(), true));
+        return Ok((all(), all_previews()));
     }
     if pre_push {
         run(Command::new("git").args(["diff", "--check", base, head, "--"]))?;
@@ -143,13 +186,13 @@ pub fn changes(base: &str, head: &str, pre_push: bool) -> Result<(Jobs, bool)> {
         "--",
     ]))?;
     let mut jobs = Jobs::new();
-    let mut preview = false;
+    let mut previews = PreviewPlatforms::new();
     for bytes in paths.split(|&b| b == 0).filter(|p| !p.is_empty()) {
         let (affected, ships) = classify(&String::from_utf8_lossy(bytes));
         jobs.extend(affected);
-        preview |= ships;
+        previews.extend(ships);
     }
-    Ok((jobs, preview))
+    Ok((jobs, previews))
 }
 
 pub fn print() -> Result<()> {
@@ -163,8 +206,11 @@ pub fn print() -> Result<()> {
                 .filter(|s| !s.is_empty())
                 .or_else(|| env::var("BEFORE").ok())
                 .unwrap_or_default();
-            let (jobs, preview) = changes(&base, &env::var("GITHUB_SHA")?, false)?;
-            println!("preview={preview}");
+            let (jobs, previews) = changes(&base, &env::var("GITHUB_SHA")?, false)?;
+            println!("preview={}", previews.contains(&Platform::Desktop));
+            for platform in Platform::ALL {
+                println!("preview_{}={}", platform.as_str(), previews.contains(&platform));
+            }
             jobs
         }
         scope => bail!("Unknown scope {scope}"),
@@ -180,29 +226,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preview_requires_a_desktop_change() {
+    fn preview_requires_a_platform_change() {
         for path in [
             ".github/workflows/release.yml",
             "tools/bench/src/main.rs",
             "tools/xtask/src/github.rs",
             "scripts/desktop/build-rife",
-            "assets/brand/mobile/icon.png",
             "scripts/desktop/check-playback",
-            "ui/nsh/src/lib.rs",
             "README.md",
+            "apps/tvos/Tests/MediaTests.swift",
+            "ui/nsh/tests/guest.rs",
         ] {
-            assert!(!classify(path).1, "{path}");
+            assert!(classify(path).1.is_empty(), "{path}");
         }
         for path in [
             "ui/gpui/app/src/lib.rs",
-            "shared/media-core/src/lib.rs",
             "scripts/desktop/build-libmpv",
             "tools/xtask/src/bundle/macos.rs",
             "scripts/desktop/linux/AppRun",
             "Cargo.lock",
         ] {
-            assert!(classify(path).1, "{path}");
+            assert_eq!(classify(path).1, PreviewPlatforms::from([Platform::Desktop]), "{path}");
         }
+        assert_eq!(
+            classify("apps/android/src/lib.rs").1,
+            PreviewPlatforms::from([Platform::Android])
+        );
+        assert_eq!(
+            classify("apps/tvos/Sources/MediaRelay.swift").1,
+            PreviewPlatforms::from([Platform::Ios, Platform::Tvos])
+        );
+        assert_eq!(
+            classify("ui/nsh/src/lib.rs").1,
+            PreviewPlatforms::from([Platform::Android, Platform::Ios, Platform::Tvos])
+        );
+        assert_eq!(
+            classify("assets/brand/mobile/icon.png").1,
+            PreviewPlatforms::from([Platform::Android, Platform::Ios, Platform::Tvos])
+        );
+        assert_eq!(classify("shared/media-core/src/lib.rs").1, all_previews());
     }
 
     #[test]
@@ -223,6 +285,7 @@ mod tests {
                 Jobs::from(["linux"]),
             ),
             ("tools/bench/src/platform/macos/footprint.rs", Jobs::from(["macos"])),
+            ("tools/bench/src/adapters/chrome/profile.rs", Jobs::from(["macos"])),
             ("tools/bench/src/perf/android/mod.rs", Jobs::from(["linux"])),
             ("tools/bench/src/perf/apple.rs", Jobs::from(["linux", "macos"])),
             ("tools/xtask/src/bundle/windows.rs", Jobs::from(["windows"])),

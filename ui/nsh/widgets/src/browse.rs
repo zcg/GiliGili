@@ -50,6 +50,18 @@ pub fn tab(
             })
         })
         .h(move || px(ctx.get().tabs().height))
+        .hit_slop(move || {
+            if ctx.get().controls().layout == ControlLayout::Phone {
+                EdgeInsets {
+                    top: px(8.),
+                    bottom: px(8.),
+                    left: px(2.),
+                    right: px(2.),
+                }
+            } else {
+                EdgeInsets::default()
+            }
+        })
         .on_layout(move |_: &Bounds<Points>| {
             if active || focused() {
                 reveal();
@@ -238,7 +250,7 @@ pub fn popular(
                     let surface = view()
                         .w_full()
                         .h(px(36.))
-                        .rounded(px(8.))
+                        .rounded(px(tokens::radius::SM))
                         .flex_row()
                         .items_center()
                         .justify_center()
@@ -269,12 +281,26 @@ pub fn popular(
                             press(i);
                         })
                         .child(
-                            focus_chrome(surface, ctx, focused, || false, 8.)
+                            focus_chrome(surface, ctx, focused, || false, tokens::radius::SM)
+                                .border(move || {
+                                    px(if shows_focus(ctx.get(), focused()) {
+                                        crate::focus::focus_border_width(ctx.get())
+                                    } else {
+                                        1. / pixel_ratio().max(1.)
+                                    })
+                                })
+                                .border_color(move || {
+                                    if shows_focus(ctx.get(), focused()) {
+                                        tokens::FOCUS_RING.rgba()
+                                    } else {
+                                        tokens::BORDER.rgba()
+                                    }
+                                })
                                 .bg(move || {
                                     if shows_focus(ctx.get(), focused()) {
                                         tokens::FOCUS_SURFACE.rgba()
                                     } else {
-                                        rgb(0xffffff).opacity(0.05)
+                                        tokens::SURFACE.rgba()
                                     }
                                 })
                                 .pointer_events(PointerEvents::None),

@@ -27,8 +27,6 @@ fn remote_discovery_and_return() -> Result<(), &'static str> {
     for step in ["left", "left", "down", "down", "down", "down", "down"] {
         key(&mut ui, step)?;
     }
-    assert!(selected(&ui, "id:rail-notifications"));
-    key(&mut ui, "down")?;
     assert!(selected(&ui, "id:rail-settings"));
     key(&mut ui, "ok")?;
     expect(&mut ui, "id:settings")?;

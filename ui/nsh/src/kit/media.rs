@@ -333,6 +333,9 @@ impl TileMetrics {
             && measure_text(&format!("600 {}px sans-serif", self.title), title).0
                 <= self.width - 2. * Self::INSET - 2.
     }
+    pub fn title_line(self) -> f32 {
+        self.title * design::TITLE_LINE / design::CARD_TITLE
+    }
     pub fn row_gap(self) -> f32 {
         design::ROW_GAP * self.scale - 2. * Self::INSET
     }

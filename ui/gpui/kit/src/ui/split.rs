@@ -33,29 +33,10 @@ pub fn resize_rail(
         ResizeHandleState::Pressed => (color.opacity(0.34), Some(0.64)),
         ResizeHandleState::Dragging => (color.opacity(0.42), Some(0.76)),
     };
-    let line = div().absolute().bg(line);
-    let rail = div().absolute();
+    let rail = div().absolute().bg(line);
     let rail = match axis {
-        Axis::Horizontal => {
-            rail.top_0()
-                .bottom_0()
-                .w(px(3.))
-                .child(line.top_0().bottom_0().w(px(1.)).map(|line| match edge {
-                    Some(HandleEdge::Leading) => line.left_0(),
-                    Some(HandleEdge::Trailing) => line.right_0(),
-                    None => line.left(px(1.)),
-                }))
-        }
-        Axis::Vertical => {
-            rail.left_0()
-                .right_0()
-                .h(px(3.))
-                .child(line.left_0().right_0().h(px(1.)).map(|line| match edge {
-                    Some(HandleEdge::Leading) => line.top_0(),
-                    Some(HandleEdge::Trailing) => line.bottom_0(),
-                    None => line.top(px(1.)),
-                }))
-        }
+        Axis::Horizontal => rail.top_0().bottom_0().w(px(1.)),
+        Axis::Vertical => rail.left_0().right_0().h(px(1.)),
     };
     let rail = rail.children(grip.map(|grip| {
         canvas(
@@ -67,8 +48,8 @@ pub fn resize_rail(
                 }
                 let center = visible.center();
                 let grip_size = match axis {
-                    Axis::Horizontal => size(visible.size.width, visible.size.height.min(px(24.))),
-                    Axis::Vertical => size(visible.size.width.min(px(24.)), visible.size.height),
+                    Axis::Horizontal => size(px(3.), visible.size.height.min(px(24.))),
+                    Axis::Vertical => size(visible.size.width.min(px(24.)), px(3.)),
                 };
                 let origin = point(center.x - grip_size.width / 2., center.y - grip_size.height / 2.);
                 let bounds = Bounds::new(origin, grip_size);

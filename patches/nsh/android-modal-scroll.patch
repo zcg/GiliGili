@@ -1,0 +1,64 @@
+--- a/crates/nsh-platform-android/java/com/longbridge/nsh/Box.java
++++ b/crates/nsh-platform-android/java/com/longbridge/nsh/Box.java
+@@ -1913,6 +1913,24 @@
+         return handled;
+     }
+ 
++    @Override
++    public boolean dispatchGenericMotionEvent(MotionEvent e) {
++        if (pointerEvents == 1) return false;
++        if (e.getActionMasked() == MotionEvent.ACTION_SCROLL) {
++            View cover = coverAt(e.getX(), e.getY());
++            if (cover != null) {
++                MotionEvent copy = MotionEvent.obtain(e);
++                copy.offsetLocation(getScrollX() - cover.getLeft(), getScrollY() - cover.getTop());
++                try {
++                    return cover.dispatchGenericMotionEvent(copy);
++                } finally {
++                    copy.recycle();
++                }
++            }
++        }
++        return super.dispatchGenericMotionEvent(e);
++    }
++
+     /**
+      * Whether this view, or a view inside it, took the DOWN of a touch: the views on the touch's path, which a
+      * scroll view around asks about to find the pan the touch went to.
+@@ -2033,7 +2051,7 @@
+             if (pt[0] < 0 || pt[1] < 0 || pt[0] >= c.getWidth() || pt[1] >= c.getHeight()) continue;
+             Decor clipped = Decor.of(c);
+             if (clipped != null && clipped.clipsOut(c, pt[0], pt[1])) continue;
+-            if (!(c instanceof Node) || (c instanceof Box && ((Box) c).contentWrapper)) return null;
++            if (!(c instanceof Node)) return null;
+             if (c.getAlpha() <= 0.01f || TouchTracker.deepest(c, pt[0], pt[1]) == null) continue;
+             return c;
+         }
+--- a/crates/nsh-platform-android/java/com/longbridge/nsh/ScrollBox.java
++++ b/crates/nsh-platform-android/java/com/longbridge/nsh/ScrollBox.java
+@@ -853,6 +853,12 @@
+         }
+ 
+         @Override
++        public boolean onGenericMotionEvent(MotionEvent e) {
++            if (!enabled || jsBlocked || gateBlocked) return false;
++            return super.onGenericMotionEvent(e);
++        }
++
++        @Override
+         public boolean dispatchNestedPreScroll(int dx, int dy, int[] consumed, int[] offsetInWindow) {
+             Box panel = sheet;
+             if (panel != null && offsetInWindow != null) offsetInWindow[0] = offsetInWindow[1] = 0;
+@@ -1012,6 +1018,12 @@
+         }
+ 
+         @Override
++        public boolean onGenericMotionEvent(MotionEvent e) {
++            if (!enabled || jsBlocked || gateBlocked) return false;
++            return super.onGenericMotionEvent(e);
++        }
++
++        @Override
+         public void fling(int velocity) {
+             if (ScrollBox.this.fling(velocity) || getChildCount() == 0) return;
+             int width = getWidth() - getPaddingRight() - getPaddingLeft();

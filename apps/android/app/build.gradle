@@ -15,7 +15,17 @@ android {
         minSdk = 31
         targetSdk = 36
         testInstrumentationRunner = 'io.github.giligili.DeviceTest'
-        versionCode = 2
+        def defaultVersionCode = 2
+        def ciVersionCode = System.getenv('GILIGILI_ANDROID_VERSION_CODE') ?: System.getenv('GILIGILI_BUILD_NUMBER')
+        if (ciVersionCode) {
+            def parsed = Integer.parseInt(ciVersionCode)
+            if (parsed <= 0) {
+                throw new GradleException("Invalid Android versionCode: ${ciVersionCode}")
+            }
+            versionCode = parsed
+        } else {
+            versionCode = defaultVersionCode
+        }
         versionName = '0.2.0-dev'
         buildConfigField 'boolean', 'TABLET_PREVIEW', (System.getenv('GILIGILI_TABLET_PREVIEW') == '1').toString()
     }
@@ -34,7 +44,9 @@ android {
     }
     buildTypes {
         release {
-            signingConfig = signingConfigs.debug
+            if (System.getenv('GILIGILI_ANDROID_UNSIGNED') != '1') {
+                signingConfig = signingConfigs.debug
+            }
             minifyEnabled = true
             shrinkResources = true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'

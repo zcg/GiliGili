@@ -45,5 +45,11 @@ fn tablet_previews_custom_danmaku_and_separate_caption_sizes() -> Result<(), Str
     }
     key(&mut ui, "back")?;
     ui.wait_for("id:settings-dm-style >> text:自定义")?;
+    ui.press("id:settings-dm-advanced")?;
+    ui.wait_until(
+        "advanced blocked",
+        std::time::Duration::from_secs(4),
+        |_| Preferences::load().is_ok_and(|prefs| Control::Advanced.selected(&prefs.danmaku) == 1),
+    )?;
     Ok(())
 }

@@ -11,6 +11,7 @@ workspace = true
 [features]
 memory-soak = ["ui-detail/memory-soak", "ui-dynamics/memory-soak", "ui-kit/memory-soak"]
 playback-test = ["gpui_platform_macos/test-support", "ui-detail/playback-test", "ui-search/playback-test"]
+screenshots = ["playback-test", "ui-settings/screenshots", "platform/screenshots", "ui-messages/screenshots", "ui-comments/screenshots", "ui-live/screenshots"]
 
 [dependencies]
 app-core.workspace = true

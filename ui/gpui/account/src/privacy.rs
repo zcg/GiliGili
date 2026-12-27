@@ -7,7 +7,7 @@ use gpui_kit::{
     },
     prelude::*,
 };
-use ui_kit::ui::settings::{SettingRow, action_flow, hint, row_inset, section, settings_switch};
+use ui_kit::ui::settings::{SettingRow, action_flow, hint, section, status_row, settings_switch};
 
 pub const TITLE: &str = "个人空间隐私";
 
@@ -55,12 +55,7 @@ impl PrivacyForm {
         cx: &Context<V>,
     ) -> Div {
         if self.draft.is_empty() {
-            return section(
-                TITLE,
-                None,
-                [row_inset().child(hint("当前账号没有可编辑的空间隐私设置", cx))],
-                cx,
-            );
+            return section(TITLE, None, [status_row(hint("当前账号没有可编辑的空间隐私设置", cx))], cx);
         }
         let rows = self.draft.iter().map(|setting| {
             let key = setting.key;

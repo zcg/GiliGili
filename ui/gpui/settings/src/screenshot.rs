@@ -22,7 +22,7 @@ use ui_kit::ui::{
     self, Palette,
     export::{display_path, prepare_directory, screenshot_directory},
     page::RowActions,
-    settings::{CONTROL_HEIGHT, LABEL_SIZE, SettingRow, action_flow, hint, inset_input, row_inset},
+    settings::{LABEL_SIZE, SettingRow, action_flow, hint, inset_input, row_inset},
 };
 
 use crate::{
@@ -359,11 +359,7 @@ impl SettingsView {
 
     fn screenshot_variable_menu(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let weak = cx.weak_entity();
-        Button::new("screenshot-variables")
-            .secondary()
-            .outline()
-            .small()
-            .h(CONTROL_HEIGHT)
+        crate::controls::secondary_button("screenshot-variables")
             .label("插入变量")
             .dropdown_caret(true)
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {

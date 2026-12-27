@@ -483,13 +483,24 @@ impl StreamCatalog {
     }
 
     pub fn media(&self, selection: Selection, host: Option<&str>, audio_only: bool) -> Media {
-        self.media_with_routes(selection, host, audio_only, RecentRoutes::default())
+        self.media_with_hosts(selection, host, None, audio_only)
+    }
+
+    pub fn media_with_hosts(
+        &self,
+        selection: Selection,
+        video_host: Option<&str>,
+        audio_host: Option<&str>,
+        audio_only: bool,
+    ) -> Media {
+        self.media_with_routes(selection, video_host, audio_host, audio_only, RecentRoutes::default())
     }
 
     fn media_with_routes(
         &self,
         selection: Selection,
         host: Option<&str>,
+        audio_preferred: Option<&str>,
         audio_only: bool,
         recent: RecentRoutes<'_>,
     ) -> Media {
@@ -497,7 +508,7 @@ impl StreamCatalog {
         let mut candidates = Vec::new();
         if let Some(audio) = audio.filter(|_| audio_only) {
             let order = RouteOrder {
-                preferred: host,
+                preferred: audio_preferred.or(host),
                 recent: recent.audio,
                 ..RouteOrder::default()
             };
@@ -522,9 +533,9 @@ impl StreamCatalog {
                 .and_then(|(first, _, _)| url_host(first));
             let audio = audio.and_then(|track| {
                 let order = RouteOrder {
+                    preferred: audio_preferred,
                     recent: recent.audio,
                     affinity: audio_host.as_deref(),
-                    ..RouteOrder::default()
                 };
                 let mut urls = track.urls.clone();
                 urls.sort_by_cached_key(|url| order.key(url));
@@ -551,6 +562,15 @@ impl StreamCatalog {
             .into_iter()
             .map(|endpoint| endpoint.host)
             .collect()
+    }
+
+    pub fn audio_cdn_hosts(&self, selection: Selection) -> Vec<String> {
+        let mut endpoints = cdn_endpoints(
+            self.selected_audio(selection).into_iter().flat_map(|track| &track.urls),
+            &self.referer,
+        );
+        endpoints.sort_by_key(|endpoint| is_pcdn_host(&endpoint.host));
+        endpoints.into_iter().map(|endpoint| endpoint.host).collect()
     }
 
     pub fn cdn_probes(&self, selection: Selection) -> Vec<CdnEndpoint> {

@@ -67,13 +67,30 @@ pub struct ControlSample {
     pub timeline: gpui_kit::Bounds<gpui_kit::Pixels>,
     pub shown: bool,
     pub holding: bool,
+    pub pending_click: bool,
     pub dragging: bool,
     pub revision: u64,
 }
 
 impl DetailView {
+    pub fn sampled_comment_view(&self) -> Option<gpui_kit::Entity<ui_comments::CommentsView>> {
+        self.comments.clone()
+    }
+
+    pub fn sampled_comments(&self, cx: &gpui_kit::App) -> Option<gpui_kit::ScrollHandle> {
+        self.video_comment_count(cx).map(|_| self.scroll.clone())
+    }
+
     pub fn sampled_episodes(&self) -> gpui_kit::ScrollHandle {
         self.episode_scroll_handle()
+    }
+
+    pub fn sample_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_fullscreen(super::FullscreenMode::InApp, window, cx);
+    }
+
+    pub fn sampled_hint(&self) -> Option<&str> {
+        self.hint.active_text()
     }
 
     pub fn sampled_volume(&self) -> (u16, bool) {
@@ -88,6 +105,7 @@ impl DetailView {
             timeline: self.slider.read(cx).bounds(),
             shown: self.controls_shown(window),
             holding: self.speed_hold.applied(),
+            pending_click: self.pending_stage_click.is_some(),
             dragging: self
                 .playback
                 .active()
@@ -149,6 +167,19 @@ impl DetailView {
             self.refresh_page(window, cx);
         }
         Ok(())
+    }
+
+    pub fn sample_pip(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyWindowHandle> {
+        if !self.player_window.in_pip() {
+            self.enter_pip(window, cx);
+        }
+        self.player_window
+            .video_window(window, self.surface)
+            .filter(|h| *h != window.window_handle())
     }
 
     pub fn sampled_video(&self) -> Option<&app_core::links::VideoId> {

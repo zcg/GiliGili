@@ -20,6 +20,7 @@ pub enum Control {
     Top,
     Bottom,
     Colored,
+    Advanced,
     WindowSize,
     FullscreenSize,
     FontWeight,
@@ -40,6 +41,7 @@ impl Comments {
             Control::Top,
             Control::Bottom,
             Control::Colored,
+            Control::Advanced,
             Control::Weight,
             Control::Subjects,
             Control::Merge,
@@ -57,7 +59,7 @@ impl Comments {
 }
 
 impl Control {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::Enabled,
         Self::Style,
         Self::Opacity,
@@ -74,6 +76,7 @@ impl Control {
         Self::Top,
         Self::Bottom,
         Self::Colored,
+        Self::Advanced,
         Self::WindowSize,
         Self::FullscreenSize,
         Self::FontWeight,
@@ -104,6 +107,7 @@ impl Control {
             Self::Top => "屏蔽顶部弹幕",
             Self::Bottom => "屏蔽底部弹幕",
             Self::Colored => "屏蔽彩色弹幕",
+            Self::Advanced => "屏蔽高级弹幕",
         }
     }
 
@@ -169,6 +173,7 @@ impl Control {
             Self::Top => BlockType::Top,
             Self::Bottom => BlockType::Bottom,
             Self::Colored => BlockType::Colored,
+            Self::Advanced => BlockType::Advanced,
             _ => return None,
         })
     }

@@ -4,6 +4,28 @@ on:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (optional; defaults to v<Cargo.toml version>)
+        type: string
+        default: ''
+      desktop:
+        description: Publish Desktop (Linux / macOS / Windows)
+        type: boolean
+        default: true
+      android:
+        description: Publish Android / Android TV
+        type: boolean
+        default: false
+      ios:
+        description: Publish iOS
+        type: boolean
+        default: false
+      tvos:
+        description: Publish tvOS
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -13,11 +35,18 @@ jobs:
     name: Publish GitHub Release
     runs-on: ubuntu-24.04
     environment: cloudflare-r2
-    concurrency: release-${{ github.ref }}
+    concurrency: release-${{ inputs.tag || github.ref }}
     permissions:
       actions: read
       contents: write
     outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+      platforms: ${{ steps.stage.outputs.platforms }}
+      desktop_build: ${{ steps.stage.outputs.desktop_build }}
+      android_build: ${{ steps.stage.outputs.android_build }}
+      ios_build: ${{ steps.stage.outputs.ios_build }}
+      tvos_build: ${{ steps.stage.outputs.tvos_build }}
       build_run: ${{ steps.stage.outputs.build_run }}
       store: ${{ steps.stage.outputs.store }}
       aur: ${{ steps.stage.outputs.aur }}
@@ -26,15 +55,69 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: Check workspace version
+      - name: Check workspace version and release target
+        id: check
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          INPUT_TAG: ${{ inputs.tag || '' }}
+          INPUT_DESKTOP: ${{ inputs.desktop }}
+          INPUT_ANDROID: ${{ inputs.android }}
+          INPUT_IOS: ${{ inputs.ios }}
+          INPUT_TVOS: ${{ inputs.tvos }}
         run: |
-          version=$(sed -n '/^\[workspace.package\]$/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "$GITHUB_REF_NAME" != "v$version" ]]; then
-            printf 'Tag %s does not match Cargo.toml workspace version %s\n' "$GITHUB_REF_NAME" "$version" >&2
+          scripts/ci version check
+          version=$(scripts/ci version)
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            tag=$GITHUB_REF_NAME
+            platforms=desktop
+          else
+            if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+              echo "Manual release publish must run on the default branch." >&2
+              exit 1
+            fi
+            tag=${INPUT_TAG:-v$version}
+            selected=()
+            [[ "$INPUT_DESKTOP" == true ]] && selected+=(desktop)
+            [[ "$INPUT_ANDROID" == true ]] && selected+=(android)
+            [[ "$INPUT_IOS" == true ]] && selected+=(ios)
+            [[ "$INPUT_TVOS" == true ]] && selected+=(tvos)
+            if (( ${#selected[@]} == 0 )); then
+              echo "Select at least one platform to publish." >&2
+              exit 1
+            fi
+            platforms=$(IFS=,; echo "${selected[*]}")
+          fi
+
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "$tag" != "v$version" ]]; then
+            printf 'Tag %s does not match Cargo.toml workspace version %s\n' "$tag" "$version" >&2
             exit 1
           fi
+
+          commit=$(git rev-parse HEAD)
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            existing=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha 2>/dev/null || true)
+            if [[ -n "$existing" ]]; then
+              target_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha)
+              if [[ "$target_sha" != "$commit" ]]; then
+                printf 'Tag %s already points to %s instead of %s\n' "$tag" "$target_sha" "$commit" >&2
+                exit 1
+              fi
+            else
+              gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                -f "ref=refs/tags/$tag" -f "sha=$commit" >/dev/null
+            fi
+          fi
+
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "platforms=$platforms"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Build release tooling
         run: |
@@ -47,10 +130,12 @@ jobs:
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           GH_TOKEN: ${{ github.token }}
+          PLATFORMS: ${{ steps.check.outputs.platforms }}
         run: |
           commit=$(git rev-parse HEAD)
           packages=$RUNNER_TEMP/giligili-release
-          "$RUNNER_TEMP/giligili-xtask/debug/xtask" stage "$GITHUB_REPOSITORY" "$DEFAULT_BRANCH" "$commit" "$packages" >> "$GITHUB_OUTPUT"
+          "$RUNNER_TEMP/giligili-xtask/debug/xtask" stage \
+            "$GITHUB_REPOSITORY" "$DEFAULT_BRANCH" "$commit" "$packages" "$PLATFORMS" >> "$GITHUB_OUTPUT"
 
       - name: Upload verified AUR recipes
         if: ${{ steps.stage.outputs.aur == 'true' }}
@@ -90,71 +175,89 @@ jobs:
       - name: Publish verified packages
         shell: bash
         env:
+          RUSTUP_TOOLCHAIN: stable
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.check.outputs.tag }}
+          PLATFORMS: ${{ steps.stage.outputs.platforms }}
         run: |
           commit=$(git rev-parse HEAD)
           packages=$RUNNER_TEMP/giligili-release
-          base="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
-          notes=$'### 下载安装\n\n| 系统 | 架构 | 下载 |\n| :--- | :--- | :--- |'
-          declare -A labels=()
-          download_row() {
-            local target=$1 platform=$2 arch=$3 installers='' file name format link
-            if [[ $target == windows-x64 ]]; then
-              installers='[Microsoft Store](https://apps.microsoft.com/detail/9nwjwfppwdzq)'
-            fi
-            for file in "$packages/release/giligili-$target".*; do
-              [[ -f "$file" ]] || continue
-              name=${file##*/}
-              format=${name#*.}
-              case "$format" in
-                dmg) format=DMG; link='下载安装包 (.dmg)' ;;
-                exe) format=EXE; link='独立安装包 (.exe)' ;;
-                flatpak) format=Flatpak; link=Flatpak ;;
-                pkg.tar.zst) link='二进制包' ;;
-                *) link=$format ;;
-              esac
-              labels[$name]="$platform · ${4:-$arch} · $format"
-              installers+="${installers:+ · }[$link]($base/$name)"
-            done
-            if [[ -n "$installers" ]]; then
-              if [[ $target == arch-x64 ]]; then
-                installers="[AUR](https://aur.archlinux.org/packages/giligili-bin) · $installers"
+          declare -A labels=(
+            [giligili-macos-arm64.dmg]='macOS · Apple 芯片 · DMG'
+            [giligili-macos-x64.dmg]='macOS · Intel 芯片 · DMG'
+            [giligili-windows-x64.exe]='Windows · x64 · EXE'
+            [giligili-windows-arm64.exe]='Windows · ARM64 · EXE'
+            [giligili-linux-x64.AppImage]='Linux · x64 · AppImage'
+            [giligili-linux-arm64.AppImage]='Linux · ARM64 · AppImage'
+            [giligili-linux-x64.flatpak]='Linux · x64 · Flatpak'
+            [giligili-arch-x64.pkg.tar.zst]='Arch Linux · x64 · 二进制包'
+            [giligili-android-universal.apk]='Android / TV · Universal · APK'
+            [giligili-android-arm64-v8a.apk]='Android / TV · ARM64 · APK'
+            [giligili-android-x86_64.apk]='Android / TV · x86_64 · APK'
+            [giligili-ios-arm64.app.zip]='iOS · ARM64 · App'
+            [giligili-ios-arm64.ipa]='iOS · ARM64 · IPA'
+            [giligili-tvos-arm64.app.zip]='tvOS · ARM64 · App'
+            [giligili-tvos-arm64.ipa]='tvOS · ARM64 · IPA'
+          )
+
+          previous=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>/dev/null || true)
+          notes_base=$previous
+          IFS=',' read -ra plist <<< "$PLATFORMS"
+          for platform in "${plist[@]}"; do
+            ptag=$(curl -fsS --max-time 10 "https://download.giligili.wenmou.top/updates/$platform/stable.json" 2>/dev/null | jq -r '.tag // empty' || true)
+            if [[ -n "$ptag" && "$ptag" != "$RELEASE_TAG" ]] && git merge-base --is-ancestor "$ptag" "$commit" 2>/dev/null; then
+              if [[ -z "$notes_base" ]] || git merge-base --is-ancestor "$ptag" "$notes_base" 2>/dev/null; then
+                notes_base=$ptag
               fi
-              notes+=$'\n'"| **$platform** | $arch | $installers |"
             fi
-          }
-          download_row macos-arm64 macOS 'Apple Silicon' 'Apple 芯片'
-          download_row macos-x64 macOS Intel 'Intel 芯片'
-          download_row windows-x64 Windows x64
-          download_row windows-arm64 Windows ARM64
-          download_row linux-x64 Linux x64
-          download_row linux-arm64 Linux ARM64
-          download_row arch-x64 'Arch Linux' x64
+          done
+          notes_args=(
+            --tag "$RELEASE_TAG"
+            --repo "$GITHUB_REPOSITORY"
+            --platforms "$PLATFORMS"
+            --assets-dir "$packages/release"
+            --head "$commit"
+          )
+          if [[ -n "$notes_base" && "$notes_base" != "$RELEASE_TAG" ]]; then
+            notes_args+=(--base "$notes_base")
+          fi
+          notes=$(scripts/ci release-notes "${notes_args[@]}")
 
           assets=()
           for file in "$packages"/release/*; do
             name=${file##*/}
             assets+=("$file${labels[$name]:+#${labels[$name]}}")
           done
-          previous=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
-          bash .github/publish-release "$GITHUB_REF_NAME" "$commit" "$previous" "$notes" "${assets[@]}"
+          bash .github/publish-release "$RELEASE_TAG" "$commit" "$previous" "$notes" "${assets[@]}"
 
   mirror_r2:
-    name: Mirror GitHub Release to Cloudflare R2
+    name: Mirror GitHub Release and update manifests on Cloudflare R2
     needs: publish
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: cloudflare-r2
     env:
+      RUSTUP_TOOLCHAIN: stable
+      RELEASE_TAG: ${{ needs.publish.outputs.tag }}
+      VERSION: ${{ needs.publish.outputs.version }}
+      PLATFORMS: ${{ needs.publish.outputs.platforms }}
+      DESKTOP_BUILD: ${{ needs.publish.outputs.desktop_build }}
+      ANDROID_BUILD: ${{ needs.publish.outputs.android_build }}
+      IOS_BUILD: ${{ needs.publish.outputs.ios_build }}
+      TVOS_BUILD: ${{ needs.publish.outputs.tvos_build }}
       RELEASE_ASSETS_DIR: giligili-r2-release
 
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
       - name: Download published release assets
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             --dir "$RUNNER_TEMP/$RELEASE_ASSETS_DIR"
 
       - name: Upload release assets to R2
@@ -169,13 +272,65 @@ jobs:
           : "${R2_ENDPOINT:?Set the R2_ENDPOINT environment variable.}"
           : "${AWS_ACCESS_KEY_ID:?Set the R2_ACCESS_KEY_ID environment secret.}"
           : "${AWS_SECRET_ACCESS_KEY:?Set the R2_SECRET_ACCESS_KEY environment secret.}"
-          aws s3 cp "$RUNNER_TEMP/$RELEASE_ASSETS_DIR/" "s3://$R2_BUCKET/releases/$GITHUB_REF_NAME/" \
+          aws s3 cp "$RUNNER_TEMP/$RELEASE_ASSETS_DIR/" "s3://$R2_BUCKET/releases/$RELEASE_TAG/" \
             --endpoint-url "$R2_ENDPOINT" --region auto --recursive --no-progress
+
+      - name: Update per-platform stable manifests on R2
+        shell: bash
+        env:
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          manifests="$RUNNER_TEMP/manifests"
+          mkdir -p "$manifests/current" "$manifests/next"
+          published_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+          IFS=',' read -ra list <<< "$PLATFORMS"
+          for platform in "${list[@]}"; do
+            existing="$manifests/current/$platform-stable.json"
+            next="$manifests/next/$platform-stable.json"
+            aws s3 cp "s3://$R2_BUCKET/updates/$platform/stable.json" "$existing" \
+              --endpoint-url "$R2_ENDPOINT" --region auto --no-progress 2>/dev/null || rm -f "$existing"
+
+            build_var="${platform^^}_BUILD"
+            build=${!build_var}
+            if [[ -z "$build" ]]; then
+              b_args=("$platform")
+              if [[ -f "$existing" ]]; then
+                prev_build=$(jq -r '.build // empty' "$existing" || true)
+                [[ "$prev_build" =~ ^[1-9][0-9]*$ ]] && b_args+=(--published "$prev_build")
+              fi
+              build=$(scripts/ci build-number "${b_args[@]}")
+            fi
+
+            args=(
+              --platform "$platform"
+              --channel stable
+              --version "$VERSION"
+              --tag "$RELEASE_TAG"
+              --build "$build"
+              --repo "$GITHUB_REPOSITORY"
+              --published-at "$published_at"
+              --assets-dir "$RUNNER_TEMP/$RELEASE_ASSETS_DIR"
+              --output "$next"
+            )
+            if [[ -f "$existing" ]]; then
+              args+=(--existing "$existing")
+            fi
+            scripts/ci manifest "${args[@]}"
+            aws s3 cp "$next" "s3://$R2_BUCKET/updates/$platform/stable.json" \
+              --endpoint-url "$R2_ENDPOINT" --region auto \
+              --content-type application/json --cache-control no-cache --no-progress
+          done
 
   publish_flatpak:
     needs: publish
     if: needs.publish.outputs.flatpak == 'true'
     uses: ./.github/workflows/flatpak.yml
+    with:
+      tag: ${{ needs.publish.outputs.tag }}
     secrets:
       R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
       R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -214,6 +369,8 @@ jobs:
     concurrency:
       group: publish-aur
       cancel-in-progress: false
+    env:
+      RELEASE_TAG: ${{ needs.publish.outputs.tag }}
 
     steps:
       - name: Install AUR publishing tools
@@ -236,7 +393,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             --dir "$RUNNER_TEMP/giligili-release" \
             --pattern giligili-arch-x64.pkg.tar.zst
 
@@ -254,4 +411,4 @@ jobs:
           printf -v GIT_SSH_COMMAND 'ssh -F /dev/null -i %q -o BatchMode=yes -o ConnectTimeout=15 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=%q' \
             "$ssh_dir/key" "$PWD/scripts/desktop/aur/known_hosts"
           export GIT_SSH_COMMAND
-          "$RUNNER_TEMP/aur-publisher/debug/xtask" aur publish "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$RUNNER_TEMP/giligili-release" "$GITHUB_REF_NAME"
+          "$RUNNER_TEMP/aur-publisher/debug/xtask" aur publish "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$RUNNER_TEMP/giligili-release" "$RELEASE_TAG"

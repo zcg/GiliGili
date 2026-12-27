@@ -25,8 +25,11 @@ pub(in crate::perf) fn distribution(values: impl IntoIterator<Item = f64>) -> Va
 }
 
 pub(super) fn version(text: &str) -> (Option<String>, Option<u64>) {
-    let name =
-        captures!(r"\bversionName=([0-9]+(?:\.[0-9]+){1,3}(?:-dev)?)\s", text).map(|m| m[1].to_owned());
+    let name = captures!(
+        r"\bversionName=([0-9]+(?:\.[0-9]+){1,3}(?:-(?:dev|preview\.[1-9][0-9]*))?)\s",
+        text
+    )
+    .map(|m| m[1].to_owned());
     let code = captures!(r"\bversionCode=([0-9]+)\b", text).and_then(|m| m[1].parse().ok());
     (name, code)
 }

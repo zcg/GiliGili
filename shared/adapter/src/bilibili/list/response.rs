@@ -301,8 +301,19 @@ impl HistoryEntry {
             .and_then(HistoryContent::target)
             .or_else(|| self.uri.as_deref().and_then(history_link))
             .map(|target| history_progress(target, progress));
+        let name = self.title.and_then(title);
+        let episode = self.show_title.and_then(title);
+        let title = match (name, episode) {
+            (Some(name), Some(episode))
+                if self.history.as_ref().and_then(|h| h.business.as_deref()) == Some("pgc")
+                    && name != episode =>
+            {
+                format!("{name} · {episode}")
+            }
+            (name, episode) => name.or(episode)?,
+        };
         Some(ListItem {
-            title: self.title.and_then(title).or_else(|| self.show_title.and_then(title))?,
+            title,
             owner_id: self.author_mid.and_then(NonZeroU64::new),
             subtitle: self.author_name.unwrap_or_default(),
             cover: self
@@ -377,7 +388,7 @@ fn history_progress(target: LinkTarget, progress: Option<Progress>) -> LinkTarge
             link.start = Some(start);
             LinkTarget::Video(link)
         }
-        LinkTarget::Page(mut url) if url.path().starts_with("/cheese/play/") => {
+        LinkTarget::Page(mut url) if SeasonLink::from_url(&url).is_some() => {
             url.query_pairs_mut().append_pair("t", &start.as_secs().to_string());
             LinkTarget::Page(url)
         }
@@ -566,6 +577,23 @@ mod tests {
                 }))
             );
         }
+    }
+
+    #[test]
+    fn history_keeps_the_series_title_episode_and_position() {
+        let history: History = serde_json::from_value(json!({
+            "list": [{
+                "title": "作品名", "show_title": "第 2 集", "progress": 23, "kid": 17,
+                "history": {"business": "pgc", "epid": 42}
+            }]
+        }))
+        .unwrap();
+        let row = history.into_items().pop().unwrap();
+        assert_eq!(row.title, "作品名 · 第 2 集");
+        assert_eq!(
+            row.target,
+            LinkTarget::parse("https://www.bilibili.com/bangumi/play/ep42?t=23")
+        );
     }
 
     #[test]

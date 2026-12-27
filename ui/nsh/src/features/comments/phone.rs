@@ -86,20 +86,27 @@ impl Discussion {
                 move || self.composer(None, login),
             ))
             .child(self.reply_editor(panel))
+            .child(self.modal_layer(login))
     }
 
     pub(in crate::features) fn more_at(self, index: usize, press: impl Fn() + 'static) -> bool {
-        if self.sharing.is_none() {
+        if self.sharing.is_none() && !self.topic.is_some_and(Topic::phone_interactions) {
             return false;
         }
         let Some(row) = self.rows.with_untracked(|rows| rows.get(index).cloned()) else {
             return false;
         };
-        self.comment_menu(&row, None, press);
+        self.comment_menu(&row, None, press, || {});
         true
     }
 
-    fn comment_menu(self, row: &Comment, root: Option<NonZeroU64>, press: impl Fn() + 'static) {
+    pub(in crate::features::comments) fn comment_menu(
+        self,
+        row: &Comment,
+        root: Option<NonZeroU64>,
+        press: impl Fn() + 'static,
+        login: impl Fn() + Copy + 'static,
+    ) {
         let photos = if row.folded {
             vec![]
         } else {
@@ -120,12 +127,14 @@ impl Discussion {
             },
             Rc::new(press),
         );
+        let mut extra = self.copy_actions(row, root);
+        extra.extend(self.management_actions(row, root, login));
         self.links.content_menu(
             &[],
             row.author.id.map(|uid| (uid, row.author.name.as_str())),
             &photos,
             Some(open),
-            self.copy_actions(row, root),
+            extra,
         );
     }
 
@@ -266,7 +275,7 @@ impl Discussion {
                     self.shell.note_touch_input();
                     if let Some(panel) = panel {
                         if let Some(row) = panel.menu_row(id) {
-                            self.comment_menu(&row, root, press);
+                            self.comment_menu(&row, root, press, login);
                         }
                     } else if let Some((index, row)) = self.rows.with_untracked(|rows| {
                         rows.iter()
@@ -277,7 +286,7 @@ impl Discussion {
                         if let Some(sharing) = self.sharing {
                             sharing.with(|s| (s.focus)(index));
                         }
-                        self.comment_menu(&row, root, press);
+                        self.comment_menu(&row, root, press, login);
                     }
                 }
                 _ => press(),

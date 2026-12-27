@@ -30,7 +30,7 @@ icons!(
     MOVE_UP: "arrow-up", MOVE_DOWN: "arrow-down", HIDDEN: "eye-closed",
     SKIP: "forward-15-seconds", REWIND: "backward-15-seconds",
     CHEVRON_RIGHT: "nav-arrow-right", MORE_HORIZ: "more-horiz", MORE_VERT: "more-vert",
-    REPEAT: "repeat", FRAME: "frame",
+    REPEAT: "repeat", FRAME: "frame", CAMERA: "camera", MICROPHONE: "microphone", EMOJI: "emoji-satisfied",
 );
 
 /// Closed padlock glyph for control-lock active state.

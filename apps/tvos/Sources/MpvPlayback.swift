@@ -1,5 +1,6 @@
 import Metal
 import QuartzCore
+import UIKit
 import Foundation
 
 @MainActor
@@ -22,18 +23,29 @@ final class MpvPlayback {
         case closed
     }
 
+    static let audioDelayMinMs = -2000
+    static let audioDelayMaxMs = 2000
+
+    static func clampAudioDelayMs(_ ms: Int) -> Int {
+        min(audioDelayMaxMs, max(audioDelayMinMs, ms))
+    }
+
     let layer = CAMetalLayer()
     private var lifecycle: Lifecycle = .idle
     private var sampledAt = CACurrentMediaTime()
     private var anchor: Int64 = 0
     private var rate = 100
     private var volume = 0
+    private var audioDelayMs = 0
     private(set) var speed: Float = 1
     private(set) var phase: Phase = .buffering
     private(set) var size = CGSize.zero
     private(set) var duration: Int64 = 0
     private(set) var firstFrame = false
+    private(set) var seekable = true
     private(set) var facts: [String: Any] = [:]
+    private var audioOnly = false
+    private var hdrDisabled = false
 
     var seeking: Bool {
         switch lifecycle {
@@ -61,10 +73,25 @@ final class MpvPlayback {
         return anchor + Int64(elapsed * Double(speed) * 1000)
     }
 
-    init?() {
-        guard let device = MTLCreateSystemDefaultDevice() else { return nil }
-        layer.device = device
-        layer.isOpaque = true
+    init?(audioOnly: Bool = false) {
+        self.audioOnly = audioOnly
+        if !audioOnly {
+            guard let device = MTLCreateSystemDefaultDevice() else { return nil }
+            layer.device = device
+            layer.isOpaque = true
+        }
+    }
+
+    private func setEDR(_ enabled: Bool) {
+        #if os(iOS)
+        if #available(iOS 16.0, *) {
+            if layer.wantsExtendedDynamicRangeContent != enabled {
+                layer.wantsExtendedDynamicRangeContent = enabled
+            }
+        }
+        #else
+        _ = enabled
+        #endif
     }
 
     deinit {
@@ -81,27 +108,101 @@ final class MpvPlayback {
         }
     }
 
-    func start(source: GiliGiliVideoSource, server: GiliGiliMediaRelay, base: URL, candidate: Int,
-               position: Int64, speed: Float, volume: Float, update: @escaping (PollEvent) -> Void) -> Bool {
+    func start(source: GiliGiliVideoSource, server: GiliGiliMediaRelay?, base: URL?, candidate: Int,
+               position: Int64, speed: Float, volume: Float, audioDelayMs: Int = 0,
+               update: @escaping (PollEvent) -> Void) -> Bool {
         guard case .idle = lifecycle else { return false }
         let count = max(1, source.audio.count)
         anchor = position
         self.speed = speed
         rate = Int((speed * 100).rounded())
         self.volume = Int((volume * 100).rounded())
+        self.audioDelayMs = Self.clampAudioDelayMs(audioDelayMs)
+        self.audioOnly = source.audioOnly
+        self.hdrDisabled = source.hdr.isDisabled
+        let wantsEDR = !source.audioOnly && !hdrDisabled && (
+            source.hdr.isExplicitlyEnabled
+            || source.videoRange?.lowercased() == "pq"
+            || source.videoRange?.lowercased() == "hlg"
+            || source.videoRange?.lowercased() == "hdr10"
+            || source.videoRange?.lowercased() == "dv"
+        )
+        setEDR(wantsEDR)
         var request: [String: Any] = [
-            "primary": server.localURL(base: base, track: "video", index: candidate / count).absoluteString,
-            "live": source.live, "agent": "GiliGili", "referer": "", "audioOnly": false,
+            "live": source.live, "agent": "GiliGili", "referer": "", "audioOnly": source.audioOnly,
             "paused": true, "position": position, "rate": rate, "volume": self.volume,
-            "volumeGainDb": source.volumeGainDb
+            "volumeGainDb": source.volumeGainDb, "audioDelayMs": self.audioDelayMs
         ]
-        if let buffer = source.buffer { request["buffer"] = buffer }
-        if !source.audio.isEmpty {
-            request["audio"] = server.localURL(base: base, track: "audio", index: candidate % count).absoluteString
+        if source.local {
+            let root = source.localRoot.resolvingSymlinksInPath().standardizedFileURL
+            request["root"] = root.path
+            if source.audioOnly {
+                guard let first = source.audio.first,
+                      let verified = try? GiliGiliVideoSource.verifiedLocalFile(first, root: source.localRoot) else {
+                    return false
+                }
+                request["primary"] = verified.path
+            } else if !source.segments.isEmpty {
+                var items: [[Any]] = []
+                items.reserveCapacity(source.segments.count)
+                for segment in source.segments {
+                    guard let verified = try? GiliGiliVideoSource.verifiedLocalFile(segment.url, root: source.localRoot) else {
+                        return false
+                    }
+                    items.append([verified.path, segment.durationMs])
+                }
+                guard let firstPath = items.first?.first as? String else { return false }
+                request["primary"] = firstPath
+                request["segments"] = items
+            } else {
+                let videoIndex = candidate / count
+                guard source.video.indices.contains(videoIndex),
+                      let verifiedVideo = try? GiliGiliVideoSource.verifiedLocalFile(source.video[videoIndex], root: source.localRoot) else {
+                    return false
+                }
+                request["primary"] = verifiedVideo.path
+                if !source.audio.isEmpty {
+                    let audioIndex = candidate % count
+                    guard source.audio.indices.contains(audioIndex),
+                          let verifiedAudio = try? GiliGiliVideoSource.verifiedLocalFile(source.audio[audioIndex], root: source.localRoot) else {
+                        return false
+                    }
+                    request["audio"] = verifiedAudio.path
+                }
+            }
+        } else {
+            guard let server, let base else { return false }
+            if source.audioOnly && !source.live {
+                guard source.audio.indices.contains(candidate) else { return false }
+                request["primary"] = server.localURL(base: base, track: "audio", index: candidate).absoluteString
+            } else {
+                request["primary"] = server.localURL(base: base, track: "video", index: candidate / count).absoluteString
+                if !source.audio.isEmpty {
+                    request["audio"] = server.localURL(base: base, track: "audio", index: candidate % count).absoluteString
+                }
+            }
         }
+        if let buffer = source.buffer { request["buffer"] = buffer }
+        if let hardware = source.hardware { request["hardware"] = hardware }
+        if let superResolution = source.superResolution {
+            request["superResolution"] = superResolution
+            if superResolution.lowercased() != "off" {
+                let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+                let shaderDir = caches.appendingPathComponent("giligili/shaders", isDirectory: true)
+                try? FileManager.default.createDirectory(at: shaderDir, withIntermediateDirectories: true)
+                request["shaderDir"] = shaderDir.path
+            }
+        }
+        if let hdrValue = source.hdr.jsonValue { request["hdr"] = hdrValue }
         guard let data = try? JSONSerialization.data(withJSONObject: request) else { return false }
-        let pointer = Unmanaged.passUnretained(layer).toOpaque()
-        let handle = String(decoding: data, as: UTF8.self).withCString { giligili_mpv_open(Int64(Int(bitPattern: pointer)), $0) }
+        let layerHandle: Int64
+        if source.audioOnly {
+            layerHandle = 0
+        } else {
+            let pointer = Unmanaged.passUnretained(layer).toOpaque()
+            layerHandle = Int64(Int(bitPattern: pointer))
+        }
+        let handle = String(decoding: data, as: UTF8.self).withCString { giligili_mpv_open(layerHandle, $0) }
         guard handle != 0 else { return false }
         let poll = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -135,6 +236,7 @@ final class MpvPlayback {
         sampledAt = CACurrentMediaTime()
         anchor = (value["position"] as? NSNumber)?.int64Value ?? anchor
         duration = (value["duration"] as? NSNumber)?.int64Value ?? duration
+        if let canSeek = value["seekable"] as? Bool { seekable = canSeek }
         var didResize = false
         if let dimensions = value["size"] as? [Int], dimensions.count == 2 {
             let nextSize = CGSize(width: dimensions[0], height: dimensions[1])
@@ -142,6 +244,10 @@ final class MpvPlayback {
             size = nextSize
         }
         facts = value.filter { !($0.value is NSNull) }
+        if !audioOnly && !hdrDisabled, let range = facts["range"] as? String {
+            let isHdr = range == "pq" || range == "hlg" || range == "dv"
+            if isHdr { setEDR(true) }
+        }
         return PollEvent(resized: didResize)
     }
 
@@ -175,6 +281,29 @@ final class MpvPlayback {
         lifecycle = .running(handle: handle, poll: poll, seekRevision: seekRevision + 1, inFlightSeek: true, paused: paused)
         giligili_mpv_control(handle, 2, target)
     }
+
+    func setAudioDelay(ms: Int) {
+        let clamped = Self.clampAudioDelayMs(ms)
+        guard clamped != audioDelayMs else { return }
+        audioDelayMs = clamped
+        guard case .running(let handle, _, _, _, _) = lifecycle else { return }
+        giligili_mpv_control(handle, 5, Int64(clamped))
+    }
+
+    #if os(iOS)
+    func captureImage(in view: UIView) -> UIImage? {
+        guard !audioOnly, firstFrame, !view.bounds.isEmpty else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = view.traitCollection.displayScale > 0 ? view.traitCollection.displayScale : 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(bounds: view.bounds, format: format)
+        return renderer.image { context in
+            if !view.drawHierarchy(in: view.bounds, afterScreenUpdates: false) {
+                layer.render(in: context.cgContext)
+            }
+        }
+    }
+    #endif
 
     func close() {
         switch lifecycle {

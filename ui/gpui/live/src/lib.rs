@@ -541,6 +541,16 @@ impl LiveView {
         format!("https://live.bilibili.com/{}", self.canonical_room())
     }
 
+    #[cfg(feature = "screenshots")]
+    pub fn sample_room_ready(&self, cx: &gpui_kit::App) -> bool {
+        self.frame.read(cx).current.is_some()
+            && self.messages.chat(None).next().is_some()
+            && self.message_error().is_none()
+            && self
+                .active()
+                .is_some_and(|active| active.status.phase == Phase::Playing)
+    }
+
     fn active(&self) -> Option<&Active> {
         match &self.state {
             State::Active(active) => Some(active),

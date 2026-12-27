@@ -14,7 +14,9 @@ enum Action {
     ClearPositions,
     ClearCompleted,
     ClearFilter,
-    UpdateInfo,
+    UpdateKind(UpdateKind),
+    BatchUpdate(UpdateKind),
+    StartSelect,
     ToggleWifiOnly,
     Refresh,
 }
@@ -120,16 +122,43 @@ impl Manager {
             }
         }
         if selected.is_some() && queue.is_some() {
+            push(
+                Action::UpdateKind(UpdateKind::Danmaku),
+                "更新弹幕",
+                "仅此集 · 需要联网".into(),
+            );
             if !audio {
                 push(
-                    Action::UpdateInfo,
+                    Action::UpdateKind(UpdateKind::PlayInfo),
                     "更新字幕和分段信息",
                     "仅此集 · 需要联网".into(),
                 );
             }
+            push(
+                Action::UpdateKind(UpdateKind::Sponsor),
+                "更新空降片段",
+                "仅此集 · 需要联网".into(),
+            );
+            push(
+                Action::UpdateKind(UpdateKind::Group),
+                "更新合集信息",
+                "仅此集 · 需要联网".into(),
+            );
+            push(
+                Action::UpdateKind(UpdateKind::Volume),
+                "更新音量均衡",
+                "仅此集 · 需要联网".into(),
+            );
         } else if self.filtered() {
             push(Action::ClearFilter, "清除搜索", "返回全部离线任务".into());
         } else {
+            if selected.is_none() && !self.rows.with_untracked(Vec::is_empty) {
+                push(
+                    Action::StartSelect,
+                    "多选管理",
+                    "批量更新弹幕、字幕分段或删除".into(),
+                );
+            }
             if running > 0 {
                 push(Action::Pause, "全部暂停", format!("{running} 项"));
             }
@@ -186,6 +215,35 @@ impl Manager {
             )))));
     }
 
+    pub(super) fn offer_batch_updates(self) {
+        if self.work.get_untracked().is_busy() || !self.active.get_untracked() {
+            return;
+        }
+        let count = self.selected_complete_keys(false).len();
+        if count == 0 {
+            return;
+        }
+        let actions = vec![
+            Action::BatchUpdate(UpdateKind::Sponsor),
+            Action::BatchUpdate(UpdateKind::Group),
+            Action::BatchUpdate(UpdateKind::Volume),
+        ];
+        let choices = vec![
+            Choice::new("批量更新空降片段", format!("已选 {count} 项已完成"), false),
+            Choice::new("批量更新合集信息", format!("已选 {count} 项已完成"), false),
+            Choice::new("批量更新音量均衡", format!("已选 {count} 项已完成"), false),
+        ];
+        self.picker.set("批量更新离线资料", choices, Some(0));
+        self.modal
+            .set(ManagerModal::ActionMenu(Rc::new(RefCell::new(Some(
+                Menu {
+                    queue: None,
+                    actions,
+                    selected: None,
+                },
+            )))));
+    }
+
     pub(super) fn dismiss(self) {
         if matches!(self.modal.get_untracked(), ManagerModal::ActionMenu(_)) {
             self.modal.set(ManagerModal::None);
@@ -219,11 +277,16 @@ impl Manager {
                 self.modal
                     .set(ManagerModal::Confirm(Confirmation::ClearPositions));
             }
-            Action::UpdateInfo => {
+            Action::UpdateKind(kind) => {
                 if let Some(key) = menu.selected {
-                    self.update_info(key);
+                    self.update_kind(key, kind);
                 }
             }
+            Action::BatchUpdate(kind) => {
+                let keys = self.selected_complete_keys(kind == UpdateKind::PlayInfo);
+                self.batch_update(keys, kind);
+            }
+            Action::StartSelect => self.enter_select(),
             Action::ClearFilter => self.filter_by(""),
             Action::ToggleWifiOnly => self.toggle_wifi_only(),
             Action::Refresh => self.refresh(),

@@ -5,11 +5,8 @@ use gpui_kit::{
 };
 
 use crate::{MainView, Route, Page, detail, live_view, navigation::RouteTransition};
-use ui_core::{
-    actions::WindowMode,
-    content_links::{NativePageLink, PlaybackLink, SeasonOpen},
-    playback::{Departure, VideoOpen},
-};
+use platform::desktop::WindowMode;
+use ui_core::playback::{Departure, VideoOpen};
 use app_core::links::{LinkTarget, VideoLink};
 
 #[cfg(target_os = "macos")]
@@ -254,19 +251,12 @@ impl MainView {
     pub(crate) fn open_video_window(
         &self,
         link: VideoLink,
-        mut open: VideoOpen,
-        mode: WindowMode,
+        open: VideoOpen,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        open.play_now |= mode == WindowMode::Player;
-        self.launch_window(mode, window, cx, move |view, window, cx| {
+        self.launch_window(WindowMode::Browser, window, cx, move |view, window, cx| {
             view.open_detail(link, open, window, cx);
-            if mode == WindowMode::Player
-                && let Route::Detail { view, .. } = view.history.current()
-            {
-                view.update(cx, |detail, _| detail.cancel_auto_fullscreen());
-            }
         });
     }
 
@@ -276,48 +266,9 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_content_window(target, WindowMode::Browser, window, cx);
-    }
-
-    pub(crate) fn open_content_window(
-        &self,
-        target: LinkTarget,
-        mode: WindowMode,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match target {
-            LinkTarget::Video(link) => {
-                self.open_video_window(link, VideoOpen::default(), mode, window, cx)
-            }
-            LinkTarget::VideoComment(link, anchor) => self.open_video_window(
-                link,
-                VideoOpen { anchor: Some(anchor), ..Default::default() },
-                mode,
-                window,
-                cx,
-            ),
-            _ => self.launch_window(mode, window, cx, move |view, window, cx| {
-                if mode == WindowMode::Player
-                    && let LinkTarget::Page(url) = &target
-                    && let Some(NativePageLink::Playback(playback)) = NativePageLink::from_url(url)
-                {
-                    match playback {
-                        PlaybackLink::Live(room) => view.open_live_window(
-                            live_view::LiveVisit::PlayerWindow(room),
-                            None,
-                            window,
-                            cx,
-                        ),
-                        PlaybackLink::Season(source, start) => {
-                            view.load_season(source, start, SeasonOpen::PlayerWindow, window, cx)
-                        }
-                    }
-                } else {
-                    view.open_link_target(&target, window, cx);
-                }
-            }),
-        }
+        self.launch_window(WindowMode::Browser, window, cx, move |view, window, cx| {
+            view.open_link_target(&target, window, cx);
+        });
     }
 
     pub(crate) fn open_live_window(

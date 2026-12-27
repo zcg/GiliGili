@@ -1,5 +1,5 @@
 use app_core::history::SearchHint;
-use gpui_kit::{Context, Div, Stateful, Subscription, App, component::Disableable, prelude::*, rems};
+use gpui_kit::{Context, Div, Stateful, Subscription, App, component::Disableable, prelude::*};
 use ui_core::{
     preferences::changes::{DataRestored, SearchSettingsChanged},
     services::DataWork,
@@ -155,7 +155,6 @@ impl SettingsView {
                     .children(saved.modules.iter().map(|&(module, enabled)| {
                         let name = label(module);
                         toggle_chip(name, name, format!("显示{name}"), enabled, palette)
-                            .w(rems(name.chars().count() as f32 + 3.))
                             .disabled(busy)
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.set_search_option(Some(module), !enabled, cx)

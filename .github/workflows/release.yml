@@ -5,6 +5,12 @@ on:
     secrets:
       CI_RUNNERS_READ_TOKEN:
         required: false
+      ANDROID_KEYSTORE_BASE64:
+        required: false
+      ANDROID_KEYSTORE_PASSWORD:
+        required: false
+      ANDROID_KEY_ALIAS:
+        required: false
     inputs:
       runner:
         type: string
@@ -12,9 +18,15 @@ on:
       target:
         type: string
         default: desktop
+      platforms:
+        type: string
+        default: ''
       preview_version:
         type: string
-        required: true
+        default: ''
+      android_abi:
+        type: string
+        default: universal
   workflow_dispatch:
     inputs:
       runner:
@@ -25,18 +37,154 @@ on:
       target:
         description: Build target
         type: choice
-        options: [desktop, mobile, android, ios, tvos, linux, linux-arm64-core, windows, macos, all]
+        options: [desktop, mobile, android, apple, ios, tvos, linux, linux-arm64-core, windows, macos, all]
         default: desktop
       android_abi:
         description: Android APK architecture
         type: choice
         options: [universal, arm64-v8a, x86_64]
         default: universal
+      build_number:
+        description: Optional build number override (single-platform rebuilds)
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      desktop: ${{ steps.resolve.outputs.desktop }}
+      linux: ${{ steps.resolve.outputs.linux }}
+      linux_arm64_core: ${{ steps.resolve.outputs.linux_arm64_core }}
+      windows: ${{ steps.resolve.outputs.windows }}
+      macos: ${{ steps.resolve.outputs.macos }}
+      android: ${{ steps.resolve.outputs.android }}
+      ios: ${{ steps.resolve.outputs.ios }}
+      tvos: ${{ steps.resolve.outputs.tvos }}
+      apple_matrix: ${{ steps.resolve.outputs.apple_matrix }}
+      desktop_build: ${{ steps.resolve.outputs.desktop_build }}
+      android_build: ${{ steps.resolve.outputs.android_build }}
+      ios_build: ${{ steps.resolve.outputs.ios_build }}
+      tvos_build: ${{ steps.resolve.outputs.tvos_build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: resolve
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          TARGET: ${{ inputs.target || 'desktop' }}
+          PLATFORMS: ${{ inputs.platforms || '' }}
+          PREVIEW_VERSION: ${{ inputs.preview_version || '' }}
+          OVERRIDE_BUILD: ${{ inputs.build_number || '' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          desktop=false linux=false linux_arm64_core=false windows=false macos=false
+          android=false ios=false tvos=false
+          if [[ -n "$PLATFORMS" ]]; then
+            IFS=',' read -ra items <<< "$PLATFORMS"
+            for item in "${items[@]}"; do
+              case "${item// /}" in
+                desktop) desktop=true; linux=true; windows=true; macos=true ;;
+                android) android=true ;;
+                ios) ios=true ;;
+                tvos) tvos=true ;;
+                '') ;;
+                *) echo "Unknown platform: $item" >&2; exit 1 ;;
+              esac
+            done
+          else
+            case "$TARGET" in
+              desktop) desktop=true; linux=true; windows=true; macos=true ;;
+              mobile) android=true; ios=true; tvos=true ;;
+              android) android=true ;;
+              apple) ios=true; tvos=true ;;
+              ios) ios=true ;;
+              tvos) tvos=true ;;
+              linux) linux=true ;;
+              linux-arm64-core) linux_arm64_core=true ;;
+              windows) windows=true ;;
+              macos) macos=true ;;
+              all) desktop=true; linux=true; windows=true; macos=true; android=true; ios=true; tvos=true ;;
+              *) echo "Unknown target: $TARGET" >&2; exit 1 ;;
+            esac
+          fi
+
+          apple_items=()
+          if [[ "$ios" == true ]]; then apple_items+=('"ios"'); fi
+          if [[ "$tvos" == true ]]; then apple_items+=('"tvos"'); fi
+          apple_matrix="[$(IFS=,; echo "${apple_items[*]}")]"
+
+          version=${PREVIEW_VERSION:-$(scripts/ci version)}
+          preview_tags=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq 'add' | jq -c -f .github/preview-tags.jq)
+          resolve_build() {
+            local platform=$1 stable_build preview_tag preview_build
+            local args=("$platform" --attempt "$GITHUB_RUN_ATTEMPT")
+            stable_build=$(curl -fsS --max-time 10 "https://download.giligili.wenmou.top/updates/$platform/stable.json" 2>/dev/null | jq -r '.build // empty' || true)
+            if [[ "$stable_build" =~ ^[1-9][0-9]*$ ]]; then
+              args+=(--published "$stable_build")
+            fi
+            preview_tag=$(jq -r --arg platform "$platform" '.[$platform] // empty' <<< "$preview_tags")
+            if [[ -n "$preview_tag" ]]; then
+              preview_build=$(gh release download "$preview_tag" --repo "$GITHUB_REPOSITORY" \
+                --pattern "giligili-build-$platform.json" --output - |
+                jq -er --arg tag "$preview_tag" --arg platform "$platform" '
+                  select(.platform == $platform and ("v" + .version) == $tag) | .build')
+              args+=(--published "$preview_build")
+            fi
+            if [[ -n "$OVERRIDE_BUILD" ]]; then
+              args+=(--override "$OVERRIDE_BUILD")
+            fi
+            scripts/ci build-number "${args[@]}"
+          }
+
+          desktop_build='' android_build='' ios_build='' tvos_build=''
+          mkdir -p meta
+          if [[ "$desktop" == true || "$macos" == true ]]; then
+            desktop_build=$(resolve_build desktop)
+            jq -n --arg platform desktop --arg version "$version" --argjson build "$desktop_build" \
+              '{platform: $platform, version: $version, build: $build}' > meta/giligili-build-desktop.json
+          fi
+          if [[ "$android" == true ]]; then
+            android_build=$(resolve_build android)
+          fi
+          if [[ "$ios" == true ]]; then
+            ios_build=$(resolve_build ios)
+          fi
+          if [[ "$tvos" == true ]]; then
+            tvos_build=$(resolve_build tvos)
+          fi
+
+          {
+            echo "desktop=$desktop"
+            echo "linux=$linux"
+            echo "linux_arm64_core=$linux_arm64_core"
+            echo "windows=$windows"
+            echo "macos=$macos"
+            echo "android=$android"
+            echo "ios=$ios"
+            echo "tvos=$tvos"
+            echo "apple_matrix=$apple_matrix"
+            echo "desktop_build=$desktop_build"
+            echo "android_build=$android_build"
+            echo "ios_build=$ios_build"
+            echo "tvos_build=$tvos_build"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: steps.resolve.outputs.desktop == 'true'
+        with:
+          name: giligili-build-desktop.json
+          path: meta/giligili-build-desktop.json
+          archive: false
+          overwrite: true
+          if-no-files-found: error
+
   route:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -61,8 +209,8 @@ jobs:
         run: bash .github/select-runners
 
   apple_host:
-    needs: route
-    if: needs.route.outputs.macos != '' && contains(fromJSON('["macos","desktop","ios","tvos","mobile","all"]'), inputs.target)
+    needs: [plan, route]
+    if: needs.route.outputs.macos != '' && (needs.plan.outputs.macos == 'true' || needs.plan.outputs.ios == 'true' || needs.plan.outputs.tvos == 'true')
     runs-on: ${{ needs.route.outputs.macos }}
     timeout-minutes: 3
     outputs:
@@ -93,8 +241,8 @@ jobs:
           fi
 
   linux_host:
-    needs: route
-    if: needs.route.outputs.linux != '' && contains(fromJSON('["linux","desktop","android","mobile","all"]'), inputs.target)
+    needs: [plan, route]
+    if: needs.route.outputs.linux != '' && (needs.plan.outputs.linux == 'true' || needs.plan.outputs.android == 'true')
     runs-on: ${{ needs.route.outputs.linux }}
     timeout-minutes: 3
     outputs:
@@ -115,14 +263,16 @@ jobs:
           fi
 
   android:
-    needs: [route, linux_host]
-    name: Android / ${{ inputs.android_abi }}
-    if: "!cancelled() && (inputs.target == 'android' || inputs.target == 'mobile' || inputs.target == 'all')"
+    needs: [plan, route, linux_host]
+    name: Android / ${{ inputs.android_abi || 'universal' }}
+    if: "!cancelled() && needs.plan.outputs.android == 'true'"
     runs-on: ${{ needs.linux_host.outputs.android == 'true' && needs.route.outputs.linux || 'ubuntu-24.04' }}
     timeout-minutes: 90
     env:
-      ANDROID_ABI: ${{ inputs.android_abi }}
-      ARTIFACT_NAME: GiliGili-release-${{ inputs.android_abi }}.apk
+      ANDROID_ABI: ${{ inputs.android_abi || 'universal' }}
+      GILIGILI_ANDROID_UNSIGNED: '1'
+      PREVIEW_VERSION: ${{ inputs.preview_version || '' }}
+      GILIGILI_ANDROID_VERSION_CODE: ${{ needs.plan.outputs.android_build }}
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -140,8 +290,75 @@ jobs:
       - name: Install Android build tools and NSH
         run: scripts/mobile/dev setup
 
-      - name: Build and verify APK
-        run: scripts/mobile/dev build release "$ANDROID_ABI"
+      - name: Build unsigned APK
+        run: |
+          if [[ -n "$PREVIEW_VERSION" ]]; then
+            RUSTUP_TOOLCHAIN=stable scripts/ci preview-version "$PREVIEW_VERSION"
+          fi
+          scripts/mobile/dev build release "$ANDROID_ABI"
+          version=${PREVIEW_VERSION:-$(RUSTUP_TOOLCHAIN=stable scripts/ci version)}
+          jq -n --arg platform android --arg version "$version" --argjson build "$GILIGILI_ANDROID_VERSION_CODE" \
+            '{platform: $platform, version: $version, build: $build}' > dist/giligili-build-android.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: android-signing-input
+          path: dist/GiliGili-release-${{ env.ANDROID_ABI }}.apk
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: giligili-build-android.json
+          path: dist/giligili-build-android.json
+          archive: false
+          overwrite: true
+          if-no-files-found: error
+
+  sign_android:
+    needs: android
+    if: "!cancelled() && needs.android.result == 'success' && github.ref == 'refs/heads/main'"
+    name: Sign Android APK
+    runs-on: ubuntu-24.04
+    environment: android-signing
+    timeout-minutes: 10
+    permissions: {}
+    env:
+      ANDROID_ABI: ${{ inputs.android_abi || 'universal' }}
+      ARTIFACT_NAME: giligili-android-${{ inputs.android_abi || 'universal' }}.apk
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: android-signing-input
+          path: input
+
+      - name: Sign APK and verify release certificate
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          : "${ANDROID_KEYSTORE_BASE64:?}" "${ANDROID_KEYSTORE_PASSWORD:?}" "${ANDROID_KEY_ALIAS:?}" "${ANDROID_CERT_SHA256:?}"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          keystore=$(mktemp "$RUNNER_TEMP/android-release.XXXXXXXX")
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          unset ANDROID_KEYSTORE_BASE64
+          mkdir -p dist
+          apk="dist/$ARTIFACT_NAME"
+          "$tools/apksigner" sign --ks "$keystore" --ks-type PKCS12 \
+            --ks-key-alias "$ANDROID_KEY_ALIAS" --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --key-pass env:ANDROID_KEYSTORE_PASSWORD --v4-signing-enabled false \
+            --out "$apk" "input/GiliGili-release-$ANDROID_ABI.apk"
+          unset ANDROID_KEYSTORE_PASSWORD
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          "$tools/apksigner" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/certificates.txt"
+          grep -Fxq "Signer #1 certificate SHA-256 digest: $ANDROID_CERT_SHA256" "$RUNNER_TEMP/certificates.txt"
 
       - &upload-installer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -153,18 +370,20 @@ jobs:
           if-no-files-found: error
 
   apple:
-    needs: [route, apple_host]
+    needs: [plan, route, apple_host]
     name: ${{ matrix.platform }} / arm64 (unsigned)
-    if: "!cancelled() && (inputs.target == 'ios' || inputs.target == 'tvos' || inputs.target == 'mobile' || inputs.target == 'all')"
+    if: "!cancelled() && (needs.plan.outputs.ios == 'true' || needs.plan.outputs.tvos == 'true')"
     runs-on: ${{ needs.apple_host.outputs[matrix.platform] == 'true' && needs.route.outputs.macos || 'macos-26' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(inputs.target == 'ios' && '["ios"]' || inputs.target == 'tvos' && '["tvos"]' || '["ios","tvos"]') }}
+        platform: ${{ fromJSON(needs.plan.outputs.apple_matrix) }}
     env:
       GILIGILI_APPLE_PLATFORM: ${{ matrix.platform }}
-      ARTIFACT_NAME: GiliGili-${{ matrix.platform }}-release-device.app.zip
+      ARTIFACT_NAME: giligili-${{ matrix.platform }}-arm64.app.zip
+      PREVIEW_VERSION: ${{ inputs.preview_version || '' }}
+      GILIGILI_APPLE_BUILD_NUMBER: ${{ matrix.platform == 'ios' && needs.plan.outputs.ios_build || needs.plan.outputs.tvos_build }}
     steps:
       - *checkout
       - name: Use temporary Apple build directory
@@ -173,24 +392,41 @@ jobs:
       - name: Prepare Apple toolchain and NSH
         run: scripts/mobile/tvos setup
       - name: Build device app
-        run: scripts/mobile/tvos build release device
+        run: |
+          if [[ -n "$PREVIEW_VERSION" ]]; then
+            RUSTUP_TOOLCHAIN=stable scripts/ci preview-version "$PREVIEW_VERSION"
+          fi
+          scripts/mobile/tvos build release device
+          cp "dist/GiliGili-${GILIGILI_APPLE_PLATFORM}-release-device.app.zip" "dist/$ARTIFACT_NAME"
+          version=${PREVIEW_VERSION:-$(RUSTUP_TOOLCHAIN=stable scripts/ci version)}
+          jq -n --arg platform "$GILIGILI_APPLE_PLATFORM" --arg version "$version" --argjson build "$GILIGILI_APPLE_BUILD_NUMBER" \
+            '{platform: $platform, version: $version, build: $build}' > "dist/giligili-build-${GILIGILI_APPLE_PLATFORM}.json"
       - *upload-installer
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: giligili-build-${{ matrix.platform }}.json
+          path: dist/giligili-build-${{ matrix.platform }}.json
+          archive: false
+          overwrite: true
+          if-no-files-found: error
 
   libmpv_x64:
-    if: &linux inputs.target == 'linux' || inputs.target == 'desktop' || inputs.target == 'all'
+    needs: plan
+    if: &linux needs.plan.outputs.linux == 'true'
     uses: ./.github/workflows/linux-libmpv.yml
     with:
       runner: ubuntu-24.04
 
   libmpv_arm64:
-    if: contains(fromJSON('["linux","desktop","all","linux-arm64-core"]'), inputs.target)
+    needs: plan
+    if: needs.plan.outputs.linux == 'true' || needs.plan.outputs.linux_arm64_core == 'true'
     uses: ./.github/workflows/linux-libmpv.yml
     with:
       runner: ubuntu-24.04-arm
 
   linux:
     name: x86_64-unknown-linux-gnu
-    needs: [route, linux_host, libmpv_x64]
+    needs: [plan, route, linux_host, libmpv_x64]
     if: "!cancelled() && needs.libmpv_x64.result == 'success'"
     runs-on: ${{ needs.linux_host.outputs.appimage == 'true' && needs.route.outputs.linux || 'ubuntu-24.04' }}
     container: ubuntu:22.04
@@ -310,8 +546,8 @@ jobs:
       - *upload-installer
 
   linux_arm64:
+    needs: [plan, libmpv_arm64]
     if: *linux
-    needs: libmpv_arm64
     name: aarch64-unknown-linux-gnu
     runs-on: ubuntu-24.04-arm
     container: ubuntu:22.04
@@ -325,7 +561,8 @@ jobs:
     steps: *appimage-steps
 
   flatpak:
-    if: &stable-linux inputs.preview_version == '' && (inputs.target == 'linux' || inputs.target == 'desktop' || inputs.target == 'all')
+    needs: plan
+    if: &stable-linux inputs.preview_version == '' && needs.plan.outputs.linux == 'true'
     name: Flatpak Linux x64
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -379,7 +616,8 @@ jobs:
       - *upload-installer
 
   windows:
-    if: inputs.target == 'windows' || inputs.target == 'desktop' || inputs.target == 'all'
+    needs: plan
+    if: needs.plan.outputs.windows == 'true'
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
@@ -473,8 +711,8 @@ jobs:
           if-no-files-found: error
 
   macos:
-    needs: [route, apple_host]
-    if: "!cancelled() && (inputs.target == 'macos' || inputs.target == 'desktop' || inputs.target == 'all')"
+    needs: [plan, route, apple_host]
+    if: "!cancelled() && needs.plan.outputs.macos == 'true'"
     name: ${{ matrix.target }}
     runs-on: ${{ needs.apple_host.outputs[matrix.cpu] == 'true' && needs.route.outputs.macos || matrix.runner }}
     timeout-minutes: 120
@@ -493,6 +731,7 @@ jobs:
       RUST_TARGET: ${{ matrix.target }}
       ARTIFACT_NAME: giligili-macos-${{ matrix.cpu }}.dmg
       RELEASE_PROFILE: dist
+      GILIGILI_DESKTOP_BUILD_NUMBER: ${{ needs.plan.outputs.desktop_build }}
     steps:
       - *checkout
       - name: Isolate the Intel target from the native runner cache
@@ -625,6 +864,7 @@ jobs:
     steps: *verify-appimage-steps
 
   arch:
+    needs: plan
     if: *stable-linux
     name: Arch Linux x86_64
     runs-on: ubuntu-24.04
@@ -696,10 +936,10 @@ jobs:
           if-no-files-found: error
 
   verify_linux_arm64:
-    needs: [route, libmpv_arm64]
+    needs: [plan, route, libmpv_arm64]
     name: Linux ARM64 / ${{ matrix.suite }}
     runs-on: ${{ matrix.suite == 'core' && needs.route.outputs.arm64 || 'ubuntu-24.04-arm' }}
-    continue-on-error: ${{ inputs.target != 'linux-arm64-core' }}
+    continue-on-error: ${{ needs.plan.outputs.linux_arm64_core != 'true' }}
     timeout-minutes: 45
     defaults:
       run:
@@ -707,7 +947,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: ${{ fromJSON(inputs.target == 'linux-arm64-core' && '["core"]' || '["core","desktop"]') }}
+        suite: ${{ fromJSON(needs.plan.outputs.linux_arm64_core == 'true' && '["core"]' || '["core","desktop"]') }}
     env:
       CARGO_BUILD_JOBS: '4'
       CARGO_TERM_COLOR: always

@@ -1,7 +1,7 @@
 use super::{Bundle, download, execute, read, scripts};
 use crate::mpv::{self, LIBRARY, verify_mpv};
 use anyhow::{Result, ensure};
-use std::{collections::HashSet, fs, path::Path, process::Command};
+use std::{collections::HashSet, env, fs, path::Path, process::Command};
 
 fn duplicate_paths(commands: &str) -> Vec<&str> {
     let mut seen = HashSet::new();
@@ -127,12 +127,23 @@ pub(super) fn bundle(bundle: Bundle<'_>, destination: Option<&Path>) -> Result<(
     fs::copy(scripts("macos").join("Info.plist"), &plist)?;
     let v = bundle.version;
     let version = format!("{}.{}.{}", v.major, v.minor, v.patch);
+    let build =
+        match env::var("GILIGILI_DESKTOP_BUILD_NUMBER").or_else(|_| env::var("GILIGILI_BUILD_NUMBER")) {
+            Ok(value) if !value.is_empty() => {
+                ensure!(
+                    !value.starts_with('0') && value.bytes().all(|b| b.is_ascii_digit()),
+                    "Invalid macOS build number: {value}"
+                );
+                value
+            }
+            _ => version.clone(),
+        };
     execute(
         Command::new("/usr/libexec/PlistBuddy")
             .arg("-c")
             .arg(format!("Add :CFBundleShortVersionString string {version}"))
             .arg("-c")
-            .arg(format!("Add :CFBundleVersion string {version}"))
+            .arg(format!("Add :CFBundleVersion string {build}"))
             .arg(plist),
     )?;
     execute(

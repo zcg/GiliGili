@@ -1,5 +1,5 @@
 use crate::{
-    controls::{ButtonVariant, button},
+    controls::{ButtonVariant, SegmentedControl, SegmentedItem, button},
     tokens::{self, ControlContext},
 };
 use nsh_core::prelude::*;
@@ -12,38 +12,35 @@ pub fn sections(
     selected: impl Fn() -> usize + Copy + 'static,
     focused: impl Fn(usize) -> bool + Copy + 'static,
     press: impl Fn(usize) + Copy + 'static,
-) -> impl Iterator<Item = View> {
-    labels.iter().enumerate().map(move |(i, &label)| {
-        crate::controls::pill_button(
-            ctx,
-            None,
-            move || {
-                if short() {
+) -> View {
+    let items = labels
+        .iter()
+        .enumerate()
+        .map(|(i, &label)| {
+            SegmentedItem::new(move || {
+                SharedString::from(if short() {
                     compact.get(i).copied().unwrap_or(label)
                 } else {
                     label
-                }
-            },
-            move || focused(i),
-            move || selected() == i,
-            move || press(i),
-        )
+                })
+            })
+            .with_accessible_label(label)
+            .with_test_id(format!("library-section-{i}"))
+        })
+        .collect();
+    let max_width = if ctx.get_untracked().controls().layout == tokens::ControlLayout::Tv {
+        140.
+    } else {
+        120.
+    };
+    SegmentedControl::new()
+        .equal_width(true)
+        .max_item_width(max_width)
         .role(AccessibilityRole::Tab)
+        .view(ctx, items, selected, focused, || true, press)
         .flex_1()
         .min_w_0()
-        .px(px(0.))
-        .max_w(move || {
-            px(
-                if ctx.get().controls().layout == tokens::ControlLayout::Tv {
-                    140.
-                } else {
-                    120.
-                },
-            )
-        })
-        .label(label)
-        .test_id(&format!("library-section-{i}"))
-    })
+        .max_w(px(max_width * labels.len().max(1) as f32 + 12.))
 }
 
 pub fn history_confirmation(

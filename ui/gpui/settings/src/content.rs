@@ -149,11 +149,9 @@ impl SettingsView {
     pub(super) fn comment_choices(&self, palette: Palette, cx: &Context<Self>) -> [Div; 2] {
         let prefs = &self.settings.comments;
         let chip = |title: &'static str, label, enabled: bool, field: fn(&mut Settings) -> &mut bool| {
-            toggle_chip(title, label, title, enabled, palette)
-                .w(rems(label.chars().count() as f32 + 3.))
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.edit_settings(window, cx, |s| *field(s) = !enabled)
-                }))
+            toggle_chip(title, label, title, enabled, palette).on_click(cx.listener(
+                move |view, _, window, cx| view.edit_settings(window, cx, |s| *field(s) = !enabled),
+            ))
         };
         let sections = toggle_group()
             .child(chip("显示视频评论区", "视频", prefs.show_video, |s| {

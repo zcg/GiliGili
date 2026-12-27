@@ -197,7 +197,13 @@ impl ReviewRow {
                 .mid
                 .and_then(NonZeroU64::new)
                 .or_else(|| NonZeroU64::new(self.mid?)),
-            avatar: author.avatar.as_deref().and_then(super::image_url).map(Into::into),
+            avatar: author
+                .avatar
+                .as_deref()
+                .map(str::trim)
+                .filter(|raw| !raw.is_empty())
+                .and_then(super::image_url)
+                .map(Into::into),
             likes: self.stat.and_then(|stat| stat.likes),
             author: author
                 .uname
@@ -214,6 +220,7 @@ impl ReviewRow {
 
 #[derive(Default, Deserialize)]
 struct ReviewAuthor {
+    #[serde(alias = "face")]
     avatar: Option<String>,
     mid: Option<u64>,
     uname: Option<String>,
@@ -303,6 +310,25 @@ mod tests {
         let review = row.into_review();
         assert_eq!(review.avatar.as_deref(), Some("https://i0.hdslb.com/bfs/face/a.jpg"));
         assert_eq!(review.likes, Some(42));
+        Ok(())
+    }
+
+    #[test]
+    fn maps_long_review_avatar_and_face_alias() -> serde_json::Result<()> {
+        let long_row: super::ReviewRow = serde_json::from_str(
+            r#"{"article_id":6105314,"url":"https://www.bilibili.com/read/cv6105314","author":{"avatar":"http://i0.hdslb.com/bfs/face/long.jpg","uname":"北海大妖"}}"#,
+        )?;
+        let long_review = long_row.into_review();
+        assert_eq!(long_review.avatar.as_deref(), Some("https://i0.hdslb.com/bfs/face/long.jpg"));
+        assert!(long_review.article.is_some());
+
+        let face_row: super::ReviewRow = serde_json::from_str(
+            r#"{"article_id":42,"author":{"face":" //i1.hdslb.com/bfs/face/alias.jpg ","uname":"作者"}}"#,
+        )?;
+        assert_eq!(
+            face_row.into_review().avatar.as_deref(),
+            Some("https://i1.hdslb.com/bfs/face/alias.jpg")
+        );
         Ok(())
     }
 }

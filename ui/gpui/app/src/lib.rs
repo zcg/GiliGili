@@ -355,8 +355,7 @@ impl MainView {
         });
         let blacklist = mine::Blacklist::new(window, cx);
         let account_view = cx.new(|cx| account_view::AccountView::new(startup.accounts, window, cx));
-        let messages =
-            cx.new(|cx| MessagesView::monitor(settings.messages, primary, account_view.clone(), cx));
+        let messages = cx.new(|cx| MessagesView::monitor(settings.messages, account_view.clone(), cx));
         let message_events = cx.subscribe(&messages, |_, _, event: &MessageEvent, cx| {
             if matches!(event, MessageEvent::UnreadChanged) {
                 cx.notify();
@@ -873,11 +872,11 @@ impl MainView {
                                     cx,
                                 );
                             }
-                            OpenContent::NewWindow(target, open, mode) => match target {
+                            OpenContent::NewWindow(target, open) => match target {
                                 LinkTarget::Video(link) => {
-                                    view.open_video_window(link.clone(), open.clone(), *mode, window, cx)
+                                    view.open_video_window(link.clone(), open.clone(), window, cx)
                                 }
-                                _ => view.open_content_window(target.clone(), *mode, window, cx),
+                                _ => view.open_link_in_new_window(target.clone(), window, cx),
                             },
                             OpenContent::Category(category) => {
                                 view.open_subpage(Subpage::Search(*category), window, cx);
@@ -889,7 +888,7 @@ impl MainView {
             }
             Page::Messages(_) => {
                 let messages =
-                    cx.new(|cx| MessagesView::new(settings.messages, false, account_view.clone(), cx));
+                    cx.new(|cx| MessagesView::new(settings.messages, account_view.clone(), cx));
                 let events = cx.subscribe_in(
                     &messages,
                     window,
@@ -2573,13 +2572,13 @@ impl Render for MainView {
                     }
                 }))
                 .on_action(cx.listener(|view, action: &ui_core::actions::OpenInWindow, window, cx| {
-                    view.open_content_window(action.0.clone(), action.1, window, cx)
+                    view.open_link_in_new_window(action.0.clone(), window, cx)
                 }))
                 .on_action(cx.listener(|view, _: &ui_core::actions::DetachPlayer, window, cx| {
                     view.detach_player(window, cx)
                 }))
                 .on_action(cx.listener(|view, _: &NewWindow, window, cx| {
-                    view.launch_window(ui_core::actions::WindowMode::Browser, window, cx, |_, _, _| {})
+                    view.launch_window(platform::desktop::WindowMode::Browser, window, cx, |_, _, _| {})
                 }))
                 .on_action(cx.listener(|view, _: &ui_core::actions::DuplicatePage, window, cx| {
                     view.duplicate_page(window, cx)
@@ -2895,16 +2894,19 @@ fn run_with<B: Backend + 'static>(
                 if passive {
                     platform::desktop::present_in_background(window, cx);
                 }
-                ui::after_next_draw(window, move |_, _cx| {
+                ui::after_next_draw(window, move |window, _cx| {
                     if let Some(started_at) = trace_startup {
                         use std::io::Write as _;
 
                         let elapsed_us =
                             u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+                        let size = window.viewport_size();
+                        let width = f32::from(size.width).round().max(0.0) as u32;
+                        let height = f32::from(size.height).round().max(0.0) as u32;
                         let mut stderr = std::io::stderr().lock();
                         let _ = writeln!(
                             stderr,
-                            "giligili.startup stage=WindowPresented elapsed_us={elapsed_us}"
+                            "giligili.startup stage=WindowPresented elapsed_us={elapsed_us} width={width} height={height}"
                         );
                         let _ = stderr.flush();
                     }

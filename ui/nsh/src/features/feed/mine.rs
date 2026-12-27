@@ -23,7 +23,7 @@ impl Browser {
         })
     }
 
-    fn open_mine(self, entry: Entry) {
+    pub(super) fn open_mine(self, entry: Entry) {
         self.focus.set(Focus::Mine(entry));
         let state = self.mine_state;
         match entry {
@@ -58,7 +58,7 @@ impl Browser {
             ),
             Creator(uid) => self.open(Target::Creator(uid.into())),
             Folder(id) => {
-                use mobile_client::library::{Collection, Query};
+                use mobile_client::library::{Collection, FolderKey, Query, Sort};
                 if let Some(uid) = self.main_uid()
                     && let Some(title) = state.preview.with_untracked(|preview| {
                         preview
@@ -68,13 +68,19 @@ impl Browser {
                             .map(|f| f.1.clone())
                     })
                 {
-                    self.go(Browse::Library(
+                    let query = if self.shell.policy_untracked().is_tv() {
+                        Query::Favorites {
+                            folder: Some(FolderKey { account: uid, id }),
+                            order: Sort::Added,
+                            keyword: String::new(),
+                        }
+                    } else {
                         Query::Collection(Collection::new(
                             uid,
                             app_core::favorites::SubscriptionId::Folder(id),
-                        )),
-                        title,
-                    ));
+                        ))
+                    };
+                    self.go(Browse::Library(query, title));
                 }
             }
 
@@ -82,7 +88,7 @@ impl Browser {
             Space => {
                 if let Some(uid) = state.user.with_untracked(|user| user.id) {
                     self.mine_focus.replace(Some(Focus::Mine(Space)));
-                    if self.shell.policy_untracked().is_tablet() {
+                    if !self.shell.tv {
                         self.go(self.space.start(uid));
                     } else {
                         self.open(Target::Creator(uid.into()));
@@ -95,7 +101,11 @@ impl Browser {
                 if let Some(target) = state.rows[rail as usize]
                     .with_untracked(|rows| rows.get(index).map(|c| c.target.clone()))
                 {
-                    self.open(target);
+                    if rail == Rail::Later && matches!(target, Target::Online(_)) {
+                        self.detail.start_watch_later(target);
+                    } else {
+                        self.open(target);
+                    }
                 }
             }
         }
@@ -141,6 +151,7 @@ impl Browser {
         view().test_id("mine-page").w_full().flex_1().child(
             scroll()
                 .test_id("media-library")
+                .scrollable(move || !self.covered())
                 .flex_1()
                 .content_offset(point(px(0.), px(state.offsets.get()[5])))
                 .on_scroll(move |e: &ScrollEvent| {

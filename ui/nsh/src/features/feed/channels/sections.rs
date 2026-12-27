@@ -1,6 +1,6 @@
 use super::*;
 use crate::kit::{
-    controls::pill_button,
+    controls::{FilterItem, FilterStrip, SegmentedControl, SegmentedItem, pill_button},
     navigation::SectionBar,
     sheet::{Popover, option_row, sheet_key},
 };
@@ -115,6 +115,12 @@ impl Sections {
 
     pub(in crate::features::feed) fn issues(self, issues: Vec<WeeklyIssue>) {
         self.issues.replace(issues);
+        self.version.update(|n| *n += 1);
+    }
+
+    #[cfg(test)]
+    pub(in crate::features::feed) fn set_test_areas(self, areas: Vec<LiveArea>) {
+        self.areas.replace(areas);
         self.version.update(|n| *n += 1);
     }
 
@@ -420,142 +426,201 @@ impl Sections {
             let count = self.issues.with(|v| v.len());
             let week = self.week(b);
             let mut row = bar.line();
-            let mut filter_index = 0;
-            for (i, entry) in entries.into_iter().enumerate() {
-                let active = self.active(entry, &route);
-                let focused = move || b.focused(Focus::Section(i));
-                let press = move || {
-                    b.shell.note_touch_input();
-                    self.activate(b, i);
-                };
-                let tab = |label: String, id: String| {
-                    browse::tab(ctx, &id, label, active, focused, press)
-                };
-                let control = match entry {
-                    Entry::Area(index) => tab(
-                        self.areas.with(|areas| areas[index].name.clone()),
-                        format!("live-area-{index}"),
-                    ),
-                    Entry::Subarea(_) => {
-                        let Browse::Live(LiveSection::Area { child, .. }, name) = &route else {
-                            return None;
+            if entries
+                .iter()
+                .all(|entry| matches!(entry, Entry::Follow(_)))
+            {
+                let active_index = entries.iter().position(|entry| self.active(*entry, &route));
+                let items = entries
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, entry)| {
+                        let Entry::Follow(query) = entry else {
+                            unreachable!();
                         };
-                        row = row.child(view().flex_1()).child(bar.divider());
-                        let chosen = child.is_some();
-                        browse::Filter::new(
-                            if chosen { name.as_str() } else { "子分区" },
-                            chosen,
-                            false,
-                        )
-                        .view(ctx, focused, press)
-                        .test_id("live-subarea")
-                    }
-                    Entry::Rank(rank) => tab(rank.label().into(), format!("rank-{i}")),
-                    Entry::Follow(query) => tab(
-                        query.status.map_or("全部", FollowStatus::label).into(),
-                        format!("follow-{i}"),
-                    ),
-                    Entry::Film(kind) => tab(kind.label().into(), format!("film-{i}")),
-                    Entry::Day(index) => tab(
-                        self.days.with(|v| v[index].label.clone()),
-                        format!("schedule-{i}"),
-                    ),
-                    Entry::Queue => {
-                        row = row.child(view().flex_1());
-                        pill_button(ctx, Some(PLAY), "播放全部", focused, || true, press)
-                            .test_id("play-list")
-                    }
-                    Entry::Step(newer) => browse::week_step(
-                        ctx,
-                        newer,
-                        browse::adjacent_week(week, count, newer).is_some(),
-                        focused,
-                        press,
-                    ),
-                    Entry::Week => {
-                        let issue = match &route {
-                            Browse::Channel(Channel::Weekly(issue)) => Some(issue.clone()),
-                            _ => b
-                                .rows
-                                .with(|r| r.issue.clone())
-                                .or_else(|| self.issues.with(|v| v.first().cloned())),
-                        };
-                        let title = issue.map_or_else(
-                            || "最新一期".to_string(),
-                            |issue| {
-                                let dates = issue
-                                    .dates
-                                    .map(|dates| {
-                                        format!(
-                                            "  {}–{}",
-                                            dates.start.format("%m.%d"),
-                                            dates.end.format("%m.%d")
-                                        )
-                                    })
-                                    .unwrap_or_default();
-                                format!("第 {} 期{dates}", issue.number)
+                        SegmentedItem::new(query.status.map_or("全部", FollowStatus::label))
+                            .with_test_id(format!("follow-{i}"))
+                    })
+                    .collect();
+                row = row.child(
+                    SegmentedControl::new()
+                        .compact(ctx.get().is_phone())
+                        .role(AccessibilityRole::Tab)
+                        .view(
+                            ctx,
+                            items,
+                            move || active_index,
+                            move |i| b.focused(Focus::Section(i)),
+                            || true,
+                            move |i| {
+                                b.shell.note_touch_input();
+                                self.activate(b, i);
                             },
-                        );
-                        pill_button(ctx, None, title, focused, || false, press)
-                            .child(icon(CHEVRON_DOWN, 13., || tokens::MUTED.rgba()))
-                            .test_id("weekly-issue")
-                    }
-                    Entry::Select(index) => {
-                        if i == FILMS.len()
-                            && matches!(
-                                route,
-                                Browse::Channel(Channel::Index(IndexCategory::Film(_), _))
+                        ),
+                );
+            } else {
+                let mut filter_index = 0;
+                for (i, entry) in entries.into_iter().enumerate() {
+                    let active = self.active(entry, &route);
+                    let focused = move || b.focused(Focus::Section(i));
+                    let press = move || {
+                        b.shell.note_touch_input();
+                        self.activate(b, i);
+                    };
+                    let chip = |label: String, id: String| {
+                        FilterStrip::chip(
+                            ctx,
+                            FilterItem::new(label).with_test_id(id),
+                            AccessibilityRole::Tab,
+                            move || active,
+                            focused,
+                            press,
+                        )
+                    };
+                    let control = match entry {
+                        Entry::Area(index) => chip(
+                            self.areas.with(|areas| areas[index].name.clone()),
+                            format!("live-area-{index}"),
+                        ),
+                        Entry::Subarea(_) => {
+                            let Browse::Live(LiveSection::Area { child, .. }, name) = &route else {
+                                return None;
+                            };
+                            row = row.child(view().flex_1()).child(bar.divider());
+                            let chosen = child.is_some();
+                            browse::Filter::new(
+                                if chosen { name.as_str() } else { "子分区" },
+                                chosen,
+                                false,
                             )
-                        {
-                            row = row.child(bar.divider());
-                        }
-                        let group = filters.as_ref()?.1.groups().get(index)?;
-                        let order = *group.field() == IndexField::Order;
-                        if order {
-                            row = row.child(view().flex_1());
-                        }
-                        let selected = group.active_option().is_some();
-                        let id = if order {
-                            "pgc-sort".to_owned()
-                        } else {
-                            let id = format!("pgc-filter-{filter_index}");
-                            filter_index += 1;
-                            id
-                        };
-                        let name = if order || selected {
-                            &group.selected_option().name
-                        } else if *group.field() == IndexField::Version {
-                            "版本"
-                        } else {
-                            group.name()
-                        };
-                        browse::Filter::new(name, selected, order)
                             .view(ctx, focused, press)
-                            .test_id(&id)
-                    }
-                    Entry::Reset => pill_button(ctx, None, "重置", focused, || false, press)
-                        .test_id("pgc-reset"),
-                    Entry::Retry => {
-                        pill_button(ctx, None, "重新加载筛选", focused, || false, press)
-                            .test_id("pgc-retry")
-                    }
-                };
-                let target = targets[i];
-                effect(move || {
-                    if focused() {
-                        target.reveal(
-                            RevealOptions::default()
-                                .horizontal(ScrollAlignment::Nearest)
-                                .vertical(ScrollAlignment::Nearest)
-                                .animated(false),
-                        );
-                    }
-                });
-                row = row.child(view().flex_none().element_ref(&target).child(control));
+                            .test_id("live-subarea")
+                        }
+                        Entry::Rank(rank) => chip(rank.label().into(), format!("rank-{i}")),
+                        Entry::Follow(query) => chip(
+                            query.status.map_or("全部", FollowStatus::label).into(),
+                            format!("follow-{i}"),
+                        ),
+                        Entry::Film(kind) => chip(kind.label().into(), format!("film-{i}")),
+                        Entry::Day(index) => chip(
+                            self.days.with(|v| v[index].label.clone()),
+                            format!("schedule-{i}"),
+                        ),
+                        Entry::Queue => {
+                            row = row.child(view().flex_1());
+                            pill_button(ctx, Some(PLAY), "播放全部", focused, || true, press)
+                                .test_id("play-list")
+                        }
+                        Entry::Step(newer) => browse::week_step(
+                            ctx,
+                            newer,
+                            browse::adjacent_week(week, count, newer).is_some(),
+                            focused,
+                            press,
+                        ),
+                        Entry::Week => {
+                            let issue = match &route {
+                                Browse::Channel(Channel::Weekly(issue)) => Some(issue.clone()),
+                                _ => b
+                                    .rows
+                                    .with(|r| r.issue.clone())
+                                    .or_else(|| self.issues.with(|v| v.first().cloned())),
+                            };
+                            let title = issue.map_or_else(
+                                || "最新一期".to_string(),
+                                |issue| {
+                                    let dates = issue
+                                        .dates
+                                        .map(|dates| {
+                                            format!(
+                                                "  {}–{}",
+                                                dates.start.format("%m.%d"),
+                                                dates.end.format("%m.%d")
+                                            )
+                                        })
+                                        .unwrap_or_default();
+                                    format!("第 {} 期{dates}", issue.number)
+                                },
+                            );
+                            pill_button(ctx, None, title, focused, || false, press)
+                                .child(icon(CHEVRON_DOWN, 13., || tokens::MUTED.rgba()))
+                                .test_id("weekly-issue")
+                        }
+                        Entry::Select(index) => {
+                            if i == FILMS.len()
+                                && matches!(
+                                    route,
+                                    Browse::Channel(Channel::Index(IndexCategory::Film(_), _))
+                                )
+                            {
+                                row = row.child(bar.divider());
+                            }
+                            let group = filters.as_ref()?.1.groups().get(index)?;
+                            let order = *group.field() == IndexField::Order;
+                            if order {
+                                row = row.child(view().flex_1());
+                            }
+                            let selected = group.active_option().is_some();
+                            let id = if order {
+                                "pgc-sort".to_owned()
+                            } else {
+                                let id = format!("pgc-filter-{filter_index}");
+                                filter_index += 1;
+                                id
+                            };
+                            let name = if order || selected {
+                                &group.selected_option().name
+                            } else if *group.field() == IndexField::Version {
+                                "版本"
+                            } else {
+                                group.name()
+                            };
+                            browse::Filter::new(name, selected, order)
+                                .view(ctx, focused, press)
+                                .test_id(&id)
+                        }
+                        Entry::Reset => pill_button(ctx, None, "重置", focused, || false, press)
+                            .test_id("pgc-reset"),
+                        Entry::Retry => {
+                            pill_button(ctx, None, "重新加载筛选", focused, || false, press)
+                                .test_id("pgc-retry")
+                        }
+                    };
+                    let target = targets[i];
+                    effect(move || {
+                        if focused() {
+                            target.reveal(
+                                RevealOptions::default()
+                                    .horizontal(ScrollAlignment::Nearest)
+                                    .vertical(ScrollAlignment::Nearest)
+                                    .animated(false),
+                            );
+                        }
+                    });
+                    row = row.child(view().flex_none().element_ref(&target).child(control));
+                }
             }
             Some(
-                bar.view(move || b.geometry.get().margin + TileMetrics::INSET, row)
-                    .test_id("channel-bar"),
+                bar.view(
+                    move || {
+                        if ctx.get().is_phone() {
+                            b.left_inset()
+                                + if b.geometry.get().bottom {
+                                    tokens::space::SM
+                                } else {
+                                    tokens::space::MD
+                                }
+                        } else {
+                            b.geometry.get().margin + TileMetrics::INSET
+                        }
+                    },
+                    row,
+                )
+                .test_id(if ctx.get_untracked().is_phone() {
+                    "follow-status-bar"
+                } else {
+                    "channel-bar"
+                }),
             )
         }))
     }
@@ -659,11 +724,9 @@ impl Sections {
             close();
             true
         });
-        on_host_event("giligili.key", move |e| {
-            if let Some(k) = e.as_str() {
-                b.shell.note_key_event(k);
-                sheet_key(k, focus, n, close, choose);
-            }
+        b.shell.on_key(move |k| {
+            b.shell.note_key_event(k);
+            sheet_key(k, focus, n, close, choose);
         });
         let list_ref = element_ref();
         effect(move || {

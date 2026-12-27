@@ -7,13 +7,14 @@ mod rows;
 
 use std::{
     cell::RefCell,
+    collections::HashSet,
     rc::Rc,
     time::{Duration, Instant},
 };
 use ui_nsh_widgets::downloads::{Filter, filters};
 
-use app_core::offline::Key;
-use mobile_client::downloads::{Downloads, Row, Snapshot, State};
+use app_core::offline::{Key, UpdateKind};
+use mobile_client::downloads::{BatchReport, Downloads, Row, Snapshot, State};
 
 use super::feed::{Browser, PageRail};
 use super::*;
@@ -44,6 +45,7 @@ enum Focus {
 #[derive(Clone, PartialEq, Eq)]
 enum Confirmation {
     Remove(Key),
+    RemoveSelected(Vec<Key>),
     Resume,
     ClearPositions,
     ClearCompleted(Vec<Key>),
@@ -51,6 +53,7 @@ enum Confirmation {
 
 enum Operation {
     Remove(Key),
+    RemoveSelected(Vec<Key>),
     Pause(Key),
     Resume(Key),
     SetPaused(bool),
@@ -125,6 +128,8 @@ struct Manager {
     counts: Signal<(usize, usize)>,
     hidden_complete: Stored<Vec<Row>>,
     filter: filter::Search,
+    selecting: Signal<bool>,
+    selected: Signal<HashSet<Key>>,
     focus: Signal<Focus>,
     error: Signal<Option<String>>,
     operation_note: Signal<Option<String>>,
@@ -163,6 +168,8 @@ pub(super) fn page(
         counts: signal((0, 0)),
         hidden_complete: stored(Vec::new()),
         filter: filter::Search::new(),
+        selecting: signal(false),
+        selected: signal(HashSet::new()),
         focus: signal(Focus::Back),
         error: signal(None),
         operation_note: signal(None),
@@ -196,11 +203,8 @@ pub(super) fn page(
             untracked(|| manager.refresh());
         }
     });
-    on_host_event("giligili.key", move |event| {
-        if manager.active.get_untracked()
-            && !covered()
-            && let Some(key) = event.as_str()
-        {
+    shell.on_key(move |key| {
+        if manager.active.get_untracked() && !covered() {
             manager.key(step_key(key, false), close);
         }
     });
@@ -250,6 +254,23 @@ pub(super) fn page(
                             .number_of_lines(1)
                     }),
                     actions()
+                        .child(when(
+                            move || !empty.get() && !manager.selecting.get(),
+                            move || {
+                                crate::kit::controls::pill_button(
+                                    ctx,
+                                    None,
+                                    "多选",
+                                    || false,
+                                    || false,
+                                    move || {
+                                        shell.note_touch_input();
+                                        manager.enter_select();
+                                    },
+                                )
+                                .test_id("downloads-select-mode")
+                            },
+                        ))
                         .child(
                             toolbar_button(
                                 ctx,
@@ -316,12 +337,20 @@ pub(super) fn page(
                                         return;
                                     }
                                     shell.note_touch_input();
+                                    manager.exit_select();
                                     manager.phase.set(phase);
                                     manager.list.scroll_to_offset(px(0.), false);
                                     manager.refresh();
                                 })
                             }))
-                            .child(when(move || !empty.get(), move || manager.summary()))
+                            .child(when(
+                                move || manager.selecting.get() && !empty.get(),
+                                move || manager.batch_bar(),
+                            ))
+                            .child(when(
+                                move || !empty.get() && !manager.selecting.get(),
+                                move || manager.summary(),
+                            ))
                             .child(
                                 manager
                                     .content()
@@ -573,6 +602,17 @@ impl Manager {
         if changed {
             self.rows.set(snapshot.rows);
         }
+        if self.selecting.get_untracked() {
+            let visible: HashSet<Key> = self
+                .rows
+                .with_untracked(|rows| rows.iter().map(|r| r.key.clone()).collect());
+            if visible.is_empty() {
+                self.exit_select();
+            } else {
+                self.selected
+                    .update(|selected| selected.retain(|key| visible.contains(key)));
+            }
+        }
         self.restore_after_search();
         if running && self.active.get_untracked() {
             self.poll
@@ -582,7 +622,77 @@ impl Manager {
         }
     }
 
-    fn update_info(self, key: Key) {
+    fn enter_select(self) {
+        if self.work.get_untracked().is_busy()
+            || !self.active.get_untracked()
+            || self.rows.with_untracked(Vec::is_empty)
+        {
+            return;
+        }
+        self.selected.set(HashSet::new());
+        self.selecting.set(true);
+    }
+
+    pub(super) fn exit_select(self) {
+        if self.selecting.get_untracked() {
+            self.selecting.set(false);
+            self.selected.set(HashSet::new());
+        }
+    }
+
+    pub(super) fn toggle_select(self, key: Key) {
+        self.selected.update(|selected| {
+            if !selected.remove(&key) {
+                selected.insert(key);
+            }
+        });
+    }
+
+    pub(super) fn all_selected(self) -> bool {
+        self.rows.with(|rows| {
+            !rows.is_empty()
+                && self
+                    .selected
+                    .with(|selected| rows.iter().all(|row| selected.contains(&row.key)))
+        })
+    }
+
+    pub(super) fn toggle_select_all(self) {
+        if untracked(|| self.all_selected()) {
+            self.selected.set(HashSet::new());
+        } else {
+            let all = self
+                .rows
+                .with_untracked(|rows| rows.iter().map(|row| row.key.clone()).collect());
+            self.selected.set(all);
+        }
+    }
+
+    pub(super) fn selected_keys(self) -> Vec<Key> {
+        let selected = self.selected.get_untracked();
+        self.rows.with_untracked(|rows| {
+            rows.iter()
+                .filter(|row| selected.contains(&row.key))
+                .map(|row| row.key.clone())
+                .collect()
+        })
+    }
+
+    pub(super) fn selected_complete_keys(self, video_only: bool) -> Vec<Key> {
+        let selected = self.selected.get_untracked();
+        self.rows.with_untracked(|rows| {
+            rows.iter()
+                .filter(|row| {
+                    selected.contains(&row.key)
+                        && row.state == State::Complete
+                        && (!video_only || row.key.kind == app_core::offline::Kind::Video)
+                })
+                .map(|row| row.key.clone())
+                .collect()
+        })
+    }
+
+    fn update_kind(self, key: Key, kind: UpdateKind) {
         let Some(service) = self.service.get() else {
             return;
         };
@@ -594,20 +704,70 @@ impl Manager {
         self.error.set(None);
         self.work.set(ManagerWork::UpdatingMetadata);
         self.operation_note
-            .set(Some("正在更新本集字幕和分段信息…".into()));
+            .set(Some(format!("正在更新本集{}…", kind.label())));
+        let sponsor_server = self.shell.client.get().sponsor_endpoint();
         self.shell.load(
             self.update,
             Priority::Background,
-            move |_| service.update_play_info(&key),
+            move |_| {
+                if kind == UpdateKind::PlayInfo {
+                    service.update_play_info(&key).map(Some)
+                } else {
+                    service
+                        .refresh_entry(&key, kind, sponsor_server.as_ref())
+                        .map(|()| None)
+                }
+            },
             move |result| {
                 self.work.set(ManagerWork::Idle);
                 self.operation_note.set(Some(match result {
-                    Ok(saved) => format!(
+                    Ok(Some(saved)) => format!(
                         "本集已更新  ·  {} 条字幕轨道  ·  {} 个章节",
                         saved.subtitles, saved.chapters
                     ),
-                    Err(_) => "未能完整更新，请检查网络和下载账号后重试".to_owned(),
+                    Ok(None) => format!("已更新本集{}", kind.label()),
+                    Err(error) => {
+                        let detail = describe(&error);
+                        if detail.is_empty() {
+                            format!("{}更新失败，请检查网络和下载账号后重试", kind.label())
+                        } else {
+                            detail
+                        }
+                    }
                 }));
+                self.refresh();
+            },
+        );
+    }
+
+    pub(super) fn batch_update(self, keys: Vec<Key>, kind: UpdateKind) {
+        let Some(service) = self.service.get() else {
+            return;
+        };
+        if keys.is_empty() || !self.active.get_untracked() || self.work.get_untracked().is_busy() {
+            return;
+        }
+        self.stop_poll();
+        self.read.cancel();
+        self.error.set(None);
+        self.work.set(ManagerWork::UpdatingMetadata);
+        self.operation_note.set(Some(format!(
+            "正在批量更新{}（共 {} 项）…",
+            kind.label(),
+            keys.len()
+        )));
+        let sponsor_server = self.shell.client.get().sponsor_endpoint();
+        self.shell.load(
+            self.update,
+            Priority::Background,
+            move |_| service.refresh_entries(&keys, kind, sponsor_server.as_ref()),
+            move |result| {
+                self.work.set(ManagerWork::Idle);
+                self.operation_note.set(Some(match result {
+                    Ok(report) => format_batch_refresh(kind, report),
+                    Err(error) => describe(&error),
+                }));
+                self.exit_select();
                 self.refresh();
             },
         );
@@ -637,23 +797,29 @@ impl Manager {
         self.write.start(async move {
             let result = client
                 .write(move |_| match operation {
-                    Operation::ClearCompleted(keys) => {
-                        keys.iter().try_for_each(|key| service.remove(key))
-                    }
-                    Operation::Remove(key) => service.remove(&key),
-                    Operation::Pause(key) => service.pause(&key),
-                    Operation::Resume(key) => service.resume(&key),
-                    Operation::SetPaused(yes) => service.set_paused(yes),
-                    Operation::ClearPositions => service.clear_positions(),
+                    Operation::ClearCompleted(keys) => service.remove_many(&keys).map(Some),
+                    Operation::RemoveSelected(keys) => service.remove_many(&keys).map(Some),
+                    Operation::Remove(key) => service.remove(&key).map(|()| None),
+                    Operation::Pause(key) => service.pause(&key).map(|()| None),
+                    Operation::Resume(key) => service.resume(&key).map(|()| None),
+                    Operation::SetPaused(yes) => service.set_paused(yes).map(|()| None),
+                    Operation::ClearPositions => service.clear_positions().map(|()| None),
                 })
                 .await;
             self.work.set(ManagerWork::Idle);
             if matches!(self.modal.get_untracked(), ManagerModal::Confirm(_)) {
                 self.modal.set(ManagerModal::None);
             }
-            if result.is_err() {
-                self.operation_note
-                    .set(Some("操作未完成，请检查应用状态与剩余空间后重试".into()));
+            match result {
+                Ok(Some(report)) => {
+                    self.operation_note.set(Some(format_batch_delete(report)));
+                    self.exit_select();
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    self.operation_note
+                        .set(Some("操作未完成，请检查应用状态与剩余空间后重试".into()));
+                }
             }
             self.refresh();
         });
@@ -700,6 +866,10 @@ impl Manager {
         if self.work.get_untracked().is_busy() {
             return;
         }
+        if self.selecting.get_untracked() {
+            self.toggle_select(key);
+            return;
+        }
         let state = self.rows.with_untracked(|rows| {
             rows.iter()
                 .find(|row| row.key == key)
@@ -725,10 +895,26 @@ impl Manager {
             .set(ManagerModal::Confirm(Confirmation::Remove(key)));
     }
 
+    pub(super) fn confirm_batch_delete(self) {
+        if self.work.get_untracked().is_busy() {
+            return;
+        }
+        let keys = self.selected_keys();
+        if keys.is_empty() {
+            return;
+        }
+        self.confirm_action.set(false);
+        self.modal
+            .set(ManagerModal::Confirm(Confirmation::RemoveSelected(keys)));
+    }
+
     fn accept(self) {
         match self.modal.get_untracked() {
             ManagerModal::Confirm(Confirmation::ClearCompleted(keys)) => {
                 self.operate(Operation::ClearCompleted(keys))
+            }
+            ManagerModal::Confirm(Confirmation::RemoveSelected(keys)) => {
+                self.operate(Operation::RemoveSelected(keys))
             }
             ManagerModal::Confirm(Confirmation::Remove(key)) => {
                 self.operate(Operation::Remove(key))
@@ -752,7 +938,9 @@ impl Manager {
             ManagerModal::ActionMenu(_) => self.dismiss(),
             ManagerModal::Confirm(_) => self.modal.set(ManagerModal::None),
             ManagerModal::None => {
-                if self.filtered() {
+                if self.selecting.get_untracked() {
+                    self.exit_select();
+                } else if self.filtered() {
                     self.filter_by("");
                 } else {
                     self.stop_poll();
@@ -863,27 +1051,36 @@ impl Manager {
         let destructive = !matches!(confirmation, Confirmation::Resume);
         let (title, message, action) = match confirmation {
             Confirmation::ClearCompleted(_) => (
-                "清除已完成的下载？",
+                "清除已完成的下载？".to_owned(),
                 "将删除已完成的媒体文件和对应离线进度。此操作无法撤销。",
                 "清除",
             ),
+            Confirmation::RemoveSelected(keys) => (
+                format!("删除所选 {} 项离线任务？", keys.len()),
+                "已下载的媒体和相关离线数据会一并删除。此操作无法撤销。",
+                "删除",
+            ),
             Confirmation::Resume => (
-                "继续全部已暂停任务？",
-                "应用在前台时会依次继续下载，可能消耗流量。失败的任务需单独重试。",
+                "继续全部已暂停任务？".to_owned(),
+                if self.shell.background_download {
+                    "将依次继续下载，切到后台也可继续，可能消耗流量。失败的任务需单独重试。"
+                } else {
+                    "应用在前台时会依次继续下载，可能消耗流量。失败的任务需单独重试。"
+                },
                 "继续",
             ),
             Confirmation::ClearPositions => (
-                "清空离线播放进度？",
+                "清空离线播放进度？".to_owned(),
                 "会清空此设备所有离线音频和视频的进度。下载文件、账号观看历史和云端记录将保留。",
                 "清空",
             ),
             Confirmation::Remove(key) if key.kind == app_core::offline::Kind::Audio => (
-                "删除这条离线音频？",
+                "删除这条离线音频？".to_owned(),
                 "将删除音频文件和对应进度，保留同一分集的视频下载。此操作无法撤销。",
                 "删除",
             ),
             Confirmation::Remove(_) => (
-                "删除此离线视频？",
+                "删除此离线视频？".to_owned(),
                 "已下载的媒体和相关离线数据会一并删除。此操作无法撤销。",
                 "删除",
             ),
@@ -898,6 +1095,34 @@ impl Manager {
             move || !self.work.get().is_busy(),
             move |yes| self.finish_confirmation(yes),
         )
+    }
+}
+
+fn format_batch_refresh(kind: UpdateKind, report: BatchReport) -> String {
+    let label = kind.label();
+    let mut parts = Vec::new();
+    if report.succeeded > 0 {
+        parts.push(format!("已更新 {} 项{label}", report.succeeded));
+    }
+    if report.skipped > 0 {
+        parts.push(format!("跳过 {} 项", report.skipped));
+    }
+    if report.failed > 0 {
+        parts.push(format!("{} 项失败", report.failed));
+    }
+    if parts.is_empty() {
+        format!("没有可更新的{label}")
+    } else {
+        parts.join("，")
+    }
+}
+
+fn format_batch_delete(report: BatchReport) -> String {
+    match (report.succeeded, report.failed) {
+        (0, 0) => "没有删除离线任务".into(),
+        (ok, 0) => format!("已删除 {ok} 项离线任务"),
+        (0, fail) => format!("{fail} 项删除失败，请检查状态后重试"),
+        (ok, fail) => format!("已删除 {ok} 项，{fail} 项删除失败"),
     }
 }
 
@@ -1044,5 +1269,47 @@ mod tests {
         assert_eq!(rows::fraction(&item, false), 0.);
         item.progress.total = Some(100);
         assert_eq!(rows::fraction(&item, false), 1.);
+    }
+
+    #[test]
+    fn batch_reports_surface_partial_failures_and_skips() {
+        assert_eq!(
+            format_batch_refresh(
+                UpdateKind::Danmaku,
+                BatchReport {
+                    succeeded: 3,
+                    skipped: 0,
+                    failed: 1
+                }
+            ),
+            "已更新 3 项弹幕，1 项失败"
+        );
+        assert_eq!(
+            format_batch_refresh(
+                UpdateKind::PlayInfo,
+                BatchReport {
+                    succeeded: 2,
+                    skipped: 1,
+                    failed: 0
+                }
+            ),
+            "已更新 2 项字幕和分段信息，跳过 1 项"
+        );
+        assert_eq!(
+            format_batch_delete(BatchReport {
+                succeeded: 2,
+                skipped: 0,
+                failed: 1
+            }),
+            "已删除 2 项，1 项删除失败"
+        );
+        assert_eq!(
+            format_batch_delete(BatchReport {
+                succeeded: 4,
+                skipped: 0,
+                failed: 0
+            }),
+            "已删除 4 项离线任务"
+        );
     }
 }

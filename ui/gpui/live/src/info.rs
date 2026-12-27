@@ -189,9 +189,8 @@ impl LiveView {
     fn room_more_button(&self, cx: &Context<Self>) -> impl IntoElement {
         let view = cx.weak_entity();
         let address = self.url();
-        room_tool_button("live-room-more", "more-horiz", "更多操作").dropdown_menu_with_anchor(
-            Anchor::TopCenter,
-            move |menu, _, _| {
+        ui::player::detail_tool_button("live-room-more", "more-horiz", "更多操作")
+            .dropdown_menu_with_anchor(Anchor::TopCenter, move |menu, _, _| {
                 let address = address.clone();
                 let view = view.clone();
                 menu.item(PopupMenuItem::new("重新连接").on_click(move |_, window, cx| {
@@ -202,8 +201,7 @@ impl LiveView {
                         cx.open_url(&address);
                     },
                 ))
-            },
-        )
+            })
     }
 
     pub(super) fn anchor_name(&self) -> Option<&str> {
@@ -335,7 +333,7 @@ impl LiveView {
         let card = self.room_share_card();
         let address = card.url.clone();
         let text = format!("{}\n{}", card.title, card.url);
-        room_tool_button("live-share", "share-ios", "分享").dropdown_menu_with_anchor(
+        ui::player::detail_tool_button("live-share", "share-ios", "分享").dropdown_menu_with_anchor(
             Anchor::TopCenter,
             move |menu, _, _| {
                 let address = address.clone();
@@ -361,25 +359,12 @@ impl LiveView {
     }
 }
 
-fn room_tool_button(id: &'static str, icon: &'static str, label: &'static str) -> Button {
-    Button::new(id)
-        .ghost()
-        .small()
-        .size(ui::rem(28.))
-        .p_0()
-        .rounded(px(6.))
-        .flex_none()
-        .child(Icon::empty().path(format!("iconoir/{icon}.svg")).size(ui::rem(18.)))
-        .tooltip(label)
-        .accessibility_label(label)
-}
-
 pub(super) fn action_button(id: &'static str) -> Button {
     Button::new(id)
         .ghost()
         .small()
         .h(ui::rem(ACTION_HEIGHT))
-        .rounded_full()
+        .rounded(px(ui::CONTROL_RADIUS_PX))
         .px_2()
         .text_sm()
 }

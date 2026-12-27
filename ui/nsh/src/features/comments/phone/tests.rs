@@ -367,3 +367,207 @@ fn discussion_epoch_gate_tracks_rapid_account_switches_and_never_swallows_reload
     }
     Ok(())
 }
+
+#[component]
+fn RichCommentInteractionsFixture() -> impl IntoElement {
+    with_shell(|shell| {
+        let mut video = video();
+        video.owner_id = Some(NonZeroU64::new(10).unwrap());
+        let topic = Topic::phone_video(&video).unwrap();
+        let d = Discussion::new(shell, Some(topic), Links::new(shell, true, || {}));
+        let panel = element_ref();
+        let login_hits = signal(0usize);
+
+        let mut own = item();
+        own.id = NonZeroU64::new(101).unwrap();
+        own.author.id = Some(NonZeroU64::new(10).unwrap());
+        own.author.name = "作者本人".into();
+        own.message = "自己的评论".into();
+
+        let mut other = item();
+        other.id = NonZeroU64::new(102).unwrap();
+        other.author.id = Some(NonZeroU64::new(20).unwrap());
+        other.author.name = "路人评论者".into();
+        other.message = "路人评论内容".into();
+
+        shell.load(
+            Task::new(),
+            Priority::Interactive,
+            move |app| topic.bind(app, Some(Identity::Saved(NonZeroU64::new(10).unwrap()))),
+            move |result| {
+                d.bound.set(Some(result.unwrap()));
+                d.total.set(Some(2));
+                d.rows
+                    .set(vec![Arc::new(own.clone()), Arc::new(other.clone())]);
+            },
+        );
+
+        on_host_event("giligili.seedEmotes", move |_| {
+            d.phone
+                .emotes
+                .set(Some(Ok(Arc::new(app_core::comments::EmotePanel::new(
+                    vec![
+                        app_core::comments::EmotePackage {
+                            name: "小黄脸".into(),
+                            cover: None,
+                            items: vec![app_core::comments::EmoteChoice::Text("[doge]".into())],
+                        },
+                        app_core::comments::EmotePackage {
+                            name: "颜文字".into(),
+                            cover: None,
+                            items: vec![app_core::comments::EmoteChoice::Text("(⌒▽⌒)".into())],
+                        },
+                    ],
+                )))));
+        });
+        on_host_event("giligili.seedMention", move |_| {
+            d.phone
+                .main
+                .mention_results
+                .set(vec![app_core::dynamics::Person {
+                    id: NonZeroU64::new(88).unwrap(),
+                    name: "测试好友".into(),
+                    avatar: None,
+                }]);
+            d.phone.main.mentions_open.set(true);
+        });
+        on_host_event("giligili.seedAttachment", move |_| {
+            d.phone.main.pictures.set(vec![app_core::comments::Picture {
+                url: "https://i0.hdslb.com/bfs/new_dyn/demo.png".into(),
+                width: 200,
+                height: 200,
+                motion: None,
+            }]);
+            d.phone.main.sync_attachments();
+        });
+        on_host_event("giligili.applyPin", move |_| {
+            d.changed(&mobile_client::replies::Change::Pinned {
+                id: NonZeroU64::new(102).unwrap(),
+                pinned: true,
+            });
+        });
+        on_host_event("giligili.applyDelete", move |_| {
+            d.changed(&mobile_client::replies::Change::Deleted {
+                id: NonZeroU64::new(101).unwrap(),
+                root: None,
+            });
+        });
+        on_host_event("giligili.applyReport", move |_| {
+            d.changed(&mobile_client::replies::Change::Reported {
+                id: NonZeroU64::new(102).unwrap(),
+            });
+        });
+
+        view()
+            .size_full()
+            .child(text(move || format!("login:{}", login_hits.get())))
+            .child(text(move || {
+                format!("draft:[{}]", d.phone.main.field.text.get())
+            }))
+            .child(text(move || {
+                format!(
+                    "mentions:{}",
+                    d.phone.main.mentions.with(std::collections::BTreeMap::len)
+                )
+            }))
+            .child(d.phone_view(
+                panel,
+                |_| false,
+                |_| {},
+                move || login_hits.update(|n| *n += 1),
+            ))
+            .child(d.phone_replies(panel, move || login_hits.update(|n| *n += 1)))
+            .child(d.links.layer())
+    })
+}
+
+#[test]
+fn composer_tools_and_comment_management_actions_work_end_to_end() -> Result<(), String> {
+    let private = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let dir = private.path();
+    let root = windowed_root::<RichCommentInteractionsFixture>().capabilities_json(
+        r#"{"host":["giligili.environment","giligili.getEnvironment","giligili.codecs","giligili.seedEmotes","giligili.seedMention","giligili.seedAttachment","giligili.applyPin","giligili.applyDelete","giligili.applyReport"]}"#,
+    );
+    let mut cfg = EngineConfig::new(root);
+    cfg.environment.os = Os::Android;
+    cfg.viewport = Size {
+        width: px(390.),
+        height: px(760.),
+    };
+    cfg.support_dir = Some(dir.join("runtime"));
+    cfg.data_dir = Some(dir.join("state"));
+    cfg.host
+        .send(
+            "giligili.environment",
+            json!({
+                "tv": false,
+                "smallest_width_dp": 390,
+                "secure_storage": false,
+                "files": crate::fixture_storage().join("files"),
+                "cache": crate::fixture_storage().join("cache")
+            }),
+        )
+        .map_err(|_| "launch")?;
+    cfg.host
+        .handle("giligili.codecs", |call| call.resolve(json!(["video/avc"])));
+    let mut ui = Headless::start(cfg).map_err(|e| e.to_string())?;
+    ui.first_render()?;
+    ui.wait_for_within("id:comment-more-101", Duration::from_secs(5))?;
+
+    ui.send_host_event("giligili.seedEmotes", json!(true))?;
+    ui.send_host_event("giligili.seedAttachment", json!(true))?;
+    ui.wait_for("id:comment-attachment-0")?;
+    assert!(!ui.screen().accessibility_state("id:comment-send")?.disabled);
+    ui.press("id:comment-emote-btn")?;
+    ui.wait_for("id:comment-emote-panel")?;
+    ui.press("id:comment-emote-tab-1")?;
+    ui.press("id:comment-emote-item-0")?;
+    assert!(ui.shows("draft:[(⌒▽⌒)]"));
+    ui.press("id:comment-emote-btn")?;
+    ui.send_host_event("giligili.seedMention", json!(true))?;
+    ui.wait_for("id:comment-mention-item-0")?;
+    ui.press("id:comment-mention-item-0")?;
+    assert!(ui.shows("draft:[(⌒▽⌒)@测试好友 ]"));
+    assert!(ui.shows("mentions:1"));
+    ui.press("id:comment-attachment-remove-0")?;
+    assert!(ui.screen().id("id:comment-attachment-0").is_err());
+
+    ui.press("id:comment-more-101")?;
+    ui.wait_for("text:置顶评论")?;
+    assert!(ui.shows("删除评论"));
+    assert!(!ui.shows("举报评论"));
+    assert!(!ui.shows("屏蔽该作者"));
+    ui.press("text:删除评论")?;
+    ui.wait_for("id:comment-delete-dialog")?;
+    ui.press("text:取消")?;
+    assert!(ui.screen().id("id:comment-delete-dialog").is_err());
+    ui.send_host_event("giligili.applyDelete", json!(true))?;
+    assert!(ui.shows("已删除评论"));
+    assert!(ui.screen().id("id:comment-more-101").is_err());
+
+    ui.press("id:comment-more-102")?;
+    ui.wait_for("text:举报评论")?;
+    assert!(ui.shows("置顶评论"));
+    assert!(ui.shows("屏蔽该作者"));
+    ui.press("text:举报评论")?;
+    ui.wait_for("id:comment-report-sheet")?;
+    ui.press("id:comment-report-reason-0")?;
+    ui.press("id:comment-report-submit")?;
+    assert!(ui.shows("请填写举报说明。"));
+    ui.send_host_event("giligili.applyReport", json!(true))?;
+    assert!(ui.screen().id("id:comment-report-sheet").is_err());
+    assert!(ui.shows("举报已提交"));
+
+    ui.send_host_event("giligili.applyPin", json!(true))?;
+    assert!(ui.shows("已置顶评论"));
+    ui.press("id:comment-more-102")?;
+    ui.wait_for("text:取消置顶")?;
+
+    ui.press("text:屏蔽该作者")?;
+    ui.wait_for_within(
+        "text:已屏蔽 路人评论者，其评论将不再显示",
+        Duration::from_secs(3),
+    )?;
+    assert!(ui.screen().id("id:comment-more-102").is_err());
+    Ok(())
+}

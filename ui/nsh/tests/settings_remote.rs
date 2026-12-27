@@ -5,26 +5,42 @@ use common::*;
 fn remote_moves_between_the_toolbar_groups_and_an_anchored_choice() -> Result<(), String> {
     let (_root, mut ui) = guest_with_device(true, false, true, false, None)?;
     ui.wait_for("id:rail-settings")?;
+    assert!(ui.screen().id("id:rail-notifications").is_err());
     ui.press("id:rail-settings")?;
     ui.wait_for("id:settings-autoplay")?;
-    for step in ["up", "up", "left", "down", "down", "ok"] {
+    assert!(ui.screen().id("id:settings-sponsor").is_err());
+    for step in ["up", "up", "left", "down", "ok"] {
         key(&mut ui, step)?;
     }
     ui.wait_for("id:choice-panel")?;
+    assert!(ui.shows("标准") && ui.shows("大") && ui.shows("超大"));
+    assert!(ui.screen().id("id:settings-density").is_err());
+    assert!(ui.screen().id("id:settings-theme-mode").is_err());
     key(&mut ui, "back")?;
     assert!(
         ui.screen()
-            .accessibility_state("id:settings-density")?
+            .accessibility_state("id:settings-text-size")?
             .selected
     );
-    for step in ["left", "right", "down", "right", "down"] {
+    for step in ["down", "ok"] {
+        key(&mut ui, step)?;
+    }
+    ui.wait_for("id:navigation-picker")?;
+    key(&mut ui, "back")?;
+    assert!(
+        ui.screen()
+            .accessibility_state("id:settings-home-start")?
+            .selected
+    );
+    for step in ["up", "up", "right", "down", "right", "down"] {
         key(&mut ui, step)?;
     }
     ui.wait_for("id:settings-danmaku")?;
+    assert!(ui.screen().id("id:settings-comment-rules").is_err());
     for _ in 0..5 {
         key(&mut ui, "pageDown")?;
     }
-    let last = "id:settings-dm-colored";
+    let last = "id:settings-dm-advanced";
     ui.wait_until(
         "last visible switch",
         std::time::Duration::from_secs(3),
@@ -48,27 +64,19 @@ fn remote_moves_between_the_toolbar_groups_and_an_anchored_choice() -> Result<()
             .accessibility_state("id:settings-shortcuts")?
             .selected
     );
-    for step in ["left", "left", "left", "left", "ok", "ok"] {
+    for step in ["up", "right", "down"] {
         key(&mut ui, step)?;
     }
-    ui.wait_for("id:navigation-settings")?;
-    for step in ["down", "down", "down", "ok", "down", "down", "ok"] {
-        key(&mut ui, step)?;
-    }
-    ui.wait_for("text:已保存")?;
+    ui.wait_for("id:settings-backup")?;
+    assert!(ui.screen().id("id:settings-cdn").is_err());
+    assert!(ui.screen().id("id:settings-network").is_err());
+    ui.press("id:settings-backup")?;
+    ui.wait_for("id:tv-webdav-summary")?;
+    assert!(ui.screen().id("id:settings-webdav-restore").is_ok());
+    assert!(ui.screen().id("id:settings-webdav-upload").is_err());
     key(&mut ui, "back")?;
     key(&mut ui, "back")?;
     ui.wait_for("id:side-rail")?;
-    assert_eq!(
-        ui.screen()
-            .layout("id:side-rail")?
-            .ok_or("rail")?
-            .bounds
-            .size
-            .width
-            .0,
-        156.
-    );
     ui.press("id:rail-settings")?;
     ui.wait_for("id:settings-autoplay")?;
     let rail = ui.screen().layout("id:side-rail")?.ok_or("rail")?.bounds;

@@ -16,9 +16,13 @@ pub enum Pressure {
 
 #[cfg(target_os = "macos")]
 pub fn gpu_elevated(elevated: bool) -> bool {
-    use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
+    use objc2_metal::{MTLCopyAllDevices, MTLCreateSystemDefaultDevice, MTLDevice};
 
-    let Some(device) = MTLCreateSystemDefaultDevice() else {
+    let Some(device) = MTLCopyAllDevices()
+        .iter()
+        .min_by_key(|device| (device.isRemovable(), !device.isLowPower()))
+        .or_else(|| MTLCreateSystemDefaultDevice())
+    else {
         return false;
     };
     let limit = device.recommendedMaxWorkingSetSize();

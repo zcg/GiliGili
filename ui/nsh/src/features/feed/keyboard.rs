@@ -3,7 +3,7 @@ use ui_model::shortcuts::Shortcut;
 
 impl Browser {
     pub(super) fn listen_for_shortcuts(self) {
-        on_host_event("giligili.shortcut", move |e| {
+        self.shell.on_shortcut(move |key| {
             if self.detail.is_open_untracked()
                 || self.gallery.visible()
                 || self.search.get_untracked()
@@ -13,9 +13,6 @@ impl Browser {
                 return;
             }
             self.confirm.cancel();
-            let Some(key) = e.as_str() else {
-                return;
-            };
             if key == "alt-right"
                 && self.shell.family == UiFamily::LargeScreen
                 && self.sheet.get_untracked().is_none()

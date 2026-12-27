@@ -4,6 +4,7 @@
 //! benchmark links the same routines without loading NSH or application state.
 use danmaku_core::motion::{Mode, Planner, Viewport};
 
+pub mod advanced;
 #[cfg(any(test, target_os = "android", target_os = "ios", target_os = "tvos"))]
 pub mod picture;
 pub mod subjects;
@@ -91,7 +92,7 @@ const MAX_COUNT: usize = HEADER + 800 * STRIDE;
 
 #[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
 fn valid_size(n: usize) -> bool {
-    placement_size(n) || subjects::valid_size(n)
+    placement_size(n) || subjects::valid_size(n) || advanced::valid_size(n)
 }
 
 fn placement_size(n: usize) -> bool {
@@ -105,6 +106,9 @@ fn placement_size(n: usize) -> bool {
 pub fn plan(values: &mut [f64]) -> bool {
     if matches!(values.first(), Some(3. | 4.)) {
         return subjects::plan(values);
+    }
+    if matches!(values.first(), Some(&v) if v == advanced::VERSION) {
+        return advanced::plan(values);
     }
     if !placement_size(values.len()) || values[0] != 1. {
         return false;

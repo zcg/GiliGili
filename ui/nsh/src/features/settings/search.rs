@@ -20,42 +20,58 @@ impl Hit {
         }
     }
 
-    fn matches(self, query: &str, input: InputMode) -> bool {
+    fn matches(self, query: &str, input: InputMode, keyboard_navigation: bool) -> bool {
         let aliases = match self.setting {
             Setting::More(Detail::Navigation) => "启动页 首页 导航栏 侧栏宽度",
             Setting::More(Detail::Sponsor) => "社区 片段 空降助手 赞助 推广 跳过 标记",
+            Setting::SponsorUserId
+            | Setting::SponsorCopyUserId
+            | Setting::SponsorRegenerateUserId => "空降助手 SponsorBlock 私人用户 ID 提交 投票",
             Setting::Rules => "正则 关键词 UID 用户 黑名单",
             Setting::More(Detail::Blacklist) => "本机 仅在搜索中屏蔽 平台 黑名单 UID UP 主",
             Setting::AddBlock(_) => "添加 UID 用户",
             Setting::More(Detail::Cloud) => "哔哩哔哩 B站 弹幕屏蔽 同步 云端",
-            Setting::More(Detail::Diagnostics) => "关于 系统 环境 设备 版本 解码器",
+            Setting::More(Detail::Diagnostics) => {
+                "关于 系统 环境 设备 版本 解码器 运行日志 错误日志"
+            }
+            Setting::ErrorLog | Setting::ClearErrorLog => {
+                "运行日志 错误日志 诊断 排查 查看 复制 清理"
+            }
+            Setting::ClearAllData => "清除全部数据 重置全部 清空 账号 历史 偏好 壁纸 字体 离线下载",
             Setting::Feedback | Setting::Repository => "GitHub 项目主页 仓库 问题反馈",
             Setting::Proxy => "SOCKS5 SOCKS5H HTTP 直连",
             Setting::More(Detail::Cdn) => "播放线路 CDN 网络 速度 节点 延迟 速率",
             Setting::CacheUsage => "缓存用量 占用 大小 空间",
             Setting::OfflineMedia => "离线缓存 占用 大小 空间 下载管理 清空播放进度",
+            Setting::ClearOfflineFiles => "离线缓存 残留 清理 本地文件 空间",
             Setting::WifiOnlyDownload => "无线 流量 移动网络 蜂窝 离线下载 WiFi 仅Wi-Fi",
             Setting::LocalHistory => "管理 清空观看记录 历史 续播进度",
             Setting::ClearSearch => "清空搜索历史 删除记录",
-            Setting::Remember => "启动 开启 无痕模式 隐私 本次不记 始终不记",
+            Setting::Remember => "启动 开启 无痕模式 隐私 暂停 不记 本次不记 始终不记",
             Setting::WatchSync => "历史 跨端 云端 续播 记录",
+            Setting::WatchLaterAutoRemove => "稍后再看 待看 自动移出 播完 列表",
             Setting::More(Detail::Badges) | Setting::Badge(_) => "消息 未读 红点 标记 计数",
-            Setting::ManageAccounts => "登录 用途 游客",
+            Setting::ManageAccounts => "登录 家庭成员 切换 游客",
             Setting::More(Detail::Video) => "视频过滤规则 屏蔽 用户名 UP主 作者 正则",
             Setting::Filter(mobile_client::preferences::feed::TextField::Owners)
             | Setting::Filter(mobile_client::preferences::feed::TextField::Rule(
                 app_core::feed::preferences::FilterField::OwnerPattern,
             )) => "用户名 作者 UP主 UP 主 正则 关键词 屏蔽 过滤",
             Setting::Quality => "分辨率 HDR 4K 8K 杜比",
+            Setting::CellularQuality => "移动网络 蜂窝 流量 4G 5G 清晰度 分辨率",
             Setting::AudioQualityChoice => "Hi-Res 杜比 声音 比特率 kbps",
             Setting::PreferredCodec => "解码 HEVC AVC AV1 H264 H265",
+            Setting::HardwareDecode => "硬解 软解 兼容硬解 解码方式 GPU CPU 硬件加速",
+            Setting::SuperResolution => "超分 Anime4K 番剧 通用增强 画质 FSRCNNX ArtCNN",
             Setting::CheckVisibility => "评论 回复 发布后防吞检测",
             Setting::VolumeBalance => "响度 音量增益",
+            Setting::AudioDelay => "音频延迟 唇音同步 回音壁 蓝牙 音响 毫秒 audio delay sync ms",
             Setting::DragCaptions => "拖拽字幕 字幕位置",
             Setting::ProgressStyle => "底部进度条 细线 隐藏",
             Setting::EnterFullscreen => "默认全屏 自动全屏",
             Setting::VodDuration | Setting::LiveDuration => "预读时间 网络卡顿",
             Setting::VodSize | Setting::LiveSize => "缓冲区 内存",
+            Setting::ResetBuffers => "恢复默认 重置 缓冲",
             Setting::Hold => "加速",
             Setting::PauseDisconnect => "耳机 拔出 蓝牙 音频输出",
             Setting::SystemControls => "锁屏标题 通知 控制中心 耳机 媒体键",
@@ -71,7 +87,8 @@ impl Hit {
             Setting::NightTheme => "OLED 黑色 松林",
             Setting::DayTheme => "薄荷 暖白 冰川蓝",
             Setting::AccentColor => "主题色 颜色 配色",
-            Setting::FontSize => "字号 缩放 字体",
+            Setting::Navigation => "启动页 首页 默认页",
+            Setting::FontSize => "字号 缩放 字体 标准 大 超大",
             Setting::CardWidth(_) => "自定义 密度 列数 布局 网格",
             Setting::Shortcuts => "快捷键 速查 键盘 键位 帮助",
             _ => "",
@@ -81,7 +98,7 @@ impl Hit {
             self.location(),
             self.page.title(),
             self.setting.title(),
-            self.setting.description(input)
+            self.setting.description(input, keyboard_navigation)
         )
         .to_lowercase();
         query.split_whitespace().all(|word| keys.contains(word))
@@ -124,10 +141,11 @@ impl Editor {
         let mut seen = std::collections::HashSet::new();
         let mut pages = Vec::new();
         for section in Section::ALL {
-            if section.tabs().is_empty() {
+            let tabs = self.section_tabs(section);
+            if tabs.is_empty() {
                 pages.push(Category::from(section.target(Default::default())));
             } else {
-                pages.extend(section.tabs().iter().copied().map(Category::from));
+                pages.extend(tabs.iter().copied().map(Category::from));
             }
         }
         let mut i = 0;
@@ -152,7 +170,10 @@ impl Editor {
                         group,
                         setting,
                     };
-                    if (q.is_empty() || hit.matches(&q, ctx.input)) && seen.insert(setting.id()) {
+                    if (q.is_empty()
+                        || hit.matches(&q, ctx.input, ctx.supports_keyboard_navigation()))
+                        && seen.insert(setting.id())
+                    {
                         hits.push(hit);
                     }
                 }

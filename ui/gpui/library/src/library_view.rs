@@ -6,7 +6,7 @@ use std::{collections::BTreeSet, num::NonZeroU64};
 
 use app_core::{
     Application, RequestError,
-    accounts::Purpose,
+    accounts::{Identity, Purpose},
     links::LinkTarget,
     list::{Cursor, HistoryCategory, List, ListItem, ListKey, ListPage, Progress, WatchLaterQuery},
 };
@@ -28,13 +28,44 @@ pub enum LibraryList {
     WatchLater,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum HistoryFilter {
+    Local,
+    Cloud(Option<HistoryCategory>),
+}
+
+impl HistoryFilter {
+    fn initial(cx: &App) -> Self {
+        if cx.global::<ui_core::services::CurrentSettings>().0.watch_sync_enabled() {
+            Self::Cloud(None)
+        } else {
+            Self::Local
+        }
+    }
+
+    fn local_identity(&self, uid: Option<NonZeroU64>) -> Option<Identity> {
+        match uid {
+            None => Some(Identity::Guest),
+            Some(uid) if *self == Self::Local => Some(Identity::Saved(uid)),
+            Some(_) => None,
+        }
+    }
+
+    fn category(&self) -> Option<&HistoryCategory> {
+        match self {
+            Self::Local => None,
+            Self::Cloud(category) => category.as_ref(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct LibraryVisit {
     list: LibraryList,
     input: String,
     keyword: String,
     watch_later: WatchLaterQuery,
-    history: Option<(NonZeroU64, HistoryCategory)>,
+    history: Option<(NonZeroU64, HistoryFilter)>,
     layout: MediaLayout,
 }
 
@@ -237,7 +268,7 @@ pub struct LibraryView {
     _watch_sync_events: Option<Subscription>,
     keyword: String,
     watch_later: WatchLaterQuery,
-    history_category: Option<HistoryCategory>,
+    history_filter: HistoryFilter,
     history_categories: Vec<HistoryCategory>,
     account: Option<LibraryAccount>,
     account_revision: u64,
@@ -308,7 +339,7 @@ impl LibraryView {
             _watch_sync_events,
             keyword,
             watch_later,
-            history_category: history.map(|(_, category)| category),
+            history_filter: history.map_or_else(|| HistoryFilter::initial(cx), |(_, filter)| filter),
             history_categories: Vec::new(),
             account: None,
             contents: ContentsState::Idle,
@@ -338,7 +369,7 @@ impl LibraryView {
     pub fn session_offset(&self) -> f32 {
         if self.keyword.is_empty()
             && self.watch_later == WatchLaterQuery::default()
-            && self.history_category.is_none()
+            && self.history_filter.category().is_none()
         {
             self.scroll.offset().y.into()
         } else {
@@ -360,8 +391,8 @@ impl LibraryView {
             history: self
                 .account
                 .as_ref()
-                .zip(self.history_category.clone())
-                .map(|(account, category)| (account.uid, category)),
+                .filter(|_| matches!(self.list, LibraryList::History))
+                .map(|account| (account.uid, self.history_filter.clone())),
         }
     }
 
@@ -396,7 +427,7 @@ impl LibraryView {
         } else if !self.actions.working()
             && !self.contents.is_revalidating()
             && self.entries().is_some()
-            && (self.local_history()
+            && (self.local_history().is_some()
                 || self.last_checked.elapsed() >= app_core::snapshots::LIBRARY_FRESH
                 || history
                     && self.account.as_ref().is_some_and(|account| {
@@ -476,7 +507,8 @@ impl LibraryView {
 
         let api = ui_core::services::application(cx);
         let watch_later = self.watch_later;
-        let category = self.history_category.clone();
+        let filter = self.history_filter.clone();
+        let initial = HistoryFilter::initial(cx);
         let keyword = self.keyword.clone();
         let removed = removed.to_vec();
         let cacheable = removed.is_empty();
@@ -485,17 +517,16 @@ impl LibraryView {
                 .background_executor()
                 .spawn_read(Priority::page(keep), async move {
                     account(&api, list.purpose()).map(|account| {
-                        if account.is_none() && matches!(list, LibraryList::History) {
-                            return Some((
-                                None,
-                                local_page(&api, &keyword, None).map(|page| (page, false)),
-                            ));
+                        let uid = account.as_ref().map(|account| account.uid);
+                        let filter = if uid == previous { filter } else { initial };
+                        if matches!(list, LibraryList::History)
+                            && let Some(identity) = filter.local_identity(uid)
+                        {
+                            let page = local_page(&api, identity, &keyword, None);
+                            return Some((account, filter, page.map(|page| (page, false))));
                         }
                         account.map(|account| {
-                            let source = list.source(
-                                category.as_ref().filter(|_| previous == Some(account.uid)),
-                                watch_later,
-                            );
+                            let source = list.source(filter.category(), watch_later);
                             let page = if cacheable {
                                 api.library_first_page(
                                     source,
@@ -509,7 +540,7 @@ impl LibraryView {
                                     .content_list(source, &keyword, None, &account.cookie)
                                     .map(|page| (page, false))
                             };
-                            (Some(account), page)
+                            (Some(account), filter, page)
                         })
                     })
                 })
@@ -523,15 +554,15 @@ impl LibraryView {
                     .as_ref()
                     .ok()
                     .and_then(Option::as_ref)
-                    .and_then(|(account, _)| account.as_ref().map(|a| a.uid));
+                    .and_then(|(account, _, _)| account.as_ref().map(|a| a.uid));
                 if current != previous {
-                    view.history_category = None;
                     view.history_categories.clear();
                     view.selection = None;
                 }
                 let mut revalidate = false;
                 view.contents = match result {
-                    Ok(Some((account, page))) => {
+                    Ok(Some((account, filter, page))) => {
+                        view.history_filter = filter;
                         view.account = account;
                         if keep && current == previous && removed.is_empty() {
                             if matches!(
@@ -596,8 +627,13 @@ impl LibraryView {
         cx.notify();
     }
 
-    fn local_history(&self) -> bool {
-        matches!(self.list, LibraryList::History) && self.account.is_none() && self.entries().is_some()
+    fn local_history(&self) -> Option<Identity> {
+        if !matches!(self.list, LibraryList::History) {
+            return None;
+        }
+        self.entries()?;
+        self.history_filter
+            .local_identity(self.account.as_ref().map(|account| account.uid))
     }
 
     fn entries(&self) -> Option<&Entries> {
@@ -618,6 +654,7 @@ impl LibraryView {
         {
             return;
         }
+        let local = self.local_history();
         let ContentsState::Ready { contents: Contents::Entries(entries), .. } = &mut self.contents
         else {
             return;
@@ -630,19 +667,21 @@ impl LibraryView {
         let api = ui_core::services::application(cx);
         let list = self.list;
         let watch_later = self.watch_later;
-        let category = self.history_category.clone();
+        let category = self.history_filter.category().cloned();
         let keyword = self.keyword.clone();
         let cookie = self.account.as_ref().map(|a| a.cookie.clone());
         let task = cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
                 .spawn_read(Priority::Background, async move {
-                    let Some(cookie) = cookie else {
+                    if let Some(identity) = local {
                         let Cursor::Local(before) = request_cursor else {
                             return Err(RequestError::Unavailable("本机分页位置无效".into()));
                         };
-                        return local_page(&api, &keyword, Some(before));
-                    };
+                        return local_page(&api, identity, &keyword, Some(before));
+                    }
+                    let cookie =
+                        cookie.ok_or_else(|| RequestError::SignIn("请重新登录此账号。".into()))?;
                     api.library().content_list(
                         list.source(category.as_ref(), watch_later),
                         &keyword,
@@ -687,12 +726,13 @@ impl LibraryView {
 
 fn local_page(
     api: &Application,
+    identity: Identity,
     keyword: &str,
     before: Option<NonZeroU64>,
 ) -> Result<ListPage, RequestError> {
     api.history()
         .map_err(RequestError::Unavailable)?
-        .guest_history(keyword, before)
+        .local_history(identity, keyword, before)
         .map_err(|_| RequestError::Unavailable("无法读取本机观看记录".into()))
 }
 
@@ -799,10 +839,35 @@ mod tests {
     }
 
     #[test]
-    fn guest_history_opens_from_preview_and_full_list_with_progress() {
+    fn history_defaults_to_the_recording_source_and_keeps_guests_local() {
+        let app = TestAppContext::build(TestDispatcher::new(0), None);
+        app.update(|cx| {
+            let uid = NonZeroU64::MIN;
+            for enabled in [false, true] {
+                cx.set_global(CurrentSettings(ui_core::preferences::Settings {
+                    watch_sync_enabled: Some(enabled),
+                    ..Default::default()
+                }));
+                let filter = HistoryFilter::initial(cx);
+                assert_eq!(filter.local_identity(None), Some(Identity::Guest));
+                assert_eq!(filter.local_identity(Some(uid)), (!enabled).then_some(Identity::Saved(uid)));
+            }
+        });
+    }
+
+    #[test]
+    fn local_history_opens_from_preview_and_full_list_with_progress() {
+        check_history_open("https://www.bilibili.com/video/BV1xx411c7mD?p=2&t=18", Identity::Guest);
+        check_history_open(
+            "https://www.bilibili.com/bangumi/play/ep42?start_progress=18000",
+            Identity::Saved(NonZeroU64::MIN),
+        );
+    }
+
+    fn check_history_open(url: &str, identity: Identity) {
         use std::{cell::RefCell, rc::Rc};
 
-        let target = LinkTarget::parse("https://www.bilibili.com/video/BV1xx411c7mD?p=2&t=18").unwrap();
+        let target = LinkTarget::parse(url).unwrap();
         let progress = Some(Progress::Elapsed(Duration::from_secs(18)));
         for layout in [None, Some(MediaLayout::Grid), Some(MediaLayout::List)] {
             let mut app = library_app(Incognito::Off);
@@ -814,6 +879,13 @@ mod tests {
                     let mut visit = LibraryVisit::new(list);
                     visit.layout = layout.unwrap_or_default();
                     let mut view = LibraryView::new(visit, layout.is_none(), window, cx);
+                    if let Identity::Saved(uid) = identity {
+                        view.account = Some(LibraryAccount {
+                            uid,
+                            cookie: HeaderValue::from_static(""),
+                            csrf: None,
+                        });
+                    }
                     let mut page = page(1..=1, 0);
                     let item = &mut page.items[0];
                     item.title = "BV1xx411c7mD".into();
@@ -833,6 +905,7 @@ mod tests {
                     };
                     view
                 });
+                assert_eq!(view.read(cx).local_history(), Some(identity));
                 let events = opened.clone();
                 cx.subscribe(&view, move |_, _, event, _| {
                     if let LibraryEvent::Open { target, progress, .. } = event {

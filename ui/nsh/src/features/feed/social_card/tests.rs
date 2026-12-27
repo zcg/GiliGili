@@ -29,6 +29,13 @@ fn sample() -> PostPreview {
         stats: Default::default(),
         commercial: false,
         folded: None,
+        pinned: false,
+        private: false,
+        owned: false,
+        topic: None,
+        vote: None,
+        reservation: None,
+        post: None,
     }
 }
 
@@ -247,5 +254,72 @@ fn desktop_attachment_and_author_are_distinct_targets() -> Result<(), String> {
             .0
             < 300.
     );
+    Ok(())
+}
+
+#[component]
+fn InteractiveDynamicCardFixture() -> impl IntoElement {
+    let ctx = crate::policy::reactive_context(
+        crate::policy::DeviceKind::Handheld,
+        signal(false),
+        Some(412.),
+    );
+    let selected = signal("none");
+    let activate = move |action| {
+        selected.set(match action {
+            Action::Like => "liked",
+            Action::Repost => "reposted",
+            Action::Menu => "menu",
+            Action::Vote(..) => "vote",
+            Action::Reservation(..) => "reservation",
+            _ => "other",
+        });
+    };
+    let mut post = sample();
+    post.pinned = true;
+    post.vote = Some((NonZeroU64::new(11).unwrap(), Some("选择封面".into())));
+    post.reservation = Some(app_core::dynamics::Reservation {
+        id: NonZeroU64::new(22).unwrap(),
+        title: "新品发布会".into(),
+        time: Some("明晚 19:00".into()),
+        participation: Some("520 人预约".into()),
+        total: Some(520),
+        control: app_core::dynamics::ReservationControl::Toggle(
+            app_core::dynamics::ReservationToggle {
+                status: 0,
+                checked_status: 1,
+                check_label: "已预约".into(),
+                uncheck_label: "预约".into(),
+            },
+        ),
+    });
+    view()
+        .size_full()
+        .p(px(12.))
+        .gap(px(8.))
+        .child(text(move || selected.get()))
+        .child(post_view(ctx, "0", &post, activate))
+        .child(inline_attachments("0", &post, false, activate))
+}
+
+#[test]
+fn social_card_exposes_pinned_badge_vote_reservation_and_more_actions() -> Result<(), String> {
+    let mut cfg = EngineConfig::new(windowed_root::<InteractiveDynamicCardFixture>());
+    cfg.environment.os = Os::Android;
+    cfg.viewport = Size {
+        width: px(412.),
+        height: px(900.),
+    };
+    let mut ui = Headless::start(cfg).map_err(|e| e.to_string())?;
+    ui.first_render()?;
+    assert!(ui.screen().texts().iter().any(|text| text.contains("置顶")));
+    assert!(ui.shows("选择封面"));
+    assert!(ui.shows("新品发布会"));
+    ui.press("id:dynamic-vote-card-0")?;
+    assert!(ui.shows("vote"));
+    ui.press("id:dynamic-reservation-toggle-0")?;
+    assert!(ui.shows("reservation"));
+    ui.press("text:更多")?;
+    assert!(ui.shows("menu"));
     Ok(())
 }

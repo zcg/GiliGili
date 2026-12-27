@@ -205,7 +205,7 @@ impl Sidebars {
 
     pub(crate) fn toggle_navigation(self, shell: Shell) {
         let policy = shell.ui_ctx.get_untracked();
-        if policy.is_phone() || policy.rail_limit() < f32::from(SidebarWidths::RAIL_MIN) {
+        if !policy.is_tablet() || policy.rail_limit() < f32::from(SidebarWidths::RAIL_MIN) {
             return;
         }
         self.save(shell, |w| {

@@ -83,3 +83,40 @@ fn qr_confirmation_expiry_error_and_refresh_are_visible() -> Result<(), &'static
     }
     Ok(())
 }
+
+#[test]
+fn family_rows_omit_role_slots_and_switch_guest_and_members() {
+    use crate::account::{Command, Manager, Profile, Role};
+    use std::num::NonZeroU64;
+
+    let alice = NonZeroU64::new(101).unwrap();
+    let bob = NonZeroU64::new(202).unwrap();
+    let manager = Manager {
+        profiles: vec![
+            Profile::new(alice, "Alice".into()),
+            Profile::new(bob, "Bob".into()),
+        ],
+        roles: vec![
+            Role {
+                key: 0u8,
+                label: "主账号",
+                selected: Some(alice),
+            },
+            Role {
+                key: 1u8,
+                label: "观看记录",
+                selected: Some(alice),
+            },
+        ],
+    };
+    let rows = manager.family_rows(None, true);
+    assert!(!rows.iter().any(|r| matches!(r.command, Command::Scope(_))));
+    assert!(matches!(rows[0].command, Command::Login));
+    assert!(matches!(rows[1].command, Command::Select(None)));
+    assert!(
+        rows.iter()
+            .any(|r| r.command == Command::Select(Some(alice)))
+    );
+    assert!(rows.iter().any(|r| r.command == Command::Select(Some(bob))));
+    assert!(rows.iter().any(|r| r.command == Command::Remove(alice)));
+}

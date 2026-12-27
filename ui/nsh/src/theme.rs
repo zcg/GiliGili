@@ -1,5 +1,5 @@
 pub use ui_nsh_widgets::icons;
 pub(crate) mod local;
 mod paint;
-pub(crate) use paint::install;
+pub(crate) use paint::{TV_FONT_TIERS, install, tv_font_tier};
 pub mod tokens;

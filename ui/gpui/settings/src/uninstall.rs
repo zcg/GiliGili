@@ -5,14 +5,9 @@ use std::io;
 use app_core::backup::{UninstallData, UninstallScope};
 use gpui_kit::{
     App, Div, Context, Entity, WeakEntity, Window,
-    component::{
-        ActiveTheme, Disableable, Sizable,
-        button::{Button, ButtonVariants},
-        checkbox::Checkbox,
-    },
+    component::{ActiveTheme, Disableable, Sizable, button::ButtonVariants, checkbox::Checkbox},
     div,
     prelude::*,
-    px,
 };
 use platform::uninstall::{Removal, Target};
 
@@ -168,30 +163,34 @@ impl Render for Uninstall {
             .gap_3()
             .child(div().text_sm().child(intro))
             .child(section("移除内容", None, options, cx));
-        let note = div()
-            .min_h(ui_kit::ui::rem(33.))
-            .pt_2()
-            .when(model.scope.configuration, |note| {
-                note.child(hint("清理后无法恢复，可在「数据」页先导出 ZIP 备份。", cx))
-            });
+        let note = div().flex_1().min_w_0().when(model.scope.configuration, |note| {
+            note.child(hint("清理后无法恢复，可在「数据」页先导出 ZIP 备份。", cx))
+        });
         page.child(
-            note.when(busy(cx), |note| note.child(hint("请等待更新或数据操作完成后再卸载。", cx)))
-                .when_some(
-                    match &model.handoff {
-                        Handoff::Failed(error) => Some(error),
-                        _ => None,
-                    },
-                    |note, error| note.child(hint(error.clone(), cx).text_color(cx.theme().danger)),
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    note.when(busy(cx), |note| {
+                        note.child(hint("请等待更新或数据操作完成后再卸载。", cx))
+                    })
+                    .when_some(
+                        match &model.handoff {
+                            Handoff::Failed(error) => Some(error),
+                            _ => None,
+                        },
+                        |note, error| note.child(hint(error.clone(), cx).text_color(cx.theme().danger)),
+                    ),
+                )
+                .child(
+                    crate::controls::action_button("confirm-uninstall")
+                        .flex_none()
+                        .danger()
+                        .label(if starting { "正在准备" } else { action })
+                        .disabled(starting || busy(cx))
+                        .on_click(move |_, _, cx| start(&submit, cx)),
                 ),
-        )
-        .child(
-            div().flex().justify_end().child(
-                Button::new("confirm-uninstall")
-                    .danger()
-                    .label(if starting { "正在准备" } else { action })
-                    .disabled(starting || busy(cx))
-                    .on_click(move |_, _, cx| start(&submit, cx)),
-            ),
         )
     }
 }
@@ -234,18 +233,11 @@ fn option(
     status: String,
     cx: &App,
 ) -> Div {
-    div()
+    ui::settings::row_inset()
         .flex()
         .justify_between()
         .items_center()
         .gap_2()
-        .px_3()
-        .py_2()
-        .child(
-            div()
-                .min_w_0()
-                .child(checkbox.small())
-                .child(hint(detail, cx).pl(px(24.))),
-        )
+        .child(checkbox.small().child(hint(detail, cx)))
         .child(hint(status, cx).flex_none().font_features(ui::tabular_numbers()))
 }

@@ -12,8 +12,8 @@ pub use cover::{CoverActivation, CoverPress, VideoCover};
 use export::{Save, SaveStatus};
 pub use lightbox::{Lightbox, OpenLightbox};
 pub use video_card::{
-    CardMenu, CardOverlay, CardRemoval, LaterAction, VideoCardAction, VideoCardMenu, VideoCardWrite,
-    VideoCreator, WindowOpener, WriteResult,
+    CardMenu, CardOpen, CardOverlay, CardRemoval, LaterAction, VideoCardAction, VideoCardMenu,
+    VideoCardWrite, VideoCreator, WindowOpener, WriteResult,
 };
 pub use video_tile::VideoTile;
 pub use season_card::SeasonAction;

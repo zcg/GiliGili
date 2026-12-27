@@ -99,7 +99,7 @@ fn unsupported_entry_only_switches_to_video_after_explicit_play() -> Result<(), 
     let dir = private.path();
     cfg.support_dir = Some(dir.join("runtime"));
     cfg.data_dir = Some(dir.join("state"));
-    let start = json!({"tv":true,"online_audio":true,"secure_storage":false,"files":dir.join("files"),"cache":dir.join("cache")});
+    let start = json!({"tv":false,"smallest_width_dp":800,"online_audio":true,"secure_storage":false,"files":dir.join("files"),"cache":dir.join("cache")});
     cfg.host
         .send("giligili.environment", start)
         .map_err(|_| "launch environment")?;

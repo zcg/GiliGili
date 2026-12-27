@@ -11,7 +11,7 @@ use ui_account::{
 use ui_core::{accounts::AccountChanges, services::application, snapshot::Read};
 use gpui_kit::{Context, Div, Entity, Render, Task, Window, div, prelude::*, rems};
 use ui_core::watch_sync;
-use ui_kit::ui::settings::{hint, row_inset, section, settings_switch};
+use ui_kit::ui::settings::{hint, section, status_row, settings_switch};
 
 use crate::{SettingsView, SettingsDetail};
 impl gpui_kit::EventEmitter<crate::SettingsEvent> for CloudPrivacy {}
@@ -158,7 +158,7 @@ impl Render for CloudPrivacy {
             return self.editor(cx);
         }
         let summary = match &self.form {
-            Read::Idle => return row_inset().child(hint("登录并选择主账号后可管理云端设置", cx)),
+            Read::Idle => return status_row(hint("登录并选择主账号后可管理云端设置", cx)),
             Read::Loading { .. } => "加载中…".into(),
             Read::Failed(_) => "读取失败，点击查看".into(),
             Read::Ready(form) => form.summary(),
@@ -202,6 +202,6 @@ impl CloudPrivacy {
                     .children(self.error.as_ref().map(|error| hint(format!("保存失败。{error}"), cx)));
             }
         };
-        section(TITLE, None, [row_inset().child(status)], cx)
+        section(TITLE, None, [status_row(status)], cx)
     }
 }

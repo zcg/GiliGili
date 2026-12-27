@@ -1,9 +1,21 @@
 use super::*;
 use crate::picker::{Choice, Picker};
 use app_core::danmaku::{Draft, SendColor, SendMode, SendSize};
-use app_core::pgc_reviews::{ReviewCursor, ReviewKind, ReviewSort};
+use app_core::pgc_reviews::{OwnShortReview, ReviewScore, SHORT_REVIEW_LIMIT, ShortReviewAction};
 use app_core::{pgc::FollowStatus, video::CoinAmount};
 use mobile_client::catalog::engagement::{self, Edit, Follow, Status};
+use reviews::Reviews;
+
+pub(super) fn season_verb(data: &Detail) -> &'static str {
+    if data
+        .series()
+        .is_some_and(|s| s.info.kind == app_core::pgc::SeasonKind::Anime)
+    {
+        "追番"
+    } else {
+        "追剧"
+    }
+}
 
 pub(super) use ui_nsh_widgets::detail::Action as Button;
 
@@ -25,7 +37,7 @@ impl<T> State<T> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct DanmakuKey {
     cid: std::num::NonZeroU64,
     id: std::num::NonZeroU64,
@@ -35,6 +47,8 @@ struct DanmakuKey {
 enum Action {
     CopyRow(String),
     RowVote(DanmakuKey, bool),
+    Recall(DanmakuKey, String),
+    ConfirmRecall(DanmakuKey),
     Report(DanmakuKey),
     Reason(DanmakuKey, i32),
     ConfirmReport(DanmakuKey, i32, String),
@@ -43,8 +57,10 @@ enum Action {
     Send(Draft, std::num::NonZeroU64, std::num::NonZeroU64),
     Style(Draft, std::num::NonZeroU64, std::num::NonZeroU64),
     Copy(String),
+    ShareDm(app_core::messages::ShareCard),
     Qr,
     Compose,
+    DanmakuList,
     Login,
     Unfollow(Follow),
     Watch,
@@ -54,8 +70,6 @@ enum Action {
     Notes,
     Web(String),
     Subscribe(engagement::Subscription, FollowStatus),
-    Reviews(ReviewKind, ReviewSort, Option<ReviewCursor>),
-    ReadReview(String),
     Edit(Status, Edit),
     Author(std::num::NonZeroU64),
     Play(Target),
@@ -79,7 +93,15 @@ pub(in crate::features::detail) struct Panel {
     menu: Picker,
     actions: Stored<Vec<Action>>,
     open: Signal<bool>,
-    review: Signal<Option<String>>,
+    reviews: Reviews,
+    share_card: Signal<Option<app_core::messages::ShareCard>>,
+    own_review: Signal<Option<OwnShortReview>>,
+    review_editor: Signal<bool>,
+    review_score: Signal<Option<ReviewScore>>,
+    review_text: Signal<String>,
+    review_share: Signal<bool>,
+    review_notice: Signal<String>,
+    review_field: ElementRef,
     report: Signal<Option<DanmakuKey>>,
     reason: Signal<String>,
     pub(super) composing: Signal<bool>,
@@ -87,6 +109,7 @@ pub(in crate::features::detail) struct Panel {
     text: Signal<String>,
     field: ElementRef,
     login: Signal<bool>,
+    liked_danmaku: Signal<std::collections::HashSet<DanmakuKey>>,
 }
 
 impl Panel {
@@ -108,7 +131,15 @@ impl Panel {
             menu: Picker::for_shell(shell),
             actions: stored(Vec::new()),
             open: signal(false),
-            review: signal(None),
+            reviews: Reviews::new(),
+            share_card: signal_with(None, SignalEquals::Never),
+            own_review: signal_with(None, SignalEquals::Never),
+            review_editor: signal(false),
+            review_score: signal(None),
+            review_text: signal(String::new()),
+            review_share: signal(false),
+            review_notice: signal(String::new()),
+            review_field: element_ref(),
             report: signal(None),
             reason: signal(String::new()),
             composing: signal(false),
@@ -116,6 +147,7 @@ impl Panel {
             text: signal(String::new()),
             field: element_ref(),
             login: signal(false),
+            liked_danmaku: signal(std::collections::HashSet::new()),
         }
     }
 
@@ -126,12 +158,19 @@ impl Panel {
             let epoch = d.shell.identity_epoch.get();
             untracked(|| {
                 self.folders.cancel();
-                self.review.set(None);
+                self.reviews.reset();
+                self.own_review.set(None);
+                self.review_editor.set(false);
+                self.review_score.set(None);
+                self.review_text.set(String::new());
+                self.review_share.set(false);
+                self.review_notice.set(String::new());
                 self.report.set(None);
                 self.reason.set(String::new());
                 self.composing.set(false);
                 self.text.set(String::new());
                 self.open.set(false);
+                self.share_card.set(None);
                 self.busy.set(false);
                 self.counts.set([0; 3]);
                 self.tags.set(Vec::new());
@@ -140,6 +179,7 @@ impl Panel {
                     .browser
                     .is_some_and(|b| b.has_watch_later_video(&d.data.get().video.bvid));
                 self.watch_later.set(in_watch_later.then_some(true));
+                self.liked_danmaku.update(std::collections::HashSet::clear);
                 if (d.workspace.phone().is_some() || d.tablet_upload())
                     && let Some(owner) = d.author()
                 {
@@ -154,7 +194,7 @@ impl Panel {
                         },
                     );
                 }
-                if d.data.get().is_upload() || d.shell.policy_untracked().is_tablet() {
+                if d.data.get().local().is_none() && !d.data.get().is_course() {
                     self.read_status(d);
                 }
             });
@@ -186,6 +226,35 @@ impl Panel {
         if !self.busy.get_untracked() {
             self.read_status(d);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_guest_for_test(self) {
+        self.read.cancel();
+        self.status.set(State::Guest);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_ready_for_test(self, status: Status) {
+        self.read.cancel();
+        self.status.set(State::Ready(status));
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_danmaku_liked_for_test(
+        self,
+        cid: std::num::NonZeroU64,
+        id: std::num::NonZeroU64,
+        liked: bool,
+    ) {
+        let key = DanmakuKey { cid, id };
+        self.liked_danmaku.update(|set| {
+            if liked {
+                set.insert(key);
+            } else {
+                set.remove(&key);
+            }
+        });
     }
 
     pub(super) fn adjusted_count(
@@ -268,6 +337,17 @@ impl Panel {
         }
     }
 
+    pub(super) fn follow_status(self) -> Option<FollowStatus> {
+        match self.subscription.get() {
+            State::Ready(s) => Some(s.status),
+            _ => None,
+        }
+    }
+
+    pub(super) fn subscription_loading(self) -> bool {
+        matches!(self.subscription.get(), State::Loading)
+    }
+
     pub(super) fn active(self, button: Button) -> bool {
         match (button, self.status.get()) {
             (Button::Subscribe, _) => {
@@ -325,16 +405,71 @@ impl Panel {
         }
         if let Ok(cid) = d.player.active_clip().cid(&d.data.get()) {
             let key = DanmakuKey { cid, id: row.id };
-            items.push((Choice::new("点赞", "", false), Action::RowVote(key, true)));
+            if row.own {
+                items.push((
+                    Choice::new("撤回弹幕", "", false),
+                    Action::Recall(key, row.text.clone()),
+                ));
+            }
+            let liked = self.liked_danmaku.with_untracked(|set| set.contains(&key));
             items.push((
-                Choice::new("取消点赞", "", false),
-                Action::RowVote(key, false),
+                Choice::new(if liked { "取消点赞" } else { "点赞" }, "", liked),
+                Action::RowVote(key, !liked),
             ));
             items.push((Choice::new("举报", "", false), Action::Report(key)));
         }
         if !items.is_empty() {
             self.present("弹幕操作", items);
         }
+    }
+
+    pub(super) fn request_recall(self, d: Details, index: usize) {
+        let rows = d.player.danmaku_rows();
+        let Some(row) = rows.get(index) else { return };
+        if !row.own {
+            return;
+        }
+        let Ok(cid) = d.player.active_clip().cid(&d.data.get()) else {
+            return;
+        };
+        self.confirm_recall(DanmakuKey { cid, id: row.id }, row.text.clone());
+    }
+
+    fn confirm_recall(self, key: DanmakuKey, text: String) {
+        self.present(
+            "撤回这条弹幕？",
+            vec![
+                (Choice::new("取消", "", false), Action::Cancel),
+                (
+                    Choice::new("确认撤回", text, false),
+                    Action::ConfirmRecall(key),
+                ),
+            ],
+        );
+    }
+
+    fn recall_row(self, d: Details, key: DanmakuKey) {
+        let Some(actor) = self.actor(d) else { return };
+        let data = d.data.get();
+        if d.player.active_clip().cid(&data).ok() != Some(key.cid) {
+            return d.player.message("分集已切换，请重新选择弹幕");
+        }
+        self.commit(
+            d,
+            move |app| {
+                mobile_client::comments::recall_danmaku(
+                    app,
+                    &data.video.bvid,
+                    key.cid,
+                    key.id,
+                    actor,
+                )
+            },
+            move |_| {
+                d.player.recall_danmaku_local(key.id);
+                d.player.message("弹幕已撤回");
+            },
+        );
     }
 
     fn row_action(
@@ -349,12 +484,25 @@ impl Panel {
         if d.player.active_clip().cid(&data).ok() != Some(key.cid) {
             return d.player.message("分集已切换，请重新选择弹幕");
         }
+        let vote = match action {
+            app_core::danmaku::Action::Like(like) => Some(like),
+            app_core::danmaku::Action::Report { .. } | app_core::danmaku::Action::Recall => None,
+        };
         self.commit(
             d,
             move |app| {
                 engagement::react_to_danmaku(app, &data.video.bvid, key.cid, key.id, action, actor)
             },
             move |result| {
+                if let Some(like) = vote {
+                    self.liked_danmaku.update(|set| {
+                        if like {
+                            set.insert(key);
+                        } else {
+                            set.remove(&key);
+                        }
+                    });
+                }
                 d.player.message(
                     if result == app_core::danmaku::ActionResult::AlreadyApplied {
                         "已处理过这条弹幕"
@@ -401,11 +549,45 @@ impl Panel {
         true
     }
 
+    fn share_card_for_detail(d: Details, address: &str) -> Option<app_core::messages::ShareCard> {
+        use app_core::messages::{ShareCard, ShareSource};
+        let data = d.data.get();
+        if let Some(series) = data.series()
+            && series.info.kind != app_core::pgc::SeasonKind::Course
+            && let Some(ep) = series.episode(series.active_index())
+        {
+            return Some(ShareCard {
+                title: format!("{} · {}", series.info.title, ep.title),
+                description: series.info.description.clone(),
+                cover: ep.cover.clone().or_else(|| series.info.cover.clone()),
+                url: app_core::pgc::SeasonLink::Episode(ep.id).address(),
+                source: ShareSource::Season(ep.id),
+            });
+        }
+        let aid = data.video.aid?;
+        Some(ShareCard {
+            title: data.video.title.clone(),
+            description: data.video.description.clone(),
+            cover: data.video.cover.clone(),
+            url: address.to_owned(),
+            source: ShareSource::Video(aid),
+        })
+    }
+
     pub(super) fn share(self, d: Details) {
         let Some(address) = d.player.public_address(None) else {
             return d.player.message("当前视频没有可分享的链接");
         };
         let mut rows = vec![];
+        if !d.shell.tv
+            && d.shell.secure_storage
+            && let Some(card) = Self::share_card_for_detail(d, &address)
+        {
+            rows.push((
+                Choice::new("通过私信分享", "", false),
+                Action::ShareDm(card),
+            ));
+        }
         if d.shell.clipboard {
             rows.push((
                 Choice::new("复制链接", "", false),
@@ -531,7 +713,7 @@ impl Panel {
                             .w_full()
                             .max_w(px(314.))
                             .bg(tokens::POPOVER)
-                            .rounded(px(10.))
+                            .rounded(px(tokens::radius::MD))
                             .border(hairline)
                             .border_color(tokens::hairline_strong)
                             .p(px(10.))
@@ -628,7 +810,7 @@ impl Panel {
                             .bg(tokens::POPOVER)
                             .border(hairline)
                             .border_color(tokens::hairline_strong)
-                            .rounded(px(10.))
+                            .rounded(px(tokens::radius::MD))
                             .p(px(7.))
                             .child(
                                 view()
@@ -671,7 +853,7 @@ impl Panel {
                                     .flex_1()
                                     .h(px(36.))
                                     .px(px(10.))
-                                    .rounded(px(7.))
+                                    .rounded(px(tokens::radius::SM))
                                     .bg(tokens::CHROME)
                                     .border(hairline)
                                     .border_color(move || {
@@ -720,11 +902,38 @@ impl Panel {
         if d.player.active_clip().cid(&data).ok() != Some(cid) {
             return d.player.message("分集已切换，请重新编辑");
         }
+        let sent_draft = draft.clone();
         self.commit(
             d,
             move |app| engagement::send(app, &data.video.bvid, cid, &draft, actor),
-            move |()| {
+            move |sent| {
                 self.text.set(String::new());
+                let mode = match sent_draft.mode {
+                    SendMode::Scroll => app_core::danmaku::Mode::Scroll,
+                    SendMode::Top => app_core::danmaku::Mode::Top,
+                    SendMode::Bottom => app_core::danmaku::Mode::Bottom,
+                };
+                let color = match sent_draft.color {
+                    SendColor::Rgb(rgb) => rgb,
+                    SendColor::Vip => 0xffffff,
+                };
+                d.player.record_sent_danmaku(app_core::danmaku::Danmaku {
+                    id: sent.id,
+                    position: sent_draft.position,
+                    mode,
+                    font_size: std::num::NonZeroU32::new(match sent_draft.size {
+                        SendSize::Small => 18,
+                        SendSize::Standard => 25,
+                    }),
+                    color,
+                    colorful: matches!(sent_draft.color, SendColor::Vip),
+                    likes: 0,
+                    user_hash: Some(app_core::danmaku::UserHash::from_uid(actor)),
+                    text: sent_draft.text,
+                    advanced: None,
+                    picture: sent.picture,
+                    weight: 10,
+                });
                 d.player.message("弹幕已发送");
             },
         );
@@ -883,6 +1092,19 @@ impl Panel {
         }
     }
 
+    fn note_editor_choice_for_video(
+        tablet: bool,
+        is_upload: bool,
+        video: &app_core::VideoDetail,
+    ) -> Option<(Choice, String)> {
+        notes::editor_url_for_video(tablet, is_upload, video)
+            .map(|url| (Choice::new("新建/编辑笔记", "在浏览器打开", false), url))
+    }
+
+    fn note_editor_choice(tablet: bool, detail: &Detail) -> Option<(Choice, String)> {
+        Self::note_editor_choice_for_video(tablet, detail.is_upload(), &detail.video)
+    }
+
     fn video_menu(self, d: Details) {
         let mut items = vec![
             (
@@ -892,8 +1114,16 @@ impl Panel {
             (Choice::new("选择收藏夹", "", false), Action::Folders),
         ];
         items.push((Choice::new("发送弹幕", "", false), Action::Compose));
+        if d.workspace.phone().is_some() && !d.player.audio_only() {
+            items.push((Choice::new("弹幕列表", "", false), Action::DanmakuList));
+        }
         if d.workspace.notes().is_some() {
             items.push((Choice::new("查看笔记", "", false), Action::Notes));
+        }
+        if let Some((choice, url)) =
+            Self::note_editor_choice(d.shell.policy_untracked().is_tablet(), &d.data.get())
+        {
+            items.push((choice, Action::Web(url)));
         }
         if let State::Ready(status) = self.status.get_untracked() {
             items.push((
@@ -943,87 +1173,26 @@ impl Panel {
         }
     }
 
-    fn review_page(
-        self,
-        d: Details,
-        kind: ReviewKind,
-        sort: ReviewSort,
-        cursor: Option<ReviewCursor>,
-    ) {
-        let Some(media) = d.data.get().series().and_then(|s| s.info.media_id) else {
-            return;
-        };
-        let epoch = d.shell.identity_epoch.get_untracked();
-        self.busy.set(true);
-        d.shell.load(
-            self.folders,
-            Priority::Interactive,
-            move |app| mobile_client::series::reviews(app, media, kind, sort, cursor),
-            move |result| {
-                if epoch != d.shell.identity_epoch.get_untracked() {
-                    return;
-                }
-                self.busy.set(false);
-                match result {
-                    Ok(page) => {
-                        let (name, switch, other) = match kind {
-                            ReviewKind::Long => ("长评", "查看短评", ReviewKind::Short),
-                            ReviewKind::Short => ("短评", "查看长评", ReviewKind::Long),
-                        };
-                        let (order, sort_label, next_sort) = match sort {
-                            ReviewSort::Default => ("默认", "按最新排序", ReviewSort::Newest),
-                            ReviewSort::Newest => ("最新", "恢复默认排序", ReviewSort::Default),
-                        };
-                        let mut rows = vec![
-                            (
-                                Choice::new(switch, "", false),
-                                Action::Reviews(other, sort, None),
-                            ),
-                            (
-                                Choice::new(sort_label, "", false),
-                                Action::Reviews(kind, next_sort, None),
-                            ),
-                        ];
-                        let count = if page.items.is_empty() {
-                            format!("暂无{name}")
-                        } else {
-                            page.total
-                                .map_or_else(|| name.into(), |total| format!("{name} ({total})"))
-                        };
-                        for r in page.items {
-                            let score = r
-                                .score
-                                .map_or_else(String::new, |s| format!(" · {} 星", s.stars()));
-                            let author = format!("{}{score}", r.author);
-                            let title = r.title.filter(|v| !v.is_empty());
-                            let choice = if let Some(title) = title {
-                                Choice::new(title, author, false)
-                            } else {
-                                Choice::new(
-                                    author,
-                                    r.content.chars().take(80).collect::<String>(),
-                                    false,
-                                )
-                            };
-                            let action = match r.article {
-                                Some(source) if kind == ReviewKind::Long => {
-                                    Action::Play(Target::Reading(source.into()))
-                                }
-                                _ => Action::ReadReview(r.content),
-                            };
-                            rows.push((choice, action));
-                        }
-                        if let Some(next) = page.next {
-                            rows.push((
-                                Choice::new("下一页", "", false),
-                                Action::Reviews(kind, sort, Some(next)),
-                            ));
-                        }
-                        self.present(&format!("{count} · {order}"), rows);
-                    }
-                    Err(error) => d.player.message(describe(&error)),
-                }
-            },
+    fn apply_subscription(self, d: Details, old: FollowStatus, updated: engagement::Subscription) {
+        let verb = season_verb(&d.data.get());
+        self.subscription.set(State::Ready(updated));
+        if let Some(browser) = d.browser {
+            browser.follows_changed();
+        }
+        d.player.message(match updated.status {
+            FollowStatus::Unfollowed => "已取消追更".to_owned(),
+            FollowStatus::Watching if old == FollowStatus::Unfollowed => {
+                format!("已{verb} · {}", updated.status.label())
+            }
+            _ => "已更新追更状态".to_owned(),
+        });
+    }
+
+    fn submit_subscribe(self, d: Details, old: engagement::Subscription, next: FollowStatus) {
+        self.commit(
+            d,
+            move |app| engagement::subscribe(app, old, next),
+            move |updated| self.apply_subscription(d, old.status, updated),
         );
     }
 
@@ -1033,12 +1202,14 @@ impl Panel {
         }
         match button {
             Button::More => return self.video_menu(d),
-            Button::Reviews => {
-                return self.review_page(d, ReviewKind::Long, ReviewSort::Default, None);
-            }
+            Button::Reviews => return self.reviews.open(d),
             Button::Subscribe => {
                 return match self.subscription.get_untracked() {
+                    State::Ready(s) if s.status == FollowStatus::Unfollowed => {
+                        self.submit_subscribe(d, s, FollowStatus::Watching);
+                    }
                     State::Ready(s) => {
+                        let verb = season_verb(&d.data.get());
                         let mut choices: Vec<_> = FollowStatus::FOLLOWING
                             .into_iter()
                             .map(|next| {
@@ -1048,12 +1219,10 @@ impl Panel {
                                 )
                             })
                             .collect();
-                        if s.status != FollowStatus::Unfollowed {
-                            choices.push((
-                                Choice::new("取消追更", "", false),
-                                Action::Subscribe(s, FollowStatus::Unfollowed),
-                            ));
-                        }
+                        choices.push((
+                            Choice::new(format!("取消{verb}"), "", false),
+                            Action::Subscribe(s, FollowStatus::Unfollowed),
+                        ));
                         self.present("追更状态", choices)
                     }
                     State::Guest => self.account_needed(d),
@@ -1315,6 +1484,8 @@ impl Panel {
                     "已取消点赞"
                 },
             ),
+            Some(Action::Recall(key, text)) => self.confirm_recall(key, text),
+            Some(Action::ConfirmRecall(key)) => self.recall_row(d, key),
             Some(Action::Report(key)) => self.present(
                 "选择举报原因",
                 app_core::danmaku::REPORT_REASONS
@@ -1334,43 +1505,41 @@ impl Panel {
                 "举报已提交",
             ),
             Some(Action::Copy(address)) => d.player.copy_address(address, false),
+            Some(Action::ShareDm(card)) => self.share_card.set(Some(card)),
             Some(Action::Qr) => d.player.share_video(),
             Some(Action::React(Button::Share)) => self.share(d),
             Some(Action::React(button)) => self.tap(d, button),
             Some(Action::Compose) => self.compose(d),
+            Some(Action::DanmakuList) => {
+                d.switch(Tab::Danmaku);
+                if d.workspace.phone().is_some() {
+                    d.focus.set(Focus::Tab(0));
+                }
+            }
             Some(Action::Style(draft, actor, cid)) => self.style(draft, actor, cid),
             Some(Action::Send(draft, actor, cid)) => self.send_draft(d, draft, actor, cid),
             Some(Action::Notes) => {
                 if d.split_recommendations() {
                     d.toggle_notes()
                 } else {
-                    d.switch(Tab::Notes)
+                    d.switch(Tab::Notes);
+                    if d.workspace.phone().is_some() {
+                        d.focus.set(Focus::Tab(0));
+                    }
                 }
             }
             Some(Action::Web(url)) => {
-                spawn(async move {
-                    if !open_url(url).await {
-                        d.player.message("无法打开链接");
-                    }
+                self.write.owner.run(|| {
+                    spawn(async move {
+                        if !open_url(url).await {
+                            d.player.message("无法打开链接");
+                        }
+                    });
                 });
             }
-            Some(Action::Reviews(kind, sort, cursor)) => self.review_page(d, kind, sort, cursor),
-            Some(Action::ReadReview(content)) => {
-                self.open.set(true);
-                self.review.set(Some(content));
+            Some(Action::Subscribe(old, next)) if old.status != next => {
+                self.submit_subscribe(d, old, next);
             }
-            Some(Action::Subscribe(old, next)) if old.status != next => self.commit(
-                d,
-                move |app| engagement::subscribe(app, old, next),
-                move |updated| {
-                    self.subscription.set(State::Ready(updated));
-                    d.player.message(if next == FollowStatus::Unfollowed {
-                        "已取消追更"
-                    } else {
-                        "已更新追更状态"
-                    });
-                },
-            ),
             Some(Action::Folders) => self.manage_folders(d),
             Some(Action::Triple(s)) => {
                 let data = d.data.get();
@@ -1414,10 +1583,86 @@ impl Panel {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn test_set_subscription(
+        self,
+        value: Option<engagement::Subscription>,
+        guest: bool,
+    ) {
+        self.owner_read.cancel();
+        self.subscription.set(match value {
+            Some(v) => State::Ready(v),
+            None if guest => State::Guest,
+            None => State::Failed,
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_set_status(self, value: Option<Status>, guest: bool) {
+        self.read.cancel();
+        self.status.set(match value {
+            Some(v) => State::Ready(v),
+            None if guest => State::Guest,
+            None => State::Failed,
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_apply_subscription(
+        self,
+        d: Details,
+        old: FollowStatus,
+        updated: engagement::Subscription,
+    ) {
+        self.apply_subscription(d, old, updated);
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_reviews(self) -> Reviews {
+        self.reviews
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_busy(self) -> bool {
+        self.busy.get_untracked()
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_menu_open(self) -> bool {
+        self.open.get_untracked()
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_clear_busy(self) {
+        self.write.cancel();
+        self.busy.set(false);
+        self.open.set(false);
+    }
+
     pub(in crate::features::detail) fn visible(self) -> bool {
-        self.open.get() || self.report.get().is_some() || self.login.get() || self.composing.get()
+        self.open.get()
+            || self.reviews.visible()
+            || self.share_card.get().is_some()
+            || self.report.get().is_some()
+            || self.login.get()
+            || self.composing.get()
+            || self.review_editor.get()
     }
     pub(in crate::features::detail) fn key(self, d: Details, key: &str) -> bool {
+        if self.share_card.get_untracked().is_some() {
+            if key == "back" {
+                self.share_card.set(None);
+                dismiss_keyboard();
+            }
+            return true;
+        }
+        if self.review_editor.get_untracked() {
+            if key == "back" {
+                self.review_editor.set(false);
+                dismiss_keyboard();
+            }
+            return true;
+        }
         if self.report.get_untracked().is_some() {
             if key == "back" {
                 self.report.set(None);
@@ -1425,10 +1670,7 @@ impl Panel {
             }
             return true;
         }
-        if self.review.get_untracked().is_some() {
-            if key == "back" {
-                self.review.set(None);
-            }
+        if self.reviews.key(d, key) {
             return true;
         }
         if self.composing.get_untracked() {
@@ -1463,23 +1705,21 @@ impl Panel {
                     .view(move || self.open.set(false), move |i| self.choose(d, i))
                     .test_id("detail-actions-menu")
             }))
-            .child(when(
-                move || self.review.get().is_some(),
-                move || {
-                    crate::kit::sheet::adaptive_sheet(
-                        d.shell.ui_ctx,
-                        crate::kit::sheet::SheetConfig::new("review-content", "作品评价")
-                            .with_back(),
-                        move || self.review.set(None),
-                        scroll().flex_1().child(
-                            text(move || self.review.get().unwrap_or_default())
-                                .p(px(16.))
-                                .text_size(px(16.))
-                                .text_color(tokens::INK),
-                        ),
+            .child(self.reviews.layer(d))
+            .child(dynamic(move || {
+                let card = self.share_card.get()?;
+                Some(untracked(move || {
+                    crate::features::feed::notifications::share_modal(
+                        d.shell,
+                        card,
+                        move || self.share_card.set(None),
+                        move |msg| d.player.message(msg.to_owned()),
                     )
-                },
-            ))
+                }))
+            }))
+            .child(when(self.review_editor, move || {
+                self.review_editor_sheet(d)
+            }))
             .child(when(
                 move || self.report.get().is_some(),
                 move || {
@@ -1531,6 +1771,375 @@ impl Panel {
                     }))
             }))
     }
+
+    pub(super) fn open_review_editor(self, d: Details) {
+        let Some(media) = d.data.get().series().and_then(|s| s.info.media_id) else {
+            return;
+        };
+        if self.busy.get_untracked() {
+            return;
+        }
+        let epoch = d.shell.identity_epoch.get_untracked();
+        self.busy.set(true);
+        d.shell.load(
+            self.folders,
+            Priority::Interactive,
+            move |app| mobile_client::series::own_short_review(app, media),
+            move |result| {
+                if epoch != d.shell.identity_epoch.get_untracked() {
+                    return;
+                }
+                self.busy.set(false);
+                if !self.reviews.visible() {
+                    return;
+                }
+                match result {
+                    Ok(own) => self.edit_short_review(own),
+                    Err(RequestError::SignIn(_)) => self.account_needed(d),
+                    Err(error) => d.player.message(describe(&error)),
+                }
+            },
+        );
+    }
+
+    fn edit_short_review(self, own: Option<OwnShortReview>) {
+        self.own_review.set(own.clone());
+        self.review_score
+            .set(own.as_ref().and_then(|review| review.score));
+        self.review_text
+            .set(own.as_ref().map_or_else(String::new, |r| r.content.clone()));
+        self.review_share.set(false);
+        self.review_notice.set(String::new());
+        self.review_editor.set(true);
+    }
+
+    fn submit_short_review(self, d: Details) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        let Some(media) = d.data.get().series().and_then(|s| s.info.media_id) else {
+            return;
+        };
+        let Some(score) = self.review_score.get_untracked() else {
+            self.review_notice.set("请先选择 1-5 星评分。".into());
+            return;
+        };
+        let content = self.review_text.get_untracked();
+        if content.chars().count() > SHORT_REVIEW_LIMIT {
+            self.review_notice
+                .set(format!("短评不能超过 {SHORT_REVIEW_LIMIT} 个字。"));
+            return;
+        }
+        let own = self.own_review.get_untracked();
+        let edited = own.is_some();
+        let action = match own {
+            Some(existing) => ShortReviewAction::Edit(existing.id),
+            None => ShortReviewAction::Publish {
+                share_to_dynamics: self.review_share.get_untracked(),
+            },
+        };
+        let epoch = d.shell.identity_epoch.get_untracked();
+        let client = d.shell.client.get();
+        self.review_notice.set(String::new());
+        self.busy.set(true);
+        self.write.start(async move {
+            let result = client
+                .write(move |app| {
+                    mobile_client::series::submit_short_review(app, media, action, score, content)
+                })
+                .await;
+            if epoch != d.shell.identity_epoch.get_untracked() {
+                return;
+            }
+            self.busy.set(false);
+            match result {
+                Ok(_) => {
+                    self.review_editor.set(false);
+                    dismiss_keyboard();
+                    d.player.message(if edited {
+                        "短评已更新"
+                    } else {
+                        "短评已发布"
+                    });
+                    self.reviews.refresh_short(d);
+                }
+                Err(RequestError::SignIn(_)) => {
+                    self.review_editor.set(false);
+                    dismiss_keyboard();
+                    self.account_needed(d);
+                }
+                Err(error) => self.review_notice.set(describe(&error)),
+            }
+        });
+    }
+
+    fn review_editor_sheet(self, d: Details) -> impl IntoElement {
+        let editing = self.own_review.with_untracked(Option::is_some);
+        let title = if editing {
+            "修改我的短评"
+        } else {
+            "写短评 / 评分"
+        };
+        let hairline = move || px(1. / pixel_ratio().max(1.));
+        let focused = signal(false);
+        let body = scroll().flex_1().child(
+            view()
+                .w_full()
+                .flex_col()
+                .p(px(16.))
+                .gap(px(14.))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    label("评分", 14., tokens::INK).font_weight(FontWeight::MEDIUM),
+                                )
+                                .child(
+                                    text(move || match self.review_score.get() {
+                                        Some(score) => {
+                                            format!(
+                                                "{} 星 · {} 分",
+                                                score.stars(),
+                                                score.stars() * 2
+                                            )
+                                        }
+                                        None => "请选择评分".to_owned(),
+                                    })
+                                    .test_id("review-score-label")
+                                    .text_size(px(13.))
+                                    .text_color(tokens::ACCENT),
+                                ),
+                        )
+                        .child(view().flex_row().items_center().gap(px(8.)).children(
+                            ReviewScore::ALL.into_iter().map(move |score| {
+                                let active = move || {
+                                    self.review_score
+                                        .get()
+                                        .is_some_and(|current| current >= score)
+                                };
+                                view()
+                                    .test_id(&format!("review-star-{}", score.stars()))
+                                    .flex_1()
+                                    .h(px(40.))
+                                    .rounded(px(tokens::radius::SM))
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_row()
+                                    .gap(px(4.))
+                                    .bg(move || {
+                                        if active() {
+                                            tokens::active_fill_rgba()
+                                        } else {
+                                            tokens::RAISED.rgba()
+                                        }
+                                    })
+                                    .role(AccessibilityRole::Button)
+                                    .label(format!("{} 星", score.stars()))
+                                    .accessibility_state(move || selection(active()))
+                                    .on_press(move || {
+                                        d.shell.note_touch_input();
+                                        self.review_score.set(Some(score));
+                                        self.review_notice.set(String::new());
+                                    })
+                                    .child(icon(STAR, 16., move || {
+                                        if active() {
+                                            tokens::ACCENT.rgba()
+                                        } else {
+                                            tokens::MUTED.rgba()
+                                        }
+                                    }))
+                                    .child(
+                                        text(format!("{}", score.stars() * 2))
+                                            .text_size(px(12.))
+                                            .text_color(move || {
+                                                if active() {
+                                                    tokens::ACCENT.rgba()
+                                                } else {
+                                                    tokens::MUTED.rgba()
+                                                }
+                                            }),
+                                    )
+                            }),
+                        )),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    label("短评内容", 14., tokens::INK)
+                                        .font_weight(FontWeight::MEDIUM),
+                                )
+                                .child(
+                                    text(move || {
+                                        format!(
+                                            "{}/{SHORT_REVIEW_LIMIT}",
+                                            self.review_text.with(|s| s.chars().count())
+                                        )
+                                    })
+                                    .test_id("review-char-count")
+                                    .text_size(px(12.))
+                                    .text_color(move || {
+                                        if self.review_text.with(|s| s.chars().count())
+                                            > SHORT_REVIEW_LIMIT
+                                        {
+                                            tokens::status::DANGER.rgba()
+                                        } else {
+                                            tokens::MUTED.rgba()
+                                        }
+                                    }),
+                                ),
+                        )
+                        .child(
+                            nsh_core::element::input()
+                                .element_ref(&self.review_field)
+                                .test_id("review-text-input")
+                                .w_full()
+                                .h(px(44.))
+                                .px(px(12.))
+                                .rounded(px(tokens::radius::SM))
+                                .bg(tokens::CHROME)
+                                .border(hairline)
+                                .border_color(move || {
+                                    if focused.get() {
+                                        tokens::ACCENT.rgba()
+                                    } else {
+                                        tokens::hairline_strong()
+                                    }
+                                })
+                                .on_focus(move || focused.set(true))
+                                .on_blur(move || focused.set(false))
+                                .text_color(tokens::INK)
+                                .text_size(px(14.))
+                                .max_length(SHORT_REVIEW_LIMIT as u32)
+                                .placeholder("写下你的短评（可选，最多 100 字）")
+                                .placeholder_color(Hsla::from(tokens::MUTED.rgba()))
+                                .return_key_type(ReturnKeyType::Done)
+                                .value(move || self.review_text.get())
+                                .on_change(move |s: &str| {
+                                    self.review_text.set(s.to_owned());
+                                    self.review_notice.set(String::new());
+                                })
+                                .on_submit(move |_: &str| self.submit_short_review(d)),
+                        ),
+                )
+                .child((!editing).then(|| {
+                    view()
+                        .test_id("review-share-toggle")
+                        .w_full()
+                        .h(px(40.))
+                        .px(px(10.))
+                        .rounded(px(tokens::radius::SM))
+                        .bg(tokens::SURFACE)
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .role(AccessibilityRole::Button)
+                        .label("同步分享到动态")
+                        .accessibility_state(move || selection(self.review_share.get()))
+                        .on_press(move || {
+                            d.shell.note_touch_input();
+                            self.review_share.update(|v| *v = !*v);
+                        })
+                        .child(label("同步分享到动态", 13., tokens::INK))
+                        .child(
+                            text(move || {
+                                if self.review_share.get() {
+                                    "开启"
+                                } else {
+                                    "关闭"
+                                }
+                            })
+                            .text_size(px(13.))
+                            .text_color(move || {
+                                if self.review_share.get() {
+                                    tokens::ACCENT.rgba()
+                                } else {
+                                    tokens::MUTED.rgba()
+                                }
+                            }),
+                        )
+                }))
+                .child(when(
+                    move || !self.review_notice.with(String::is_empty),
+                    move || {
+                        text(move || self.review_notice.get())
+                            .test_id("review-editor-notice")
+                            .text_size(px(13.))
+                            .text_color(tokens::status::DANGER)
+                    },
+                ))
+                .child(
+                    view()
+                        .test_id("review-submit")
+                        .w_full()
+                        .h(px(44.))
+                        .rounded(px(tokens::radius::SM))
+                        .items_center()
+                        .justify_center()
+                        .bg(move || {
+                            if self.review_score.get().is_some() && !self.busy.get() {
+                                tokens::ACCENT.rgba()
+                            } else {
+                                tokens::RAISED.rgba()
+                            }
+                        })
+                        .role(AccessibilityRole::Button)
+                        .label(if editing {
+                            "保存修改"
+                        } else {
+                            "发布短评"
+                        })
+                        .disabled(move || self.busy.get())
+                        .on_press(move || {
+                            d.shell.note_touch_input();
+                            self.submit_short_review(d);
+                        })
+                        .child(
+                            text(move || {
+                                if self.busy.get() {
+                                    "正在提交…".to_owned()
+                                } else if editing {
+                                    "保存修改".to_owned()
+                                } else {
+                                    "发布短评".to_owned()
+                                }
+                            })
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || {
+                                if self.review_score.get().is_some() && !self.busy.get() {
+                                    tokens::ON_ACCENT.rgba()
+                                } else {
+                                    tokens::MUTED.rgba()
+                                }
+                            }),
+                        ),
+                ),
+        );
+        crate::kit::sheet::adaptive_sheet(
+            d.shell.ui_ctx,
+            crate::kit::sheet::SheetConfig::new("review-editor", title).with_back(),
+            move || {
+                self.review_editor.set(false);
+                dismiss_keyboard();
+            },
+            body,
+        )
+    }
 }
 
 impl Details {
@@ -1565,5 +2174,45 @@ mod tests {
         assert_eq!(removed.label, "加入稍后再看");
         assert_eq!(removed.detail, "");
         assert!(!removed.selected);
+    }
+
+    #[test]
+    fn detail_note_editor_menu_choice_only_appears_on_tablet_uploads() {
+        let video = app_core::VideoDetail {
+            bvid: app_core::links::Bvid::parse("BV17x411w7KC").unwrap(),
+            aid: std::num::NonZeroU64::new(42),
+            title: "视频".into(),
+            description: String::new(),
+            owner: "作者".into(),
+            owner_id: None,
+            owner_avatar: None,
+            cover: None,
+            stats: None,
+            published_at: None,
+            staff: vec![],
+            warning: None,
+            collection: None,
+            interactive: false,
+            redirected_episode: None,
+            parts: vec![],
+            playback: Ok(()),
+        };
+        let (choice, url) = Panel::note_editor_choice_for_video(true, true, &video).unwrap();
+        assert_eq!(choice.label, "新建/编辑笔记");
+        assert_eq!(choice.detail, "在浏览器打开");
+        assert!(url.contains("oid=42"));
+        assert!(Panel::note_editor_choice_for_video(false, true, &video).is_none());
+        assert!(Panel::note_editor_choice_for_video(true, false, &video).is_none());
+    }
+
+    #[test]
+    fn short_review_score_and_length_bounds_match_pgc_rules() {
+        assert_eq!(ReviewScore::ALL.len(), 5);
+        assert_eq!(ReviewScore::One.stars() * 2, 2);
+        assert_eq!(ReviewScore::Five.stars() * 2, 10);
+        assert_eq!(ReviewScore::from_points(Some(10)), Some(ReviewScore::Five));
+        assert_eq!(ReviewScore::from_points(Some(2)), Some(ReviewScore::One));
+        assert_eq!(ReviewScore::from_points(Some(1)), None);
+        assert_eq!(SHORT_REVIEW_LIMIT, 100);
     }
 }

@@ -1,6 +1,8 @@
 use ui_nsh_widgets::detail::{self as widgets, intro_preview};
 mod actions;
 mod article;
+#[cfg(test)]
+mod bangumi_tests;
 mod collections;
 mod download;
 mod large_screen;
@@ -8,7 +10,10 @@ mod locator;
 mod navigation;
 mod notes;
 mod phone;
+#[cfg(test)]
+mod phone_tests;
 mod queue;
+mod reviews;
 mod timeline;
 mod workflow;
 
@@ -35,6 +40,7 @@ use player::{FullscreenDrawerTab, Player};
 use tokens::{ControlScale, TypeScale};
 
 const PART_HEIGHT: f32 = 40.;
+const TV_PART_HEIGHT: f32 = 48.;
 
 mod split;
 use ui_model::split_sidebar::{SplitSidebar, Tab};
@@ -76,6 +82,7 @@ enum RelatedState {
 struct Details {
     browser: Option<feed::Browser>,
     shell: Shell,
+    watch_later: bool,
     data: Stored<Arc<Detail>>,
     nav: Navigation,
     grid_link: GridLink,
@@ -110,6 +117,9 @@ struct Details {
     related: Signal<Vec<Card>>,
     related_state: Signal<RelatedState>,
     get_related: Task,
+    online_viewers: Signal<Option<String>>,
+    get_online: Task,
+    course_comments_opened: Signal<bool>,
     discussion: Discussion,
     workspace: Workspace,
     links: rich::Links,
@@ -117,13 +127,13 @@ struct Details {
 
 #[derive(Clone, Copy)]
 enum Workspace {
-    Phone(Option<actions::Panel>),
+    Phone(Option<notes::Panel>, Option<actions::Panel>),
     LargeScreen(Option<notes::Panel>, Option<actions::Panel>),
 }
 
 impl Workspace {
     fn phone(self) -> Option<actions::Panel> {
-        if let Self::Phone(panel) = self {
+        if let Self::Phone(_, panel) = self {
             panel
         } else {
             None
@@ -131,14 +141,12 @@ impl Workspace {
     }
     fn actions(self) -> Option<actions::Panel> {
         match self {
-            Self::Phone(p) | Self::LargeScreen(_, p) => p,
+            Self::Phone(_, p) | Self::LargeScreen(_, p) => p,
         }
     }
     fn notes(self) -> Option<notes::Panel> {
-        if let Self::LargeScreen(panel, _) = self {
-            panel
-        } else {
-            None
+        match self {
+            Self::Phone(panel, _) | Self::LargeScreen(panel, _) => panel,
         }
     }
 }
@@ -151,13 +159,9 @@ pub(super) fn page(
     browser: Option<feed::Browser>,
 ) -> View {
     let grid_link: GridLink = stored(std::rc::Rc::new(grid_link));
-    let (link, launch, skip_progress) = match route {
+    let (link, launch) = match route {
         DetailRoute::Closed => return view(),
-        DetailRoute::Restoring {
-            target,
-            previous,
-            skip_progress,
-        } => match previous.take() {
+        DetailRoute::Restoring { target, previous } => match previous.take() {
             Some(navigation::Previous::Article(location)) => {
                 let source = location.document.source;
                 return article::page(shell, source, nav, grid_link, Some(location));
@@ -180,6 +184,7 @@ pub(super) fn page(
                             LaunchMode::Fresh {
                                 start_audio: false,
                                 follow: None,
+                                watch_later: false,
                             },
                         )
                         .render(),
@@ -190,23 +195,25 @@ pub(super) fn page(
                 LaunchMode::Fresh {
                     start_audio: false,
                     follow: None,
+                    watch_later: false,
                 },
-                skip_progress,
             ),
         },
         DetailRoute::Open {
             target,
             launch,
             queue,
-            skip_progress,
         } => {
             if let Some(queue) = queue.borrow_mut().take() {
                 nav.playlist.queue.replace(Some(queue));
             }
-            (target, launch, skip_progress)
+            (target, launch)
         }
     };
     if let Target::Reading(source) = link {
+        if shell.tv {
+            return view();
+        }
         return article::page(shell, source, nav, grid_link, None);
     }
     let request = Task::new();
@@ -223,7 +230,7 @@ pub(super) fn page(
         let link = target.get();
         let queue = shell.client.get().downloads();
         let sync = shell.preferences.with_untracked(|p| p.watch_sync);
-        let remember = !skip_progress && shell.preferences.with_untracked(|p| p.remember());
+        let remember = shell.preferences.with_untracked(|p| p.remember());
         shell.load(
             request,
             Priority::Playback,
@@ -246,8 +253,10 @@ pub(super) fn page(
                     }
                     Ok(detail)
                 }
-                Target::Course(_)
-                | Target::Note(_)
+                Target::Course(id) => {
+                    catalog::open_season(app, SeasonLink::Course(id), None, remember, sync, None)
+                }
+                Target::Note(_)
                 | Target::Reading(_)
                 | Target::Live(_)
                 | Target::Creator(_)
@@ -269,23 +278,23 @@ pub(super) fn page(
         nav.pop();
         true
     });
-    on_host_event("giligili.key", move |e| {
+    shell.on_key(move |key| {
         if !loading.with_untracked(|v| matches!(v, Some(Ok(_)))) {
-            match e.as_str() {
-                Some("pageUp" | "previous") => {
+            match key {
+                "pageUp" | "previous" => {
                     if let Some(target) =
                         nav.playlist.change(mobile_client::playlist::Move::Previous)
                     {
                         nav.replace(target);
                     }
                 }
-                Some("pageDown" | "next") => {
+                "pageDown" | "next" => {
                     if let Some(target) = nav.playlist.change(mobile_client::playlist::Move::Next) {
                         nav.replace(target);
                     }
                 }
-                Some("ok") if loading.with_untracked(Option::is_some) => load(),
-                Some("back") => nav.pop(),
+                "ok" if loading.with_untracked(Option::is_some) => load(),
+                "back" => nav.pop(),
                 _ => {}
             }
         }
@@ -301,6 +310,7 @@ pub(super) fn page(
                 let launch = launch.replace(None).unwrap_or(LaunchMode::Fresh {
                     start_audio: false,
                     follow: None,
+                    watch_later: false,
                 });
                 Details::new(shell, data, nav, grid_link, browser, None, launch)
                     .render()
@@ -363,8 +373,7 @@ impl Details {
     fn listen_for_shortcuts(self) {
         use ui_model::shortcuts::Shortcut;
 
-        on_host_event("giligili.shortcut", move |e| {
-            let Some(key) = e.as_str() else { return };
+        self.shell.on_shortcut(move |key| {
             if self.workspace.actions().is_some_and(|p| p.visible()) {
                 return;
             }
@@ -413,7 +422,13 @@ impl Details {
                     | Shortcut::Favorite
                     | Shortcut::ToggleOwnerFollow
                     | Shortcut::WatchLater
-                    | Shortcut::ComposeDanmaku => self
+                        if !self.data.get().is_course() =>
+                    {
+                        self.workspace
+                            .actions()
+                            .is_some_and(|panel| panel.shortcut(self, action))
+                    }
+                    Shortcut::ComposeDanmaku => self
                         .workspace
                         .actions()
                         .is_some_and(|panel| panel.shortcut(self, action)),
@@ -466,10 +481,24 @@ impl Details {
         let data = stored(detail);
         let related = signal_with(Vec::new(), SignalEquals::Never);
         let locator = locator::Locator::new(shell);
-        let (start_audio, transfer) = match launch {
-            LaunchMode::Fresh { start_audio, .. } => (start_audio, None),
-            LaunchMode::Transfer(slot) => (false, slot.borrow_mut().take()),
+        let (start_audio, launch_watch_later, transfer) = match launch {
+            LaunchMode::Fresh {
+                start_audio,
+                watch_later,
+                ..
+            } => (start_audio, watch_later, None),
+            LaunchMode::Transfer(slot) => (false, false, slot.borrow_mut().take()),
         };
+        let watch_later = resume.as_ref().map_or_else(
+            || {
+                launch_watch_later
+                    || nav
+                        .playlist
+                        .queue
+                        .with(|queue| queue.as_ref().is_some_and(|queue| queue.watch_later))
+            },
+            |saved| saved.watch_later,
+        );
         let player = Player::new(
             shell,
             data,
@@ -490,17 +519,20 @@ impl Details {
         );
         let workspace = match shell.family {
             UiFamily::Phone => Workspace::Phone(
+                (data.get().is_upload() && data.get().video.aid.is_some())
+                    .then(|| notes::Panel::new(shell)),
                 data.get()
                     .local()
                     .is_none()
                     .then(|| actions::Panel::new(shell)),
             ),
             UiFamily::LargeScreen => Workspace::LargeScreen(
-                (data.get().is_upload() && data.get().video.aid.is_some())
+                (!shell.tv && data.get().is_upload() && data.get().video.aid.is_some())
                     .then(|| notes::Panel::new(shell)),
-                (data.get().is_upload()
-                    || shell.policy_untracked().is_tablet() && data.get().series().is_some())
-                .then(|| actions::Panel::new(shell)),
+                data.get()
+                    .local()
+                    .is_none()
+                    .then(|| actions::Panel::new(shell)),
             ),
         };
         let phone = workspace.phone();
@@ -515,7 +547,7 @@ impl Details {
             shell,
             if !comments_enabled {
                 None
-            } else if workspace.actions().is_some() {
+            } else if !shell.tv && workspace.actions().is_some() {
                 mobile_client::replies::Topic::phone_video(&data.get().video)
             } else {
                 mobile_client::replies::Topic::video(&data.get().video)
@@ -570,7 +602,7 @@ impl Details {
                 layout.player_h = layout.player_h.min(layout.h * 0.35);
                 layout.summary_h = layout.h - layout.player_h;
             }
-            if ime && !layout.two_pane {
+            if ime && !layout.two_pane && layout.player_w >= layout.w {
                 layout.player_h = layout
                     .player_h
                     .min((layout.h - layout.summary_h - 164.).max(1.));
@@ -661,7 +693,15 @@ impl Details {
             }
             let has_chapters = player.chapter_count() > 0;
             let tabs = Self::tabs_for(&data.get(), queued, has_chapters, shell.family);
-            if tablet_upload {
+            if shell.tv {
+                tabs.iter()
+                    .copied()
+                    .filter(|t| {
+                        !matches!(t, Tab::About | Tab::Notes | Tab::Danmaku)
+                            && (comments_enabled || *t != Tab::Comments)
+                    })
+                    .collect()
+            } else if tablet_upload {
                 std::iter::once(Tab::About)
                     .chain(tabs.iter().copied().filter(|t| {
                         !matches!(t, Tab::Related | Tab::About)
@@ -678,13 +718,18 @@ impl Details {
                     .filter(|t| {
                         !matches!(t, Tab::Comments | Tab::About | Tab::Related | Tab::Notes)
                     })
-                    .chain([Tab::Danmaku])
+                    .chain((!shell.tv).then_some(Tab::Danmaku))
                     .collect()
             } else if data.get().local().is_none() && shell.policy().is_tablet() {
                 tabs.iter()
                     .copied()
                     .filter(|t| comments_enabled || *t != Tab::Comments)
-                    .chain(data.get().series().map(|_| Tab::Related))
+                    .chain(
+                        data.get()
+                            .series()
+                            .filter(|s| s.info.kind != app_core::pgc::SeasonKind::Course)
+                            .map(|_| Tab::Related),
+                    )
                     .chain([Tab::Danmaku])
                     .collect()
             } else if !comments_enabled {
@@ -701,15 +746,17 @@ impl Details {
                 .iter()
                 .copied()
                 .find(|tab| matches!(tab, Tab::Queue | Tab::Parts | Tab::Collection))
-                .unwrap_or(tabs.get_untracked()[0])
+                .or_else(|| tabs.get_untracked().first().copied())
+                .unwrap_or(Tab::Related)
         } else {
-            tabs.get_untracked()[0]
+            tabs.get_untracked().first().copied().unwrap_or(Tab::About)
         };
         let scroll = stored(ScrollEvent::default());
         let split = split::Panes::new(initial_tab, scroll);
         let this = Self {
             browser,
             shell,
+            watch_later,
             data,
             nav,
             grid_link,
@@ -744,6 +791,9 @@ impl Details {
             related,
             related_state: signal(RelatedState::Idle),
             get_related: Task::new(),
+            online_viewers: signal(None),
+            get_online: Task::new(),
+            course_comments_opened: signal(false),
             workspace,
             discussion,
             links,
@@ -772,6 +822,28 @@ impl Details {
         }
         links.bind(move |action| this.text_action(action));
         player.bind_exit(move || this.back());
+        if let Some(browser) = browser {
+            let detail_ref = data.get();
+            if detail_ref.is_upload() && detail_ref.local().is_none() {
+                let bvid = detail_ref.video.bvid.clone();
+                let video_id = detail_ref
+                    .video
+                    .aid
+                    .map(app_core::links::VideoId::Av)
+                    .unwrap_or_else(|| detail_ref.requested.id.clone());
+                let notify_player = stored(move || player.message("已自动移出稍后再看"));
+                player.bind_watch_later_complete(move |show_hint| {
+                    if !watch_later && !browser.has_watch_later_video(&bvid) {
+                        return;
+                    }
+                    browser.auto_remove_watch_later(video_id.clone(), bvid.clone(), move || {
+                        if show_hint {
+                            notify_player.try_with(|notify| notify());
+                        }
+                    });
+                });
+            }
+        }
         if nav.playlist.queued() {
             this.observe_order();
         }
@@ -800,16 +872,24 @@ impl Details {
             this.discussion.show();
         } else if phone.is_some() {
             this.tab.set(Tab::About);
-            if data
-                .get()
-                .video
-                .stats
-                .as_ref()
-                .and_then(|s| s.replies)
-                .is_none()
+            if !data.get().is_course()
+                && data
+                    .get()
+                    .video
+                    .stats
+                    .as_ref()
+                    .and_then(|s| s.replies)
+                    .is_none()
             {
                 this.discussion.show();
             }
+        }
+        if this.data.get().local().is_none() && !shell.tv {
+            effect(move || {
+                let _ = this.player.part.get();
+                let _ = shell.identity_epoch.get();
+                untracked(|| this.load_online_viewers());
+            });
         }
         if tablet_upload {
             this.observe_split(sidebar);
@@ -829,7 +909,13 @@ impl Details {
             if phone.is_some()
                 && matches!(
                     current,
-                    Tab::Queue | Tab::Parts | Tab::Collection | Tab::Chapters | Tab::Seasons
+                    Tab::Queue
+                        | Tab::Parts
+                        | Tab::Collection
+                        | Tab::Chapters
+                        | Tab::Seasons
+                        | Tab::Danmaku
+                        | Tab::Notes
                 )
             {
                 return;
@@ -851,7 +937,7 @@ impl Details {
                 this.focus.set(Focus::Tab(active.unwrap_or_default()));
             }
         });
-        if this.data.get().local().is_none() {
+        if this.data.get().local().is_none() && !this.data.get().is_course() {
             effect(move || {
                 let tab = this.tab.get();
                 let wants_related = tab == Tab::Related
@@ -870,10 +956,8 @@ impl Details {
             true
         });
         this.listen_for_shortcuts();
-        on_host_event("giligili.key", move |value| {
-            if !this.player.downloading.get_untracked()
-                && let Some(key) = value.as_str()
-            {
+        shell.on_key(move |key| {
+            if !this.player.downloading.get_untracked() {
                 this.key(key);
             }
         });
@@ -921,12 +1005,12 @@ impl Details {
             tabs.push(Tab::Chapters);
         }
         if family == UiFamily::Phone {
-            tabs.insert(0, Tab::About)
+            tabs.insert(0, Tab::About);
         } else {
             tabs.push(Tab::About);
-            if is_video {
-                tabs.push(Tab::Danmaku);
-            }
+        }
+        if is_video {
+            tabs.push(Tab::Danmaku);
         }
         tabs.into()
     }
@@ -968,9 +1052,56 @@ impl Details {
         tabs.into()
     }
 
-    fn load_related(self) {
-        self.related_state.set(RelatedState::Loading);
+    pub(super) fn load_online_viewers(self) {
+        if self.shell.tv || self.data.get().local().is_some() {
+            self.online_viewers.set(None);
+            return;
+        }
+        let part = self.player.part.get_untracked();
         let data = self.data.get();
+        let Ok(video_part) = data.video.part(Some(part)) else {
+            self.online_viewers.set(None);
+            return;
+        };
+        let bvid = data.video.bvid.clone();
+        let cid = video_part.cid;
+        let epoch = self.shell.identity_epoch.get_untracked();
+        self.shell.load(
+            self.get_online,
+            Priority::Background,
+            move |app| catalog::online_total(app, &bvid, cid),
+            move |result| {
+                if self.player.part.get_untracked() != part
+                    || self.shell.identity_epoch.get_untracked() != epoch
+                {
+                    return;
+                }
+                self.online_viewers.set(
+                    result
+                        .ok()
+                        .map(|total| total.trim().to_owned())
+                        .filter(|total| !total.is_empty()),
+                );
+            },
+        );
+    }
+
+    pub(super) fn description_body(self, prose: &mobile_client::rich::Prose, size: f32) -> View {
+        widgets::selectable_description(
+            self.links.prose(prose, size),
+            !self.shell.tv,
+            move |term| self.search_tag(term),
+        )
+    }
+
+    fn load_related(self) {
+        let data = self.data.get();
+        if data.is_course() {
+            self.related.set(Vec::new());
+            self.related_state.set(RelatedState::Ready);
+            return;
+        }
+        self.related_state.set(RelatedState::Loading);
         let filters = self
             .shell
             .preferences
@@ -995,9 +1126,6 @@ impl Details {
     fn switch(self, tab: Tab) {
         if untracked(|| self.split_available()) {
             self.change_split(|layout, _| layout.select(self.lower, tab));
-            return;
-        }
-        if self.workspace.phone().is_some() && tab == Tab::Notes {
             return;
         }
         if tab == Tab::Chapters {
@@ -1184,9 +1312,15 @@ impl Details {
                     if let Some(episode) = series.episode(index)
                         && episode.id != series.selected
                     {
-                        let link = SeasonLink::Episode(episode.id);
+                        let link = if series.info.kind == app_core::pgc::SeasonKind::Course {
+                            SeasonLink::Lesson(episode.id)
+                        } else {
+                            SeasonLink::Episode(episode.id)
+                        };
                         let target = match series.info.viewing.history.status(index) {
-                            Some(app_core::list::Progress::Elapsed(time)) => {
+                            Some(app_core::list::Progress::Elapsed(time))
+                                if series.info.kind != app_core::pgc::SeasonKind::Course =>
+                            {
                                 Target::TimedSeries(link, time)
                             }
                             _ => Target::Series(link),
@@ -1209,10 +1343,11 @@ impl Details {
     }
 
     fn can_download(self) -> bool {
-        self.shell.offline
+        !self.shell.tv
+            && self.shell.offline
             && self
                 .data
-                .with(|data| data.local().is_none() && !data.video.interactive)
+                .with(|data| data.local().is_none() && !data.video.interactive && !data.is_course())
     }
 
     fn comments_enabled(self) -> bool {
@@ -1231,13 +1366,13 @@ impl Details {
         if self.player.has_episodes() {
             list.push(FullscreenDrawerTab::Episodes);
         }
-        if data.local().is_none() {
+        if data.local().is_none() && !data.is_course() {
             list.push(FullscreenDrawerTab::Related);
         }
         if self.comments_enabled() {
             list.push(FullscreenDrawerTab::Comments);
         }
-        if self.shell.family == UiFamily::LargeScreen
+        if !self.shell.tv
             && data
                 .local()
                 .is_none_or(|local| local.key.kind != app_core::offline::Kind::Audio)
@@ -1300,7 +1435,7 @@ impl Details {
         let count = self.count_for(backing);
         let focus = self.drawer_row(current);
         let at = focus.get_untracked();
-        if backing == Tab::Comments {
+        if !self.shell.tv && backing == Tab::Comments {
             if let Some(tool) = self.drawer_tool.get_untracked() {
                 match step_key(key, false) {
                     "left" | "right" => {
@@ -1424,6 +1559,7 @@ impl Details {
             return;
         }
         if key == "menu"
+            && !self.shell.tv
             && self.tab.get_untracked() == Tab::Comments
             && let Focus::Row(i) = self.focus.get_untracked()
             && self.discussion.more_at(i, move || self.choose(i))
@@ -1501,7 +1637,7 @@ impl Details {
             }
             (Focus::Tab(_), "up") if g_cur.two_pane => Focus::Player,
             (Focus::Tab(_), "up") if tv_action_bar => Focus::Fullscreen,
-            (Focus::Tab(_), "up") if self.shell.offline && self.data.get().series().is_some() => {
+            (Focus::Tab(_), "up") if self.can_download() && self.data.get().series().is_some() => {
                 Focus::Download
             }
             (Focus::Row(_), "down" | "up" | "pageUp" | "pageDown")
@@ -1564,7 +1700,7 @@ impl Details {
                 return;
             }
             (Focus::Tab(_), "down") | (Focus::Row(0), "up")
-                if self.tab.get_untracked() == Tab::Comments =>
+                if !self.shell.tv && self.tab.get_untracked() == Tab::Comments =>
             {
                 Focus::CommentTool(self.discussion.selected())
             }
@@ -1612,32 +1748,47 @@ impl Details {
         }
     }
 
+    pub(super) fn modal_open(self) -> bool {
+        self.links.visible()
+            || self.workspace.actions().is_some_and(|p| p.visible())
+            || self.locator.visible()
+            || self.player.downloading.get()
+            || self.player.menu_open()
+            || self.player.showing_story()
+    }
+
     fn render(self) -> View {
         let g = self.layout;
         let ctx = self.shell.ui_ctx;
         let tv_inline_card =
             move || !self.player.fills_window() && (ctx.get().is_tv() || g.get().two_pane);
+        let left_bleed = move || {
+            let policy = ctx.get();
+            if !self.player.fills_window()
+                && policy.family() == UiFamily::Phone
+                && policy.window == crate::policy::WindowClass::ShortWide
+            {
+                g.get().x
+            } else {
+                0.
+            }
+        };
         view()
             .size_full()
             .bg(tokens::BG)
             .child(
                 view()
                     .size_full()
-                    .accessibility_elements_hidden(move || {
-                        self.links.visible()
-                            || self.workspace.actions().is_some_and(|p| p.visible())
-                            || self.locator.visible()
-                            || self.player.downloading.get()
-                            || self.player.menu_open()
-                            || self.player.showing_story()
-                    })
+                    .accessibility_elements_hidden(move || self.modal_open())
                     .child(
                         view()
+                            .test_id("detail-player-surface")
                             .absolute()
-                            .left(move || px(g.get().x))
+                            .left(move || px(g.get().x - left_bleed()))
                             .top(move || px(g.get().y))
-                            .w(move || px(g.get().player_w))
+                            .w(move || px(g.get().player_w + left_bleed()))
                             .h(move || px(g.get().player_h))
+                            .pl(move || px(left_bleed()))
                             .rounded(move || {
                                 px(if tv_inline_card() {
                                     tokens::radius::SM
@@ -1691,7 +1842,7 @@ impl Details {
                             )),
                     )
                     .child(match self.workspace {
-                        Workspace::Phone(panel) => self.phone_workspace(panel),
+                        Workspace::Phone(_, panel) => self.phone_workspace(panel),
                         Workspace::LargeScreen(..) => self.large_workspace(),
                     }),
             )
@@ -1713,7 +1864,10 @@ impl Details {
     }
 
     fn sidebar_collapsed(self) -> bool {
-        self.tab.get() == Tab::Danmaku && self.collapsible_timeline() && !self.timeline_open.get()
+        (self.tabs.get().is_empty() && self.tab.get() != Tab::Notes)
+            || (self.tab.get() == Tab::Danmaku
+                && self.collapsible_timeline()
+                && !self.timeline_open.get())
     }
 
     fn select_tab(self, index: usize) {
@@ -1798,22 +1952,42 @@ impl Details {
             .min_h_0()
             .child(when(
                 move || {
-                    (!drawer && (self.tablet_upload() || self.workspace.phone().is_some()))
+                    self.shell.tv
+                        || (!drawer && (self.tablet_upload() || self.workspace.phone().is_some()))
                         || !self.discussion.in_replies()
                 },
                 move || {
-                    self.discussion.toolbar(
-                        move || {
-                            if drawer {
-                                self.drawer_tool.get()
-                            } else if let Focus::CommentTool(tool) = self.focus.get() {
-                                Some(tool)
-                            } else {
-                                None
-                            }
-                        },
-                        move |tool| self.comment_tool(tool, drawer),
-                    )
+                    if self.shell.tv {
+                        let scale =
+                            TypeScale::for_distance(self.shell.ui_ctx.get_untracked().distance);
+                        view()
+                            .flex_none()
+                            .px(px(tokens::space::MD))
+                            .py(px(tokens::space::SM))
+                            .border_b_1()
+                            .border_color(tokens::hairline)
+                            .child(
+                                text(move || self.discussion.title("热评"))
+                                    .text_size(px(scale.label))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tokens::MUTED)
+                                    .number_of_lines(1),
+                            )
+                            .test_id("tv-hot-comments-header")
+                    } else {
+                        self.discussion.toolbar(
+                            move || {
+                                if drawer {
+                                    self.drawer_tool.get()
+                                } else if let Focus::CommentTool(tool) = self.focus.get() {
+                                    Some(tool)
+                                } else {
+                                    None
+                                }
+                            },
+                            move |tool| self.comment_tool(tool, drawer),
+                        )
+                    }
                 },
             ))
             .child(content)
@@ -2139,6 +2313,13 @@ impl Details {
                     0.
                 })
             })
+            .border_l(move || {
+                px(if !g.get().two_pane && g.get().player_w < g.get().w {
+                    1. / pixel_ratio().max(1.)
+                } else {
+                    0.
+                })
+            })
             .border_color(tokens::hairline)
             .left(move || {
                 px(if self.inspector_hidden() {
@@ -2160,7 +2341,10 @@ impl Details {
             )
             .child(when(
                 move || {
-                    g.get().two_pane && !self.inspector_hidden() && !self.player.showing_story()
+                    self.shell.policy().is_tablet()
+                        && g.get().two_pane
+                        && !self.inspector_hidden()
+                        && !self.player.showing_story()
                 },
                 move || {
                     crate::sidebar::Sidebar::Detail.divider_at(self.shell, move || {
@@ -2191,7 +2375,9 @@ impl Details {
                         view().flex_1().child(self.player.reader_view()),
                     )
                     .child(when(
-                        move || ctx.get().playback_panel_insets().right > 0.,
+                        move || {
+                            ctx.get().is_tablet() && ctx.get().playback_panel_insets().right > 0.
+                        },
                         move || crate::sidebar::Sidebar::Fullscreen.divider(self.shell),
                     )),
                 );
@@ -2318,13 +2504,13 @@ impl Details {
                     .flex_1()
                     .child(panel.flex_1().child(content))
                     .children(
-                        (backing == Tab::Comments)
+                        (!self.shell.tv && backing == Tab::Comments)
                             .then(|| self.discussion.replies(self.drawer_panel)),
                     ),
             );
 
             Some(adaptive_sheet(ctx, config, dismiss, body).child(when(
-                move || ctx.get().playback_panel_insets().right > 0.,
+                move || ctx.get().is_tablet() && ctx.get().playback_panel_insets().right > 0.,
                 move || crate::sidebar::Sidebar::Fullscreen.divider(self.shell),
             )))
         })
@@ -2464,6 +2650,7 @@ impl Details {
                     },
                 )
                 .element_ref(&self.panel)
+                .scrollable(move || !self.modal_open())
                 .on_scroll(move |event: &ScrollEvent| {
                     self.scroll.replace(*event);
                 })
@@ -2649,15 +2836,16 @@ impl Details {
             if drawer {
                 self.drawer_list(FullscreenDrawerTab::Related, list)
             } else {
-                list.on_scroll(move |event: &ScrollEvent| {
-                    self.recommendation_offset.replace(event.offset.y.0.max(0.));
-                })
-                .element_ref(if secondary {
-                    &self.recommendations
-                } else {
-                    &self.panel
-                })
-                .on_scroll_drag_start(move |_: &Point<Points>| self.shell.note_touch_input())
+                list.scrollable(move || !self.modal_open())
+                    .on_scroll(move |event: &ScrollEvent| {
+                        self.recommendation_offset.replace(event.offset.y.0.max(0.));
+                    })
+                    .element_ref(if secondary {
+                        &self.recommendations
+                    } else {
+                        &self.panel
+                    })
+                    .on_scroll_drag_start(move |_: &Point<Points>| self.shell.note_touch_input())
             }
             .into_element()
         })
@@ -2666,6 +2854,7 @@ impl Details {
     fn parts_list(self) -> impl IntoElement {
         let ctx = self.shell.ui_ctx;
         let compact = move || !self.shell.tv && self.inline.get().two_pane;
+        let tv_two_pane = move || self.shell.tv && self.inline.get().two_pane;
         let items = self.data;
         let selected = items.get().series().map(|s| s.active_index());
         let start = untracked(|| self.active_episode(Tab::Parts)).unwrap_or_default();
@@ -2713,7 +2902,10 @@ impl Details {
                 move || part().map_or_else(String::new, |p| format!("{} {}", p.0, p.1)),
                 playing,
             )
-            .min_h(move || px(if compact() { PART_HEIGHT } else { 56. }))
+            .when(tv_two_pane(), |v| v.h(px(TV_PART_HEIGHT)))
+            .when(!tv_two_pane(), |v| {
+                v.min_h(move || px(if compact() { PART_HEIGHT } else { 56. }))
+            })
             .justify_center()
             .bg(move || {
                 if shows_focus(ctx.get(), self.focus.get() == Focus::Row(at.index())) {
@@ -2732,7 +2924,7 @@ impl Details {
                         title,
                         duration: (seconds > 0).then(|| clock(seconds)),
                         selected: playing(),
-                        lines: if compact() { 1 } else { 2 },
+                        lines: if compact() || tv_two_pane() { 1 } else { 2 },
                         font: if compact() {
                             14.
                         } else {
@@ -2745,7 +2937,16 @@ impl Details {
             }))
         })
         .flex_1()
-        .estimated_item_size(move || px(if compact() { PART_HEIGHT } else { 60. }))
+        .scrollable(move || !self.modal_open())
+        .estimated_item_size(move || {
+            px(if compact() {
+                PART_HEIGHT
+            } else if tv_two_pane() {
+                TV_PART_HEIGHT
+            } else {
+                60.
+            })
+        })
         .initial_scroll_index(start)
         .on_scroll(move |event: &ScrollEvent| {
             self.scroll.replace(*event);
@@ -2754,6 +2955,8 @@ impl Details {
         .content_padding(move || {
             px(if compact() {
                 4.
+            } else if tv_two_pane() {
+                6.
             } else {
                 tokens::space::SM + 2.
             })
@@ -2875,6 +3078,7 @@ impl Details {
         let size = TypeScale::for_distance(ctx.get_untracked().distance).body;
         scroll()
             .flex_1()
+            .scrollable(move || !self.modal_open())
             .element_ref(&self.panel)
             .on_scroll(move |event: &ScrollEvent| {
                 self.scroll.replace(*event);
@@ -2941,6 +3145,10 @@ impl Details {
                                     .into_iter()
                                     .map(|stat| label(stat, size - 1., tokens::MUTED)),
                             )
+                            .child(dynamic(move || {
+                                let count = self.online_viewers.get()?;
+                                Some(label(format!("{count} 人正在看"), size - 1., tokens::MUTED))
+                            }))
                     }))
                     .child((!data.description.choices.is_empty()).then(|| {
                         view()
@@ -2961,7 +3169,7 @@ impl Details {
                                 tokens::ACCENT,
                             ))
                     }))
-                    .child(self.links.prose(&data.description, size))
+                    .child(self.description_body(&data.description, size))
                     .child(self.credits(&data, size)),
             )
     }
@@ -3113,20 +3321,56 @@ mod tests {
         assert!(layout.two_pane && layout.summary_h > 150.);
         assert_eq!((layout.x, layout.y), (92., 73.));
         assert!((layout.player_w / layout.player_h - 16. / 9.).abs() < 0.01);
-        for (width, height) in [(412., 915.), (915., 412.), (985., 600.)] {
-            let ctx = make_ctx(
-                DeviceKind::Handheld,
-                InputMode::Touch,
-                width,
-                height,
-                Inset::ZERO,
-                Some(412.),
-            );
-            let layout = Layout::read(ctx, false, 16. / 9.);
-            assert!(!layout.two_pane);
-            assert_eq!(layout.summary_h, 0.);
-            assert_eq!(layout.player_w, width);
-        }
+        let portrait = make_ctx(
+            DeviceKind::Handheld,
+            InputMode::Touch,
+            412.,
+            915.,
+            Inset::ZERO,
+            Some(412.),
+        );
+        let portrait_layout = Layout::read(portrait, false, 16. / 9.);
+        assert!(!portrait_layout.two_pane);
+        assert_eq!(portrait_layout.summary_h, 0.);
+        assert_eq!(portrait_layout.player_w, 412.);
+        assert_eq!(portrait_layout.panel().1, portrait_layout.player_h);
+
+        let landscape = make_ctx(
+            DeviceKind::Handheld,
+            InputMode::Touch,
+            915.,
+            412.,
+            Inset::new(24., 16., 16., 48.),
+            Some(412.),
+        );
+        let landscape_layout = Layout::read(landscape, false, 16. / 9.);
+        assert!(!landscape_layout.two_pane);
+        assert_eq!(landscape_layout.summary_h, 0.);
+        assert_eq!(landscape_layout.player_h, landscape_layout.h);
+        assert!(landscape_layout.player_w < landscape_layout.w);
+        let (px_left, py_top, pw, ph) = landscape_layout.panel();
+        assert_eq!(px_left, landscape_layout.x + landscape_layout.player_w);
+        assert_eq!(py_top, landscape_layout.y);
+        assert_eq!(pw, landscape_layout.w - landscape_layout.player_w);
+        assert_eq!(ph, landscape_layout.h);
+        let landscape_full = Layout::read(landscape, true, 16. / 9.);
+        assert_eq!(
+            (landscape_full.player_w, landscape_full.player_h),
+            (915., 412.)
+        );
+
+        let wide_phone = make_ctx(
+            DeviceKind::Handheld,
+            InputMode::Touch,
+            985.,
+            600.,
+            Inset::ZERO,
+            Some(412.),
+        );
+        let wide_layout = Layout::read(wide_phone, false, 16. / 9.);
+        assert!(!wide_layout.two_pane);
+        assert_eq!(wide_layout.summary_h, 0.);
+        assert_eq!(wide_layout.player_w, 985.);
     }
 
     #[test]
@@ -3157,8 +3401,9 @@ mod tests {
         );
         assert!(
             Details::local_tabs(true, true, true, UiFamily::Phone).as_ref()
-                == [Tab::About, Tab::Queue, Tab::Chapters]
+                == [Tab::About, Tab::Queue, Tab::Chapters, Tab::Danmaku]
         );
+        assert!(Details::local_tabs(false, false, false, UiFamily::Phone).as_ref() == [Tab::About]);
         assert!(
             Details::local_tabs(false, false, false, UiFamily::LargeScreen).as_ref()
                 == [Tab::About]

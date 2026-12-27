@@ -124,7 +124,7 @@ impl Default for Navigation {
 }
 
 impl Navigation {
-    const TABS: [Home; 5] = [
+    pub const TABS: [Home; 5] = [
         Home::Recommended,
         Home::Popular,
         Home::Ranking,

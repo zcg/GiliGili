@@ -64,6 +64,22 @@ impl Session {
         &self.device
     }
 
+    pub fn play(&self) -> Result<(), String> {
+        self.playback.play()
+    }
+
+    pub fn pause(&self) -> Result<(), String> {
+        self.playback.pause()
+    }
+
+    pub fn seek(&self, position: f64) -> Result<(), String> {
+        self.playback.seek(position)
+    }
+
+    pub fn set_volume(&self, volume: u8) -> Result<(), String> {
+        self.playback.set_volume(volume.min(100))
+    }
+
     pub fn stop(self) -> Result<(), String> {
         self.playback.stop()
     }
@@ -79,6 +95,22 @@ pub trait Receiver: Send + Sync {
 }
 
 pub trait ReceiverPlayback: Send {
+    fn play(&self) -> Result<(), String> {
+        Err("当前投屏设备不支持播放控制。".into())
+    }
+
+    fn pause(&self) -> Result<(), String> {
+        Err("当前投屏设备不支持暂停控制。".into())
+    }
+
+    fn seek(&self, _position: f64) -> Result<(), String> {
+        Err("当前投屏设备不支持进度跳转。".into())
+    }
+
+    fn set_volume(&self, _volume: u8) -> Result<(), String> {
+        Err("当前投屏设备不支持音量调节。".into())
+    }
+
     fn stop(self: Box<Self>) -> Result<(), String>;
 }
 

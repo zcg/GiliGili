@@ -12,6 +12,7 @@ use ui_model::{
 enum Action {
     Seek,
     Share(String, Option<u64>),
+    ClearWatched,
 }
 
 #[derive(Clone, Copy)]
@@ -78,9 +79,11 @@ impl Player {
     pub(super) fn time_labels(self) -> Vec<String> {
         let mut labels = Vec::new();
         let mut actions = Vec::new();
-        if self.with_native_untracked(|s| {
-            s.is_some_and(|s| s.output_ready() && !s.is_released() && s.duration_ms > 0)
-        }) {
+        if !self.shell.tv
+            && self.with_native_untracked(|s| {
+                s.is_some_and(|s| s.output_ready() && !s.is_released() && s.duration_ms > 0)
+            })
+        {
             labels.push("跳转到时间".to_owned());
             actions.push(Action::Seek);
         }
@@ -94,6 +97,10 @@ impl Player {
             labels.push("分享视频链接".to_owned());
             actions.push(Action::Share(address, None));
         }
+        if self.has_watched_ranges() {
+            labels.push("清除已看区间".to_owned());
+            actions.push(Action::ClearWatched);
+        }
         self.time.choices.replace(actions);
         labels
     }
@@ -103,6 +110,11 @@ impl Player {
         let Some(action) = tools.choices.with(|items| items.get(index).cloned()) else {
             return;
         };
+        if action == Action::ClearWatched {
+            self.set_surface(PlayerSurface::None);
+            self.clear_watched();
+            return;
+        }
         self.item.set(index);
         self.open_time_action(action, false);
     }
@@ -127,6 +139,9 @@ impl Player {
     }
 
     fn open_time_action(self, action: Action, direct: bool) {
+        if self.shell.tv && matches!(action, Action::Seek) {
+            return;
+        }
         let tools = self.time;
         tools.direct.replace(direct);
         tools.hint.set("");
@@ -137,6 +152,7 @@ impl Player {
             } else {
                 format_time(self.position() as f64 / 1000.)
             }),
+            Action::ClearWatched => return,
             Action::Share(address, _) => {
                 let address = address.clone();
                 self.shell.load(
@@ -216,13 +232,15 @@ impl Player {
             return;
         }
         let answer = kit::status::copy_text(value, success);
-        spawn(async move {
-            let message = answer.await;
-            if panel {
-                self.time.hint.set(message);
-            } else {
-                self.message(message);
-            }
+        self.clear_hint.owner.run(|| {
+            spawn(async move {
+                let message = answer.await;
+                if panel {
+                    self.time.hint.set(message);
+                } else {
+                    self.message(message);
+                }
+            });
         });
     }
 
@@ -233,6 +251,7 @@ impl Player {
             self.close_time_action();
         };
         match tools.active.get()? {
+            Action::ClearWatched => None,
             Action::Seek => Some(filter_dialog(
                 self.shell,
                 tools.input,

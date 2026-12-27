@@ -1,7 +1,6 @@
 mod common;
 #[path = "common/navigation.rs"]
 mod navigation;
-use common::*;
 use navigation::{position, selected};
 use nsh_core::{
     platform::Os,
@@ -117,7 +116,7 @@ fn handheld_navigation_survives_rotation_split_screen_and_settings() -> Result<(
     ui.drag("id:videos", left, DragOptions::default())?;
     assert!(selected(ui.screen(), "id:home-tab-0"));
     ui.press("id:home-tab-live")?;
-    ui.send_host_event("giligili.key", json!("back"))?;
+    ui.back()?;
     assert!(selected(ui.screen(), "id:home-tab-0"));
     for delta in [point(px(-18.), px(0.)), point(px(-80.), px(-160.))] {
         ui.drag("id:videos", delta, DragOptions::default())?;
@@ -153,11 +152,11 @@ fn handheld_navigation_survives_rotation_split_screen_and_settings() -> Result<(
         if i == 0 {
             ui.press("id:chart-title")?;
             ui.wait_for("text:排行榜分区")?;
-            key(&mut ui, "back")?;
+            ui.back()?;
             assert!(position(ui.screen(), "id:chart-title").is_some());
             ui.press("id:chart-back")?;
         } else {
-            key(&mut ui, "back")?;
+            ui.back()?;
         }
         assert!(selected(ui.screen(), "id:home-tab-1"));
         ui.wait_for("id:bottom-nav")?;
@@ -187,7 +186,7 @@ fn handheld_navigation_survives_rotation_split_screen_and_settings() -> Result<(
     ui.press("id:search-recent")?;
     ui.drag("text:暂无搜索记录", left, DragOptions::default())?;
     assert!(selected(ui.screen(), "id:search-hot"));
-    ui.send_host_event("giligili.key", json!("back"))?;
+    ui.back()?;
     assert!(selected(ui.screen(), "id:home-tab-1"));
 
     ui.press("id:nav-mine")?;
@@ -209,7 +208,7 @@ fn handheld_navigation_survives_rotation_split_screen_and_settings() -> Result<(
         "Browse chrome should be invisible behind opaque Settings"
     );
 
-    ui.send_host_event("giligili.key", json!("back"))?;
+    ui.back()?;
     ui.wait_until("settings closed", Duration::from_secs(2), |s| {
         s.id("id:settings").is_err()
     })?;
@@ -233,7 +232,7 @@ fn handheld_navigation_survives_rotation_split_screen_and_settings() -> Result<(
     ui.press("id:nav-mine")?;
     ui.press("id:mine-history")?;
     ui.wait_for("id:library-section-0")?;
-    key(&mut ui, "back")?;
+    ui.back()?;
     ui.wait_for("id:mine-history")?;
     Ok(())
 }

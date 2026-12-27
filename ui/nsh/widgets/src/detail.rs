@@ -4,7 +4,11 @@ use crate::{
     icons::*,
     tokens::{self, Tone},
 };
-use nsh_core::{element::ImageSrc, prelude::*};
+use nsh_core::{
+    desktop::MenuRole,
+    element::{ImageSrc, TextSelectionEvent, desktop::MenuItem},
+    prelude::*,
+};
 
 fn label(s: impl IntoReactive<SharedString>, size: f32, color: Tone) -> Text {
     text(s)
@@ -13,6 +17,14 @@ fn label(s: impl IntoReactive<SharedString>, size: f32, color: Tone) -> Text {
         .number_of_lines(1)
 }
 pub fn statistics(line: [Option<String>; 3], warning: Option<String>) -> View {
+    statistics_with_online(line, None, warning)
+}
+
+pub fn statistics_with_online(
+    line: [Option<String>; 3],
+    online: Option<Signal<Option<String>>>,
+    warning: Option<String>,
+) -> View {
     view()
         .test_id("detail-stats-line")
         .flex_row()
@@ -34,14 +46,81 @@ pub fn statistics(line: [Option<String>; 3], warning: Option<String>) -> View {
                     )
                 }),
         )
+        .child(online.map(|viewers| {
+            dynamic(move || {
+                let count = viewers.get()?;
+                Some(
+                    label(format!("{count} 人正在看"), 12., tokens::MUTED)
+                        .test_id("detail-online-viewers"),
+                )
+            })
+        }))
         .child(warning.filter(|s| !s.trim().is_empty()).map(|message| {
             view()
-                .rounded(px(8.))
+                .rounded(px(tokens::radius::XS))
                 .px(px(6.))
                 .py(px(2.))
                 .bg(tokens::ACCENT.rgba().opacity(0.09))
                 .child(label(message, 11., tokens::ACCENT).test_id("detail-warning"))
         }))
+}
+
+pub fn selectable_description(
+    body: Text,
+    can_select: bool,
+    on_search: impl Fn(String) + Copy + 'static,
+) -> View {
+    if !can_select {
+        return view().w_full().child(body);
+    }
+    let selected = signal(String::new());
+    let run_search = move || {
+        let term = selected.get_untracked().trim().to_owned();
+        if !term.is_empty() {
+            selected.set(String::new());
+            on_search(term);
+        }
+    };
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(6.))
+        .child(
+            view()
+                .w_full()
+                .test_id("detail-description-selectable")
+                .selectable(true)
+                .on_text_selection_change(move |event: &TextSelectionEvent| {
+                    selected.set(event.text.trim().to_owned());
+                })
+                .context_menu(vec![
+                    MenuItem::role(MenuRole::Copy),
+                    MenuItem::role(MenuRole::SelectAll),
+                    MenuItem::new("搜索选中文字").on_select(run_search),
+                ])
+                .child(body.selectable(true)),
+        )
+        .child(when(
+            move || !selected.with(String::is_empty),
+            move || {
+                view().w_full().flex_row().child(
+                    view()
+                        .test_id("detail-search-selected")
+                        .role(AccessibilityRole::Button)
+                        .label("搜索选中文字")
+                        .h(px(30.))
+                        .px(px(10.))
+                        .rounded(px(tokens::radius::SM))
+                        .bg(tokens::active_fill_rgba())
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .on_press(run_search)
+                        .child(icon(SEARCH, 14., || tokens::ACCENT.rgba()))
+                        .child(label("搜索选中文字", 12., tokens::ACCENT)),
+                )
+            },
+        ))
 }
 
 pub fn title_row(title: &str, expanded: Signal<bool>, press: impl Fn() + 'static) -> View {
@@ -235,7 +314,7 @@ pub fn metadata(line: impl IntoReactive<SharedString>, warning: Option<String>, 
         )
         .child(warning.filter(|s| !s.trim().is_empty()).map(|message| {
             view()
-                .rounded(px(8.))
+                .rounded(px(tokens::radius::XS))
                 .px(px(6.))
                 .py(px(2.))
                 .bg(tokens::status::WARNING_TINT)
@@ -467,7 +546,7 @@ pub fn tags(names: Vec<String>, s: f32, open: impl Fn(usize) + Copy + 'static) -
             .label(label.clone())
             .focusable(true)
             .focus_visible(|v| v.border(px(1.)).border_color(tokens::FOCUS_RING))
-            .rounded(px(13. * s))
+            .rounded(px(tokens::radius::SM * s))
             .h(px(26. * s))
             .px(px(8. * s))
             .justify_center()

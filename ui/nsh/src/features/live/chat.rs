@@ -24,6 +24,7 @@ use ui_nsh_widgets::{
 pub(super) struct Chat {
     pub enabled: Signal<bool>,
     pub room: Signal<Option<NonZeroU64>>,
+    pub interactions: interactions::Interactions,
     overlay: Signal<LiveOverlay>,
     status: Signal<String>,
     rows: Signal<Vec<Arc<Row>>>,
@@ -32,10 +33,11 @@ pub(super) struct Chat {
     expiry: Task,
     focus: Signal<usize>,
     length: Stored<usize>,
+    transcript_rows: Stored<Vec<Arc<Row>>>,
     list: ElementRef,
     profile: Signal<Option<(String, Option<String>)>>,
     follow: Signal<Option<Follow>>,
-    actor: Signal<Option<NonZeroU64>>,
+    pub actor: Signal<Option<NonZeroU64>>,
     draft: Draft,
     anchor_id: Signal<Option<NonZeroU64>>,
     details: Signal<widgets::RoomInfo>,
@@ -62,6 +64,7 @@ impl Chat {
         let chat = Self {
             enabled: signal(!shell.tv),
             room: signal(None),
+            interactions: interactions::Interactions::new(),
             overlay,
             status: signal(String::new()),
             rows: signal(Vec::new()),
@@ -70,6 +73,7 @@ impl Chat {
             expiry: Task::new(),
             focus: signal(0),
             length: stored(0),
+            transcript_rows: stored(Vec::new()),
             list: element_ref(),
             profile: signal(None),
             follow: signal(None),
@@ -133,11 +137,23 @@ impl Chat {
                     return;
                 }
             };
+            let mut applied_shields = self.interactions.shields_version.get_untracked();
+            stream.set_shields(self.interactions.shields.get_untracked().to_shields());
             let mut first = true;
             loop {
                 let available = stream.next().await;
+                let current_shields = self.interactions.shields_version.get_untracked();
+                if current_shields != applied_shields {
+                    stream.set_shields(self.interactions.shields.get_untracked().to_shields());
+                    applied_shields = current_shields;
+                }
                 if available {
                     timer(Duration::from_millis(250)).await;
+                    let latest_shields = self.interactions.shields_version.get_untracked();
+                    if latest_shields != applied_shields {
+                        stream.set_shields(self.interactions.shields.get_untracked().to_shields());
+                        applied_shields = latest_shields;
+                    }
                     stream.drain();
                 }
                 let snapshot = stream.snapshot(128);
@@ -162,7 +178,8 @@ impl Chat {
                     self.status.set(status);
                 }
                 if self.rows.with_untracked(|current| {
-                    current.last().map(|r| r.key) != snapshot.rows.last().map(|r| r.key)
+                    current.len() != snapshot.rows.len()
+                        || current.last().map(|r| r.key) != snapshot.rows.last().map(|r| r.key)
                 }) {
                     self.rows.set(snapshot.rows);
                 }
@@ -209,12 +226,22 @@ impl Chat {
         self.focus.set(0);
     }
 
-    pub fn key(self, key: &str, close: impl FnOnce()) {
+    pub fn key(self, r: Room, key: &str, close: impl FnOnce()) {
         let step = step_key(key, false);
         let index = self.focus.get_untracked();
         let last = self.length.get().saturating_sub(1);
         let next = match step {
-            "back" | "left" | "ok" => return close(),
+            "back" | "left" => return close(),
+            "ok" => {
+                if let Some(row) = self
+                    .transcript_rows
+                    .with(|items| items.iter().rev().nth(index).cloned())
+                {
+                    self.interactions.open_message_actions(r, row);
+                    return;
+                }
+                return close();
+            }
             "up" => index.saturating_sub(1),
             "down" => (index + 1).min(last),
             "pageUp" => index.saturating_sub(5),
@@ -330,13 +357,15 @@ impl Chat {
             .child(line(0))
     }
 
-    pub fn transcript(self, ctx: Memo<UiContext>, close: impl Fn() + Copy + 'static) -> View {
+    pub fn transcript(self, r: Room, close: impl Fn() + Copy + 'static) -> View {
+        let ctx = r.shell.ui_ctx;
         let items = self.rows.get_untracked();
         let n = items.len();
         self.length.replace(n);
+        self.transcript_rows.replace(items.clone());
         let rows = stored(items);
         let config = SheetConfig::new("live-transcript", "最近消息")
-            .with_subtitle("已暂停滚动")
+            .with_subtitle("按确认键可屏蔽用户或弹幕")
             .with_back()
             .translucent();
 
@@ -372,6 +401,11 @@ impl Chat {
                             }
                         })
                         .gap(px(tokens::space::XS + 2.))
+                        .on_press(move || {
+                            if let Some(selected) = row() {
+                                self.interactions.open_message_actions(r, selected);
+                            }
+                        })
                         .child(dynamic(move || {
                             row().map(|row| {
                                 widgets::message(
@@ -393,8 +427,43 @@ impl Chat {
 }
 
 impl Chat {
-    pub(super) fn anchor(self, shell: Shell, info: &app_core::streams::LiveRoomInfo) {
+    pub(super) fn generation_id(self) -> u64 {
+        self.generation.get()
+    }
+
+    pub(super) fn anchor_uid(self) -> Option<NonZeroU64> {
+        self.anchor_id.get_untracked()
+    }
+
+    pub(super) fn filter_retained(self) {
+        let rules = self.interactions.shields.get_untracked();
+        self.rows
+            .update(|rows| rows.retain(|row| !rules.blocks_row(row)));
+        self.highlights
+            .update(|items| items.retain(|item| !rules.blocks_highlight(item)));
+    }
+
+    pub(super) fn anchor(self, r: Room, info: &app_core::streams::LiveRoomInfo) {
+        let shell = r.shell;
+        let room_id = info.id;
         let uid = info.anchor;
+        self.anchor_id.set(uid);
+        self.interactions
+            .sync_shields(shell, room_id, move || self.filter_retained());
+        shell.load(
+            self.account,
+            Priority::Background,
+            live_chat::actor,
+            move |result| {
+                self.actor.set(result.ok().flatten());
+                if !shell.tv {
+                    self.interactions.maybe_auto_wear(r);
+                }
+            },
+        );
+        if shell.tv {
+            return;
+        }
         self.nearby.replace(
             info.area
                 .and_then(|area| {
@@ -405,19 +474,12 @@ impl Chat {
                 })
                 .unwrap_or(live::Browse::Hot),
         );
-        self.anchor_id.set(uid);
         self.details.set(widgets::RoomInfo {
             room: Some(info.id),
             title: info.title.clone(),
             tags: info.area_name.clone().into_iter().collect(),
             ..Default::default()
         });
-        shell.load(
-            self.account,
-            Priority::Background,
-            live_chat::actor,
-            move |result| self.actor.set(result.ok().flatten()),
-        );
         let Some(uid) = uid else { return };
         shell.load(
             self.lookup,
@@ -493,6 +555,8 @@ impl Chat {
         self.changing.set(false);
         self.sending.set(false);
         self.cooldown.set(false);
+        self.transcript_rows.replace(Vec::new());
+        self.interactions.reset();
         self.draft.clear();
     }
 
@@ -689,6 +753,14 @@ impl Chat {
         match action {
             Action::Follow => self.toggle_follow(r),
             Action::Send(_) | Action::SendEmote(_) => self.send(r, action),
+            Action::Message(key) => {
+                if let Some(row) = self
+                    .rows
+                    .with_untracked(|rows| rows.iter().find(|row| row.key == key).cloned())
+                {
+                    self.interactions.open_message_actions(r, row);
+                }
+            }
             Action::Feedback(s) => r.notify(s),
             Action::Tab(tab) => {
                 self.close_popup();
@@ -879,6 +951,10 @@ impl Chat {
             .child(dynamic(move || {
                 widgets::anchor_bar(style, self.header(r), send)
             }))
+            .child(when(
+                move || keyboard_height().0 <= ctx.get().safe_area.bottom,
+                move || self.interaction_strip(r),
+            ))
             .child(widgets::chat_panel(style, model, self.draft, send));
         if drawer {
             view()
@@ -889,6 +965,104 @@ impl Chat {
         } else {
             body
         }
+    }
+
+    fn interaction_strip(self, r: Room) -> View {
+        let ctx = r.shell.ui_ctx;
+        let like_label = move || {
+            if let Some(confirmed) = self.interactions.like_confirmed.get() {
+                format!("已赞 +{confirmed}")
+            } else {
+                let total = self.interactions.like_total.get();
+                if total > 0 {
+                    format!("点赞 · {total}")
+                } else {
+                    "点赞".to_owned()
+                }
+            }
+        };
+        let medal_label = move || {
+            self.interactions.medals.with(|state| {
+                state
+                    .wearing()
+                    .map(|m| format!("{} Lv.{}", m.name, m.level))
+                    .unwrap_or_else(|| "勋章".to_owned())
+            })
+        };
+        let shield_label = move || {
+            let count = self.interactions.shields.with(|s| s.count());
+            if count > 0 {
+                format!("屏蔽 · {count}")
+            } else {
+                "屏蔽".to_owned()
+            }
+        };
+        view()
+            .test_id("live-interaction-bar")
+            .w_full()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(px(tokens::space::XS))
+            .px(px(tokens::space::SM))
+            .pb(px(tokens::space::XS))
+            .child(
+                crate::kit::controls::pill_button(
+                    ctx,
+                    Some(THUMB),
+                    like_label,
+                    || false,
+                    move || self.interactions.like_confirmed.get().is_some(),
+                    move || {
+                        r.shell.note_touch_input();
+                        self.interactions.tap_like(r);
+                    },
+                )
+                .test_id("live-like"),
+            )
+            .child(
+                crate::kit::controls::pill_button(
+                    ctx,
+                    Some(STAR),
+                    medal_label,
+                    || false,
+                    move || self.interactions.medals.with(|s| s.wearing().is_some()),
+                    move || {
+                        r.shell.note_touch_input();
+                        self.interactions.open_medals(r);
+                    },
+                )
+                .test_id("live-medals-open"),
+            )
+            .child(
+                crate::kit::controls::pill_button(
+                    ctx,
+                    Some(SHIELD),
+                    shield_label,
+                    || false,
+                    move || !self.interactions.shields.with(|s| s.is_empty()),
+                    move || {
+                        r.shell.note_touch_input();
+                        self.interactions.shield_focus.set(0);
+                        r.set_overlay(LiveOverlay::Shields);
+                    },
+                )
+                .test_id("live-shields-open"),
+            )
+            .children((!r.shell.tv && r.shell.secure_storage).then(|| {
+                crate::kit::controls::pill_button(
+                    ctx,
+                    Some(SHARE),
+                    "私信分享",
+                    || false,
+                    || false,
+                    move || {
+                        r.shell.note_touch_input();
+                        r.set_overlay(LiveOverlay::ShareDm);
+                    },
+                )
+                .test_id("live-share-dm")
+            }))
     }
 }
 

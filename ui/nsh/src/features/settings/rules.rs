@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     kit::{
-        controls::{icon_button, pill_button},
+        controls::{SegmentedControl, SegmentedItem, icon_button},
         focus::focus_chrome,
         search::search_field,
         sheet::{confirmation_dialog, confirmation_key},
@@ -369,24 +369,28 @@ impl Rules {
                 Focus::Search
             });
         });
+        let filter_items = FILTERS
+            .into_iter()
+            .enumerate()
+            .map(|(index, kind)| {
+                SegmentedItem::new(kind.map_or("全部", RuleKind::label))
+                    .with_test_id(format!("rule-filter-{index}"))
+            })
+            .collect();
         view()
             .flex_row()
             .flex_wrap()
             .items_center()
             .gap(px(tokens::space::XS))
             .child(input)
-            .children(FILTERS.into_iter().enumerate().map(move |(index, kind)| {
-                let focus = Focus::Filter(index);
-                pill_button(
-                    ctx,
-                    None,
-                    kind.map_or("全部", RuleKind::label),
-                    move || self.focused(focus),
-                    move || self.filter.get() == kind,
-                    move || self.touch(focus),
-                )
-                .test_id(&format!("rule-filter-{index}"))
-            }))
+            .child(SegmentedControl::new().view(
+                ctx,
+                filter_items,
+                move || FILTERS.iter().position(|kind| *kind == self.filter.get()),
+                move |index| self.focused(Focus::Filter(index)),
+                || true,
+                move |index| self.touch(Focus::Filter(index)),
+            ))
     }
 
     pub(super) fn view(self) -> View {

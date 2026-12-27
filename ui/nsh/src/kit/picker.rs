@@ -22,6 +22,8 @@ pub(crate) struct Choice {
     pub label: String,
     pub detail: String,
     pub selected: bool,
+    pub submenu: bool,
+    pub enabled: bool,
     checked: Option<bool>,
 }
 
@@ -31,7 +33,21 @@ impl Choice {
             label: label.into(),
             detail: detail.into(),
             selected,
+            submenu: false,
+            enabled: true,
             checked: None,
+        }
+    }
+
+    pub fn submenu(mut self, submenu: bool) -> Self {
+        self.submenu = submenu;
+        self
+    }
+
+    pub fn disabled(label: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            enabled: false,
+            ..Self::new(label, detail, false)
         }
     }
 
@@ -171,18 +187,23 @@ impl Picker {
                 },
             )
             .otherwise(move || {
-                option_row(
-                    ctx,
-                    None,
-                    move || row().map_or_else(String::new, |item| item.label),
-                    move || row().map_or_else(String::new, |item| item.detail),
-                    focused,
-                    selected,
-                    false,
-                    || true,
-                    press,
-                )
-                .h(move || px(ctx.get().sheet_row_height()))
+                let submenu = move || row().is_some_and(|item| item.submenu);
+                let enabled = move || row().is_none_or(|item| item.enabled);
+                let build = move |has_submenu: bool| {
+                    option_row(
+                        ctx,
+                        None,
+                        move || row().map_or_else(String::new, |item| item.label),
+                        move || row().map_or_else(String::new, |item| item.detail),
+                        focused,
+                        selected,
+                        has_submenu,
+                        enabled,
+                        press,
+                    )
+                    .h(move || px(ctx.get().sheet_row_height()))
+                };
+                when(submenu, move || build(true)).otherwise(move || build(false))
             })
         })
         .element_ref(&self.list)
@@ -449,7 +470,9 @@ pub(crate) fn filter_dialog(
                                     },
                                 )
                                 .px(px(tokens::space::MD))
-                                .rounded(px(tokens::radius::MD))
+                                .rounded(px(tokens::radius::SM))
+                                .border(move || px(1. / pixel_ratio().max(1.)))
+                                .border_color(tokens::BORDER)
                                 .flex_1()
                                 .bg(tokens::CHROME),
                         )
@@ -497,7 +520,8 @@ mod tests {
             picker.set(
                 "目录",
                 vec![
-                    Choice::new("排序", format!("排序 {}", chosen.get_untracked()), false),
+                    Choice::new("排序", format!("排序 {}", chosen.get_untracked()), false)
+                        .submenu(true),
                     Choice::new("完成", "", true),
                 ],
                 Some(0),

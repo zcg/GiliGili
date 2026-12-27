@@ -69,18 +69,15 @@ impl SpaceClient {
     }
 
     pub fn medals(&self, uid: NonZeroU64) -> Result<Vec<Medal>, RequestError> {
-        self.auth()?;
+        if self.session.is_none() {
+            return Err(RequestError::SignIn("请先登录主账号。".into()));
+        }
         let data: MedalWall = self.get_for(
             "https://api.live.bilibili.com/xlive/web-ucenter/user/MedalWall",
             "https://live.bilibili.com/",
             &[("target_id", &uid.to_string())],
         )?;
-        Ok(data
-            .list
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(medal_from_entry)
-            .collect())
+        decode_medal_wall(data)
     }
 }
 
@@ -365,6 +362,19 @@ impl ReservationInfo {
 #[derive(Deserialize)]
 struct MedalWall {
     list: Option<Vec<MedalEntry>>,
+    close_space_medal: Option<u8>,
+}
+
+fn decode_medal_wall(data: MedalWall) -> Result<Vec<Medal>, RequestError> {
+    if data.close_space_medal == Some(1) {
+        return Err(RequestError::PermissionDenied);
+    }
+    Ok(data
+        .list
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(medal_from_entry)
+        .collect())
 }
 
 #[derive(Deserialize)]
@@ -431,5 +441,15 @@ mod tests {
         assert_eq!(medal.user, NonZeroU64::new(42));
         assert_eq!(medal.creator.as_deref(), Some("主播"));
         assert!(medal.avatar.is_some());
+    }
+
+    #[test]
+    fn closed_medal_wall_reports_permission_denied() {
+        let wall: MedalWall = serde_json::from_value(serde_json::json!({
+            "list": [],
+            "close_space_medal": 1
+        }))
+        .unwrap();
+        assert!(matches!(decode_medal_wall(wall), Err(RequestError::PermissionDenied)));
     }
 }

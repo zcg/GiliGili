@@ -1,6 +1,123 @@
+--- a/crates/nsh-platform-ios/src/input.rs
++++ b/crates/nsh-platform-ios/src/input.rs
+@@ -122,6 +122,10 @@
+     /// What a sink ([`is_sink`]) stands for to accessibility clients: its
+     /// editor's text, selection and selection's rects ([`SinkText`]).
+     sink_text: RefCell<Option<SinkText>>,
++    #[cfg(target_os = "tvos")]
++    return_submitted: Cell<bool>,
++    #[cfg(target_os = "tvos")]
++    programmatic_blur: Cell<bool>,
+ }
+ 
+ /// A change of a text area's width that its text is not laid out for yet,
+@@ -178,6 +182,10 @@
+             resize: Cell::new(None),
+             resizing: Cell::new(0),
+             sink_text: RefCell::new(None),
++            #[cfg(target_os = "tvos")]
++            return_submitted: Cell::new(false),
++            #[cfg(target_os = "tvos")]
++            programmatic_blur: Cell::new(false),
+         }
+     }
+ }
+@@ -2209,6 +2217,48 @@
+     });
+ }
+ 
++pub(crate) fn reset_submit_state(view: &UIView) {
++    #[cfg(target_os = "tvos")]
++    if let Some(ivars) = ivars_of(view) {
++        ivars.return_submitted.set(false);
++        ivars.programmatic_blur.set(false);
++    }
++    #[cfg(not(target_os = "tvos"))]
++    let _ = view;
++}
++
++pub(crate) fn mark_return_submitted(view: &UIView) {
++    #[cfg(target_os = "tvos")]
++    if let Some(ivars) = ivars_of(view) {
++        ivars.return_submitted.set(true);
++    }
++    #[cfg(not(target_os = "tvos"))]
++    let _ = view;
++}
++
++#[cfg(target_os = "tvos")]
++pub(crate) fn should_submit_on_commit(view: &UIView) -> bool {
++    ivars_of(view)
++        .is_some_and(|i| !i.return_submitted.replace(false) && !i.programmatic_blur.get())
++}
++
++pub(crate) fn with_programmatic_blur(view: &UIView, run: impl FnOnce()) {
++    #[cfg(target_os = "tvos")]
++    {
++        let ivars = ivars_of(view);
++        let previous = ivars.is_some_and(|i| i.programmatic_blur.replace(true));
++        run();
++        if let Some(ivars) = ivars {
++            ivars.programmatic_blur.set(previous);
++        }
++    }
++    #[cfg(not(target_os = "tvos"))]
++    {
++        let _ = view;
++        run();
++    }
++}
++
+ /// Selects `start..end` (UTF-16 units, clamped to the text).
+ fn set_selection(view: &UIView, start: u32, end: u32) {
+     // SAFETY: UITextField and UITextView adopt UITextInput.
 --- a/crates/nsh-platform-ios/src/mount.rs
 +++ b/crates/nsh-platform-ios/src/mount.rs
-@@ -3750,7 +3750,7 @@
+@@ -2569,7 +2569,9 @@
+                 crate::keyboard::request_focus(input.editor_view());
+             }
+             (Command::Blur, Native::Input(input)) => {
+-                input.editor_view().resignFirstResponder();
++                crate::input::with_programmatic_blur(input.editor_view(), || {
++                    input.editor_view().resignFirstResponder();
++                });
+             }
+             // `ref.focus()` / `ref.blur()` on a view that is not an input:
+             // the keyboard focus moves to it as Tab does, if it is a stop.
+@@ -3107,7 +3109,9 @@
+             );
+         }
+         if input.submit() == SubmitBehavior::BlurAndSubmit {
+-            input.editor_view().resignFirstResponder();
++            crate::input::with_programmatic_blur(input.editor_view(), || {
++                input.editor_view().resignFirstResponder();
++            });
+         }
+     }
+ 
+@@ -3523,8 +3527,19 @@
+     }
+ 
+     pub(crate) fn dismiss_keyboard(&self) {
+-        if let Some(root) = self.slot(nsh_core::ROOT_ID) {
+-            root.native.view().window().map(|w| w.endEditing(true));
++        let end = || {
++            if let Some(root) = self.slot(nsh_core::ROOT_ID) {
++                root.native.view().window().map(|w| w.endEditing(true));
++            }
++        };
++        if let Some(Slot {
++            native: Native::Input(input),
++            ..
++        }) = self.focused.and_then(|id| self.slot(id))
++        {
++            crate::input::with_programmatic_blur(input.editor_view(), end);
++        } else {
++            end();
+         }
+         self.restore_root_focus();
+     }
+@@ -3750,7 +3764,7 @@
          if blend_changed {
              crate::interaction::blend(&layer, s.style.blend_mode);
          }
@@ -9,7 +126,7 @@
              let wanted = s.style.cursor != nsh_core::Cursor::Auto;
              match (&s.gestures.pointer, wanted) {
                  (None, true) => {
-@@ -4601,7 +4601,7 @@
+@@ -4601,7 +4615,7 @@
              press.set_own(own_press, handles_press, nsh_core::input::has_tap(events));
              press.set_long_press_delay(slot.long_press_delay);
          }
@@ -18,7 +135,7 @@
          toggle(&mut slot.gestures.hover, wants_hover, view, || {
              // SAFETY: `handleHover:` is implemented by the target, which
              // outlives the recognizer.
-@@ -4613,7 +4613,7 @@
+@@ -4613,7 +4627,7 @@
                  )
              }
          });
@@ -27,7 +144,7 @@
          toggle(&mut slot.gestures.context, wants_context, view, || {
              // SAFETY: `handleContextMenu:` is implemented by the target,
              // which outlives the recognizer; `buttonMaskRequired` is
-@@ -4691,7 +4691,7 @@
+@@ -4691,7 +4705,7 @@
          // None: off; Some(None): UIRefreshControl; Some(Some(spinner)): custom.
          let wanted = slot.events.contains(EventKind::Refresh).then(|| {
              let own = behavior.refresh_indicator.is_some();
@@ -36,3 +153,57 @@
          });
          let current = slot.gestures.refresh.as_ref().map(|r| match r {
              Refresh::Native(_) => None,
+--- a/crates/nsh-platform-ios/src/target.rs
++++ b/crates/nsh-platform-ios/src/target.rs
+@@ -343,15 +343,40 @@
+     unsafe impl UITextFieldDelegate for EventTarget {
+         #[unsafe(method(textFieldDidBeginEditing:))]
+         fn text_field_did_begin(&self, field: &UITextField) {
++            input::reset_submit_state(field);
+             input::began_editing(field);
+             let id = field.tag() as NodeId;
+             self.with_mounter(move |m| m.input_focused(id, true));
+         }
+ 
+-        #[unsafe(method(textFieldDidEndEditing:))]
+-        fn text_field_did_end(&self, field: &UITextField) {
++        #[unsafe(method(textFieldDidEndEditing:reason:))]
++        fn text_field_did_end_reason(
++            &self,
++            field: &UITextField,
++            reason: objc2_ui_kit::UITextFieldDidEndEditingReason,
++        ) {
+             let id = field.tag() as NodeId;
+-            self.with_mounter(move |m| m.input_focused(id, false));
++            #[cfg(target_os = "tvos")]
++            {
++                let committed = reason == objc2_ui_kit::UITextFieldDidEndEditingReason::Committed
++                    && field.window().is_some()
++                    && input::should_submit_on_commit(field);
++                let text = committed
++                    .then(|| field.text().map(|t| t.to_string()).unwrap_or_default())
++                    .filter(|t| !t.trim().is_empty());
++                self.with_mounter(move |m| {
++                    if let Some(text) = text {
++                        m.input_edited(id, text.clone(), None);
++                        m.input_submitted(id, text);
++                    }
++                    m.input_focused(id, false);
++                });
++            }
++            #[cfg(not(target_os = "tvos"))]
++            {
++                let _ = reason;
++                self.with_mounter(move |m| m.input_focused(id, false));
++            }
+         }
+ 
+         #[unsafe(method(textFieldDidChangeSelection:))]
+@@ -364,6 +389,7 @@
+ 
+         #[unsafe(method(textFieldShouldReturn:))]
+         fn text_field_should_return(&self, field: &UITextField) -> bool {
++            input::mark_return_submitted(field);
+             self.key_press(field.tag() as NodeId, "Enter".to_owned());
+             let text = field.text().map(|t| t.to_string()).unwrap_or_default();
+             let id = field.tag() as NodeId;

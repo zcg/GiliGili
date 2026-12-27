@@ -3,8 +3,6 @@ use ui_core::preferences::message_badge as badge;
 mod contacts;
 mod inbox;
 mod notices;
-#[cfg(target_os = "linux")]
-mod notification;
 
 use std::{
     cell::RefCell,
@@ -206,9 +204,6 @@ pub struct MessagesView {
     revision: u64,
     unread: Option<(UnreadCounts, Instant)>,
     unread_request: Option<Task<()>>,
-    notifications_enabled: bool,
-    #[cfg(target_os = "linux")]
-    notification_poll: Option<Task<()>>,
     inbox: InboxState,
     assistant_trigger: gpui_kit::FocusHandle,
     screen: Screen,
@@ -224,13 +219,8 @@ pub struct MessagesView {
 impl EventEmitter<MessageEvent> for MessagesView {}
 
 impl MessagesView {
-    pub fn monitor(
-        prefs: MessagePrefs,
-        notifications_enabled: bool,
-        accounts: Entity<AccountView>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let mut view = Self::with_client(Ok(None), prefs, notifications_enabled, accounts, cx);
+    pub fn monitor(prefs: MessagePrefs, accounts: Entity<AccountView>, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::with_client(Ok(None), prefs, accounts, cx);
         let api = ui_core::services::application(cx);
         view.unread_request = Some(cx.spawn(async move |view, cx| {
             let client = cx
@@ -245,19 +235,13 @@ impl MessagesView {
         view
     }
 
-    pub fn new(
-        prefs: MessagePrefs,
-        notifications_enabled: bool,
-        accounts: Entity<AccountView>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::with_client(Self::read_client(cx), prefs, notifications_enabled, accounts, cx)
+    pub fn new(prefs: MessagePrefs, accounts: Entity<AccountView>, cx: &mut Context<Self>) -> Self {
+        Self::with_client(Self::read_client(cx), prefs, accounts, cx)
     }
 
     fn with_client(
         client: Result<Option<MessagesClient>, RequestError>,
         prefs: MessagePrefs,
-        notifications_enabled: bool,
         accounts: Entity<AccountView>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -268,9 +252,6 @@ impl MessagesView {
             revision: AccountChanges::revision(cx, Purpose::Main),
             unread: None,
             unread_request: None,
-            notifications_enabled,
-            #[cfg(target_os = "linux")]
-            notification_poll: None,
             inbox: InboxState::default(),
             assistant_trigger: cx.focus_handle().tab_stop(true),
             screen: Screen::Inbox,
@@ -289,16 +270,6 @@ impl MessagesView {
     fn start_unread(&mut self, cx: &mut Context<Self>) {
         self.unread = None;
         self.unread_request.take();
-        #[cfg(target_os = "linux")]
-        {
-            self.notification_poll.take();
-            if self.notifications_enabled
-                && let Ok(Some(client)) = &self.client
-            {
-                self.notification_poll = Some(notification::poll(client.clone(), cx));
-                return;
-            }
-        }
         self.refresh_unread(cx);
     }
 
@@ -348,13 +319,7 @@ impl MessagesView {
         *self = Self {
             layout: self.layout,
             palette: self.palette,
-            ..Self::with_client(
-                client,
-                self.prefs,
-                self.notifications_enabled,
-                self.accounts.clone(),
-                cx,
-            )
+            ..Self::with_client(client, self.prefs, self.accounts.clone(), cx)
         };
         cx.emit(MessageEvent::UnreadChanged);
         if active {

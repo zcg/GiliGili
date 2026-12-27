@@ -3,17 +3,136 @@ import Foundation
 
 enum GiliGiliMediaFailure: Error { case invalid, network, format, limit }
 
+struct GiliGiliLocalSegment: Equatable, Sendable {
+    let url: URL
+    let durationMs: Int64
+}
+
+enum GiliGiliHdrPreference: Equatable, Sendable {
+    case unspecified
+    case string(String)
+    case flag(Bool)
+
+    var jsonValue: Any? {
+        switch self {
+        case .unspecified: return nil
+        case .string(let s): return s
+        case .flag(let b): return b
+        }
+    }
+
+    var isDisabled: Bool {
+        switch self {
+        case .string(let s): return s.lowercased() == "off"
+        case .flag(let b): return !b
+        case .unspecified: return false
+        }
+    }
+
+    var isExplicitlyEnabled: Bool {
+        switch self {
+        case .string(let s): return s.lowercased() != "off"
+        case .flag(let b): return b
+        case .unspecified: return false
+        }
+    }
+}
+
 struct GiliGiliVideoSource: Equatable, Sendable {
+    private static let rootLock = NSLock()
+    private static var configuredRoot: URL?
+
+    static func configureLocalRoot(_ url: URL) {
+        rootLock.lock()
+        configuredRoot = url.standardizedFileURL
+        rootLock.unlock()
+    }
+
+    static func defaultLocalRoot() -> URL {
+        rootLock.lock()
+        let configured = configuredRoot
+        rootLock.unlock()
+        if let configured { return configured }
+        #if os(iOS)
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("giligili", isDirectory: true)
+            .standardizedFileURL
+        #elseif os(tvOS)
+        return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("giligili/library/giligili", isDirectory: true)
+            .standardizedFileURL
+        #else
+        return FileManager.default.temporaryDirectory
+            .appendingPathComponent("giligili", isDirectory: true)
+            .standardizedFileURL
+        #endif
+    }
+
+    static func localFile(_ raw: String, root: URL) throws -> URL {
+        guard !raw.isEmpty, raw.utf8.count <= 16384, !control(raw) else {
+            throw GiliGiliMediaFailure.invalid
+        }
+        let path: String
+        if let url = URL(string: raw), let scheme = url.scheme {
+            guard scheme.lowercased() == "file",
+                  (url.host ?? "").isEmpty,
+                  url.query == nil,
+                  url.fragment == nil else {
+                throw GiliGiliMediaFailure.invalid
+            }
+            path = url.path
+        } else {
+            guard !raw.contains("?"), !raw.contains("#") else {
+                throw GiliGiliMediaFailure.invalid
+            }
+            path = raw
+        }
+        guard path.hasPrefix("/") else { throw GiliGiliMediaFailure.invalid }
+        let normalized = URL(fileURLWithPath: path).standardizedFileURL
+        let rootNormalized = root.standardizedFileURL
+        let prefix = rootNormalized.path.hasSuffix("/") ? rootNormalized.path : rootNormalized.path + "/"
+        guard normalized.path.hasPrefix(prefix), normalized.path.count > prefix.count else {
+            throw GiliGiliMediaFailure.invalid
+        }
+        return normalized
+    }
+
+    static func verifiedLocalFile(_ url: URL, root: URL) throws -> URL {
+        let checked = try localFile(url.absoluteString, root: root)
+        let resolvedRoot = root.resolvingSymlinksInPath().standardizedFileURL
+        let resolvedFile = checked.resolvingSymlinksInPath().standardizedFileURL
+        let prefix = resolvedRoot.path.hasSuffix("/") ? resolvedRoot.path : resolvedRoot.path + "/"
+        guard resolvedFile.path.hasPrefix(prefix), resolvedFile.path.count > prefix.count else {
+            throw GiliGiliMediaFailure.invalid
+        }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: resolvedFile.path, isDirectory: &isDirectory),
+              !isDirectory.boolValue,
+              FileManager.default.isReadableFile(atPath: resolvedFile.path) else {
+            throw GiliGiliMediaFailure.invalid
+        }
+        return resolvedFile
+    }
+
     let id: Int64
     let video: [URL]
     let audio: [URL]
+    let segments: [GiliGiliLocalSegment]
+    let local: Bool
+    let audioOnly: Bool
+    let localRoot: URL
     let referer: String
     let userAgent: String
+    let title: String
     let position: Int64
     let playing: Bool
     let speed: Float
     let muted: Bool
     let pauseOnDisconnect: Bool
+    let systemMedia: Bool
+    let hasPrevious: Bool
+    let hasNext: Bool
+    let seekTrackKeys: Bool
     let stepMs: Int64
     let buffer: [String: Int]?
     let volumeGainDb: Double
@@ -22,25 +141,85 @@ struct GiliGiliVideoSource: Equatable, Sendable {
     let preview: Bool
     let hls: Bool
     let live: Bool
+    let hardware: String?
+    let superResolution: String?
+    let hdr: GiliGiliHdrPreference
+    let videoRange: String?
+    let codecs: String?
 
-    init(_ value: Any) throws {
+    var segmentDurationMs: Int64 {
+        segments.reduce(0) { $0 + $1.durationMs }
+    }
+
+    init(_ value: Any, localRoot: URL? = nil) throws {
         guard let map = value as? [String: Any], let id = Self.number(map["id"]), id >= 0, id.rounded() == id,
               id < Double(Int64.max / 2) else { throw GiliGiliMediaFailure.invalid }
         self.id = Int64(id)
+        let resolvedRoot = (localRoot ?? Self.defaultLocalRoot()).standardizedFileURL
+        self.localRoot = resolvedRoot
         func urls(_ value: Any?) throws -> [URL] {
             guard let value, !(value is NSNull) else { return [] }
             guard let strings = value as? [String], strings.count <= 4 else { throw GiliGiliMediaFailure.invalid }
             var result: [URL] = []
             for string in strings {
-                guard string.utf8.count <= 16384, !Self.control(string), let url = URL(string: string),
-                      url.scheme?.lowercased() == "https", url.host != nil, url.user == nil, url.password == nil else { throw GiliGiliMediaFailure.invalid }
-                if !result.contains(url) { result.append(url) }
+                guard !string.isEmpty, string.utf8.count <= 16384, !Self.control(string) else {
+                    throw GiliGiliMediaFailure.invalid
+                }
+                let parsed: URL
+                if let url = URL(string: string), let scheme = url.scheme {
+                    let lower = scheme.lowercased()
+                    if lower == "file" {
+                        parsed = try Self.localFile(string, root: resolvedRoot)
+                    } else if lower == "https" {
+                        guard url.host != nil, url.user == nil, url.password == nil else {
+                            throw GiliGiliMediaFailure.invalid
+                        }
+                        parsed = url
+                    } else {
+                        throw GiliGiliMediaFailure.invalid
+                    }
+                } else {
+                    parsed = try Self.localFile(string, root: resolvedRoot)
+                }
+                if !result.contains(parsed) { result.append(parsed) }
+            }
+            return result
+        }
+        func parseSegments(_ value: Any?) throws -> [GiliGiliLocalSegment] {
+            guard let value, !(value is NSNull) else { return [] }
+            guard let items = value as? [[String: Any]], items.count <= 256 else {
+                throw GiliGiliMediaFailure.invalid
+            }
+            var result: [GiliGiliLocalSegment] = []
+            var total: Int64 = 0
+            for item in items {
+                guard item.keys.allSatisfy({ $0 == "uri" || $0 == "durationMs" }),
+                      let uri = item["uri"] as? String,
+                      let rawDuration = Self.number(item["durationMs"]),
+                      rawDuration > 0, rawDuration.rounded() == rawDuration,
+                      rawDuration <= Double(Int64.max / 1000) else {
+                    throw GiliGiliMediaFailure.invalid
+                }
+                let ms = Int64(rawDuration)
+                let (nextTotal, overflow) = total.addingReportingOverflow(ms)
+                guard !overflow, nextTotal <= Int64.max / 1000 else {
+                    throw GiliGiliMediaFailure.invalid
+                }
+                total = nextTotal
+                result.append(GiliGiliLocalSegment(url: try Self.localFile(uri, root: resolvedRoot), durationMs: ms))
             }
             return result
         }
         video = try urls(map["video"])
         audio = try urls(map["audio"])
-        guard !video.isEmpty, (map["segments"] as? [Any] ?? []).isEmpty else { throw GiliGiliMediaFailure.invalid }
+        segments = try parseSegments(map["segments"])
+        let standaloneAudio = video.isEmpty && segments.isEmpty
+        if standaloneAudio && audio.isEmpty { throw GiliGiliMediaFailure.invalid }
+        if !segments.isEmpty && (!video.isEmpty || !audio.isEmpty) { throw GiliGiliMediaFailure.invalid }
+        local = !segments.isEmpty || (standaloneAudio ? audio[0].isFileURL : video[0].isFileURL)
+        if standaloneAudio && local && audio.count != 1 { throw GiliGiliMediaFailure.invalid }
+        for url in video where url.isFileURL != local { throw GiliGiliMediaFailure.invalid }
+        for url in audio where url.isFileURL != local { throw GiliGiliMediaFailure.invalid }
         referer = map["referer"] as? String ?? ""
         userAgent = map["userAgent"] as? String ?? "GiliGili"
         guard referer.utf8.count <= 4096, userAgent.utf8.count <= 512,
@@ -56,14 +235,33 @@ struct GiliGiliVideoSource: Equatable, Sendable {
         playing = map["playing"] as? Bool ?? true
         muted = map["muted"] as? Bool ?? false
         pauseOnDisconnect = map["pauseOnDisconnect"] as? Bool ?? true
+        systemMedia = map["systemMedia"] as? Bool ?? true
+        title = SystemPlaybackPolicy.sanitizeTitle(map["title"] as? String, systemMedia: systemMedia)
+        hasPrevious = map["hasPrevious"] as? Bool ?? false
+        hasNext = map["hasNext"] as? Bool ?? false
+        seekTrackKeys = map["seekTrackKeys"] as? Bool ?? false
         let step = Self.number(map["skipSeconds"]) ?? 10
         stepMs = (1...60).contains(step) && step.rounded() == step ? Int64(step) * 1000 : 10_000
         let rate = Self.number(map["speed"]) ?? 1
         guard (0.25...4).contains(rate) else { throw GiliGiliMediaFailure.invalid }
         speed = Float(rate)
         let mime = (map["videoMimeType"] as? String ?? map["mimeType"] as? String ?? "").lowercased()
-        hls = mime.contains("mpegurl") || video[0].pathExtension.lowercased() == "m3u8"
+        let audioMime = (map["audioMimeType"] as? String ?? "").lowercased()
+        hls = !standaloneAudio && !local && (mime.contains("mpegurl") || video.first?.pathExtension.lowercased() == "m3u8")
         live = map["live"] as? Bool ?? false
+        audioOnly = standaloneAudio || (live && map["audioOnly"] as? Bool == true)
+        if local {
+            guard referer.isEmpty, map["userAgent"] == nil, map["headers"] == nil,
+                  !mime.contains("mpegurl"), !audioMime.contains("mpegurl"), !live else {
+                throw GiliGiliMediaFailure.invalid
+            }
+        }
+        if standaloneAudio && !local {
+            guard map["audioOnly"] as? Bool == true, !live, limit == 0, !preview,
+                  audio.allSatisfy({ $0.scheme?.lowercased() == "https" }) else {
+                throw GiliGiliMediaFailure.invalid
+            }
+        }
         volumeGainDb = live ? 0 : min(12, max(-96, Self.number(map["volumeGainDb"]) ?? 0))
         if let options = map["buffer"] as? [String: Any],
            let mib = Self.number(options["mib"]), (8...128).contains(mib), mib.rounded() == mib,
@@ -72,15 +270,39 @@ struct GiliGiliVideoSource: Equatable, Sendable {
         } else {
             buffer = nil
         }
+        func optionString(_ keys: [String]) -> String? {
+            for key in keys {
+                if let raw = map[key] as? String, !raw.isEmpty, raw.utf8.count <= 64, !Self.control(raw) {
+                    return raw
+                }
+            }
+            return nil
+        }
+        hardware = optionString(["hardware", "hardwareDecode"])
+        superResolution = optionString(["superResolution"])
+        if let raw = map["hdr"] as? Bool {
+            hdr = .flag(raw)
+        } else if let raw = map["hdr"] as? String, !raw.isEmpty, raw.utf8.count <= 32, !Self.control(raw) {
+            hdr = .string(raw)
+        } else {
+            hdr = .unspecified
+        }
+        videoRange = optionString(["videoRange", "hdrRange", "dynamicRange"])
+        codecs = optionString(["codecs", "videoCodecs"])
         guard !hls || audio.isEmpty else { throw GiliGiliMediaFailure.format }
-        guard !live || (hls && limit == 0 && position == 0 && rate == 1) else { throw GiliGiliMediaFailure.format }
+        guard !live || (hls && !local && !standaloneAudio && limit == 0 && position == 0 && rate == 1) else {
+            throw GiliGiliMediaFailure.format
+        }
     }
 
     func sameMedia(_ other: Self) -> Bool {
-        id == other.id && video == other.video && audio == other.audio && referer == other.referer
-            && userAgent == other.userAgent && limit == other.limit && hls == other.hls && live == other.live
-            && preview == other.preview && expectedDuration == other.expectedDuration
-            && buffer == other.buffer && volumeGainDb == other.volumeGainDb
+        id == other.id && video == other.video && audio == other.audio && segments == other.segments
+            && local == other.local && audioOnly == other.audioOnly
+            && referer == other.referer && userAgent == other.userAgent && limit == other.limit
+            && hls == other.hls && live == other.live && preview == other.preview
+            && expectedDuration == other.expectedDuration && buffer == other.buffer
+            && volumeGainDb == other.volumeGainDb && hardware == other.hardware
+            && superResolution == other.superResolution && hdr == other.hdr
     }
 
     func adjustedVolume(_ volume: Float) -> Float {
@@ -89,12 +311,10 @@ struct GiliGiliVideoSource: Equatable, Sendable {
 
     func acceptsDuration(_ seconds: Double) -> Bool {
         guard seconds.isFinite && seconds > 0 else { return false }
-        // Metadata rounds part durations to whole seconds. A source's own
-        // preview limit remains authoritative for restricted content.
         return preview || limit > 0 || expectedDuration == 0 || seconds + max(2, expectedDuration * 0.02) >= expectedDuration
     }
 
-    var indexable: Bool { !live && !hls && !audio.isEmpty && limit == 0 && !preview }
+    var indexable: Bool { !local && !live && !hls && !audioOnly && !audio.isEmpty && limit == 0 && !preview }
 
     static func number(_ value: Any?) -> Double? {
         guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue.isFinite else { return nil }
@@ -321,7 +541,10 @@ final class GiliGiliMediaRelay: NSObject, URLSessionDataDelegate, @unchecked Sen
         async let sound = index(source.audio, track: "audio", first: candidate % source.audio.count)
         let (v, a) = try await (picture, sound)
         try Task.checkCancellation()
-        let vod = try IndexedVideo(video: v.0, videoIndex: v.1, audio: a.0, audioIndex: a.1)
+        let vod = try IndexedVideo(
+            video: v.0, videoIndex: v.1, audio: a.0, audioIndex: a.1,
+            videoRange: source.videoRange, codecs: source.codecs
+        )
         guard source.acceptsDuration(vod.duration) else { throw GiliGiliMediaFailure.format }
         let path = "\(capability)/vod/"
         let selected = v.1 * source.audio.count + a.1
@@ -907,6 +1130,10 @@ extension GiliGiliVideoSource {
     /// Preserve the other track when we know which metadata request failed.
     /// If the composition failed, prefer a different origin for both tracks.
     func alternative(to current: Int, failed: MediaTrack?, excluding attempted: Set<Int>) -> Int? {
+        if !segments.isEmpty { return nil }
+        if audioOnly && !live {
+            return audio.indices.first { !attempted.contains($0) }
+        }
         let stride = max(audio.count, 1)
         let candidates = (0..<(video.count * stride)).filter { !attempted.contains($0) }
         let preferred = candidates.first { next in

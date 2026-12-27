@@ -97,6 +97,36 @@ pub(crate) fn tool_row<A: Clone + 'static>(
         }))
 }
 
+pub fn category_bar(
+    ctx: Memo<impl ControlContext>,
+    labels: Vec<String>,
+    selected: impl Fn() -> usize + Copy + 'static,
+    focused: impl Fn(usize) -> bool + Copy + 'static,
+    press: impl Fn(usize) + Copy + 'static,
+) -> View {
+    let count = labels.len().max(1) as f32;
+    let items = labels
+        .into_iter()
+        .enumerate()
+        .map(|(i, title)| {
+            crate::controls::SegmentedItem::new(title).with_test_id(format!("social-tab-{i}"))
+        })
+        .collect();
+    let max_width = if ctx.get_untracked().controls().layout == ControlLayout::Tv {
+        140.
+    } else {
+        120.
+    };
+    crate::controls::SegmentedControl::new()
+        .equal_width(true)
+        .max_item_width(max_width)
+        .role(AccessibilityRole::Tab)
+        .view(ctx, items, selected, focused, || true, press)
+        .flex_1()
+        .min_w_0()
+        .max_w(px(max_width * count + 12.))
+}
+
 pub fn category_tab(
     ctx: Memo<impl ControlContext>,
     index: usize,

@@ -46,6 +46,13 @@ final class MpvTest {
             throw new AssertionError("invalid live defaults");
         var boost = VideoSurface.PlaybackOutput.parse(Map.of("volumeGainDb", 6), false);
         if (boost.adjust(1) != 1 || boost.adjust(0) != 0) throw new AssertionError("volume limits");
+        if (VideoSurface.parseAudioDelayMs(-150) != -150
+                || VideoSurface.parseAudioDelayMs(250) != 250
+                || VideoSurface.parseAudioDelayMs(9000) != 2000
+                || VideoSurface.parseAudioDelayMs(-9000) != -2000
+                || VideoSurface.parseAudioDelayMs(Double.NaN) != 0
+                || VideoSurface.parseAudioDelayMs(null) != 0)
+            throw new AssertionError("audio delay bounds");
     }
 
     void run() throws Exception {
@@ -66,6 +73,7 @@ final class MpvTest {
                 });
                 host.setContentView(video.view());
                 video.onHostResume();
+                video.setProp("audioDelayMs", -150);
                 video.setProp("source", Map.of("id", 100, "playing", true, "muted", true,
                         "buffer", Map.of("mib", 64, "seconds", 30), "volumeGainDb", -6,
                         "video", List.of(uri(picture)),
@@ -74,6 +82,8 @@ final class MpvTest {
             await("split", () -> yes("playing") && yes("firstFrame") && position() > 300
                     && !state.get("audioDecoder").equals(""));
             runner.runOnMainSync(() -> {
+                video.setProp("audioDelayMs", 200);
+                video.command("audioDelayMs", 0);
                 video.command("pause", null);
                 video.command("seek", 2000);
                 video.command("seek", 5500);

@@ -69,7 +69,7 @@ pub enum Group {
 }
 
 impl Group {
-    fn all() -> impl Iterator<Item = Self> {
+    pub(super) fn all() -> impl Iterator<Item = Self> {
         (0..PLAYER_GROUPS.len()).map(Self::Player).chain([
             Self::PlaybackPage,
             Self::Application,
@@ -182,9 +182,8 @@ impl SettingsView {
             }),
             cx,
         );
-        let reset = Button::new("reset-shortcuts")
+        let reset = crate::controls::action_button("reset-shortcuts")
             .ghost()
-            .small()
             .icon(IconName::RefreshCw)
             .label("恢复默认")
             .accessibility_label("恢复全部快捷键默认设置")

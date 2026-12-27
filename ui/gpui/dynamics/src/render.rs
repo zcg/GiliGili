@@ -1152,7 +1152,7 @@ impl DynamicsView {
             .flex_none()
             .rounded_full()
             .overflow_hidden()
-            .child(ui::original_avatar(person.and_then(|person| person.avatar.as_ref())))
+            .child(ui::avatar(person.and_then(|person| person.avatar.as_ref())))
     }
 
     fn section(&self) -> Div {

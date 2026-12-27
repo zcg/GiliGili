@@ -8,6 +8,9 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+screenshots = []
+
 [dependencies]
 app-core.workspace = true
 ui-model.workspace = true

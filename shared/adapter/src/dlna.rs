@@ -25,6 +25,7 @@ pub(crate) use discovery::discover;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 const SOAP_NAMESPACE: &str = "http://schemas.xmlsoap.org/soap/envelope/";
 const AV_TRANSPORT: &str = "urn:schemas-upnp-org:service:AVTransport:";
+const RENDERING_CONTROL: &str = "urn:schemas-upnp-org:service:RenderingControl:";
 
 #[derive(Clone, Debug)]
 pub(crate) struct Device {
@@ -34,6 +35,8 @@ pub(crate) struct Device {
     local: Ipv4Addr,
     control_url: Url,
     service: String,
+    rendering_control_url: Option<Url>,
+    rendering_service: Option<String>,
 }
 
 pub(crate) struct Session {
@@ -67,6 +70,39 @@ impl Session {
         Ok(session)
     }
 
+    pub(crate) fn play_resume(&self) -> Result<(), String> {
+        self.device.action("Play", "<Speed>1</Speed>")
+    }
+
+    pub(crate) fn pause(&self) -> Result<(), String> {
+        self.device.action("Pause", "")
+    }
+
+    pub(crate) fn seek(&self, position: f64) -> Result<(), String> {
+        let secs = if position.is_finite() && position > 0. {
+            position.floor() as u64
+        } else {
+            0
+        };
+        let target = format!("{:02}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60);
+        self.device
+            .action("Seek", &format!("<Unit>REL_TIME</Unit><Target>{target}</Target>"))
+    }
+
+    pub(crate) fn set_volume(&self, volume: u8) -> Result<(), String> {
+        let (Some(url), Some(service)) =
+            (&self.device.rendering_control_url, &self.device.rendering_service)
+        else {
+            return Err("当前 DLNA 设备不支持音量控制。".into());
+        };
+        self.device.soap(
+            url,
+            service,
+            "SetVolume",
+            &format!("<Channel>Master</Channel><DesiredVolume>{}</DesiredVolume>", volume.min(100)),
+        )
+    }
+
     pub(crate) fn stop(&self) -> Result<(), String> {
         if self.relay.close() {
             self.device.action("Stop", "")?;
@@ -77,13 +113,16 @@ impl Session {
 
 impl Device {
     fn action(&self, action: &str, args: &str) -> Result<(), String> {
-        let service = &self.service;
+        self.soap(&self.control_url, &self.service, action, args)
+    }
+
+    fn soap(&self, url: &Url, service: &str, action: &str, args: &str) -> Result<(), String> {
         let body = format!(
             r#"<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="{SOAP_NAMESPACE}" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:{action} xmlns:u="{service}"><InstanceID>0</InstanceID>{args}</u:{action}></s:Body></s:Envelope>"#,
         );
         let response = lan_client()
             .map_err(|_| format!("投屏设备未响应 {action}。"))?
-            .post(self.control_url.clone())
+            .post(url.clone())
             .timeout(REQUEST_TIMEOUT)
             .header("Content-Type", "text/xml; charset=\"utf-8\"")
             .header("SOAPACTION", format!(r#""{service}#{action}""#))

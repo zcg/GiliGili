@@ -192,6 +192,16 @@ impl OwnSpaceSession for OwnSpace {
         }
 
         let owner = self.0.auth()?.account().mid;
+        #[cfg(feature = "memory-soak")]
+        if matches!(self.0.api.transport.replay, Some(crate::bilibili::soak::Replay::Screenshots)) {
+            return Ok(ProfileSummary {
+                membership: Membership::Inactive,
+                avatar: None,
+                level: Some(5),
+                bcoin_balance: None,
+                coin_balance: None,
+            });
+        }
         let summary: Summary = self.0.get_for("/x/web-interface/nav", SITE, &[])?;
         if !summary.is_login {
             return Err(RequestError::SignIn("请重新登录此账号。".into()));

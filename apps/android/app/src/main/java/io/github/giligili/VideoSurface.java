@@ -2,21 +2,39 @@ package io.github.giligili;
 
 import android.app.Activity;
 import android.app.Application;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.ComponentCallbacks2;
 import android.content.res.Configuration;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.MediaStore;
+import android.view.PixelCopy;
+import android.view.SurfaceView;
+import android.view.TextureView;
 import android.view.View;
 import android.widget.FrameLayout;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
+import androidx.media3.common.ColorInfo;
+import androidx.media3.common.Format;
 import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
@@ -25,10 +43,13 @@ import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
+import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlaybackException;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.analytics.AnalyticsListener;
 import androidx.media3.exoplayer.hls.HlsManifest;
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo;
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
 import androidx.media3.exoplayer.source.ClippingMediaSource;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.source.MediaSource;
@@ -64,6 +85,7 @@ public final class VideoSurface implements NshComponent, Application.ActivityLif
     private boolean danmakuEnabled = true;
     private boolean subtitlesEnabled = true;
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private static final ExecutorService SCREENSHOT_IO = Executors.newSingleThreadExecutor();
     private final Runnable progress = this::tick;
     private final Runnable releasePaused = this::onHostPause;
     enum StopAction { PAUSE_ACTIVE_LISTENING, RELEASE }
@@ -200,7 +222,9 @@ public final class VideoSurface implements NshComponent, Application.ActivityLif
     private int pictureFit;
     private static native long pictureSize(int fit, int width, int height, int sourceWidth, int sourceHeight);
     private float volume = 1;
+    private int audioDelayMs;
     private final WindowLight light = new WindowLight();
+    private final DisplayMatch displayMatch = new DisplayMatch();
     private int requestedLight;
     private int systemLight;
     private boolean lightScheduled;
@@ -231,6 +255,7 @@ public final class VideoSurface implements NshComponent, Application.ActivityLif
         stage = new Stage(this.context);
         stage.setBackgroundColor(Color.BLACK);
         output = new VideoOutput(stage);
+        output.onDirectSurfaceReady(this::updateDisplayMatch);
         overlay = new VideoOverlay(this.context);
         overlay.onCaptionBounds(bounds -> events.emit("captionBounds", bounds));
         stage.addView(overlay, new FrameLayout.LayoutParams(-1, -1));
@@ -254,6 +279,7 @@ public final class VideoSurface implements NshComponent, Application.ActivityLif
         if (destroyed()) return;
         switch (name) {
             case "volume" -> { setVolume(value); return; }
+            case "audioDelayMs" -> { setAudioDelayMs(value); return; }
             case "windowBrightness" -> {
                 requestedLight = value instanceof Number n && Double.isFinite(n.doubleValue())
                         ? Math.max(0, Math.min(100, n.intValue())) : 0;
@@ -269,6 +295,7 @@ public final class VideoSurface implements NshComponent, Application.ActivityLif
                 if (!orientation.equals(next)) {
                     orientation = next;
                     updateOutput();
+                    updateDisplayMatch();
                 }
                 return;
             }
@@ -363,6 +390,10 @@ public final class VideoSurface implements NshComponent, Application.ActivityLif
                 if (args instanceof Number request && inForeground(hostVisibility) && attached) statistics(request.longValue());
                 return;
             }
+            case "captureFrame" -> {
+                captureFrame(args);
+                return;
+            }
             case "previous", "next" -> {
                 if (!canNavigate() || !("next".equals(name) ? source.next : source.previous)) return;
                 events.emit("skip", Map.of("id", source.id, "direction", name));
@@ -436,6 +467,7 @@ public final class VideoSurface implements NshComponent, Application.ActivityLif
                 return;
             }
             case "volume" -> { setVolume(args); return; }
+            case "audioDelayMs" -> { setAudioDelayMs(args); return; }
             case "mute" -> {
                 if (!(args instanceof Boolean next)) return;
                 media.muted = next;
@@ -637,6 +669,7 @@ public final class VideoSurface implements NshComponent, Application.ActivityLif
             if (hostVisibility != HostVisibility.BACKGROUND_LISTENING) {
                 hostVisibility = HostVisibility.BACKGROUND_LISTENING;
                 releaseLight();
+                output.restoreColorMode();
                 updateSystem(false);
                 emit();
                 schedule();
@@ -661,6 +694,7 @@ public final class VideoSurface implements NshComponent, Application.ActivityLif
         active.releasePending = true;
         handler.removeCallbacks(progress);
         stage.setKeepScreenOn(false);
+        displayMatch.restore();
         active.player.pause();
         updateSystem(false);
         emit();
@@ -687,6 +721,8 @@ public final class VideoSurface implements NshComponent, Application.ActivityLif
             }
             case ACTIVE -> {
                 refreshLight();
+                updateDisplayMatch();
+                updateHdrColorMode();
                 updateSystem(false);
                 emit();
                 if (!retained) schedule();
@@ -731,6 +767,20 @@ public final class VideoSurface implements NshComponent, Application.ActivityLif
         else current.setVolume(outputVolume(current));
     }
 
+    static int parseAudioDelayMs(Object value) {
+        if (!(value instanceof Number n) || !Double.isFinite(n.doubleValue())) return 0;
+        long rounded = Math.round(n.doubleValue());
+        return MpvPlayer.clampAudioDelayMs((int) Math.max(-2000, Math.min(2000, rounded)));
+    }
+
+    private void setAudioDelayMs(Object value) {
+        int next = parseAudioDelayMs(value);
+        if (audioDelayMs == next) return;
+        audioDelayMs = next;
+        Player current = activePlayer();
+        if (current instanceof MpvPlayer mpv) mpv.setAudioDelayMs(audioDelayMs);
+    }
+
     private boolean hasDisplayControl() {
         Activity host = activity();
         return !destroyed() && attached && hostVisibility == HostVisibility.FOREGROUND && host != null && activePlayer() != null
@@ -764,6 +814,32 @@ public final class VideoSurface implements NshComponent, Application.ActivityLif
         light.restore();
     }
 
+    private void updateDisplayMatch() {
+        if (destroyed() || media == null || media.source.audioOnly()) {
+            displayMatch.restore();
+            return;
+        }
+        Player current = activePlayer();
+        if (current == null) {
+            displayMatch.restore();
+            return;
+        }
+        double fps = 0;
+        String range = "";
+        if (current instanceof MpvPlayer mpv) {
+            fps = mpv.sourceFps();
+            range = mpv.dynamicRange();
+        } else if (current instanceof ExoPlayer exo) {
+            Format format = exo.getVideoFormat();
+            if (format != null) {
+                fps = format.frameRate;
+                range = DisplayMatch.rangeForFormat(format);
+            }
+        }
+        displayMatch.apply(activity(), output.directSurface(), fps, range,
+                attached, hostVisibility == HostVisibility.FOREGROUND, true);
+    }
+
     private void applyAudio() {
         Player current = activePlayer();
         if (current == null || media == null) return;
@@ -793,9 +869,10 @@ public final class VideoSurface implements NshComponent, Application.ActivityLif
                 && source.audio.stream().allMatch(VideoSurface::supportedUri) && MpvPlayer.available();
         int bufferMs = source.output().customBuffer() ? source.output().seconds() * 1000 : 16000;
         Player current = nativePlayback
-                ? new MpvPlayer(application, source, session.candidate, session.positionMs, session.desiredPlaying, session.rate, session.muted ? 0 : volume)
-                : new ExoPlayer.Builder(context)
+                ? new MpvPlayer(application, source, session.candidate, session.positionMs, session.desiredPlaying, session.rate, session.muted ? 0 : volume, audioDelayMs)
+                : new ExoPlayer.Builder(context, renderersFactory(context, source.output().hardwareDecode()))
                 .setWakeMode(C.WAKE_MODE_NONE)
+                .setVideoChangeFrameRateStrategy(DisplayMatch.exoChangeFrameRateStrategy(DisplayMatch.isTelevision(context)))
                 .setAudioAttributes(MEDIA_AUDIO, !session.muted && volume > 0)
                 .setHandleAudioBecomingNoisy(source.pauseOnDisconnect)
                 .setLoadControl(new DefaultLoadControl.Builder()
@@ -807,6 +884,7 @@ public final class VideoSurface implements NshComponent, Application.ActivityLif
         PlaybackState.Active active = new PlaybackState.Active(current, token, activeStats);
         playback = active;
         refreshLight();
+        updateHdrColorMode();
         if (current instanceof ExoPlayer exo) exo.addAnalyticsListener(activeStats);
         overlay.attach(source.audioOnly() ? null : current);
         overlay.setActive(!source.audioOnly());
@@ -818,12 +896,23 @@ public final class VideoSurface implements NshComponent, Application.ActivityLif
                     session.decoder = mpv.decoder();
                     session.audioDecoder = mpv.audioDecoder();
                 }
+                updateDisplayMatch();
+                updateHdrColorMode();
                 session.desiredPlaying = playRequested(current);
                 if (session.heldRate == 0) session.rate = current.getPlaybackParameters().speed;
                 if (changes.contains(Player.EVENT_TIMELINE_CHANGED)) session.durationEstimated = LocalMedia.estimated(current.getCurrentTimeline());
                 if (current.getPlaybackState() == Player.STATE_READY) {
                     session.audioReady = session.source.audioOnly();
                     session.clearError();
+                }
+                if (!session.firstFrame && !session.source.audioOnly()
+                        && activeStats != null && activeStats.video.rendered() > 0) {
+                    output.firstFrame();
+                    session.firstFrame = true;
+                    cancelFirstFrame(active);
+                    if (session.firstFrameMs < 0) {
+                        session.firstFrameMs = SystemClock.elapsedRealtime() - session.openedAt;
+                    }
                 }
                 updateSystem(changes.contains(Player.EVENT_POSITION_DISCONTINUITY));
                 stage.setKeepScreenOn(!session.source.audioOnly() && current.isPlaying());
@@ -854,6 +943,7 @@ public final class VideoSurface implements NshComponent, Application.ActivityLif
                 session.width = size.width;
                 session.height = size.height;
                 session.pixelRatio = size.pixelWidthHeightRatio;
+                updateDisplayMatch();
                 stage.requestLayout();
                 if (session.width > 0 && session.height > 0 && pipGeometryListener != null) pipGeometryListener.run();
             }
@@ -863,6 +953,8 @@ public final class VideoSurface implements NshComponent, Application.ActivityLif
                 session.firstFrame = true;
                 cancelFirstFrame(active);
                 if (session.firstFrameMs < 0) session.firstFrameMs = SystemClock.elapsedRealtime() - session.openedAt;
+                updateDisplayMatch();
+                updateHdrColorMode();
                 emit();
             }
             @Override public void onPlayerError(PlaybackException error) {
@@ -975,6 +1067,50 @@ public final class VideoSurface implements NshComponent, Application.ActivityLif
         }
     }
 
+    private static DefaultRenderersFactory renderersFactory(Context context, String hardwareDecode) {
+        return new DefaultRenderersFactory(context).setMediaCodecSelector(codecSelector(hardwareDecode));
+    }
+
+    static MediaCodecSelector codecSelector(String hardwareDecode) {
+        if (!"software".equals(hardwareDecode)) {
+            return MediaCodecSelector.DEFAULT;
+        }
+        return (mimeType, requiresSecureDecoder, requiresTunnelingDecoder) -> {
+            List<MediaCodecInfo> all = MediaCodecSelector.DEFAULT.getDecoderInfos(
+                    mimeType, requiresSecureDecoder, requiresTunnelingDecoder);
+            if (mimeType == null || !mimeType.startsWith("video/") || all.size() <= 1) {
+                return all;
+            }
+            List<MediaCodecInfo> software = new ArrayList<>();
+            List<MediaCodecInfo> others = new ArrayList<>();
+            for (MediaCodecInfo info : all) {
+                if (info.softwareOnly || !info.hardwareAccelerated) {
+                    software.add(info);
+                } else {
+                    others.add(info);
+                }
+            }
+            if (software.isEmpty()) return all;
+            software.addAll(others);
+            return software;
+        };
+    }
+
+    private static boolean isExoHdr(ExoPlayer exo) {
+        Format video = exo.getVideoFormat();
+        return video != null && ColorInfo.isTransferHdr(video.colorInfo);
+    }
+
+    private void updateHdrColorMode() {
+        Player current = activePlayer();
+        boolean activeHdr = !destroyed() && attached && inForeground(hostVisibility)
+                && media != null && !media.source.audioOnly() && media.source.output().hdr()
+                && (media.source.output().hdrContent()
+                        || (current instanceof MpvPlayer mpv && mpv.isHdr())
+                        || (current instanceof ExoPlayer exo && isExoHdr(exo)));
+        output.updateColorMode(activity(), activeHdr);
+    }
+
     private static boolean supportedUri(Uri uri) {
         return "file".equals(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme());
     }
@@ -1069,6 +1205,8 @@ public final class VideoSurface implements NshComponent, Application.ActivityLif
 
     private void release(boolean pauseLive, boolean destroying) {
         releaseLight();
+        displayMatch.restore();
+        output.restoreColorMode();
         if (media != null) media.heldRate = 0;
         handler.removeCallbacks(progress);
         handler.removeCallbacks(releasePaused);
@@ -1169,8 +1307,10 @@ public final class VideoSurface implements NshComponent, Application.ActivityLif
             else PlaybackSnapshot.read((ExoPlayer) current, data);
             if (!session.source.audioOnly()) {
                 data.put("videoOutput", output.transformed() ? "texture" : "surface");
-                String kind = VideoCodecs.kind(session.decoder);
-                if (kind != null) data.put("decoderKind", kind);
+                if (!data.containsKey("decoderKind")) {
+                    String kind = VideoCodecs.kind(session.decoder);
+                    if (kind != null) data.put("decoderKind", kind);
+                }
             }
             if (session.width > 0 && session.height > 0) {
                 data.put("width", session.width);
@@ -1250,6 +1390,7 @@ public final class VideoSurface implements NshComponent, Application.ActivityLif
     @Override public void destroy() {
         if (destroyed()) return;
         pipGeometryListener = null;
+        output.onDirectSurfaceReady(null);
         release(false, true);
         hostVisibility = HostVisibility.HIDDEN;
         media = null;
@@ -1309,10 +1450,12 @@ public final class VideoSurface implements NshComponent, Application.ActivityLif
         else if (lifecycle.keepPlaying(activity, this)) {
             hostVisibility = HostVisibility.PIP;
             updateOutput();
+            updateDisplayMatch();
             updateSystem(false);
         } else if (lifecycle.keepMultiWindow(activity)) {
             hostVisibility = HostVisibility.FOREGROUND;
             updateOutput();
+            updateDisplayMatch();
             updateSystem(false);
         } else pauseForTransition();
     }
@@ -1370,13 +1513,35 @@ public final class VideoSurface implements NshComponent, Application.ActivityLif
         }
     }
 
-    record PlaybackOutput(int mib, int seconds, boolean customBuffer, double gainDb) {
+    record PlaybackOutput(int mib, int seconds, boolean customBuffer, double gainDb,
+            String hardwareDecode, String superResolution, boolean hdr, boolean hdrContent) {
         static PlaybackOutput parse(Map<?, ?> source, boolean live) {
             Map<?, ?> buffer = source.get("buffer") instanceof Map<?, ?> value ? value : Map.of();
             int mib = bounded(buffer.get("mib"), 8, 128, 32);
             int seconds = bounded(buffer.get("seconds"), 3, 90, live ? 5 : 16);
             double gain = !live && source.get("volumeGainDb") instanceof Number db ? db.doubleValue() : 0;
-            return new PlaybackOutput(mib, seconds, !buffer.isEmpty(), Double.isFinite(gain) ? Math.min(12, Math.max(-96, gain)) : 0);
+            String hardware = switch (text(source.get("hardwareDecode"), "auto")) {
+                case "compatible", "auto_copy" -> "compatible";
+                case "software", "off" -> "software";
+                default -> "auto";
+            };
+            String superResolution = live ? "off" : switch (text(source.get("superResolution"), "off")) {
+                case "anime4k_s", "anime4kS" -> "anime4k_s";
+                case "anime4k_m", "anime4kM" -> "anime4k_m";
+                case "fsrcnnx" -> "fsrcnnx";
+                case "art_cnn_c4f16", "artCnnC4F16", "art_cnn_c4_f16" -> "art_cnn_c4f16";
+                case "fsr" -> "fsr";
+                default -> "off";
+            };
+            Object rawHdr = source.get("hdr");
+            boolean hdr = rawHdr instanceof Boolean flag
+                    ? flag
+                    : rawHdr instanceof String mode && ("auto".equalsIgnoreCase(mode)
+                            || "on".equalsIgnoreCase(mode) || "expand".equalsIgnoreCase(mode));
+            boolean hdrContent = Boolean.TRUE.equals(source.get("hdrContent"));
+            return new PlaybackOutput(mib, seconds, !buffer.isEmpty(),
+                    Double.isFinite(gain) ? Math.min(12, Math.max(-96, gain)) : 0,
+                    hardware, superResolution, hdr, hdrContent);
         }
 
         private static int bounded(Object raw, int min, int max, int fallback) {
@@ -1451,6 +1616,11 @@ public final class VideoSurface implements NshComponent, Application.ActivityLif
                 || video.stream().anyMatch(uri -> !"https".equalsIgnoreCase(uri.getScheme())))) {
             throw new IllegalArgumentException();
         }
+        if (live && Boolean.TRUE.equals(map.get("audioOnly"))) {
+            audio = video;
+            audioMime = videoMime;
+            video = List.of();
+        }
         return new Source(id.longValue(), video, audio, referer, agent, title, videoMime, audioMime, segments, local, live,
                 position, !Boolean.FALSE.equals(map.get("playing")), (float) speed, Boolean.TRUE.equals(map.get("muted")), limitMs,
                 Boolean.TRUE.equals(map.get("hasPrevious")), Boolean.TRUE.equals(map.get("hasNext")),
@@ -1502,6 +1672,128 @@ public final class VideoSurface implements NshComponent, Application.ActivityLif
             systemPlayback.update(current, source.title, source.live ? -1 : duration, source.live,
                     seek || (skip && source.previous), seek || (skip && source.next), force);
         }
+    }
+
+    private void captureFrame(Object args) {
+        MediaSession session = media;
+        if (session == null) return;
+        long sessionId = session.source.id;
+        if (args instanceof Map<?, ?> map && map.get("id") instanceof Number num && num.longValue() != sessionId) {
+            return;
+        }
+        if (session.source.audioOnly() || !session.firstFrame || !inForeground(hostVisibility) || !attached) {
+            emitScreenshot(sessionId, false, "当前画面不可截图");
+            return;
+        }
+        String rawTitle = args instanceof Map<?, ?> map ? text(map.get("title"), "") : "";
+        View target = output.view();
+        if (target instanceof TextureView texture) {
+            Bitmap bitmap = texture.getBitmap();
+            if (bitmap == null) {
+                emitScreenshot(sessionId, false, "无法读取视频画面");
+                return;
+            }
+            saveScreenshotBitmap(sessionId, bitmap, rawTitle);
+            return;
+        }
+        if (target instanceof SurfaceView surface && surface.getHolder() != null
+                && surface.getHolder().getSurface() != null && surface.getHolder().getSurface().isValid()) {
+            int width = session.width > 0 ? session.width : surface.getWidth();
+            int height = session.height > 0 ? session.height : surface.getHeight();
+            if (width <= 0 || height <= 0) {
+                emitScreenshot(sessionId, false, "当前画面尺寸无效");
+                return;
+            }
+            int maxDim = 3840;
+            if (width > maxDim || height > maxDim) {
+                float scale = Math.min((float) maxDim / width, (float) maxDim / height);
+                width = Math.max(1, Math.round(width * scale));
+                height = Math.max(1, Math.round(height * scale));
+            }
+            Bitmap bitmap;
+            try {
+                bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            } catch (OutOfMemoryError e) {
+                emitScreenshot(sessionId, false, "内存不足");
+                return;
+            }
+            try {
+                PixelCopy.request(surface, bitmap, result -> {
+                    if (result == PixelCopy.SUCCESS) {
+                        saveScreenshotBitmap(sessionId, bitmap, rawTitle);
+                    } else {
+                        bitmap.recycle();
+                        emitScreenshot(sessionId, false, "画面捕获失败");
+                    }
+                }, handler);
+            } catch (IllegalArgumentException e) {
+                bitmap.recycle();
+                emitScreenshot(sessionId, false, "画面暂未就绪");
+            }
+            return;
+        }
+        emitScreenshot(sessionId, false, "当前播放画面暂不支持截图");
+    }
+
+    private void saveScreenshotBitmap(long sessionId, Bitmap bitmap, String rawTitle) {
+        String safeTitle = rawTitle.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_").trim();
+        if (safeTitle.length() > 36) safeTitle = safeTitle.substring(0, 36);
+        String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+        String filename = (safeTitle.isEmpty() ? "GiliGili_" : safeTitle + "_") + stamp + ".png";
+        SCREENSHOT_IO.execute(() -> {
+            boolean saved = false;
+            String message = "保存截图失败";
+            try {
+                ContentResolver resolver = application.getContentResolver();
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Images.Media.DISPLAY_NAME, filename);
+                values.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
+                values.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/GiliGili");
+                values.put(MediaStore.Images.Media.IS_PENDING, 1);
+                Uri uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+                if (uri != null) {
+                    try (OutputStream out = resolver.openOutputStream(uri)) {
+                        if (out != null && bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                            ContentValues done = new ContentValues();
+                            done.put(MediaStore.Images.Media.IS_PENDING, 0);
+                            resolver.update(uri, done, null, null);
+                            saved = true;
+                            message = "截图已保存到相册 Pictures/GiliGili";
+                        } else {
+                            resolver.delete(uri, null, null);
+                        }
+                    } catch (Exception e) {
+                        resolver.delete(uri, null, null);
+                        throw e;
+                    }
+                }
+                if (!saved) {
+                    File dir = new File(application.getExternalFilesDir(Environment.DIRECTORY_PICTURES), "GiliGili");
+                    if (dir.exists() || dir.mkdirs()) {
+                        File outFile = new File(dir, filename);
+                        try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                            if (bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)) {
+                                saved = true;
+                                message = "截图已保存";
+                            }
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                android.util.Log.w("GiliGiliMedia", "screenshot failed", e);
+            } finally {
+                bitmap.recycle();
+            }
+            emitScreenshot(sessionId, saved, message);
+        });
+    }
+
+    private void emitScreenshot(long sessionId, boolean ok, String message) {
+        handler.post(() -> {
+            if (!destroyed()) {
+                events.emit("screenshot", Map.of("id", sessionId, "ok", ok, "message", message));
+            }
+        });
     }
 
     private boolean failedVideoTrack(MediaSession session, PlaybackException error) {

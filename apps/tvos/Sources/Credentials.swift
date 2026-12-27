@@ -47,3 +47,14 @@ func credential(_ seal: Bool, _ context: UnsafePointer<CChar>,
         return nil
     }
 }
+
+@_cdecl("giligili_clear_credentials")
+func clearCredentials() -> Bool {
+    let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: Bundle.main.bundleIdentifier ?? "io.github.giligili",
+        kSecAttrAccount as String: "accounts.v1"
+    ]
+    let status = SecItemDelete(query as CFDictionary)
+    return status == errSecSuccess || status == errSecItemNotFound
+}

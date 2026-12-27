@@ -390,7 +390,7 @@ impl LiveView {
                 )
                 .separator()
                 .item(
-                    PopupMenuItem::new("在独立窗口播放")
+                    PopupMenuItem::new(ui_core::actions::DETACH_PLAYER_LABEL)
                         .icon(IconName::ExternalLink)
                         .disabled(!detach)
                         .action(Box::new(ui_core::actions::DetachPlayer)),
@@ -829,7 +829,7 @@ impl LiveView {
             .when(!self.audio_only, |tools| {
                 tools.child(
                     player::menu_row(
-                        Button::new("live-detach").label("在独立窗口播放"),
+                        Button::new("live-detach").label(ui_core::actions::DETACH_PLAYER_LABEL),
                         "external-link",
                     )
                     .disabled(!self.can_detach())

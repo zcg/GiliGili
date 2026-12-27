@@ -28,8 +28,16 @@ pub(crate) fn discover() -> Result<Vec<DeviceInfo>, String> {
         .collect())
 }
 
+enum Command {
+    Play(mpsc::SyncSender<Result<(), String>>),
+    Pause(mpsc::SyncSender<Result<(), String>>),
+    Seek(f64, mpsc::SyncSender<Result<(), String>>),
+    SetVolume(u8, mpsc::SyncSender<Result<(), String>>),
+    Stop,
+}
+
 pub(crate) struct Session {
-    stop: async_channel::Sender<()>,
+    commands: async_channel::Sender<Command>,
     stopped: mpsc::Receiver<Result<(), String>>,
 }
 
@@ -55,7 +63,7 @@ impl Session {
         let runtime = runtime()?;
         let (ready, started) = mpsc::sync_channel(1);
         let (finished, stopped) = mpsc::sync_channel(1);
-        let (stop, closing) = async_channel::bounded(1);
+        let (commands, rx) = async_channel::bounded(8);
         thread::Builder::new()
             .name("giligili-chromecast".into())
             .spawn(move || {
@@ -77,7 +85,41 @@ impl Session {
                         .unwrap_or_else(|_| Err("Chromecast 未能开始播放。".into()));
                     let started = result.is_ok();
                     if ready.send(result).is_ok() && started {
-                        let _ = closing.recv().await;
+                        while let Ok(command) = rx.recv().await {
+                            match command {
+                                Command::Play(reply) => {
+                                    let res = tokio::time::timeout(STOP_TIME, client.play())
+                                        .await
+                                        .map_err(|_| "Chromecast 播放超时。".to_owned())
+                                        .and_then(|r| r.map(|_| ()).map_err(|e| e.to_string()));
+                                    let _ = reply.send(res);
+                                }
+                                Command::Pause(reply) => {
+                                    let res = tokio::time::timeout(STOP_TIME, client.pause())
+                                        .await
+                                        .map_err(|_| "Chromecast 暂停超时。".to_owned())
+                                        .and_then(|r| r.map(|_| ()).map_err(|e| e.to_string()));
+                                    let _ = reply.send(res);
+                                }
+                                Command::Seek(pos, reply) => {
+                                    let pos = if pos.is_finite() && pos >= 0. { pos } else { 0. };
+                                    let res = tokio::time::timeout(STOP_TIME, client.seek(pos))
+                                        .await
+                                        .map_err(|_| "Chromecast 跳转超时。".to_owned())
+                                        .and_then(|r| r.map(|_| ()).map_err(|e| e.to_string()));
+                                    let _ = reply.send(res);
+                                }
+                                Command::SetVolume(vol, reply) => {
+                                    let level = f32::from(vol.min(100)) / 100.0;
+                                    let res = tokio::time::timeout(STOP_TIME, client.set_volume(level))
+                                        .await
+                                        .map_err(|_| "Chromecast 音量调节超时。".to_owned())
+                                        .and_then(|r| r.map(|_| ()).map_err(|e| e.to_string()));
+                                    let _ = reply.send(res);
+                                }
+                                Command::Stop => break,
+                            }
+                        }
                     }
                     let result = tokio::time::timeout(STOP_TIME, client.stop_media())
                         .await
@@ -89,11 +131,40 @@ impl Session {
             })
             .map_err(|error| format!("无法启动 Chromecast。{error}"))?;
         started.recv().map_err(|_| "Chromecast 已断开。")??;
-        Ok(Self { stop, stopped })
+        Ok(Self { commands, stopped })
+    }
+
+    fn send(
+        &self,
+        build: impl FnOnce(mpsc::SyncSender<Result<(), String>>) -> Command,
+    ) -> Result<(), String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.commands
+            .send_blocking(build(tx))
+            .map_err(|_| "Chromecast 已断开。".to_owned())?;
+        rx.recv_timeout(STOP_TIME + Duration::from_secs(2))
+            .map_err(|_| "Chromecast 未响应控制指令。".to_owned())?
+    }
+
+    pub(crate) fn play(&self) -> Result<(), String> {
+        self.send(Command::Play)
+    }
+
+    pub(crate) fn pause(&self) -> Result<(), String> {
+        self.send(Command::Pause)
+    }
+
+    pub(crate) fn seek(&self, position: f64) -> Result<(), String> {
+        self.send(|tx| Command::Seek(position, tx))
+    }
+
+    pub(crate) fn set_volume(&self, volume: u8) -> Result<(), String> {
+        self.send(|tx| Command::SetVolume(volume, tx))
     }
 
     pub(crate) fn stop(self) -> Result<(), String> {
-        self.stop.close();
+        let _ = self.commands.try_send(Command::Stop);
+        self.commands.close();
         self.stopped
             .recv_timeout(STOP_TIME + Duration::from_secs(3))
             .map_err(|_| "Chromecast 未确认停止。".to_owned())?

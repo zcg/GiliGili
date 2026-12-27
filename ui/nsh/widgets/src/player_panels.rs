@@ -55,7 +55,7 @@ pub fn sleep_badge(ctx: Memo<impl ControlContext>, caption: Signal<String>) -> V
         .test_id("sleep-badge")
         .px(px(tokens::space::SM))
         .py(px(2.))
-        .rounded_full()
+        .rounded(px(tokens::radius::SM))
         .items_center()
         .justify_center()
         .bg(floating_btn_bg())
@@ -82,7 +82,7 @@ pub fn unlock_button(ctx: Memo<impl ControlContext>, unlock: impl Fn() + 'static
         .h(move || px(ctx.get().controls().scale.button))
         .px(px(tokens::space::LG))
         .gap(px(tokens::space::SM))
-        .rounded_full()
+        .rounded(px(tokens::radius::MD))
         .bg(move || {
             if focused() {
                 tokens::FOCUS_SURFACE.rgba()
@@ -304,11 +304,16 @@ pub fn sleep_choices(
     rows
 }
 
+pub fn buffering_label(buffering: bool) -> &'static str {
+    if buffering { "缓冲中" } else { "加载中" }
+}
+
 pub fn buffering_message(
     buffering: Memo<bool>,
-    audio: impl Fn() -> bool + 'static,
+    _audio: impl Fn() -> bool + 'static,
     tv: bool,
 ) -> View {
+    let spinner_size = if tv { 18. } else { 15. };
     view()
         .absolute()
         .inset_0()
@@ -316,21 +321,30 @@ pub fn buffering_message(
         .justify_center()
         .pointer_events(PointerEvents::None)
         .child(
-            text(move || {
-                if buffering.get() {
-                    "正在缓冲…"
-                } else if audio() {
-                    "正在加载音频…"
-                } else {
-                    "正在加载视频…"
-                }
-            })
-            .text_size(px(if tv {
-                tokens::TypeScale::TEN_FOOT.label
-            } else {
-                14.
-            }))
-            .text_color(rgb(0xffffff))
-            .number_of_lines(1),
+            view()
+                .test_id("player-wait-pill")
+                .flex_row()
+                .items_center()
+                .gap(px(if tv { 10. } else { 8. }))
+                .px(px(if tv { 16. } else { 12. }))
+                .py(px(if tv { 10. } else { 8. }))
+                .rounded(px(tokens::radius::MD))
+                .bg(rgb(tokens::player::SCRIM).opacity(0.72))
+                .border_1()
+                .border_color(rgb(0xffffff).opacity(0.12))
+                .child(crate::controls::loading_spinner(spinner_size, || {
+                    rgb(0xffffff)
+                }))
+                .child(
+                    text(move || buffering_label(buffering.get()))
+                        .text_size(px(if tv {
+                            tokens::TypeScale::TEN_FOOT.label
+                        } else {
+                            13.5
+                        }))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xffffff))
+                        .number_of_lines(1),
+                ),
         )
 }

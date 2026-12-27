@@ -33,7 +33,8 @@ use app_core::streams::{
 };
 use mobile_client::comments::Control;
 use mobile_client::preferences::{
-    CAPTION_SCALES, CaptionPosition, CardDensity, CardList, HistoryMode, Preferences, SKIP_SECONDS,
+    CAPTION_SCALES, CaptionPosition, CardDensity, CardList, HOLD_RATES, HistoryMode, Preferences,
+    SKIP_SECONDS, format_rate, mobile_rates,
 };
 
 use super::feed::{Browser, PageRail};
@@ -107,7 +108,7 @@ impl Category {
         match self {
             Self::Detail(page) => page.groups(),
             Self::Playback => &[
-                ("播放与画质", &[Autoplay, Muted, Quality]),
+                ("播放与画质", &[Autoplay, Muted, Quality, CellularQuality]),
                 ("播放与交互", &[Rate, Hold, Skip, Rates]),
                 (
                     "音画偏好",
@@ -116,12 +117,15 @@ impl Category {
                         LiveQualityChoice,
                         PreferredCodec,
                         VolumeBalance,
+                        AudioDelay,
                     ],
                 ),
+                ("解码设置", &[HardwareDecode, SuperResolution]),
                 (
                     "连播与跳过",
                     &[
                         EndBehavior,
+                        WatchLaterAutoRemove,
                         Credits(PgcKind::Opening),
                         Credits(PgcKind::Ending),
                         More(Detail::Sponsor),
@@ -135,19 +139,57 @@ impl Category {
                     "系统媒体控制",
                     &[PauseDisconnect, SystemControls, PrivateTitle, TrackButtons],
                 ),
-                ("播放缓冲", &[VodSize, VodDuration, LiveSize, LiveDuration]),
-            ],
-            Self::Appearance if experience == Experience::Tv => &[
                 (
-                    "排版与布局",
-                    &[More(details::Detail::Navigation), Density, FontSize],
-                ),
-                (
-                    "主题与颜色",
-                    &[ThemeMode, DayTheme, NightTheme, AccentColor],
+                    "播放缓冲",
+                    &[VodSize, VodDuration, LiveSize, LiveDuration, ResetBuffers],
                 ),
             ],
+            Self::Appearance if experience == Experience::Tv => {
+                &[("外观与启动", &[FontSize, Navigation])]
+            }
             Self::Appearance => personal::GROUPS,
+            Self::Danmaku if experience == Experience::Phone => &[
+                (
+                    "弹幕与屏蔽",
+                    &[Comment(Control::Enabled), Rules, More(Detail::Cloud)],
+                ),
+                (
+                    "显示效果",
+                    &[
+                        Comment(Control::Style),
+                        More(Detail::Typeface),
+                        Comment(Control::Opacity),
+                        Comment(Control::Area),
+                        Comment(Control::Subjects),
+                    ],
+                ),
+                (
+                    "速度与时长",
+                    &[
+                        Comment(Control::Duration),
+                        Comment(Control::FixedDuration),
+                        Comment(Control::FixedSpeed),
+                    ],
+                ),
+                (
+                    "过滤与处理",
+                    &[
+                        Comment(Control::Merge),
+                        Comment(Control::Convert),
+                        Comment(Control::Massive),
+                        Comment(Control::Weight),
+                    ],
+                ),
+                (
+                    "弹幕类型",
+                    &[
+                        Comment(Control::Scroll),
+                        Comment(Control::Top),
+                        Comment(Control::Bottom),
+                        Comment(Control::Colored),
+                    ],
+                ),
+            ],
             Self::Danmaku => &[
                 (
                     "弹幕与屏蔽",
@@ -187,6 +229,7 @@ impl Category {
                         Comment(Control::Top),
                         Comment(Control::Bottom),
                         Comment(Control::Colored),
+                        Comment(Control::Advanced),
                     ],
                 ),
             ],
@@ -263,6 +306,10 @@ impl Category {
                     ],
                 ),
             ],
+            Self::Accounts if experience == Experience::Tv => &[
+                ("家庭成员与账号", &[ManageAccounts]),
+                ("记录与同步", &[Remember, WatchSync]),
+            ],
             Self::Accounts => &[
                 ("账号与用途", &[ManageAccounts]),
                 ("记录与同步", &[Remember, WatchSync]),
@@ -317,6 +364,7 @@ enum Overlay {
     Search,
     Rules,
     Feed,
+    ErrorLog,
 }
 
 impl Overlay {
@@ -332,7 +380,8 @@ impl Overlay {
             | Self::Text(_)
             | Self::Search
             | Self::Rules
-            | Self::Feed => false,
+            | Self::Feed
+            | Self::ErrorLog => false,
         }
     }
 }
@@ -369,12 +418,14 @@ struct Editor {
     picker_refresh: Signal<()>,
     accounts: accounts::Panel,
     network: network::Panel,
+    diagnostics: diagnostics::Panel,
     cdn: cdn::Panel,
     messages: messages::Panel,
     effects: Signal<bool>,
     visuals: Memo<mobile_client::preferences::appearance::Local>,
     colors: Memo<mobile_client::preferences::appearance::Source>,
     system_controls: Memo<bool>,
+    custom_buffers: Memo<bool>,
     backup: backup::Panel,
     cloud: cloud::Panel,
     yes: Signal<bool>,
@@ -410,12 +461,14 @@ fn editor(shell: Shell, browser: Option<Browser>) -> Editor {
         picker_refresh: signal_with((), SignalEquals::Never),
         accounts: accounts::Panel::new(shell),
         network: network::Panel::new(),
+        diagnostics: diagnostics::Panel::new(),
         cdn: cdn::Panel::new(shell),
         messages: messages::Panel::new(shell),
         effects: signal(true),
         visuals: computed(move || shell.preferences.with(|p| p.visuals)),
         colors: computed(move || shell.preferences.with(|p| p.appearance.source)),
         system_controls: computed(move || shell.preferences.with(|p| p.system_media.enabled)),
+        custom_buffers: computed(move || shell.preferences.with(Preferences::has_custom_buffers)),
         backup: backup::Panel::new(),
         cloud: cloud::Panel::new(shell),
         yes: signal(false),
@@ -507,14 +560,13 @@ pub(super) fn recording(shell: Shell, close: impl Fn() + Copy + 'static) -> View
         }
     };
     let choose = move |i| {
-        let prefs = Setting::Remember.apply(&shell.preferences.get_untracked(), i);
+        let mut prefs = shell.preferences.get_untracked();
+        if let Some(&mode) = HistoryMode::ALL.get(i) {
+            prefs.history_mode = mode;
+        }
         save_preferences(shell, save, busy, message, prefs, close, || {});
     };
-    on_host_event("giligili.key", move |event| {
-        if let Some(key) = event.as_str() {
-            picker.key(key, back, choose)
-        }
-    });
+    shell.on_key(move |key| picker.key(key, back, choose));
     on_back_press(move || {
         back();
         true
@@ -556,11 +608,8 @@ pub(super) fn page_for(
         editor.select(Category::Accounts);
     }
     editor.observe_accounts();
-    on_host_event("giligili.key", move |event| {
-        if lifecycle() != Lifecycle::Background
-            && !editor.overlay_delegates_events()
-            && let Some(key) = event.as_str()
-        {
+    shell.on_key(move |key| {
+        if lifecycle() != Lifecycle::Background && !editor.overlay_delegates_events() {
             editor.key(step_key(key, false), close);
         }
     });
@@ -671,6 +720,31 @@ pub(super) fn page_for(
         }))
 }
 
+const SWATCH_SEGMENT_EXTRA: f32 = 41.;
+
+fn should_stack_setting(
+    tv: bool,
+    setting: Setting,
+    usable: f32,
+    has_wallpaper: bool,
+    label_w: f32,
+    control_width: f32,
+) -> bool {
+    if tv {
+        return false;
+    }
+    if usable < 296. {
+        return true;
+    }
+    if setting == Setting::Visual(Visual::Wallpaper) {
+        return usable < 460. && has_wallpaper;
+    }
+    if personal::has_swatch(setting) && usable < 460. {
+        return true;
+    }
+    label_w + 10. + control_width > usable
+}
+
 impl Editor {
     fn overlay_delegates_events(self) -> bool {
         self.overlay
@@ -694,6 +768,7 @@ impl Editor {
             Some(Overlay::Messages(_)) => self.messages.reset(),
             Some(Overlay::Navigation) => self.navigation.reset(),
             Some(Overlay::Confirm(_)) => self.backup.clear_candidate(),
+            Some(Overlay::ErrorLog) => self.diagnostics.reset_viewer(),
             Some(
                 Overlay::Picker(_)
                 | Overlay::Shortcuts
@@ -732,6 +807,7 @@ impl Editor {
             Overlay::Search => self.search_view().into_element(),
             Overlay::Rules => self.rules.view().into_element(),
             Overlay::Feed => self.feed.view(move || self.close_overlay()).into_element(),
+            Overlay::ErrorLog => self.error_log_view().into_element(),
         }
     }
     fn visible(self, setting: Setting) -> bool {
@@ -742,7 +818,49 @@ impl Editor {
     fn available(self, setting: Setting) -> bool {
         match setting {
             Setting::Feed => self.shell.family == UiFamily::Phone,
-            Setting::More(Detail::Video) => self.shell.family != UiFamily::Phone,
+            Setting::More(Detail::Video) => !self.shell.tv && self.shell.family != UiFamily::Phone,
+            Setting::More(
+                Detail::Badges
+                | Detail::Inbox
+                | Detail::Keywords
+                | Detail::Cdn
+                | Detail::Network
+                | Detail::Comments
+                | Detail::Posts
+                | Detail::Blacklist
+                | Detail::Sponsor
+                | Detail::Navigation,
+            ) => !self.shell.tv,
+            Setting::Badge(_)
+            | Setting::CdnVideo
+            | Setting::CdnStart
+            | Setting::Proxy
+            | Setting::Http2
+            | Setting::RetryCount
+            | Setting::RetryDelay
+            | Setting::Rules
+            | Setting::Exempt
+            | Setting::Related
+            | Setting::Filter(_)
+            | Setting::CommentWords
+            | Setting::Commercial
+            | Setting::Description
+            | Setting::MentionLimit
+            | Setting::MentionsOnly
+            | Setting::PostWords
+            | Setting::CommercialPost
+            | Setting::Attachment(_)
+            | Setting::SponsorEnabled
+            | Setting::SponsorMinimum
+            | Setting::SponsorServer
+            | Setting::SponsorCheck
+            | Setting::Community(_)
+            | Setting::Order(_)
+            | Setting::Width(_)
+            | Setting::Density
+            | Setting::FoldLines
+            | Setting::ThemeMode
+            | Setting::WebUpload => !self.shell.tv,
 
             Setting::MineStart | Setting::DynamicsStart => {
                 self.shell.policy_untracked().is_tablet() && self.shell.secure_storage
@@ -751,16 +869,22 @@ impl Editor {
             | Setting::LiveStart
             | Setting::AnimeStart
             | Setting::FilmStart => self.shell.policy_untracked().is_tablet(),
-            Setting::Export | Setting::Import => !self.shell.tv,
+            Setting::Export
+            | Setting::Import
+            | Setting::ErrorLog
+            | Setting::ClearErrorLog
+            | Setting::ClearAllData => !self.shell.tv,
+            Setting::RecordSent | Setting::CheckVisibility => {
+                !self.shell.tv && self.shell.secure_storage
+            }
             Setting::QuickFavorite
             | Setting::FavoriteFolder
-            | Setting::RecordSent
-            | Setting::CheckVisibility
             | Setting::WatchSync
             | Setting::More(Detail::Cloud)
             | Setting::ManageAccounts => self.shell.secure_storage,
+            Setting::WatchLaterAutoRemove => self.shell.tv && self.shell.secure_storage,
             Setting::Feedback | Setting::Repository => !self.shell.tv,
-            Setting::CopyInfo => self.shell.clipboard,
+            Setting::CopyInfo | Setting::SponsorCopyUserId => self.shell.clipboard,
             Setting::CardWidth(_)
             | Setting::FoldDepth
             | Setting::EnterFullscreen
@@ -769,31 +893,46 @@ impl Editor {
             Setting::DragCaptions => {
                 self.shell.caption_drag && self.shell.policy_untracked().is_tablet()
             }
-            Setting::VolumeBalance
-            | Setting::VodSize
-            | Setting::VodDuration
-            | Setting::LiveSize
-            | Setting::LiveDuration => self.shell.can_tune_playback(),
+            Setting::CellularQuality => !self.shell.tv,
+            Setting::HardwareDecode => !self.shell.policy_untracked().is_phone(),
+            Setting::SuperResolution => self.shell.policy_untracked().is_tablet(),
+            Setting::VolumeBalance => self.shell.can_balance_volume(),
+            Setting::AudioDelay => self.shell.tv,
+            Setting::VodSize | Setting::VodDuration | Setting::LiveSize | Setting::LiveDuration => {
+                self.shell.can_tune_buffers()
+            }
+            Setting::ResetBuffers => self.shell.can_tune_buffers() && self.custom_buffers.get(),
             Setting::PauseDisconnect => self.shell.audio_disconnect,
             Setting::SystemControls => self.shell.system_media,
             Setting::PrivateTitle | Setting::TrackButtons => {
                 self.shell.system_media && self.system_controls.get()
             }
             Setting::OfflineMedia | Setting::WifiOnlyDownload => self.shell.offline,
+            Setting::ClearOfflineFiles => {
+                !self.shell.offline && self.network.has_residual_offline()
+            }
             Setting::Blocked(blocks::Kind::Platform)
-            | Setting::AddBlock(blocks::Kind::Platform) => self.shell.secure_storage,
+            | Setting::AddBlock(blocks::Kind::Platform) => {
+                !self.shell.tv && self.shell.secure_storage
+            }
+            Setting::Blocked(_) | Setting::AddBlock(_) => !self.shell.tv,
             Setting::DayTheme | Setting::NightTheme | Setting::AccentColor => {
-                self.shell.tv
-                    || self.colors.get() == mobile_client::preferences::appearance::Source::Preset
+                !self.shell.tv
+                    && self.colors.get() == mobile_client::preferences::appearance::Source::Preset
             }
             Setting::Visual(Visual::Seed | Visual::Random) => {
-                self.colors.get() == mobile_client::preferences::appearance::Source::Generated
+                !self.shell.tv
+                    && self.colors.get()
+                        == mobile_client::preferences::appearance::Source::Generated
             }
 
             Setting::Visual(item) => !self.shell.tv && item.available(self.visuals.get()),
-            Setting::Message(item) => self.messages.available(item),
+            Setting::Message(item) => {
+                !self.shell.tv && self.messages.available(item, self.shell.tv)
+            }
+            Setting::Shortcuts => self.shell.supports_keyboard_navigation(),
             Setting::Space(_) => {
-                self.shell.secure_storage && self.shell.policy_untracked().is_tablet()
+                self.shell.secure_storage && !self.shell.tv && self.rail.has_browser()
             }
             _ => true,
         }
@@ -801,6 +940,61 @@ impl Editor {
 
     fn stacked(self) -> bool {
         !self.shell.tv && self.rail.content_width(self.shell.ui_ctx.get()) < 610.
+    }
+
+    fn row_usable_width(self) -> (f32, f32) {
+        let ctx = self.shell.ui_ctx.get();
+        let inner = (self.rail.content_width(ctx) - if self.has_rail() { 124. } else { 0. })
+            .min(SETTINGS_WIDTH + 2. * tokens::space::XXL);
+        let outer_pad = if inner < 540. {
+            24.
+        } else {
+            2. * tokens::space::XXL
+        };
+        let row_pad = if ctx.is_phone() { 24. } else { 32. };
+        (inner, (inner - outer_pad - row_pad).max(0.))
+    }
+
+    fn row_stacked(
+        self,
+        setting: Setting,
+        title: &str,
+        has_help: bool,
+        control_width: f32,
+    ) -> bool {
+        if self.shell.tv {
+            return false;
+        }
+        let ctx = self.shell.ui_ctx.get();
+        let (_, usable) = self.row_usable_width();
+        if usable < 296. {
+            return true;
+        }
+        let scale = font_scale();
+        let body = TypeScale::for_distance(ctx.distance).body * scale;
+        let label_w = measure_text(&format!("400 {body}px sans-serif"), title).0
+            + if has_help { 24. } else { 0. };
+        should_stack_setting(
+            self.shell.tv,
+            setting,
+            usable,
+            self.visuals.get().wallpaper().is_some(),
+            label_w,
+            control_width,
+        )
+    }
+
+    fn segments_intrinsic_width(labels: &[String], swatch: bool) -> f32 {
+        let scale = font_scale();
+        let size = 13. * scale;
+        let per_pad = if labels.len() >= 4 { 14. } else { 18. };
+        let swatch_w = if swatch { SWATCH_SEGMENT_EXTRA } else { 0. };
+        let items: f32 = labels
+            .iter()
+            .map(|l| measure_text(&format!("500 {size}px sans-serif"), l).0 + per_pad + swatch_w)
+            .sum();
+        let gaps = 2. * labels.len().saturating_sub(1) as f32;
+        items + gaps + 6.
     }
 
     fn settings_group(self, cat: Category) -> View {
@@ -827,6 +1021,9 @@ impl Editor {
             Category::Detail(Detail::Typeface) => content = content.child(self.preview(false)),
             Category::Subtitles => content = content.child(self.preview(true)),
             Category::Detail(Detail::Diagnostics) => content = content.child(self.diagnostics()),
+            Category::Detail(Detail::Backup) if self.shell.tv => {
+                content = content.child(self.tv_synced_summary())
+            }
             _ => {}
         }
         for &(title, items) in cat.groups(ctx.get().experience) {
@@ -859,7 +1056,10 @@ impl Editor {
             self.focus_item(setting);
             self.activate(setting);
         };
-        let field = self.shell.preferences.with_untracked(|p| setting.field(p));
+        let field = self
+            .shell
+            .preferences
+            .with_untracked(|p| setting.field_for(p, self.shell.tv));
         let row = if matches!(field, Field::Switch(..)) {
             switch_row(
                 ctx,
@@ -904,9 +1104,11 @@ impl Editor {
                     }
                     Setting::CdnVideo => self.cdn.title(self.shell),
                     Setting::CdnStart => self.cdn.label().into(),
-                    Setting::More(Detail::Backup) if self.shell.tv => "WebDAV".into(),
+                    Setting::More(Detail::Backup) if self.shell.tv => "WebDAV 只读同步".into(),
                     Setting::CacheUsage => self.network.summary(),
+                    Setting::ErrorLog => self.diagnostics.size_summary(),
                     Setting::OfflineMedia => self.network.media_summary(),
+                    Setting::ClearOfflineFiles => self.network.residual_offline_summary(),
                     Setting::CloudRefresh | Setting::More(Detail::Cloud) => {
                         self.shell.cloud.summary()
                     }
@@ -915,28 +1117,53 @@ impl Editor {
                     }
                     Setting::FavoriteFolder => self.accounts.folder(prefs),
                     Setting::Order(group) => group.summary(prefs, self.shell),
-                    _ => setting.value(prefs),
+                    _ => setting.value_for(prefs, self.shell.tv),
                 })
             };
             let selector = matches!(field, Field::Menu { .. });
             let slider = !self.shell.tv && setting.slider() && field.count() > 1;
             let stepper = !self.shell.tv && setting == Setting::FontSize;
             let inline = selector && self.inline_choices(setting) && field.count() <= 4;
-            let stacked = self.stacked()
-                && (slider || stepper || inline || setting == Setting::Visual(Visual::Wallpaper));
+            let (inner_w, _) = self.row_usable_width();
+            let compact_slider = inner_w < 560.;
+            let has_help = matches!(note, kit::controls::RowNote::Help(..));
+            let stacked = if slider {
+                let control_w = if compact_slider { 184. } else { 322. };
+                self.row_stacked(setting, title, has_help, control_w)
+            } else if stepper {
+                let control_w = 162. * font_scale().max(1.);
+                self.row_stacked(setting, title, has_help, control_w)
+            } else if inline {
+                let labels_now = match &field {
+                    Field::Menu { labels, .. } => labels.as_slice(),
+                    _ => &[],
+                };
+                let control_w =
+                    Self::segments_intrinsic_width(labels_now, personal::has_swatch(setting));
+                self.row_stacked(setting, title, has_help, control_w)
+            } else if setting == Setting::Visual(Visual::Wallpaper) {
+                self.row_stacked(setting, title, has_help, 0.)
+            } else {
+                false
+            };
             let mut trailing = if slider {
-                self.range(setting, field, stacked)
+                self.range(setting, field, stacked, compact_slider)
             } else if stepper {
                 self.font_stepper(field.count())
             } else if inline {
                 let labels = computed(move || {
-                    self.shell.preferences.with(|p| match setting.field(p) {
-                        Field::Menu { labels, .. } => labels,
-                        _ => Vec::new(),
-                    })
+                    self.shell
+                        .preferences
+                        .with(|p| match setting.field_for(p, self.shell.tv) {
+                            Field::Menu { labels, .. } => labels,
+                            _ => Vec::new(),
+                        })
                 });
-                let selected =
-                    computed(move || self.shell.preferences.with(|p| setting.field(p).selected()));
+                let selected = computed(move || {
+                    self.shell
+                        .preferences
+                        .with(|p| setting.field_for(p, self.shell.tv).selected())
+                });
                 view().when(stacked, |v| v.w_full()).child(dynamic(move || {
                     let labels = labels.get();
                     self.segments(setting, labels, selected, stacked)
@@ -1052,7 +1279,7 @@ impl Editor {
         let note = if unavailable {
             kit::controls::RowNote::Subtitle(Some("未能读取搜索偏好，请重新启动后重试。".into()))
         } else {
-            match setting.description(input) {
+            match setting.description(input, self.shell.supports_keyboard_navigation()) {
                 "" => kit::controls::RowNote::Subtitle(None),
                 help => kit::controls::RowNote::Help(setting.id(), help),
             }
@@ -1061,12 +1288,19 @@ impl Editor {
     }
 
     fn checked(self, setting: Setting) -> bool {
-        if let Setting::Message(messages::Item::Toggle(key)) = setting {
-            self.messages.checked(key)
-        } else {
-            self.shell
+        match setting {
+            Setting::Message(messages::Item::Toggle(key)) => self.messages.checked(key),
+            Setting::Message(messages::Item::SystemNotifications) => {
+                self.shell.preferences.with(|p| p.system_notifications)
+            }
+            Setting::Message(messages::Item::NotificationPreview) => self
+                .shell
                 .preferences
-                .with(|prefs| setting.field(prefs).selected() == 1)
+                .with(|p| p.badges.notification_preview),
+            _ => self
+                .shell
+                .preferences
+                .with(|prefs| setting.field(prefs).selected() == 1),
         }
     }
 
@@ -1104,11 +1338,13 @@ impl Editor {
                     | Setting::Visual(Visual::Colors)
                     | Setting::Source
                     | Setting::CaptionPosition
+                    | Setting::Hold
                     | Setting::Skip
                     | Setting::TrackButtons
-                    | Setting::Remember
                     | Setting::ProgressStyle
                     | Setting::PreferredCodec
+                    | Setting::HardwareDecode
+                    | Setting::SuperResolution
             )
     }
 
@@ -1131,6 +1367,7 @@ impl Editor {
                 Overlay::Navigation => self.navigation_back(),
                 Overlay::Feed => self.feed.back(|| self.close_overlay()),
                 Overlay::Rules => self.rules.back(),
+                Overlay::ErrorLog => self.dismiss_overlay(),
                 Overlay::Account | Overlay::Shortcuts => {}
             },
             SurfaceAction::Base => {
@@ -1185,7 +1422,8 @@ impl Editor {
                     | Overlay::Account
                     | Overlay::Search
                     | Overlay::Rules
-                    | Overlay::Feed,
+                    | Overlay::Feed
+                    | Overlay::ErrorLog,
                 )
                 | None => {}
             },
@@ -1210,14 +1448,35 @@ impl Editor {
             | Setting::CloudUpload => return self.open_cloud(setting),
             Setting::Visual(item) if self.visual_action(item) => return,
             Setting::CopyInfo => return self.copy_info(),
+            Setting::ErrorLog => return self.open_error_log(),
+            Setting::ClearErrorLog => return self.clear_error_log(),
             Setting::Repository | Setting::Feedback => return self.open_project(setting),
             Setting::SponsorCheck => return self.check_sponsor(),
-            Setting::SponsorMinimum | Setting::SponsorServer => return self.edit_text(setting),
+            Setting::SponsorCopyUserId => return self.copy_sponsor_user_id(),
+            Setting::SponsorRegenerateUserId => return self.regenerate_sponsor_user_id(),
+            Setting::SponsorMinimum | Setting::SponsorServer | Setting::SponsorUserId => {
+                return self.edit_text(setting);
+            }
             Setting::ClearCache => return self.ask(Confirm::Cache),
             Setting::ClearSearch => return self.ask(Confirm::SearchHistory),
             Setting::LocalHistory => return self.rail.open_history(),
             Setting::OfflineMedia => return self.rail.select(Primary::Downloads),
+            Setting::ClearOfflineFiles => return self.ask(Confirm::OfflineFiles),
             Setting::Reset => return self.ask(Confirm::Reset),
+            Setting::ResetBuffers => {
+                let mut prefs = self.shell.preferences.get_untracked();
+                if !prefs.has_custom_buffers() {
+                    return;
+                }
+                prefs.reset_buffers();
+                self.persist_then(prefs, move || {
+                    if self.focus.get_untracked() == FocusArea::Item(Setting::ResetBuffers) {
+                        self.focus_item(Setting::LiveDuration);
+                    }
+                });
+                return;
+            }
+            Setting::ClearAllData => return self.ask(Confirm::ClearAllData),
             Setting::Import | Setting::Export => return self.document(setting),
             Setting::WebCheck | Setting::WebUpload | Setting::WebRestore => {
                 return self.transfer(setting);
@@ -1297,8 +1556,10 @@ impl Editor {
             return;
         }
         let prefs = self.shell.preferences.get_untracked();
-        match setting.field(&prefs) {
-            Field::Switch(checked, _) => self.persist(setting.apply(&prefs, usize::from(!checked))),
+        match setting.field_for(&prefs, self.shell.tv) {
+            Field::Switch(checked, _) => {
+                self.persist(setting.apply_for(&prefs, usize::from(!checked), self.shell.tv))
+            }
             Field::Menu { selected, .. } => {
                 self.choice.set(selected);
                 self.open_overlay(Overlay::Picker(setting));
@@ -1309,8 +1570,8 @@ impl Editor {
 
     fn adjust(self, setting: Setting) {
         let prefs = self.shell.preferences.get_untracked();
-        let field = setting.field(&prefs);
-        if matches!(field, Field::Link(_) | Field::Switch(..)) || setting == Setting::Remember {
+        let field = setting.field_for(&prefs, self.shell.tv);
+        if matches!(field, Field::Link(_) | Field::Switch(..)) {
             self.activate(setting);
             return;
         }
@@ -1339,6 +1600,7 @@ impl Editor {
                 Overlay::Navigation => self.navigation_key(key),
                 Overlay::Feed => self.feed.key(key, || self.close_overlay()),
                 Overlay::Rules => self.rules.key(key),
+                Overlay::ErrorLog => self.error_log_key(key),
                 Overlay::Picker(setting) => {
                     if key == "back" {
                         self.close_overlay();
@@ -1347,7 +1609,7 @@ impl Editor {
                     let count = self
                         .shell
                         .preferences
-                        .with_untracked(|p| setting.field(p).count());
+                        .with_untracked(|p| setting.field_for(p, self.shell.tv).count());
                     let selected = self.choice.get_untracked();
                     match key {
                         "up" | "left" => self.choice.set(selected.saturating_sub(1)),
@@ -1398,16 +1660,67 @@ impl Editor {
         let ctx = self.shell.ui_ctx;
         let Field::Menu {
             labels, selected, ..
-        } = self.shell.preferences.with_untracked(|p| setting.field(p))
+        } = self
+            .shell
+            .preferences
+            .with_untracked(|p| setting.field_for(p, self.shell.tv))
         else {
             return view();
         };
         let count = labels.len();
-        let labels = stored(labels);
         let dismiss = move || {
             self.shell.note_touch_input();
             self.dismiss_overlay();
         };
+        if !self.shell.tv && setting == Setting::Rate {
+            let grid_rows = count.div_ceil(4).max(1);
+            let grid =
+                view()
+                    .w_full()
+                    .p(px(tokens::space::MD))
+                    .child(kit::controls::speed_chip_grid(
+                        ctx,
+                        "setting-choice",
+                        labels,
+                        move |index| index == selected,
+                        move |index| self.shell.keys.get() && self.choice.get() == index,
+                        move || !self.busy.get(),
+                        move |index| {
+                            self.shell.note_touch_input();
+                            self.choice.set(index);
+                            self.choose_option(setting, index);
+                        },
+                    ));
+            if self.shell.family == UiFamily::LargeScreen
+                && ctx.get_untracked().safe_width() >= 600.
+                && let Some(anchor) = self.anchors.with(|refs| refs.get(setting.id()).copied())
+            {
+                return Popover {
+                    id: "settings-picker",
+                    anchor,
+                    title: setting.title().into(),
+                    back: false,
+                    width: 284.,
+                    rows: grid_rows + 1,
+                }
+                .view(
+                    ctx,
+                    view().test_id("choice-panel").w_full().child(grid),
+                    |_| {},
+                    dismiss,
+                );
+            }
+            let header = choice_header(ctx, setting.title(), dismiss);
+            return choice_panel(
+                ctx,
+                "settings-picker",
+                move || grid_rows + 1,
+                header,
+                grid,
+                dismiss,
+            );
+        }
+        let labels = stored(labels);
 
         let rows = settings::choice_list(
             ctx,
@@ -1468,9 +1781,54 @@ mod tests {
     #[test]
     fn descriptions_adapt_to_input_mode_without_cross_platform_leakage() {
         assert!(
+            !Setting::EndBehavior
+                .description(InputMode::Touch, false)
+                .contains("遥控器")
+        );
+        assert!(
+            !Setting::EndBehavior
+                .description(InputMode::SiriRemote, true)
+                .contains("按上键")
+        );
+        assert!(
+            !Setting::Comment(Control::Enabled)
+                .description(InputMode::Touch, false)
+                .contains("遥控器")
+        );
+        assert!(
+            !Setting::Comment(Control::Enabled)
+                .description(InputMode::SiriRemote, true)
+                .contains("按上键")
+        );
+        assert!(
+            !Setting::Feed
+                .description(InputMode::SiriRemote, true)
+                .contains("菜单键")
+        );
+        assert!(
+            !Setting::Feed
+                .description(InputMode::SiriRemote, true)
+                .contains("长按")
+        );
+        assert!(
+            !Setting::Skip
+                .description(InputMode::Touch, false)
+                .contains("方向键")
+        );
+        assert!(
             !Setting::Hold
-                .description(InputMode::SiriRemote)
+                .description(InputMode::SiriRemote, true)
                 .contains("画面")
+        );
+        assert!(
+            !Setting::Rates
+                .description(InputMode::Touch, false)
+                .contains("快捷键")
+        );
+        assert!(
+            Setting::Rates
+                .description(InputMode::Touch, true)
+                .contains("快捷键")
         );
     }
 
@@ -1478,7 +1836,27 @@ mod tests {
     fn edits_change_only_the_selected_setting_and_keep_discrete_choices_valid() {
         let original = Preferences::default();
         assert!(Setting::Muted.apply(&original, 1).muted);
-        assert_eq!(Setting::Rate.apply(&original, 7).rate_percent, 250);
+        assert_eq!(Setting::Rate.apply(&original, 5).rate_percent, 200);
+        assert_eq!(Setting::Rate.apply(&original, 6).rate_percent, 300);
+        let mut legacy_rate = original.clone();
+        legacy_rate.rate_percent = 250;
+        let Field::Menu {
+            labels: legacy_labels,
+            selected: legacy_selected,
+            ..
+        } = Setting::Rate.field(&legacy_rate)
+        else {
+            panic!("rate field should be a menu");
+        };
+        assert_eq!(legacy_labels[legacy_selected], "2.5×");
+        let Field::Menu {
+            labels: hold_labels,
+            ..
+        } = Setting::Hold.field(&original)
+        else {
+            panic!("hold field should be a menu");
+        };
+        assert_eq!(hold_labels, ["1.5×", "2×", "2.5×", "3×"]);
         assert_eq!(
             Setting::Quality
                 .apply(
@@ -1492,11 +1870,25 @@ mod tests {
                 .quality,
             VideoQualityPreference::Fixed(VideoQuality::P720)
         );
-        let private = Setting::Remember.apply(&original, 1);
+        let private = Setting::Remember.apply(&original, 0);
         assert!(!private.remember());
-        assert_eq!(private.history_mode, HistoryMode::Paused);
+        assert_eq!(private.history_mode, HistoryMode::Disabled);
         assert_eq!(private.quality, original.quality);
         assert_eq!(private.rate_percent, original.rate_percent);
+        let restored = Setting::Remember.apply(&private, 1);
+        assert!(restored.remember());
+        assert_eq!(restored.history_mode, HistoryMode::Remember);
+        let mut paused = original.clone();
+        paused.history_mode = HistoryMode::Paused;
+        assert_eq!(Setting::Remember.field(&paused).selected(), 0);
+        assert_eq!(
+            Setting::Remember.apply(&paused, 1).history_mode,
+            HistoryMode::Remember
+        );
+        assert_eq!(
+            Setting::Remember.apply(&paused, 0).history_mode,
+            HistoryMode::Disabled
+        );
         assert_eq!(Setting::Skip.apply(&original, 99), original);
         for setting in Category::PHONE
             .into_iter()
@@ -1530,6 +1922,7 @@ mod tests {
             Overlay::Search,
             Overlay::Rules,
             Overlay::Feed,
+            Overlay::ErrorLog,
         ];
         for overlay in managed {
             assert!(!overlay.delegates_events(), "{overlay:?}");
@@ -1557,5 +1950,51 @@ mod tests {
 
         assert_eq!(route_surface(None, false), SurfaceAction::Base);
         assert_eq!(route_surface(None, true), SurfaceAction::BlockedByBusy);
+    }
+
+    #[test]
+    fn swatch_settings_stack_on_phone_portrait_while_compact_controls_stay_inline() {
+        let usable_411 = 411. - 24. - 24.;
+        assert!(should_stack_setting(
+            false,
+            Setting::DayTheme,
+            usable_411,
+            false,
+            56.,
+            260.
+        ));
+        assert!(should_stack_setting(
+            false,
+            Setting::NightTheme,
+            usable_411,
+            false,
+            56.,
+            280.
+        ));
+        assert!(!should_stack_setting(
+            false,
+            Setting::DayTheme,
+            640.,
+            false,
+            56.,
+            350.
+        ));
+        assert!(!should_stack_setting(
+            false,
+            Setting::ThemeMode,
+            usable_411,
+            false,
+            56.,
+            170.
+        ));
+        assert!(!should_stack_setting(
+            false,
+            Setting::PreferredCodec,
+            usable_411,
+            false,
+            108.,
+            200.
+        ));
+        assert_eq!(SWATCH_SEGMENT_EXTRA, 41.);
     }
 }

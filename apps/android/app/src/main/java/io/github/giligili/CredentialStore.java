@@ -27,6 +27,19 @@ public final class CredentialStore {
         }
     }
 
+    public static synchronized boolean clear() {
+        try {
+            KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+            store.load(null);
+            if (store.containsAlias(ALIAS)) {
+                store.deleteEntry(ALIAS);
+            }
+            return true;
+        } catch (Exception | LinkageError ignored) {
+            return false;
+        }
+    }
+
     private static native void install();
 
     private static synchronized SecretKey key(String alias, boolean create) throws Exception {

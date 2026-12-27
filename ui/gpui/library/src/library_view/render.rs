@@ -29,7 +29,7 @@ use ui_kit::{
     },
 };
 
-use super::{Append, Contents, LibraryEvent, LibraryList, LibraryView, actions::Change};
+use super::{Append, Contents, HistoryFilter, LibraryEvent, LibraryList, LibraryView, actions::Change};
 
 #[derive(Default)]
 pub(super) struct HistoryGroups {
@@ -120,21 +120,30 @@ impl LibraryView {
     }
 
     fn history_filter(&self, cx: &Context<Self>) -> gpui_kit::AnyElement {
-        let categories = std::iter::once(None)
-            .chain(self.history_categories.iter().cloned().map(Some))
-            .collect::<Vec<_>>();
-        let labels = categories
-            .iter()
-            .map(|category| {
-                category
-                    .as_ref()
-                    .map_or_else(|| "全部".to_owned(), |category| category.name.clone())
-            })
+        let mut categories = [HistoryFilter::Local, HistoryFilter::Cloud(None)]
+            .into_iter()
+            .chain(
+                self.history_categories
+                    .iter()
+                    .cloned()
+                    .map(|category| HistoryFilter::Cloud(Some(category))),
+            )
             .collect::<Vec<_>>();
         let selected = categories
             .iter()
-            .position(|category| *category == self.history_category)
-            .unwrap_or(0);
+            .position(|filter| *filter == self.history_filter)
+            .unwrap_or_else(|| {
+                categories.push(self.history_filter.clone());
+                categories.len() - 1
+            });
+        let labels = categories
+            .iter()
+            .map(|category| match category {
+                HistoryFilter::Local => "本机".to_owned(),
+                HistoryFilter::Cloud(None) => "云端全部".to_owned(),
+                HistoryFilter::Cloud(Some(category)) => category.name.clone(),
+            })
+            .collect::<Vec<_>>();
         let available =
             self.content_width.unwrap_or(self.width) / cx.global::<CurrentSettings>().0.scale();
         let filter_width: f32 = labels
@@ -147,8 +156,8 @@ impl LibraryView {
                 .children(labels)
                 .selected_index(selected)
                 .on_click(cx.listener(move |view, &index: &usize, _, cx| {
-                    if !view.actions.working() && view.history_category != categories[index] {
-                        view.history_category = categories[index].clone();
+                    if !view.actions.working() && view.history_filter != categories[index] {
+                        view.history_filter = categories[index].clone();
                         view.submit(cx);
                     }
                 }))
@@ -169,8 +178,8 @@ impl LibraryView {
                             let category = category.clone();
                             menu.item(
                                 menu_item(&view, label.clone(), false, move |view, _, cx| {
-                                    if !view.actions.working() && view.history_category != category {
-                                        view.history_category = category.clone();
+                                    if !view.actions.working() && view.history_filter != category {
+                                        view.history_filter = category.clone();
                                         view.submit(cx);
                                     }
                                 })
@@ -187,6 +196,7 @@ impl LibraryView {
         let view = cx.weak_entity();
         let list = self.list;
         let has_completed = self.entries().is_some_and(|entries| entries.has_completed);
+        let local = self.local_history().is_some();
         let recording = self
             .account
             .as_ref()
@@ -218,8 +228,7 @@ impl LibraryView {
                             view.refresh_history_status(cx)
                         }),
                     };
-                    menu.item(recording)
-                        .separator()
+                    menu.when(!local, |menu| menu.item(recording).separator())
                         .item(menu_item(
                             &view,
                             "删除已加载的已看完记录",
@@ -227,9 +236,16 @@ impl LibraryView {
                             |view, window, cx| view.delete_completed(window, cx),
                         ))
                         .item(
-                            menu_item(&view, "清空全部记录", false, |view, window, cx| {
-                                view.change(Change::ClearHistory, window, cx)
-                            })
+                            menu_item(
+                                &view,
+                                if local {
+                                    "清空本机记录"
+                                } else {
+                                    "清空云端记录"
+                                },
+                                false,
+                                |view, window, cx| view.change(Change::ClearHistory, window, cx),
+                            )
                             .danger(),
                         )
                 }
@@ -363,7 +379,7 @@ impl LibraryView {
 
     fn preview_section(&self, cx: &Context<Self>) -> Div {
         let history = matches!(self.list, LibraryList::History);
-        let title = if self.local_history() {
+        let title = if self.local_history().is_some() {
             "观看记录（本机）"
         } else if history {
             "继续观看"
@@ -871,7 +887,7 @@ impl Render for LibraryView {
             );
             toolbar.more = Some(self.menu(cx).into_any_element());
         }
-        if self.local_history() {
+        if self.local_history() == Some(app_core::accounts::Identity::Guest) {
             toolbar.filters = Some(div().text_sm().child("仅本机保存").into_any_element());
             let view = cx.weak_entity();
             toolbar.primary.push(

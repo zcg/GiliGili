@@ -21,7 +21,7 @@ pub fn value_indicator(
                 })
             })
             .px(px(9.))
-            .rounded(px(9.))
+            .rounded(px(tokens::radius::SM))
             .bg(move || tokens::INK.rgba().opacity(0.045))
         })
         .flex_row()
@@ -67,7 +67,7 @@ pub(crate) fn send_button(
         .min_w(px(58.))
         .items_center()
         .justify_center()
-        .rounded(px(7.))
+        .rounded(px(tokens::radius::SM))
         .disabled(move || !ready())
         .bg(move || {
             if ready() {

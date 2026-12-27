@@ -1,6 +1,6 @@
 //! Space navigation and paging share the desktop's account-bound SpaceSession.
 //! A cursor is scoped to the reader, section, owner and search term.
-use std::{fmt, num::NonZeroU64};
+use std::{collections::BTreeSet, fmt, num::NonZeroU64};
 
 use crate::catalog::{self, Card, Page, Target};
 use app_core::{
@@ -8,12 +8,23 @@ use app_core::{
     accounts::{Identity, Purpose},
     article::ArticleSource,
     links::{PageLink, SpaceLink, SpaceSection},
-    space::content::{ContentItem, ContentKind, Cursor, ItemTarget},
+    space::{
+        content::{ContentItem, ContentKind, Cursor, ItemTarget},
+        relations::{
+            ConnectionEdit, FollowGroup, FollowOrder, GroupId, RelationBatchResult, RelationEdit,
+            RelationList, RelationshipChange,
+        },
+    },
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 pub use app_core::space::content::{CollectionId, Profile};
+pub use app_core::space::relations::{
+    ConnectionEdit as RelationConnectionEdit, FollowGroup as CreatorFollowGroup, FollowState,
+    GroupId as FollowGroupId, Relationship, RelationshipChange as RelationChange, ReportContent,
+    ReportReason,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Section {
@@ -48,7 +59,11 @@ pub enum Shelf {
     PostVideos,
     PostPictures,
     Following,
+    FollowingGroup(i64),
     Fans,
+    MutualFans,
+    Mutual,
+    Blacklist,
     Medals,
     Account(Section),
     Videos,
@@ -84,7 +99,11 @@ impl Shelf {
             Self::PostVideos => "视频",
             Self::PostPictures => "图文",
             Self::Following => "关注",
+            Self::FollowingGroup(_) => "关注分组",
             Self::Fans => "粉丝",
+            Self::MutualFans => "互相关注",
+            Self::Mutual => "共同关注",
+            Self::Blacklist => "平台黑名单",
             Self::Medals => "粉丝勋章",
             Self::Account(section) => section.label(),
             Self::Videos => "视频",
@@ -126,7 +145,42 @@ impl Shelf {
     }
 
     pub fn directory(self) -> bool {
-        matches!(self, Self::Following | Self::Fans | Self::Medals)
+        matches!(
+            self,
+            Self::Following
+                | Self::FollowingGroup(_)
+                | Self::Fans
+                | Self::MutualFans
+                | Self::Mutual
+                | Self::Blacklist
+                | Self::Medals
+        )
+    }
+
+    pub fn is_following(self) -> bool {
+        matches!(self, Self::Following | Self::FollowingGroup(_))
+    }
+
+    pub fn is_fans(self) -> bool {
+        matches!(self, Self::Fans | Self::MutualFans)
+    }
+
+    pub fn follow_group(self) -> Option<GroupId> {
+        match self {
+            Self::FollowingGroup(id) => Some(GroupId(id)),
+            _ => None,
+        }
+    }
+
+    pub fn supports_relation_batch(self) -> bool {
+        matches!(
+            self,
+            Self::Following
+                | Self::FollowingGroup(_)
+                | Self::Fans
+                | Self::MutualFans
+                | Self::Blacklist
+        )
     }
 
     pub fn searchable(self) -> bool {
@@ -435,8 +489,27 @@ pub(crate) fn filtered_page(
         .map(|position| position.validate(query, reader))
         .transpose()?;
     let Location { uid, shelf } = query.at;
-    if (query.mine || matches!(shelf, Shelf::Following | Shelf::Fans)) && reader != Some(uid) {
+    if (query.mine
+        || matches!(
+            shelf,
+            Shelf::Following
+                | Shelf::FollowingGroup(_)
+                | Shelf::Fans
+                | Shelf::MutualFans
+                | Shelf::Blacklist
+        ))
+        && reader != Some(uid)
+    {
         return Err(RequestError::Unavailable("主账号已变更".into()));
+    }
+    if shelf == Shelf::Mutual {
+        match reader {
+            None => return Err(RequestError::SignIn("登录主账号后可查看共同关注".into())),
+            Some(current) if current == uid => {
+                return Err(RequestError::Unavailable("无法查看自己的共同关注".into()));
+            }
+            Some(_) => {}
+        }
     }
     let get = |kind| space.content(uid, kind, &query.keyword, cursor);
     let result = match shelf {
@@ -455,26 +528,37 @@ pub(crate) fn filtered_page(
         Shelf::Audio => get(ContentKind::Audio),
         Shelf::Comics => get(ContentKind::Comics),
         Shelf::Account(_) => return Err(RequestError::Unavailable("账号资料没有投稿列表".into())),
-        Shelf::Fans | Shelf::Following | Shelf::Medals => {
-            use app_core::space::relations::RelationList;
-            let person =
-                |id: NonZeroU64, name: String, avatar: Option<String>, description: String| Card {
-                    target: Target::Creator(id.into()),
-                    title: name,
-                    owner: description,
-                    cover: avatar,
-                    owner_id: Some(id),
-                    duration: None,
-                    views: None,
-                    document: None,
-                    post: None,
-                    published: None,
-                    danmaku: None,
-                    history_key: None,
-                    progress: None,
-                    badge: None,
-                };
+        Shelf::Fans
+        | Shelf::MutualFans
+        | Shelf::Mutual
+        | Shelf::Following
+        | Shelf::FollowingGroup(_)
+        | Shelf::Blacklist
+        | Shelf::Medals => {
+            let person = |id: NonZeroU64,
+                          name: String,
+                          avatar: Option<String>,
+                          description: String,
+                          badge: Option<String>| Card {
+                target: Target::Creator(id.into()),
+                title: name,
+                owner: description,
+                cover: avatar,
+                owner_id: Some(id),
+                duration: None,
+                views: None,
+                document: None,
+                post: None,
+                published: None,
+                danmaku: None,
+                history_key: None,
+                progress: None,
+                badge,
+            };
             let (items, next) = if shelf == Shelf::Medals {
+                if reader.is_none() {
+                    return Err(RequestError::SignIn("登录主账号后可查看粉丝勋章。".into()));
+                }
                 let items = space
                     .medals(uid)?
                     .into_iter()
@@ -484,18 +568,27 @@ pub(crate) fn filtered_page(
                             m.creator.unwrap_or_else(|| m.name.clone()),
                             m.avatar,
                             format!("{} · Lv.{}", m.name, m.level),
+                            None,
                         ))
                     })
                     .collect();
                 (items, None)
             } else {
-                let target = if shelf == Shelf::Following {
-                    RelationList::Following {
+                let target = match shelf {
+                    Shelf::Following => RelationList::Following {
                         uid,
-                        order: Default::default(),
-                    }
-                } else {
-                    RelationList::Fans(uid)
+                        order: FollowOrder::default(),
+                    },
+                    Shelf::FollowingGroup(id) => RelationList::Group {
+                        owner: uid,
+                        group: GroupId(id),
+                        order: FollowOrder::default(),
+                    },
+                    Shelf::Fans => RelationList::Fans(uid),
+                    Shelf::MutualFans => RelationList::MutualFans(uid),
+                    Shelf::Mutual => RelationList::Mutual(uid),
+                    Shelf::Blacklist => RelationList::Blacklist,
+                    _ => unreachable!(),
                 };
                 let number = cursor
                     .and_then(|c| NonZeroU64::new(c.page))
@@ -505,11 +598,19 @@ pub(crate) fn filtered_page(
                     .users
                     .into_iter()
                     .map(|user| {
+                        let badge = if user.relationship.special {
+                            Some("特别关注".to_owned())
+                        } else if user.relationship.state == FollowState::Mutual {
+                            Some("互相关注".to_owned())
+                        } else {
+                            None
+                        };
                         person(
                             user.uid,
                             user.name,
                             user.avatar,
                             user.signature.unwrap_or_default(),
+                            badge,
                         )
                     })
                     .collect();
@@ -603,6 +704,306 @@ fn next_position(
             cursor,
         })
     })
+}
+
+fn require_owner_space(
+    app: &Application,
+    owner: NonZeroU64,
+) -> Result<app_core::space::SpaceClient, RequestError> {
+    let space = app.space_client()?;
+    match space.uid() {
+        None => Err(RequestError::SignIn("请先登录主账号。".into())),
+        Some(current) if current != owner => Err(RequestError::Unavailable("主账号已变更".into())),
+        Some(_) => Ok(space),
+    }
+}
+
+pub fn validate_group_name(name: &str) -> Result<String, RequestError> {
+    let trimmed = name.trim();
+    if (1..=16).contains(&trimmed.chars().count()) {
+        Ok(trimmed.to_owned())
+    } else {
+        Err(RequestError::Unavailable(
+            "分组名称需要 1 至 16 个字符。".into(),
+        ))
+    }
+}
+
+fn require_custom_group(id: GroupId) -> Result<(), RequestError> {
+    if id.is_custom() {
+        Ok(())
+    } else {
+        Err(RequestError::Unavailable("请选择自定义关注分组。".into()))
+    }
+}
+
+pub fn follow_groups(
+    app: &Application,
+    owner: NonZeroU64,
+) -> Result<Vec<FollowGroup>, RequestError> {
+    let space = require_owner_space(app, owner)?;
+    let groups = space.follow_groups(owner)?;
+    app.verify_reader(Purpose::Main, Identity::Saved(owner))?;
+    Ok(groups)
+}
+
+pub fn create_follow_group(
+    app: &Application,
+    owner: NonZeroU64,
+    name: &str,
+) -> Result<(), RequestError> {
+    let name = validate_group_name(name)?;
+    let space = require_owner_space(app, owner)?;
+    space.edit_relations(owner, RelationEdit::CreateGroup(name))?;
+    app.verify_reader(Purpose::Main, Identity::Saved(owner))
+}
+
+pub fn rename_follow_group(
+    app: &Application,
+    owner: NonZeroU64,
+    id: GroupId,
+    name: &str,
+) -> Result<(), RequestError> {
+    require_custom_group(id)?;
+    let name = validate_group_name(name)?;
+    let space = require_owner_space(app, owner)?;
+    space.edit_relations(owner, RelationEdit::RenameGroup(id, name))?;
+    app.verify_reader(Purpose::Main, Identity::Saved(owner))
+}
+
+pub fn delete_follow_group(
+    app: &Application,
+    owner: NonZeroU64,
+    id: GroupId,
+) -> Result<(), RequestError> {
+    require_custom_group(id)?;
+    let space = require_owner_space(app, owner)?;
+    space.edit_relations(owner, RelationEdit::DeleteGroup(id))?;
+    app.verify_reader(Purpose::Main, Identity::Saved(owner))
+}
+
+pub fn sort_follow_groups(
+    app: &Application,
+    owner: NonZeroU64,
+    order: &[GroupId],
+) -> Result<(), RequestError> {
+    if order.is_empty() {
+        return Err(RequestError::Unavailable("没有可排序的自定义分组。".into()));
+    }
+    let mut seen = BTreeSet::new();
+    for &id in order {
+        require_custom_group(id)?;
+        if !seen.insert(id) {
+            return Err(RequestError::Unavailable("分组排序包含重复项。".into()));
+        }
+    }
+    let space = require_owner_space(app, owner)?;
+    space.edit_relations(owner, RelationEdit::SortGroups(order.to_vec()))?;
+    app.verify_reader(Purpose::Main, Identity::Saved(owner))
+}
+
+#[derive(Debug)]
+pub struct BatchSummary {
+    pub requested: usize,
+    pub succeeded: BTreeSet<NonZeroU64>,
+    pub failed: Vec<(NonZeroU64, RequestError)>,
+    pub paused: Option<RequestError>,
+    pub pending: usize,
+}
+
+impl BatchSummary {
+    pub fn from_result(requested: usize, result: RelationBatchResult) -> Self {
+        let pending = requested.saturating_sub(result.completed.len());
+        let mut succeeded = BTreeSet::new();
+        let mut failed = Vec::new();
+        for (uid, outcome) in result.completed {
+            match outcome {
+                Ok(()) => {
+                    succeeded.insert(uid);
+                }
+                Err(error) => failed.push((uid, error)),
+            }
+        }
+        Self {
+            requested,
+            succeeded,
+            failed,
+            paused: result.paused,
+            pending,
+        }
+    }
+
+    pub fn has_failures(&self) -> bool {
+        !self.failed.is_empty() || self.paused.is_some()
+    }
+
+    pub fn message(&self) -> String {
+        if let Some(error) = &self.paused {
+            if self.requested == 1 {
+                error.to_string()
+            } else {
+                format!(
+                    "已完成 {} 项，失败 {} 项，暂停 {} 项：{error}",
+                    self.succeeded.len(),
+                    self.failed.len(),
+                    self.pending
+                )
+            }
+        } else if let Some((_, error)) = self.failed.first() {
+            if self.requested == 1 {
+                error.to_string()
+            } else {
+                format!(
+                    "已完成 {} 项，{} 项失败：{error}",
+                    self.succeeded.len(),
+                    self.failed.len()
+                )
+            }
+        } else {
+            format!("已完成 {} 项", self.succeeded.len())
+        }
+    }
+}
+
+pub fn edit_connections(
+    app: &Application,
+    owner: NonZeroU64,
+    edit: ConnectionEdit,
+    targets: BTreeSet<NonZeroU64>,
+) -> Result<BatchSummary, RequestError> {
+    if targets.is_empty() {
+        return Err(RequestError::Unavailable("请至少选择一位用户。".into()));
+    }
+    if targets.contains(&owner) {
+        return Err(RequestError::Unavailable("不能对自己执行此操作。".into()));
+    }
+    if let ConnectionEdit::AssignGroups(groups) = &edit {
+        for &id in groups {
+            require_custom_group(id)?;
+        }
+    }
+    let space = require_owner_space(app, owner)?;
+    let requested = targets.len();
+    let result = space.edit_connections(owner, edit, targets)?;
+    app.verify_reader(Purpose::Main, Identity::Saved(owner))?;
+    Ok(BatchSummary::from_result(requested, result))
+}
+
+pub fn batch_assign_groups(
+    app: &Application,
+    owner: NonZeroU64,
+    groups: BTreeSet<GroupId>,
+    targets: BTreeSet<NonZeroU64>,
+) -> Result<BatchSummary, RequestError> {
+    edit_connections(app, owner, ConnectionEdit::AssignGroups(groups), targets)
+}
+
+pub fn batch_unfollow(
+    app: &Application,
+    owner: NonZeroU64,
+    targets: BTreeSet<NonZeroU64>,
+) -> Result<BatchSummary, RequestError> {
+    edit_connections(
+        app,
+        owner,
+        ConnectionEdit::Relationship(RelationshipChange::Unfollow),
+        targets,
+    )
+}
+
+pub fn batch_remove_fans(
+    app: &Application,
+    owner: NonZeroU64,
+    targets: BTreeSet<NonZeroU64>,
+) -> Result<BatchSummary, RequestError> {
+    edit_connections(
+        app,
+        owner,
+        ConnectionEdit::Relationship(RelationshipChange::RemoveFan),
+        targets,
+    )
+}
+
+pub fn batch_unblock(
+    app: &Application,
+    owner: NonZeroU64,
+    targets: BTreeSet<NonZeroU64>,
+) -> Result<BatchSummary, RequestError> {
+    edit_connections(
+        app,
+        owner,
+        ConnectionEdit::Relationship(RelationshipChange::Unblock),
+        targets,
+    )
+}
+
+pub fn relationship(
+    app: &Application,
+    owner: NonZeroU64,
+    target: NonZeroU64,
+) -> Result<Relationship, RequestError> {
+    if target == owner {
+        return Ok(Relationship::default());
+    }
+    let space = require_owner_space(app, owner)?;
+    let relation = space.relationship(owner, target)?;
+    app.verify_reader(Purpose::Main, Identity::Saved(owner))?;
+    Ok(relation)
+}
+
+pub fn set_special_follow(
+    app: &Application,
+    owner: NonZeroU64,
+    target: NonZeroU64,
+    special: bool,
+) -> Result<(), RequestError> {
+    if target == owner {
+        return Err(RequestError::Unavailable("不能对自己执行此操作。".into()));
+    }
+    let space = require_owner_space(app, owner)?;
+    space.edit_relations(owner, RelationEdit::Special(target, special))?;
+    app.verify_reader(Purpose::Main, Identity::Saved(owner))
+}
+
+pub fn remove_fan(
+    app: &Application,
+    owner: NonZeroU64,
+    target: NonZeroU64,
+) -> Result<(), RequestError> {
+    if target == owner {
+        return Err(RequestError::Unavailable("不能对自己执行此操作。".into()));
+    }
+    let space = require_owner_space(app, owner)?;
+    space.edit_relations(
+        owner,
+        RelationEdit::Relationship(target, RelationshipChange::RemoveFan),
+    )?;
+    app.verify_reader(Purpose::Main, Identity::Saved(owner))
+}
+
+pub fn report_user(
+    app: &Application,
+    owner: NonZeroU64,
+    target: NonZeroU64,
+    content: BTreeSet<ReportContent>,
+    reason: Option<ReportReason>,
+) -> Result<(), RequestError> {
+    if target == owner {
+        return Err(RequestError::Unavailable("不能举报自己。".into()));
+    }
+    if content.is_empty() {
+        return Err(RequestError::Unavailable("请至少选择一项违规内容。".into()));
+    }
+    let space = require_owner_space(app, owner)?;
+    space.edit_relations(
+        owner,
+        RelationEdit::Report {
+            target,
+            content,
+            reason,
+        },
+    )?;
+    app.verify_reader(Purpose::Main, Identity::Saved(owner))
 }
 
 #[cfg(test)]
@@ -725,5 +1126,195 @@ mod tests {
             direct("space.bilibili.com/42/cheese").unwrap().shelf,
             Shelf::Courses
         );
+    }
+    #[test]
+    fn follow_group_validation_and_batch_summary_cover_partial_failures_and_pauses() {
+        assert_eq!(validate_group_name(" 技术 ").unwrap(), "技术");
+        assert!(validate_group_name("   ").is_err());
+        assert!(validate_group_name(&"字".repeat(16)).is_ok());
+        assert!(validate_group_name(&"字".repeat(17)).is_err());
+
+        let u1 = NonZeroU64::new(10).unwrap();
+        let u2 = NonZeroU64::new(20).unwrap();
+        let ok = BatchSummary::from_result(
+            2,
+            RelationBatchResult {
+                completed: vec![(u1, Ok(())), (u2, Ok(()))],
+                paused: None,
+            },
+        );
+        assert!(!ok.has_failures());
+        assert_eq!(ok.succeeded, BTreeSet::from([u1, u2]));
+        assert_eq!(ok.pending, 0);
+        assert_eq!(ok.message(), "已完成 2 项");
+
+        let partial = BatchSummary::from_result(
+            3,
+            RelationBatchResult {
+                completed: vec![
+                    (u1, Ok(())),
+                    (u2, Err(RequestError::Retryable("网络繁忙".into()))),
+                ],
+                paused: Some(RequestError::Retryable("触发频率限制".into())),
+            },
+        );
+        assert!(partial.has_failures());
+        assert_eq!(partial.succeeded, BTreeSet::from([u1]));
+        assert_eq!(partial.failed.len(), 1);
+        assert_eq!(partial.pending, 1);
+        assert!(
+            partial
+                .message()
+                .contains("已完成 1 项，失败 1 项，暂停 1 项")
+        );
+
+        assert!(Shelf::FollowingGroup(42).directory());
+        assert!(Shelf::FollowingGroup(42).is_following());
+        assert_eq!(Shelf::FollowingGroup(42).follow_group(), Some(GroupId(42)));
+        assert!(Shelf::FollowingGroup(42).supports_relation_batch());
+        assert!(Shelf::Blacklist.directory());
+        assert!(Shelf::Blacklist.supports_relation_batch());
+        assert!(!Shelf::Medals.supports_relation_batch());
+    }
+
+    #[test]
+    fn follow_group_and_batch_mutations_validate_inputs_and_require_sign_in() {
+        let client = crate::catalog::engagement::test_client();
+        let owner = NonZeroU64::MIN;
+        let other = NonZeroU64::new(2).unwrap();
+
+        assert!(matches!(
+            futures_executor::block_on(client.read(crate::Priority::Interactive, move |app| {
+                follow_groups(app, owner)
+            })),
+            Err(RequestError::SignIn(_))
+        ));
+        assert!(matches!(
+            futures_executor::block_on(
+                client.write(move |app| create_follow_group(app, owner, "技术"))
+            ),
+            Err(RequestError::SignIn(_))
+        ));
+        assert!(matches!(
+            futures_executor::block_on(client.write(move |app| rename_follow_group(
+                app,
+                owner,
+                GroupId::DEFAULT,
+                "默认"
+            ))),
+            Err(RequestError::Unavailable(_))
+        ));
+        assert!(matches!(
+            futures_executor::block_on(client.write(move |app| delete_follow_group(
+                app,
+                owner,
+                GroupId::SPECIAL
+            ))),
+            Err(RequestError::Unavailable(_))
+        ));
+        assert!(matches!(
+            futures_executor::block_on(client.write(move |app| sort_follow_groups(
+                app,
+                owner,
+                &[GroupId(10), GroupId(10)]
+            ))),
+            Err(RequestError::Unavailable(_))
+        ));
+        assert!(matches!(
+            futures_executor::block_on(client.write(move |app| batch_unfollow(
+                app,
+                owner,
+                BTreeSet::new()
+            ))),
+            Err(RequestError::Unavailable(_))
+        ));
+        assert!(matches!(
+            futures_executor::block_on(client.write(move |app| batch_unfollow(
+                app,
+                owner,
+                BTreeSet::from([owner])
+            ))),
+            Err(RequestError::Unavailable(_))
+        ));
+        assert!(matches!(
+            futures_executor::block_on(client.write(move |app| batch_assign_groups(
+                app,
+                owner,
+                BTreeSet::from([GroupId::SPECIAL]),
+                BTreeSet::from([other])
+            ))),
+            Err(RequestError::Unavailable(_))
+        ));
+        assert!(matches!(
+            futures_executor::block_on(client.write(move |app| batch_remove_fans(
+                app,
+                owner,
+                BTreeSet::from([other])
+            ))),
+            Err(RequestError::SignIn(_))
+        ));
+        assert!(matches!(
+            futures_executor::block_on(client.write(move |app| batch_unblock(
+                app,
+                owner,
+                BTreeSet::from([other])
+            ))),
+            Err(RequestError::SignIn(_))
+        ));
+        assert!(matches!(
+            futures_executor::block_on(
+                client.write(move |app| set_special_follow(app, owner, owner, true))
+            ),
+            Err(RequestError::Unavailable(_))
+        ));
+        assert!(matches!(
+            futures_executor::block_on(
+                client.write(move |app| set_special_follow(app, owner, other, true))
+            ),
+            Err(RequestError::SignIn(_))
+        ));
+        assert!(matches!(
+            futures_executor::block_on(client.write(move |app| remove_fan(app, owner, owner))),
+            Err(RequestError::Unavailable(_))
+        ));
+        assert!(matches!(
+            futures_executor::block_on(client.write(move |app| remove_fan(app, owner, other))),
+            Err(RequestError::SignIn(_))
+        ));
+        assert!(matches!(
+            futures_executor::block_on(client.write(move |app| report_user(
+                app,
+                owner,
+                other,
+                BTreeSet::new(),
+                None
+            ))),
+            Err(RequestError::Unavailable(_))
+        ));
+        assert!(matches!(
+            futures_executor::block_on(client.write(move |app| report_user(
+                app,
+                owner,
+                owner,
+                BTreeSet::from([ReportContent::Name]),
+                Some(ReportReason::Harassment)
+            ))),
+            Err(RequestError::Unavailable(_))
+        ));
+        assert!(matches!(
+            futures_executor::block_on(client.write(move |app| report_user(
+                app,
+                owner,
+                other,
+                BTreeSet::from([ReportContent::Avatar]),
+                Some(ReportReason::Explicit)
+            ))),
+            Err(RequestError::SignIn(_))
+        ));
+        assert!(Shelf::Mutual.directory());
+        assert!(!Shelf::Mutual.supports_relation_batch());
+        assert!(Shelf::MutualFans.directory());
+        assert!(Shelf::MutualFans.is_fans());
+        assert!(Shelf::MutualFans.supports_relation_batch());
     }
 }

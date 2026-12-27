@@ -35,11 +35,13 @@ struct Search {
     default_request: Task,
     focused: Signal<Item>,
     pending: Signal<bool>,
+    listening: Signal<bool>,
     recording_open: Signal<bool>,
     confirm: Signal<bool>,
     delete: Signal<bool>,
     error: Signal<String>,
     request: Task,
+    voice_request: Task,
     read: Task,
 }
 
@@ -120,11 +122,13 @@ fn page(shell: Shell, scope: Scope, initial: String, sidebar: Option<PageRail>) 
         words: Words::new(),
         focused: signal(Item::Field),
         pending: signal(false),
+        listening: signal(false),
         recording_open: signal(false),
         confirm: signal(false),
         delete: signal(false),
         error: signal(String::new()),
         request: Task::new(),
+        voice_request: Task::new(),
         read: Task::new(),
     };
     if panel.is_global() && options.is_some_and(|o| o.default_word) {
@@ -157,10 +161,8 @@ fn page(shell: Shell, scope: Scope, initial: String, sidebar: Option<PageRail>) 
         panel.back();
         true
     });
-    on_host_event("giligili.key", move |e| {
-        if !panel.recording_open.get_untracked()
-            && let Some(key) = e.as_str()
-        {
+    shell.on_key(move |key| {
+        if !panel.recording_open.get_untracked() {
             panel.key(key)
         }
     });
@@ -206,6 +208,81 @@ impl Search {
             .search_auto_focus(self.shell.fullscreen_input)
     }
 
+    pub(super) fn can_voice_search(self) -> bool {
+        self.shell.voice_search && self.shell.policy_untracked().is_tv()
+    }
+
+    fn voice_prompt(self) -> &'static str {
+        match self.scope {
+            Scope::Within(Area::Live, _) => "请说出直播间号",
+            Scope::Within(Area::Topics, _) => "请说出要搜索的话题",
+            Scope::Within(Area::Creator, _) => "请说出要搜索的内容",
+            Scope::Within(Area::Library, _) => "请说出要查找的内容",
+            Scope::Global(..) => "请说出要搜索的内容",
+        }
+    }
+
+    fn start_voice_search(self) {
+        if !self.can_voice_search()
+            || self.confirm.get_untracked()
+            || self.pending.get_untracked()
+            || self.listening.get_untracked()
+        {
+            return;
+        }
+        self.focused.set(Item::Voice);
+        self.input.blur();
+        dismiss_keyboard();
+        self.error.set(String::new());
+        self.listening.set(true);
+        let prompt = self.voice_prompt();
+        self.voice_request.start(async move {
+            let result = nsh_core::element::host_call_with(
+                "giligili.voiceSearch",
+                serde_json::json!({ "prompt": prompt }),
+                nsh_core::host_channel::HostCallOptions::default()
+                    .timeout(std::time::Duration::ZERO),
+            )
+            .await;
+            self.listening.set(false);
+            match result {
+                Ok(Value::String(raw)) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        self.error.set("未识别到语音内容，请重试".into());
+                        self.focused.set(Item::Voice);
+                    } else {
+                        self.edit(trimmed);
+                        self.submit(trimmed);
+                    }
+                }
+                Ok(Value::Null) => {
+                    self.focused.set(Item::Voice);
+                }
+                Ok(_) => {
+                    self.error.set("语音识别失败，请重试".into());
+                    self.focused.set(Item::Voice);
+                }
+                Err(reason) => {
+                    let detail = reason.to_string();
+                    let message = if detail.contains("no_match") {
+                        "未识别到语音内容，请重试"
+                    } else if detail.contains("unavailable") {
+                        "当前设备不支持语音搜索"
+                    } else if detail.contains("network") {
+                        "语音识别网络异常，请重试"
+                    } else if detail.contains("audio") {
+                        "未检测到麦克风输入，请检查遥控器"
+                    } else {
+                        "语音识别失败，请重试"
+                    };
+                    self.error.set(message.into());
+                    self.focused.set(Item::Voice);
+                }
+            }
+        });
+    }
+
     fn default_tab(self) {
         if self.shell.family == UiFamily::Phone
             && self.focused.get_untracked() == Item::Field
@@ -240,12 +317,19 @@ impl Search {
         if self.sidebar.is_some_and(|rail| rail.key("back", false)) {
             return;
         }
+        if self.listening.get_untracked() {
+            self.voice_request.cancel();
+            self.listening.set(false);
+            self.focused.set(Item::Voice);
+            return;
+        }
         if self.confirm.get_untracked() {
             self.confirm.set(false);
             self.delete.set(false);
             self.focus(Item::Clear);
         } else {
             self.stop_words();
+            self.voice_request.cancel();
             self.read.cancel();
             dismiss_keyboard();
             match self.scope {
@@ -407,6 +491,7 @@ impl Search {
                 self.focused.set(Item::Field);
                 self.input.focus();
             }
+            Item::Voice => self.start_voice_search(),
             Item::Submit
                 if self.is_large()
                     && self.default_word.get_untracked().is_none()
@@ -454,7 +539,7 @@ impl Search {
             self.back();
             return;
         }
-        if self.pending.get_untracked() {
+        if self.pending.get_untracked() || self.listening.get_untracked() {
             return;
         }
         if self.confirm.get_untracked() {
@@ -471,23 +556,23 @@ impl Search {
         match key {
             "ok" => self.activate(focus),
             "search" => self.activate(Item::Field),
+            "voiceSearch" if self.can_voice_search() => self.start_voice_search(),
             _ => {
                 let tab = self.words.tab.get_untracked();
                 let n = self.rows(tab).with_untracked(Vec::len);
                 let next = if self.is_large() {
                     self.large_step(focus, key, tab, n)
-                } else if self.is_global() && self.shell.family == UiFamily::Phone {
-                    match (focus, key) {
-                        (Item::Submit, "right" | "tab") => Item::Topics,
-                        (Item::Topics, "left" | "shiftTab") => Item::Submit,
-                        (Item::Topics, "down") => Item::Switch(tab),
-                        (Item::Topics, "tab") => Item::Switch(Tab::History),
-                        (Item::Switch(Tab::History), "shiftTab") => Item::Topics,
-                        _ => self.tabs.with(|tabs| step(focus, key, Some(tab), n, tabs)),
-                    }
                 } else {
-                    self.tabs
-                        .with(|tabs| step(focus, key, self.is_global().then_some(tab), n, tabs))
+                    self.tabs.with(|tabs| {
+                        step(
+                            focus,
+                            key,
+                            self.is_global().then_some(tab),
+                            n,
+                            tabs,
+                            self.can_voice_search(),
+                        )
+                    })
                 };
                 if next != focus {
                     // On TV, moving left/right across Search tabs switches tabs
@@ -536,7 +621,7 @@ impl Search {
         .element_ref(&self.input)
         .test_id("search-input")
         .auto_focus(auto_focus)
-        .disabled(move || self.confirm.get() || self.pending.get())
+        .disabled(move || self.confirm.get() || self.pending.get() || self.listening.get())
         .value(move || self.term.get())
         .on_focus(move || self.focused.set(Item::Field))
         .on_change(move |s: &str| self.edit(s))
@@ -568,14 +653,14 @@ impl Search {
                             .min_w_0()
                             .h_full()
                             .pl(px(10.))
-                            .rounded(px(9.))
+                            .rounded(px(tokens::radius::SM))
                             .bg(tokens::CHROME)
-                            .border_1()
+                            .border(move || px(1. / pixel_ratio().max(1.)))
                             .border_color(move || {
                                 if self.active(Item::Field) {
                                     tokens::FOCUS_RING.rgba()
                                 } else {
-                                    tokens::hairline()
+                                    tokens::BORDER.rgba()
                                 }
                             })
                             .child(icon(SEARCH, 17., || tokens::MUTED.rgba()))
@@ -602,6 +687,20 @@ impl Search {
                     } else {
                         view().flex_row().flex_1().min_w_0().child(field)
                     })
+                    .children(self.can_voice_search().then(|| {
+                        icon_button(
+                            ctx,
+                            MICROPHONE,
+                            "语音搜索",
+                            move || self.active(Item::Voice),
+                            move || self.listening.get(),
+                            move || {
+                                self.shell.note_touch_input();
+                                self.activate(Item::Voice);
+                            },
+                        )
+                        .test_id("search-voice")
+                    }))
                     .child(
                         if phone {
                             crate::kit::controls::pill_button(
@@ -642,10 +741,12 @@ impl Search {
                     ),
             )
             .child(when(
-                move || self.pending.get() || !self.error.get().is_empty(),
+                move || self.listening.get() || self.pending.get() || !self.error.get().is_empty(),
                 move || {
                     text(move || {
-                        if self.pending.get() {
+                        if self.listening.get() {
+                            "正在聆听…".into()
+                        } else if self.pending.get() {
                             "正在处理…".into()
                         } else {
                             self.error.get()

@@ -74,6 +74,8 @@ fn Fixture() -> impl IntoElement {
             interactions: Default::default(),
             comments: None,
             topic: None,
+            dynamic: None,
+            share_card: None,
             body,
         });
         view()
@@ -128,7 +130,7 @@ fn focus_outline_font_gallery_and_pop() -> Result<(), String> {
     let dir = private.path();
     cfg.support_dir = Some(dir.join("runtime"));
     cfg.data_dir = Some(dir.join("state"));
-    let start = json!({"tv":true,"secure_storage":false,"files":crate::fixture_storage().join("files"),"cache":crate::fixture_storage().join("cache")});
+    let start = json!({"tv":false,"smallest_width_dp":800,"secure_storage":false,"files":crate::fixture_storage().join("files"),"cache":crate::fixture_storage().join("cache")});
     cfg.host.send("giligili.environment", start)?;
     // A retained surface may hear more than one host attach. Only the
     // first launch should configure the private roots.
@@ -167,12 +169,12 @@ fn focus_outline_font_gallery_and_pop() -> Result<(), String> {
     ui.wait_for("text:正文字号")?;
     keys(&mut ui, "down ok menu")?;
     ui.wait_for("text:目录与链接")?;
-    keys(&mut ui, "down down ok")?;
+    keys(&mut ui, "down down down ok")?;
     ui.wait_for("id:gallery")?;
     ui.wait_for("text:1 / 2")?;
     keys(&mut ui, "right")?;
     ui.wait_for("text:2 / 2")?;
-    keys(&mut ui, "back menu down down down ok")?;
+    keys(&mut ui, "back menu down down down down ok")?;
     ui.wait_for(&format!("text:{}", "段落 60。".repeat(12)))?;
     assert!(ui.screen().accessibility_state("id:post-media-0")?.selected);
     assert!(ui.screen().id("id:post-selected").is_err());
@@ -204,4 +206,202 @@ fn visible_image_keeps_original_number_and_video_shortcut() {
     });
     assert_eq!(visible_media(&blocks, 1, 6), Some(Inline::Link(4)));
     assert_eq!(visible_media(&blocks, 9, usize::MAX), None);
+}
+
+#[component]
+fn DynamicDetailFixture() -> impl IntoElement {
+    use app_core::dynamics::{
+        DynamicId, Reservation, ReservationControl, ReservationToggle, Segment, Stats, Topic,
+    };
+    crate::with_shell(|shell| {
+        let post_id = DynamicId(NonZeroU64::new(88).unwrap());
+        let source = service::Source::post(post_id);
+        let nav = Navigation::new();
+        nav.start(Target::Reading(source));
+        let opened_topic = signal(false);
+        let grid_link: GridLink = stored(Rc::new(move |place, path| {
+            if matches!(
+                place,
+                catalog::Browse::Social(mobile_client::social::Query {
+                    stream: mobile_client::social::Stream::Topic { id, .. },
+                    ..
+                }) if id.get() == 55
+            ) {
+                opened_topic.set(true);
+            }
+            nav.restore(path);
+        }));
+        let post = Arc::new(app_core::dynamics::Post {
+            id: post_id,
+            author: Some(Person {
+                id: NonZeroU64::new(1).unwrap(),
+                name: "我的动态".into(),
+                avatar: None,
+            }),
+            published: "刚刚".into(),
+            published_action: None,
+            title: "动态详情测试".into(),
+            body: vec![Segment::Text("这是一条带投票和直播预约的动态。".into())],
+            caption: None,
+            commercial: false,
+            pictures: Vec::new(),
+            topic: Some(Topic {
+                id: NonZeroU64::new(55).unwrap(),
+                name: "话题标签".into(),
+            }),
+            original: None,
+            media: None,
+            stats: Stats {
+                likes: 12,
+                liked: false,
+                comments: 3,
+                forwards: 4,
+            },
+            pinned: false,
+            private: false,
+            vote: Some(NonZeroU64::new(77).unwrap()),
+            vote_title: Some("最喜欢的季节".into()),
+            reservation: Some(Reservation {
+                id: NonZeroU64::new(66).unwrap(),
+                title: "周末直播".into(),
+                time: Some("周六 20:00".into()),
+                participation: Some("99 人预约".into()),
+                total: Some(99),
+                control: ReservationControl::Toggle(ReservationToggle {
+                    status: 0,
+                    checked_status: 1,
+                    check_label: "已预约".into(),
+                    uncheck_label: "预约直播".into(),
+                }),
+            }),
+            comment_subject: None,
+            folded: None,
+            folded_ids: Vec::new(),
+            full_text_in_opus: false,
+            comments_closed: false,
+            comments_selected: false,
+        });
+        let doc = Arc::new(Document {
+            source,
+            title: "动态详情测试".into(),
+            author: post.author.clone(),
+            published: Some("刚刚".into()),
+            interactions: Default::default(),
+            comments: Some(3),
+            topic: None,
+            dynamic: Some(service::DynamicMeta {
+                id: post_id,
+                owned: true,
+                pinned: false,
+                private: false,
+                topic: post.topic.clone(),
+                vote: Some((NonZeroU64::new(77).unwrap(), Some("最喜欢的季节".into()))),
+                reservation: post.reservation.clone(),
+                comments_closed: false,
+                comments_selected: false,
+                forwards: 4,
+                post,
+            }),
+            share_card: None,
+            body: Body {
+                blocks: vec![Block::Paragraph(
+                    TextKind::Paragraph,
+                    vec![Run {
+                        span: ArticleSpan {
+                            text: "这是一条带投票和直播预约的动态。".into(),
+                            ..Default::default()
+                        },
+                        reference: None,
+                    }],
+                )],
+                ..Body::default()
+            },
+        });
+        view()
+            .size_full()
+            .child(page(
+                shell,
+                source,
+                nav,
+                grid_link,
+                Some(Location::start(doc)),
+            ))
+            .child(when(opened_topic, || {
+                view().test_id("topic-opened").child(text("topic-ok"))
+            }))
+    })
+}
+
+#[test]
+fn dynamic_detail_exposes_vote_reservation_repost_reactions_and_author_actions()
+-> Result<(), String> {
+    let private = tempfile::tempdir().map_err(|_| "tempdir")?;
+    let root = windowed_root::<DynamicDetailFixture>()
+        .app_id("io.github.giligili.dynamic.detail.test")
+        .capabilities_json(
+            r#"{"clipboard":true,"host":["giligili.environment","giligili.getEnvironment","giligili.key","giligili.codecs"]}"#,
+        );
+    let mut cfg = EngineConfig::new(root);
+    cfg.environment.os = Os::Android;
+    cfg.viewport = Size {
+        width: px(840.),
+        height: px(760.),
+    };
+    let dir = private.path();
+    cfg.support_dir = Some(dir.join("runtime"));
+    cfg.data_dir = Some(dir.join("state"));
+    cfg.host.send(
+        "giligili.environment",
+        json!({
+            "tv": false,
+            "clipboard": true,
+            "smallest_width_dp": 840,
+            "secure_storage": true,
+            "files": crate::fixture_storage().join("files"),
+            "cache": crate::fixture_storage().join("cache")
+        }),
+    )?;
+    cfg.host
+        .handle("giligili.codecs", |call| call.resolve(json!(["video/avc"])));
+    let mut ui = Headless::start(cfg).map_err(|e| e.to_string())?;
+    ui.first_render()?;
+    ui.wait_for("id:article-topic-chip")?;
+    assert!(ui.shows("#话题标签#"));
+    ui.wait_for("id:dynamic-vote-card-detail")?;
+    ui.wait_for("id:dynamic-reservation-card-detail")?;
+    assert!(ui.shows("预约直播"));
+    assert!(ui.shows("赞转名单"));
+    assert!(ui.shows("保存长图"));
+
+    ui.press("id:dynamic-vote-card-detail")?;
+    ui.wait_for("id:dynamic-vote-sheet")?;
+    ui.back()?;
+
+    ui.press("text:赞转名单")?;
+    ui.wait_for("id:dynamic-reactions-sheet")?;
+    ui.back()?;
+
+    ui.press("text:转发 4")?;
+    ui.wait_for("id:dynamic-repost-sheet")?;
+    ui.back()?;
+
+    ui.press("id:article-more")?;
+    ui.wait_for("text:编辑动态")?;
+    assert!(ui.shows("置顶动态"));
+    assert!(ui.shows("删除动态"));
+    assert!(ui.shows("保存动态长图"));
+    ui.press("text:编辑动态")?;
+    ui.wait_for("id:dynamic-compose-sheet")?;
+    assert!(ui.shows("编辑动态"));
+    ui.back()?;
+
+    ui.press("id:article-more")?;
+    ui.wait_for("text:删除动态")?;
+    ui.press("text:删除动态")?;
+    ui.wait_for("id:dynamic-delete-confirm")?;
+    ui.press("text:取消")?;
+
+    ui.press("id:article-topic-chip")?;
+    ui.wait_for("id:topic-opened")?;
+    Ok(())
 }

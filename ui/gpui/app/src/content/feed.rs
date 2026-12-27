@@ -38,7 +38,7 @@ use crate::{
     ui::{feedback::Feedback, reveal::CoverReveal},
 };
 
-use ui_kit::ui::grid::BrowseColumns;
+use ui_kit::{gallery::CardOpen, ui::grid::BrowseColumns};
 use actions::CardActions;
 
 const RECOMMENDATION_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
@@ -180,6 +180,12 @@ enum Status {
     Failed(LoadKind, RequestError),
 }
 
+enum Revalidation {
+    Idle,
+    Restored,
+    Running { _task: Task<()> },
+}
+
 struct FeedState {
     keyboard: RefCell<super::GridSelection<CardTarget>>,
     cards: Vec<Card>,
@@ -191,7 +197,7 @@ struct FeedState {
     cover_reveal: RefCell<CoverReveal>,
     titles: RefCell<Option<super::TitleLayout>>,
     status: Status,
-    revalidation: Option<Task<()>>,
+    revalidation: Revalidation,
     request_started: Instant,
     last_used: Instant,
     last_prefetch_card_count: Option<usize>,
@@ -211,7 +217,7 @@ impl FeedState {
             cover_reveal: RefCell::default(),
             titles: RefCell::default(),
             status: Status::Ready,
-            revalidation: None,
+            revalidation: Revalidation::Idle,
             request_started: now,
             last_used: now,
             last_prefetch_card_count: None,
@@ -264,6 +270,17 @@ impl FeedState {
         match self.status {
             Status::Ready => self.next,
             _ => None,
+        }
+    }
+
+    fn should_revalidate(&self, feed: Feed, mode: LoadMode) -> bool {
+        if self.mixed_identity || !matches!(self.status, Status::Ready) {
+            return false;
+        }
+        match self.revalidation {
+            Revalidation::Running { .. } => false,
+            Revalidation::Restored => true,
+            Revalidation::Idle => mode == LoadMode::Refresh || !matches!(feed, Feed::Recommended(_)),
         }
     }
 
@@ -509,6 +526,7 @@ impl HomeFeed {
         if let Some(feed) = home.current(tab) {
             let mut state = FeedState::new(Instant::now());
             state.replace_snapshot(cards);
+            state.revalidation = Revalidation::Restored;
             home.insert_feed(feed, state);
         }
         home
@@ -597,7 +615,7 @@ impl HomeFeed {
     fn cancel_fetches(&mut self) {
         self.weekly.cancel();
         self.lists.retain(|_, list| {
-            list.revalidation = None;
+            list.revalidation = Revalidation::Idle;
             if let Status::Loading { appending, .. } = list.status {
                 if !appending && list.cards.is_empty() {
                     return false;
@@ -850,8 +868,7 @@ impl MainView {
         let Some(state) = home.lists.get_mut(&feed) else {
             return;
         };
-        if state.mixed_identity || !matches!(state.status, Status::Ready) || state.revalidation.is_some()
-        {
+        if !state.should_revalidate(feed, mode) {
             return;
         }
         let api = crate::application(cx);
@@ -869,7 +886,7 @@ impl MainView {
             }
             feed.response(&api, LoadKind::Initial, &reader, revision).map(Some)
         });
-        state.revalidation = Some(cx.spawn(async move |view, cx| {
+        let task = cx.spawn(async move |view, cx| {
             let result = request.await;
             let Some(target) = target.upgrade() else {
                 return;
@@ -881,7 +898,7 @@ impl MainView {
                 let Some(state) = home.lists.get_mut(&feed) else {
                     return;
                 };
-                state.revalidation = None;
+                state.revalidation = Revalidation::Idle;
                 if let Err(error) = result {
                     if matches!(state.status, Status::Ready) {
                         if let Some(message) = state.fail(LoadKind::Refresh(1), error)
@@ -903,7 +920,8 @@ impl MainView {
                     }
                 }
             });
-        }));
+        });
+        state.revalidation = Revalidation::Running { _task: task };
     }
 
     pub(crate) fn home_refreshing(page: &PageState, tab: HomeTab) -> bool {
@@ -1224,7 +1242,7 @@ impl MainView {
             _delay: delay,
         };
         if let Some(state) = state.lists.get_mut(&feed) {
-            state.revalidation = None;
+            state.revalidation = Revalidation::Idle;
             state.status = status;
             state.request_started = request_started;
             state.last_used = request_started;
@@ -1302,12 +1320,12 @@ impl MainView {
         &mut self,
         feed: Feed,
         target: &CardTarget,
-        play_now: bool,
+        open: CardOpen,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match target {
-            CardTarget::Video(id) => self.open_feed_video(feed, id, play_now, None, window, cx),
+            CardTarget::Video(id) => self.open_feed_video(feed, id, open, window, cx),
             CardTarget::Season(url) => self.open_pgc_url(url, window, cx),
             CardTarget::Dynamic(url) => {
                 if let Some(source) = app_core::comments::Source::from_url(url) {
@@ -1321,8 +1339,7 @@ impl MainView {
         &mut self,
         feed: Feed,
         id: &VideoId,
-        play_now: bool,
-        mode: Option<ui_core::actions::WindowMode>,
+        open: CardOpen,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1342,16 +1359,16 @@ impl MainView {
             let card = cards[index].0.preview();
             drop(feed_state);
             let link = playlist.current().playback_link(false);
-            let open = VideoOpen {
+            let options = VideoOpen {
                 card,
                 playlist: Some(playlist),
-                play_now,
+                play_now: open == CardOpen::Play,
                 ..Default::default()
             };
-            if let Some(mode) = mode {
-                self.open_video_window(link, open, mode, window, cx);
+            if open == CardOpen::NewWindow {
+                self.open_video_window(link, options, window, cx);
             } else {
-                self.open_detail(link, open, window, cx);
+                self.open_detail(link, options, window, cx);
             }
         }
     }
@@ -1547,13 +1564,13 @@ mod tests {
         list.next = Some(Continuation::Cursor(42));
         list.loaded_cursors.push_back(2);
         list.refresh_buffer.push(card(3));
-        list.revalidation = Some(Task::ready(()));
+        list.revalidation = Revalidation::Running { _task: Task::ready(()) };
         home.insert_feed(Feed::Recommended(Source::App), list);
         home.change_privacy(Source::Web, None);
         assert!(home.unloaded_feed(HomeTab::Recommend).is_none());
         assert!(home.save(HomeTab::Recommend).is_none());
         let list = home.lists.get_mut(&Feed::Recommended(Source::Web)).unwrap();
-        assert!(list.revalidation.is_none());
+        assert!(matches!(list.revalidation, Revalidation::Idle));
         assert!(list.refresh_buffer.is_empty());
         assert_eq!(list.cards, [card(1)]);
         assert_eq!(list.ready_cursor(), Some(Continuation::Restart));
@@ -1740,6 +1757,41 @@ mod tests {
     }
 
     #[test]
+    fn returning_to_recommendations_keeps_the_list_and_scroll_without_revalidating() {
+        use crate::navigation::History;
+        use gpui_kit::px;
+
+        let tab = HomeTab::Recommend;
+        let feed = Feed::Recommended(Source::Web);
+        let cards = CardPage { cards: vec![card(1), card(2)], next: Some(42) };
+        let home = HomeFeed::resume(tab, Source::Web, RankCategory::All, cards.clone());
+        assert!(home.lists[&feed].should_revalidate(feed, LoadMode::Open));
+        let mut history = History::new(PageState::list(
+            Page::Home(tab),
+            ScrollHandle::new(),
+            PageContent::HomeFeed(home.into()),
+        ));
+        for offset in [0., -240.] {
+            let page = history.home_page(tab).unwrap();
+            page.scroll.set_offset(point(px(0.), px(offset)));
+            page.feed().borrow_mut().cancel_fetches();
+            history.push(PageState::list(
+                Page::Home(HomeTab::Popular),
+                ScrollHandle::new(),
+                PageContent::HomeFeed(HomeFeed::new(Source::Web).into()),
+            ));
+            assert!(history.travel(-1));
+            let Route::List(_, page) = history.current() else {
+                unreachable!();
+            };
+            let home = page.feed().borrow();
+            assert!(!home.lists[&feed].should_revalidate(feed, LoadMode::Open));
+            assert_eq!(home.save(tab).unwrap().2, cards);
+            assert_eq!(page.scroll.offset().y, px(offset));
+        }
+    }
+
+    #[test]
     fn revisiting_any_home_tab_keeps_its_loaded_cards_and_cursor() {
         use crate::navigation::History;
 
@@ -1781,7 +1833,10 @@ mod tests {
             };
             let mut home = page.feed().borrow_mut();
             assert!(home.unloaded_feed(tab).is_none());
-            let list = &home.lists[&home.current(tab).unwrap()];
+            let feed = home.current(tab).unwrap();
+            let list = &home.lists[&feed];
+            assert_eq!(list.should_revalidate(feed, LoadMode::Open), tab != HomeTab::Recommend);
+            assert!(list.should_revalidate(feed, LoadMode::Refresh));
             assert_eq!(list.cards[0].target, card(index + 1).target);
             assert_eq!(list.next, u32::try_from(index + 2).ok().map(Continuation::Cursor));
         }

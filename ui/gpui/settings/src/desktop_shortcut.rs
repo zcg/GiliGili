@@ -1,11 +1,4 @@
-use gpui_kit::{
-    AnyElement, App, Task,
-    component::{
-        Disableable, Sizable,
-        button::{Button, ButtonVariants},
-    },
-    prelude::*,
-};
+use gpui_kit::{AnyElement, App, Task, component::Disableable, prelude::*};
 
 use platform::desktop::shortcut;
 
@@ -40,10 +33,7 @@ pub(super) fn controls(cx: &App) -> (Option<AnyElement>, AnyElement) {
         Some(Status::Ready(present)) => (*present, false),
         Some(Status::Pending { checked, .. }) => (*checked, true),
         Some(Status::Failed { message, .. }) => {
-            let retry = Button::new("retry-desktop-shortcut")
-                .secondary()
-                .outline()
-                .small()
+            let retry = crate::controls::secondary_button("retry-desktop-shortcut")
                 .label("重试")
                 .on_click(move |_, _, cx| {
                     if let Some(Status::Failed { change, .. }) = cx.try_global::<Status>() {

@@ -1,8 +1,9 @@
 //! Read-only columns and Opus posts. Turn the desktop parser's blocks into
 //! bounded paragraphs on the worker. No HTML or arbitrary URL reaches a webview.
+pub mod export;
 mod post;
 pub use post::PostCache;
-pub(crate) use post::social_card;
+pub(crate) use post::{social_card, video_card};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use url::Url;
@@ -108,6 +109,14 @@ impl Source {
         }
     }
 
+    pub fn dynamic_id(self) -> Option<DynamicId> {
+        match self.kind {
+            Kind::Post(DetailTarget::Dynamic(id)) => Some(id),
+            Kind::Article(ArticleSource::Opus(id)) => Some(DynamicId(id)),
+            _ => None,
+        }
+    }
+
     pub fn key(self) -> String {
         match self.kind {
             Kind::Article(ArticleSource::Read(id)) => format!("cv{id}"),
@@ -148,6 +157,21 @@ impl Interactions {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct DynamicMeta {
+    pub id: DynamicId,
+    pub owned: bool,
+    pub pinned: bool,
+    pub private: bool,
+    pub topic: Option<app_core::dynamics::Topic>,
+    pub vote: Option<(std::num::NonZeroU64, Option<String>)>,
+    pub reservation: Option<app_core::dynamics::Reservation>,
+    pub comments_closed: bool,
+    pub comments_selected: bool,
+    pub forwards: u64,
+    pub post: Arc<app_core::dynamics::Post>,
+}
+
 pub struct Document {
     pub source: Source,
     pub title: String,
@@ -156,6 +180,8 @@ pub struct Document {
     pub interactions: std::sync::Mutex<Interactions>,
     pub comments: Option<u64>,
     pub topic: Option<Topic>,
+    pub dynamic: Option<DynamicMeta>,
+    pub share_card: Option<app_core::messages::ShareCard>,
     pub body: Body,
 }
 
@@ -248,10 +274,11 @@ pub fn read_filtered(
     };
     app.verify_reader(Purpose::Main, identity)?;
     let title = article.display_title();
+    let share_card = article.share_card();
     let topic = article
         .subject
         .filter(|_| !article.comments_closed)
-        .map(|subject| Topic::main(subject, identity));
+        .map(|subject| Topic::main(subject, identity, article.author.as_ref().map(|a| a.id)));
     let body = Body::prepare(article.blocks)?;
     Ok(Arc::new(Document {
         source,
@@ -268,6 +295,8 @@ pub fn read_filtered(
         }
         .into(),
         topic,
+        dynamic: None,
+        share_card,
         body,
     }))
 }
@@ -301,7 +330,11 @@ impl Body {
                 ArticleBlock::Rule => doc.blocks.push(Block::Rule),
                 ArticleBlock::Image(image) => {
                     if let Some(url) = image_source(&image.still) {
-                        bytes += url.len();
+                        let motion = image
+                            .motion
+                            .as_ref()
+                            .and_then(|m| crate::rich::register_motion(&url, m));
+                        bytes += url.len() + motion.as_ref().map_or(0, String::len);
                         let i = doc.images.len();
                         match doc.blocks.last_mut() {
                             Some(last @ Block::Image(_)) if group_photos => {

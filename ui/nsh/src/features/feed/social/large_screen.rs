@@ -2,6 +2,14 @@ use super::*;
 
 impl Browser {
     pub(in crate::features::feed) fn large_social_toolbar(self) -> View {
+        if self.shell.tv {
+            return view()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .test_id("social-header")
+                .child(self.page_title());
+        }
         if let Browse::Social(Query {
             stream: Stream::Topics(term),
             ..
@@ -30,8 +38,10 @@ impl Browser {
         view()
             .flex_1()
             .min_w_0()
+            .flex_row()
             .items_center()
             .justify_center()
+            .gap(px(tokens::space::SM))
             .test_id("social-header")
             .child(self.home_tabs.view(
                 self.shell.ui_ctx,
@@ -73,6 +83,20 @@ impl Browser {
                     move |i| activate(self, i),
                 ),
             ))
+            .child(self.shell.secure_storage.then(move || {
+                crate::kit::controls::pill_button(
+                    self.shell.ui_ctx,
+                    Some(EDIT),
+                    "发布动态",
+                    || false,
+                    || false,
+                    move || {
+                        self.shell.note_touch_input();
+                        self.social.open_compose(self, None);
+                    },
+                )
+                .test_id("social-compose")
+            }))
     }
     pub(in crate::features::feed) fn large_social_header(self) -> View {
         let ctx = self.shell.ui_ctx;
@@ -102,9 +126,36 @@ impl Browser {
                                 move || activate(self, i),
                             ));
                         }
+                        let details = self
+                            .social
+                            .data
+                            .get()
+                            .map(|data| data.description.clone())
+                            .filter(|s| !s.is_empty());
                         return Some(
-                            bar.view(move || self.geometry.get().margin.max(12.), row)
-                                .test_id("topic-sorts"),
+                            view()
+                                .w_full()
+                                .flex_col()
+                                .child(when(
+                                    move || self.social.data.with(Option::is_some),
+                                    move || {
+                                        view()
+                                            .w_full()
+                                            .flex_col()
+                                            .px(move || px(self.geometry.get().margin.max(18.)))
+                                            .pt(px(8.))
+                                            .gap(px(6.))
+                                            .child(details.clone().map(|desc| {
+                                                label(desc, scale.meta, tokens::MUTED)
+                                                    .test_id("topic-description")
+                                            }))
+                                            .child(self.social.topic_actions_row(self))
+                                    },
+                                ))
+                                .child(
+                                    bar.view(move || self.geometry.get().margin.max(12.), row)
+                                        .test_id("topic-sorts"),
+                                ),
                         );
                     }
                     let title = if matches!(&q.stream,Stream::Topics(term) if term.is_empty()) {

@@ -377,9 +377,8 @@ impl SettingsView {
                     .text_color(rgb(palette.warning.ink)),
             )
             .child(
-                Button::new("configure-sponsor-server")
+                crate::controls::action_button("configure-sponsor-server")
                     .ghost()
-                    .small()
                     .label("去配置")
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.focus_segment_server(window, cx);
@@ -434,10 +433,7 @@ impl SettingsView {
                 )
             })
             .child(
-                Button::new("test-sponsor-server")
-                    .secondary()
-                    .outline()
-                    .small()
+                crate::controls::secondary_button("test-sponsor-server")
                     .label("测试连接")
                     .disabled(address.trim().is_empty() || fields.probe.pending() || busy)
                     .on_click(cx.listener(|view, _, _, cx| view.test_sponsor_server(cx))),

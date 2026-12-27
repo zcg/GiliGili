@@ -431,7 +431,6 @@ impl DetailView {
                     Some(format!("倍速 {}", super::options::rate_label(self.video_options().rate)))
                 }
                 Shortcut::SeekBackward => Some(format!("后退 {} 秒", self.settings.seek_seconds)),
-                Shortcut::SeekForward => Some(format!("快进 {} 秒", self.settings.seek_seconds)),
                 _ => None,
             };
             if let Some(hint) = hint {
@@ -466,12 +465,12 @@ impl DetailView {
             return released;
         }
         if cx.compositor_name() == "X11" {
-            *release = Some(cx.spawn(async move |view, cx| {
+            *release = Some(cx.spawn_in(window, async move |view, cx| {
                 cx.background_executor().timer(X11_RELEASE_DELAY).await;
-                let _ = view.update(cx, |view, cx| view.finish_forward_press(cx));
+                let _ = view.update_in(cx, |view, window, cx| view.finish_forward_press(window, cx));
             }));
         } else {
-            self.finish_forward_press(cx);
+            self.finish_forward_press(window, cx);
         }
         true
     }
@@ -510,10 +509,17 @@ impl DetailView {
             && !self.interaction_waiting()
     }
 
-    fn finish_forward_press(&mut self, cx: &mut Context<Self>) {
+    fn finish_forward_press(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.held_key = HeldKey::Released;
-        if !self.release_speed_hold_from(HoldTrigger::Keyboard, cx) {
-            self.seek(self.settings.seek_seconds, cx);
+        if self.release_speed_hold_from(HoldTrigger::Keyboard, cx) {
+            return;
+        }
+        let seconds = self.settings.seek_seconds;
+        if let Some(jump) = self.seek_relative(f64::from(seconds), cx)
+            && jump.to > jump.from
+            && self.is_player_fullscreen(window)
+        {
+            self.player_hint(format!("快进 {seconds} 秒"), window, cx);
         }
     }
 
@@ -527,6 +533,7 @@ impl DetailView {
     pub(super) fn cancel_player_input(&mut self, cx: &mut Context<Self>) {
         self.held_key = HeldKey::Released;
         self.pending_stage_click.take();
+        self.subtitles.cancel_delay_repeat();
         self.playback_scroll = PlaybackScroll::default();
         self.overlay.cancel_pan();
         self.release_speed_hold(cx);

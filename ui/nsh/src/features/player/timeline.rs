@@ -2,11 +2,37 @@
 //! playback clock. Movement within a sheet changes two offsets only.
 use ui_nsh_widgets::player::timeline;
 
-use app_core::timeline::{Chapter, Heatmap, Storyboard};
+use app_core::timeline::{Chapter, Heatmap, Storyboard, TimeRange};
 use mobile_client::timeline::{Timeline, decode_sheet};
+use mobile_client::watched::{self, Tracker as WatchedTracker};
 use nsh_core::{ResizeMode, element::ImageSrc};
 
 use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) struct Watched {
+    pub(super) tracker: Stored<WatchedTracker>,
+    pub(super) ranges: Signal<Arc<[TimeRange]>>,
+    load: Task,
+    epoch: Stored<u64>,
+}
+
+impl Watched {
+    pub(super) fn new(epoch: u64) -> Self {
+        Self {
+            tracker: stored(WatchedTracker::default()),
+            ranges: signal_with(Arc::from([]), SignalEquals::Never),
+            load: Task::new(),
+            epoch: stored(epoch),
+        }
+    }
+
+    pub(super) fn reset(self) {
+        self.load.cancel();
+        self.tracker.replace(WatchedTracker::default());
+        self.ranges.set(Arc::from([]));
+    }
+}
 
 #[derive(Clone)]
 enum SheetCache {
@@ -583,6 +609,165 @@ impl Player {
             let total = duration.get() as f64;
             let state = self.guide.chapters.get()?.ok()?;
             timeline::chapter_ticks(state.iter().map(|chapter| chapter.start), total)
+        })
+    }
+
+    pub(super) fn prepare_watched(self, position_secs: f64) {
+        let watched = self.watched;
+        let detail = self.detail.get();
+        let clip = self.active_clip();
+        let media = if self.access.get_untracked().is_limited() {
+            None
+        } else {
+            watched::media_for(&detail, &clip)
+        };
+        let same_media = watched.tracker.with(|t| t.media() == media.as_ref());
+        if !same_media {
+            watched.load.cancel();
+            watched.tracker.with(|t| t.select(media.clone()));
+            watched.ranges.set(Arc::from([]));
+        }
+        watched.tracker.with(|t| t.start(position_secs));
+        let Some(media) = media else {
+            return;
+        };
+        if same_media {
+            return;
+        }
+        let Some(history) = detail.history else {
+            return;
+        };
+        let identity = history.identity;
+        let epoch = self.shell.watched_epoch.get_untracked();
+        watched.epoch.replace(epoch);
+        self.shell.load(
+            watched.load,
+            Priority::Background,
+            move |app| watched::load(app, identity, media),
+            move |result| {
+                if self.shell.watched_epoch.get_untracked() != epoch {
+                    return;
+                }
+                if let Ok((key, coverage)) = result {
+                    let updated = watched.tracker.with(|tracker| {
+                        if tracker.bind(key, coverage, Instant::now()) {
+                            Some(Arc::<[TimeRange]>::from(tracker.ranges()))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(ranges) = updated {
+                        watched.ranges.set(ranges);
+                    }
+                }
+            },
+        );
+    }
+
+    pub(super) fn observe_watched(self, next: &NativeStatus, confirmed: bool) {
+        if self.audio_only() || self.access.get_untracked().is_limited() {
+            return;
+        }
+        let epoch = self.shell.watched_epoch.get_untracked();
+        if self.watched.epoch.get() != epoch {
+            self.watched.epoch.replace(epoch);
+            self.watched.tracker.with(WatchedTracker::clear);
+            self.watched.ranges.set(Arc::from([]));
+        }
+        let changed = self.watched.tracker.with(|tracker| {
+            tracker.observe(
+                next.playback_phase(),
+                next.position_ms as f64 / 1000.,
+                next.duration_ms as f64 / 1000.,
+                next.speed,
+                next.external_seek_revision,
+                confirmed,
+                false,
+            )
+        });
+        if changed {
+            let ranges = self
+                .watched
+                .tracker
+                .with(|tracker| Arc::<[TimeRange]>::from(tracker.ranges()));
+            self.watched.ranges.set(ranges);
+        }
+        let force =
+            next.is_released() || next.is_ended() || matches!(next.state, NativeState::Paused);
+        self.flush_watched(force);
+    }
+
+    pub(super) fn flush_watched(self, force: bool) {
+        if !self.detail.get().records_progress() || self.access.get_untracked().is_limited() {
+            return;
+        }
+        let Some(write) = self
+            .watched
+            .tracker
+            .with(|tracker| tracker.take_pending(force, Instant::now()))
+        else {
+            return;
+        };
+        let client = self.shell.client.get();
+        let _ = client.save(move |app| {
+            let _ = watched::merge(app, &write.key, write.revision, &write.intervals)?;
+            Ok(())
+        });
+    }
+
+    pub(super) fn has_watched_ranges(self) -> bool {
+        self.watched.ranges.with_untracked(|r| !r.is_empty())
+    }
+
+    pub(super) fn clear_watched(self) {
+        let client = self.shell.client.get();
+        let shell = self.shell;
+        self.watched.load.cancel();
+        self.watched.tracker.with(WatchedTracker::clear);
+        self.watched.ranges.set(Arc::from([]));
+        let next_epoch = shell.watched_epoch.get_untracked().wrapping_add(1);
+        shell.watched_epoch.set(next_epoch);
+        self.watched.epoch.replace(next_epoch);
+        spawn(async move {
+            match client.write(watched::clear_all).await {
+                Ok(()) => self.message("已清除已看区间"),
+                Err(_) => self.message("清除已看区间失败，请重试"),
+            }
+        });
+    }
+
+    pub(super) fn watched_marks(self) -> impl IntoElement {
+        let duration = computed(move || self.duration_ms() as f64 / 1000.);
+        dynamic(move || {
+            let total = duration.get();
+            if total <= 0. {
+                return None;
+            }
+            let ranges = self.watched.ranges.get();
+            if ranges.is_empty() {
+                return None;
+            }
+            Some(
+                view()
+                    .absolute()
+                    .inset_0()
+                    .pointer_events(PointerEvents::None)
+                    .test_id("player-watched-ranges")
+                    .children(ranges.iter().filter_map(move |range| {
+                        let start = (range.start() / total).clamp(0., 1.) as f32;
+                        let end = (range.end() / total).clamp(start as f64, 1.) as f32;
+                        let span = end - start;
+                        (span > 0.001).then(|| {
+                            view()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(relative(start))
+                                .w(relative(span))
+                                .bg(rgb(0xf6c358).opacity(0.62))
+                        })
+                    })),
+            )
         })
     }
 }

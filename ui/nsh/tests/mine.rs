@@ -3,7 +3,7 @@ use common::*;
 use nsh_core::prelude::{Size, px};
 
 #[test]
-fn mine_fits_a_narrow_window_and_restores_keyboard_focus() -> Result<(), String> {
+fn mine_fits_a_narrow_window_and_uses_touch_navigation() -> Result<(), String> {
     let (_root, mut ui) = guest_with_device(false, false, true, true, Some(412))?;
     ui.set_viewport(Size {
         width: px(320.),
@@ -36,21 +36,22 @@ fn mine_fits_a_narrow_window_and_restores_keyboard_focus() -> Result<(), String>
     assert!(ui.screen().id("id:mine-space").is_err());
     assert!(ui.screen().id("id:mine-play-later").is_err());
     assert!(ui.screen().id("id:mine-strip-history").is_err());
-    key(&mut ui, "down")?;
-    key(&mut ui, "right")?;
-    key(&mut ui, "ok")?;
+    for action in ["down", "right", "ok"] {
+        key(&mut ui, action)?;
+    }
+    assert!(ui.screen().id("id:library-section-0").is_err());
+    ui.press("id:mine-history")?;
     expect(&mut ui, "id:library-section-0")?;
-    key(&mut ui, "back")?;
+    ui.back()?;
     expect(&mut ui, "id:mine-history")?;
-    key(&mut ui, "down")?;
-    key(&mut ui, "ok")?;
+    ui.press("id:mine-later")?;
     expect(&mut ui, "id:library-section-1")?;
     assert!(
         ui.screen()
             .accessibility_state("id:library-section-1")?
             .selected
     );
-    key(&mut ui, "back")?;
+    ui.back()?;
     ui.press("id:mine-account")?;
     expect(&mut ui, "id:account-back")?;
     expect(&mut ui, "id:login-send")?;
@@ -92,7 +93,7 @@ fn mine_fits_a_narrow_window_and_restores_keyboard_focus() -> Result<(), String>
         ui.screen().input_text("id:login-account")?,
         Some("test@example.com")
     );
-    key(&mut ui, "back")?;
+    ui.back()?;
     ui.set_viewport(Size {
         width: px(320.),
         height: px(600.),
@@ -101,12 +102,12 @@ fn mine_fits_a_narrow_window_and_restores_keyboard_focus() -> Result<(), String>
     ui.press("id:mine-later")?;
     ui.press("id:library-filters")?;
     expect(&mut ui, "text:仅显示未看完")?;
-    key(&mut ui, "ok")?;
-    expect(&mut ui, "text:稍后再看 · 未看完")?;
-    key(&mut ui, "back")?;
+    ui.press("text:仅显示未看完")?;
+    expect(&mut ui, "text:媒体库 · 未看完")?;
+    ui.back()?;
     ui.press("id:mine-downloads")?;
     expect(&mut ui, "id:downloads-search")?;
-    key(&mut ui, "back")?;
+    ui.back()?;
     expect(&mut ui, "id:mine-history")?;
     Ok(())
 }

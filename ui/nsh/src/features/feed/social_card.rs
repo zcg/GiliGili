@@ -16,6 +16,12 @@ enum Action {
     Read,
     Open(Target),
     Pictures(std::rc::Rc<Vec<Picture>>, usize),
+    Like,
+    Repost,
+    Menu,
+    Vote(std::num::NonZeroU64, Option<String>),
+    Reservation(Box<app_core::dynamics::Reservation>),
+    OpenUrl(String),
 }
 
 impl Browser {
@@ -27,6 +33,7 @@ impl Browser {
             let index = at.index();
             let geometry = self.geometry.get();
             let card = self.rows.with(|rows| rows.items.get(index).cloned())?;
+            let card_post = stored(card.post.clone());
             let activate = move |action| {
                 self.shell.note_touch_input();
                 self.focus.set(Focus::Card(index));
@@ -35,6 +42,82 @@ impl Browser {
                     Action::Open(target) => self.open(target),
                     Action::Pictures(pictures, start) => {
                         self.gallery.show(pictures.as_ref().clone(), start)
+                    }
+                    Action::Like => {
+                        card_post.with(|p| {
+                            if let Some(p) = p
+                                && let Some(id) = p.source.dynamic_id()
+                            {
+                                self.social.like_post(self, id, !p.stats.liked);
+                            }
+                        });
+                    }
+                    Action::Repost => {
+                        if !self.shell.secure_storage {
+                            self.notify("登录主账号后可转发动态");
+                        } else {
+                            card_post.with(|p| {
+                                if let Some(p) = p
+                                    && let Some(id) = p.source.dynamic_id()
+                                {
+                                    let author = p
+                                        .author
+                                        .as_ref()
+                                        .map(|a| a.name.clone())
+                                        .unwrap_or_default();
+                                    let snippet = if !p.title.is_empty() {
+                                        p.title.clone()
+                                    } else {
+                                        p.text.clone()
+                                    };
+                                    self.social.open_modal(
+                                        self,
+                                        social::modals::DynamicModal::Repost {
+                                            id,
+                                            author,
+                                            snippet,
+                                        },
+                                    );
+                                }
+                            });
+                        }
+                    }
+                    Action::Menu => self.sheet.set(Some(Sheet::Post(index))),
+                    Action::Vote(vote_id, title) => {
+                        card_post.with(|p| {
+                            if let Some(p) = p
+                                && let Some(id) = p.source.dynamic_id()
+                            {
+                                self.social.open_modal(
+                                    self,
+                                    social::modals::DynamicModal::Vote {
+                                        post: id,
+                                        vote: vote_id,
+                                        title,
+                                    },
+                                );
+                            }
+                        });
+                    }
+                    Action::Reservation(reservation) => {
+                        card_post.with(|p| {
+                            if let Some(p) = p
+                                && let Some(id) = p.source.dynamic_id()
+                            {
+                                self.social.toggle_reservation(self, id, *reservation);
+                            }
+                        });
+                    }
+                    Action::OpenUrl(url) => {
+                        if let Some(target) =
+                            app_core::links::LinkTarget::parse(&url).and_then(Target::from_link)
+                        {
+                            self.open(target);
+                        } else {
+                            spawn(async move {
+                                let _ = open_url(url).await;
+                            });
+                        }
                     }
                 }
             };
@@ -52,13 +135,24 @@ impl Browser {
                     .on_press(move || activate(Action::Read));
                 if let Some(post) = &card.post {
                     match ctx.get_untracked().is_tv() {
-                        false => base
-                            .on_long_press(move || {
+                        false => {
+                            let busy = post
+                                .source
+                                .dynamic_id()
+                                .is_some_and(|id| self.social.is_card_busy(id));
+                            base.on_long_press(move || {
                                 self.shell.note_touch_input();
                                 self.focus.set(Focus::Card(index));
                                 self.sheet.set(Some(Sheet::Post(index)));
                             })
-                            .child(post_view(ctx, &index.to_string(), post, activate)),
+                            .child(post_view(ctx, &index.to_string(), post, activate))
+                            .child(inline_attachments(
+                                &index.to_string(),
+                                post,
+                                busy,
+                                activate,
+                            ))
+                        }
                         true => {
                             let grid = geometry.columns > 1;
                             base.when(grid, |v| {
@@ -146,6 +240,7 @@ use ui_nsh_widgets::{dynamics as d, rich_text::Run};
 
 fn model(post: &PostPreview) -> d::Card<Action> {
     let byline = [
+        post.pinned.then_some("置顶"),
         Some(post.published.as_str()),
         post.action.as_deref(),
         post.commercial.then_some("推广"),
@@ -278,15 +373,53 @@ fn model(post: &PostPreview) -> d::Card<Action> {
         Box::new(original)
     });
     let stats = post.stats;
-    card.actions = [
-        (SHARE, stats.forwards, false),
-        (CHAT, stats.comments, false),
-        (THUMB, stats.likes, stats.liked),
-    ]
-    .into_iter()
-    .map(|(glyph, count, active)| d::Tool::new(number(count), Action::Read).icon(glyph, active))
-    .collect();
+    card.actions = vec![
+        d::Tool::new(number(stats.forwards), Action::Repost).icon(REPEAT, false),
+        d::Tool::new(number(stats.comments), Action::Read).icon(CHAT, false),
+        d::Tool::new(number(stats.likes), Action::Like).icon(THUMB, stats.liked),
+        d::Tool::new("更多", Action::Menu).icon(MORE_HORIZ, false),
+    ];
     card
+}
+
+fn inline_attachments(
+    id: &str,
+    post: &PostPreview,
+    busy: bool,
+    activate: impl Fn(Action) + Copy + 'static,
+) -> Option<View> {
+    let vote = post
+        .vote
+        .clone()
+        .or_else(|| post.original.as_deref().and_then(|o| o.vote.clone()));
+    let reservation = post
+        .reservation
+        .clone()
+        .or_else(|| post.original.as_deref().and_then(|o| o.reservation.clone()));
+    if vote.is_none() && reservation.is_none() {
+        return None;
+    }
+    Some(
+        view()
+            .w_full()
+            .gap(px(8.))
+            .child(vote.map(|(vote_id, title)| {
+                let open_title = title.clone();
+                social::modals::vote_card(id, title.as_deref(), move || {
+                    activate(Action::Vote(vote_id, open_title.clone()));
+                })
+            }))
+            .child(reservation.map(|res| {
+                let toggle_res = res.clone();
+                social::modals::reservation_card(
+                    id,
+                    &res,
+                    busy,
+                    move || activate(Action::Reservation(Box::new(toggle_res.clone()))),
+                    move |url| activate(Action::OpenUrl(url)),
+                )
+            })),
+    )
 }
 
 fn media_meta(media: &PostMedia) -> String {

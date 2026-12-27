@@ -12,9 +12,9 @@ const PATH: &str = "离线缓存目录";
 const USAGE: &str = "缓存占用";
 const LIMIT: &str = "HTTP 缓存上限";
 const SYNC: &str = "手动同步设置与播放偏好";
-const ZIP: &str = "完整备份（ZIP）";
-const SETTINGS: &str = "仅应用设置";
-const ACCOUNTS: &str = "仅登录凭证";
+const ZIP: &str = "完整备份";
+const SETTINGS: &str = "应用设置";
+const ACCOUNTS: &str = "登录凭证";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NetworkPage {
@@ -63,6 +63,9 @@ impl NetworkPage {
                 ZIP,
                 SETTINGS,
                 ACCOUNTS,
+                "仅应用设置",
+                "仅登录凭证",
+                "完整备份（ZIP）",
                 "登录信息备份与恢复",
                 "设置备份与恢复",
                 "ZIP 数据包",
@@ -98,7 +101,7 @@ impl NetworkPage {
                 "已用 {}",
                 crate::maintenance::cache_used(crate::application(cx).catalog().cache_stats())
             ),
-            Self::LocalBackup => "ZIP · JSON".into(),
+            Self::LocalBackup => String::new(),
             Self::WebDav => view.webdav_summary(cx),
             Self::Cleanup => "已看区间 · 偏好 · 数据".into(),
         }
@@ -234,32 +237,28 @@ impl SettingsView {
                 ))
             }
             NetworkPage::LocalBackup => {
-                let json = |format, label: &'static str| {
+                let json = |format, label: &'static str, help: &'static str| {
                     let layout = if self.data_settings.editing_json(format) {
                         RowLayout::Editor
                     } else {
                         RowLayout::Inline
                     };
-                    let row = SettingRow::new(label, self.json_backup_controls(format, cx));
-                    let row = if format == Format::Settings {
-                        row.help("以 JSON 导入或导出应用设置与播放偏好，不含登录凭证")
-                            .status(Some("恢复后需重启".into_any_element()))
-                    } else {
-                        row
-                    };
-                    row.layout(layout).render(cx).id(label)
+                    SettingRow::new(label, self.json_backup_controls(format, cx))
+                        .help(help)
+                        .layout(layout)
+                        .render(cx)
+                        .id(label)
                 };
                 body.child(section(
                     "导入与导出",
-                    Some(hint("含登录凭证的备份请妥善保管", cx).into_any_element()),
+                    None,
                     [
                         SettingRow::new(ZIP, self.archive_controls(cx))
-                            .help("还包含播放偏好、搜索记录、已发评论记录、本地黑名单和自定义字体，不含离线视频")
-                            .status(Some("含设置与登录凭证".into_any_element()))
+                            .help("ZIP 包含应用设置、播放偏好、登录凭证、搜索记录、已发评论记录、本地黑名单和自定义字体，不含离线视频。请妥善保管备份文件")
                             .render(cx)
                             .id(ZIP),
-                        json(Format::Settings, SETTINGS),
-                        json(Format::Accounts, ACCOUNTS),
+                        json(Format::Settings, SETTINGS, "以 JSON 导入或导出应用设置和播放偏好，不含登录凭证。恢复后需重启应用"),
+                        json(Format::Accounts, ACCOUNTS, "仅以 JSON 导入或导出登录凭证。请妥善保管文件和剪贴板内容"),
                     ],
                     cx,
                 ))

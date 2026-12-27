@@ -1,5 +1,7 @@
 use super::*;
-use crate::kit::sheet::{SheetConfig, adaptive_sheet};
+use crate::kit::sheet::{
+    SheetConfig, adaptive_sheet, adaptive_sheet_with_height, bottom_sheet_chrome,
+};
 use app_core::favorites::FolderDraft;
 
 fn dismiss(b: Browser) -> impl Fn() + Copy {
@@ -11,8 +13,8 @@ fn dismiss(b: Browser) -> impl Fn() + Copy {
         close();
         true
     });
-    on_host_event("giligili.key", move |e| {
-        if e.as_str() == Some("back") {
+    b.shell.on_key(move |key| {
+        if key == "back" {
             close()
         }
     });
@@ -133,6 +135,10 @@ impl Directory {
             view().w_full().flex_row().child(
                 crate::kit::search::search_field(ctx, placeholder, limit, || false)
                     .test_id(id)
+                    .h(move || px(if ctx.get().is_tv() { 48. } else { 36. }))
+                    .rounded(px(tokens::radius::SM))
+                    .border(move || px(1. / pixel_ratio().max(1.)))
+                    .border_color(tokens::BORDER)
                     .value(value)
                     .disabled(move || fixed || busy.get())
                     .on_change(move |s: &str| value.set(s.to_owned()))
@@ -145,12 +151,18 @@ impl Directory {
             .gap(px(12.))
             .child(field("folder-title", "收藏夹名称", 20, title))
             .child(field("folder-intro", "简介", 200, intro));
+        let body_height = signal(None::<f32>);
         let content = folder_form(
             ctx,
             fields,
-            text(move || error.get())
-                .text_size(px(13.))
-                .text_color(tokens::status::DANGER),
+            when(
+                move || !error.with(String::is_empty),
+                move || {
+                    text(move || error.get())
+                        .text_size(px(13.))
+                        .text_color(tokens::status::DANGER)
+                },
+            ),
             move || public.get(),
             move || busy.get(),
             enabled,
@@ -159,8 +171,18 @@ impl Directory {
                 FolderAction::Save => save(),
             },
         )
-        .p(px(16.));
-        adaptive_sheet(
+        .p(px(16.))
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let h = bounds.size.height.0.ceil();
+            if h > 0.
+                && body_height
+                    .get_untracked()
+                    .is_none_or(|prev| (prev - h).abs() > 0.5)
+            {
+                body_height.set(Some(h));
+            }
+        });
+        adaptive_sheet_with_height(
             ctx,
             SheetConfig::new(
                 "favorite-editor",
@@ -170,8 +192,24 @@ impl Directory {
                     "编辑收藏夹"
                 },
             ),
+            move || body_height.get().map(|h| h + bottom_sheet_chrome(false)),
             close,
-            scroll().flex_1().child(content),
+            view()
+                .flex_1()
+                .min_h_0()
+                .pb(move || {
+                    px(if ctx.get().prefers_bottom_sheet() {
+                        0.
+                    } else {
+                        (keyboard_height().0 - ctx.get().overscan_padding().bottom).max(0.)
+                    })
+                })
+                .child(
+                    scroll()
+                        .flex_1()
+                        .keyboard_taps(KeyboardTaps::Handled)
+                        .child(content),
+                ),
         )
     }
 }

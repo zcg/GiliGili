@@ -112,6 +112,7 @@ fn package_index(previous: &EmotePackage, packages: &[EmotePackage]) -> Option<u
 pub(super) struct Composers {
     main: Composer,
     inline: Composer,
+    pub reveal_main: bool,
     pub emotes: Emotes,
     _reclaim: Subscription,
     pub target: Option<ReplyTo>,
@@ -124,6 +125,7 @@ impl Composers {
         Self {
             main: Composer::new(Editor::Main, window, cx),
             inline: Composer::new(Editor::Reply, window, cx),
+            reveal_main: false,
             emotes: Emotes::Idle,
             _reclaim: cx.observe_global::<ui_core::services::ReclaimCaches>(|view, _| {
                 if !view.composers.picker_open() {
@@ -421,7 +423,6 @@ impl CommentsView {
     }
 
     pub(super) fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
-        scroll_to(&self.scroll.active().draft, window, cx);
         self.composers[Editor::Main]
             .input
             .update(cx, |input, cx| input.focus(window, cx));
@@ -939,6 +940,21 @@ impl CommentsView {
             });
         }));
         cx.notify();
+    }
+
+    #[cfg(feature = "screenshots")]
+    pub fn sample_posted_comment(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(mut row) = self.page.page().and_then(|p| p.items.first()).cloned() else {
+            return false;
+        };
+        row.id = std::num::NonZeroU64::new(90001).unwrap();
+        row.author.id = std::num::NonZeroU64::new(72001);
+        row.author.name = "海岸观测员".into();
+        row.message = "谢谢分享，已经把这段旅行路线收藏好了！".into();
+        row.author.avatar = None;
+        let visible = self.show_sent_comment(row, cx);
+        cx.notify();
+        visible
     }
 
     fn show_sent_comment(&mut self, row: Comment, cx: &mut Context<Self>) -> bool {

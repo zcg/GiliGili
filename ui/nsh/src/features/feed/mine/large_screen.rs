@@ -215,7 +215,16 @@ impl Browser {
             .border_1()
             .border_color(tokens::hairline)
             .bg(tokens::SURFACE)
-            .child(self.mine_button(Account, row, "主账号管理", || false))
+            .child(self.mine_button(
+                Account,
+                row,
+                if self.shell.tv {
+                    "切换成员与游客"
+                } else {
+                    "主账号管理"
+                },
+                || false,
+            ))
     }
 
     pub(super) fn media_lines(self) -> Vec<Vec<Entry>> {

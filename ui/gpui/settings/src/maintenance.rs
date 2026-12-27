@@ -4,10 +4,7 @@ use app_core::{NetworkPrefs, network::ProxyMode};
 use gpui_kit::{
     Context, Div, Entity, Subscription, Window,
     base::input::{InputEvent, InputState},
-    component::{
-        ActiveTheme, Disableable, Sizable,
-        button::{Button, ButtonVariants},
-    },
+    component::{ActiveTheme, Disableable, button::ButtonVariants},
     div,
     prelude::*,
     rems,
@@ -230,19 +227,15 @@ impl SettingsView {
         ]
         .map(|(label, value)| SettingRow::new(label, hint(value, cx)).render(cx));
         let actions = choices([
-            Button::new("refresh-request-cache")
-                .secondary()
-                .outline()
-                .small()
+            crate::controls::secondary_button("refresh-request-cache")
                 .label("刷新")
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.maintenance.cache_cleared = false;
                     cx.notify();
                 })),
-            Button::new("clear-request-cache")
+            crate::controls::action_button("clear-request-cache")
                 .danger()
                 .outline()
-                .small()
                 .label("清除缓存")
                 .tooltip("清除 HTTP 缓存、图片内存和页面缓存，保留离线下载")
                 .on_click(cx.listener(|view, _, window, cx| {
@@ -283,10 +276,7 @@ impl SettingsView {
                     .accessibility_id("request-cache-limit"),
             )
             .child(
-                Button::new("save-request-cache-limit")
-                    .secondary()
-                    .outline()
-                    .small()
+                crate::controls::secondary_button("save-request-cache-limit")
                     .label("应用")
                     .disabled(!changed || DataWork::busy(cx))
                     .on_click(cx.listener(|view, _, window, cx| view.save_cache_limit(window, cx))),
@@ -304,10 +294,9 @@ impl SettingsView {
                 Err(()) => hint("无法清除本地已看区间", cx).text_color(cx.theme().danger),
             })
         };
-        let button = Button::new("clear-watched-coverage")
+        let button = crate::controls::action_button("clear-watched-coverage")
             .danger()
             .outline()
-            .small()
             .label("清除标记…")
             .accessibility_label(CLEAR_WATCHED)
             .disabled(incognito || DataWork::busy(cx))

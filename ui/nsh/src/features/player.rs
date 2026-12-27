@@ -1,6 +1,7 @@
 mod audio;
 mod caption_drag;
 mod captions;
+mod cast;
 mod chrome_touch;
 mod chrome_tv;
 mod comments;
@@ -76,6 +77,7 @@ struct RawStatus {
     height: u32,
     pixel_ratio: f32,
     decoder: String,
+    rendered_frames: u64,
     dropped_frames: u64,
     candidate: u32,
     released: bool,
@@ -128,6 +130,7 @@ struct NativeStatus {
     height: u32,
     pixel_ratio: f32,
     decoder: String,
+    rendered_frames: u64,
     dropped_frames: u64,
     candidate: u32,
 }
@@ -180,6 +183,7 @@ impl From<RawStatus> for NativeStatus {
             height: raw.height,
             pixel_ratio: raw.pixel_ratio,
             decoder: raw.decoder,
+            rendered_frames: raw.rendered_frames,
             dropped_frames: raw.dropped_frames,
             candidate: raw.candidate,
         }
@@ -208,13 +212,14 @@ impl NativeStatus {
             height: 0,
             pixel_ratio: 0.,
             decoder: String::new(),
+            rendered_frames: 0,
             dropped_frames: 0,
             candidate: 0,
         }
     }
 
     fn output_ready(&self) -> bool {
-        self.first_frame || self.audio_ready
+        self.first_frame || self.audio_ready || self.rendered_frames > 0
     }
 
     fn is_ready(&self) -> bool {
@@ -351,6 +356,7 @@ enum PlayerSurface {
     Story,
     SleepTimer,
     Statistics,
+    Cast,
     MoreTools,
     Drawer(FullscreenDrawerTab),
     Menu {
@@ -368,6 +374,7 @@ impl PlayerSurface {
             Self::Settings
             | Self::SleepTimer
             | Self::Statistics
+            | Self::Cast
             | Self::MoreTools
             | Self::Drawer(_)
             | Self::Menu { .. } => true,
@@ -381,6 +388,7 @@ impl PlayerSurface {
             | Self::Story
             | Self::SleepTimer
             | Self::Statistics
+            | Self::Cast
             | Self::MoreTools
             | Self::Drawer(_)
             | Self::Menu { .. }
@@ -396,6 +404,7 @@ impl PlayerSurface {
             | Self::Story
             | Self::SleepTimer
             | Self::Statistics
+            | Self::Cast
             | Self::MoreTools
             | Self::Drawer(_)
             | Self::Menu { .. } => true,
@@ -410,6 +419,7 @@ impl PlayerSurface {
             | Self::LockShield
             | Self::SleepTimer
             | Self::Statistics
+            | Self::Cast
             | Self::MoreTools
             | Self::Drawer(_)
             | Self::Transcript { .. } => false,
@@ -424,6 +434,7 @@ impl PlayerSurface {
             | Self::Story
             | Self::SleepTimer
             | Self::Statistics
+            | Self::Cast
             | Self::MoreTools
             | Self::Drawer(_)
             | Self::Menu { .. }
@@ -439,6 +450,7 @@ impl PlayerSurface {
             | Self::Story
             | Self::SleepTimer
             | Self::Statistics
+            | Self::Cast
             | Self::MoreTools
             | Self::Drawer(_)
             | Self::Menu { .. } => true,
@@ -450,6 +462,7 @@ impl PlayerSurface {
             Self::MoreTools
             | Self::Drawer(_)
             | Self::SleepTimer
+            | Self::Cast
             | Self::Menu {
                 kind: Menu::Time, ..
             } => true,
@@ -799,13 +812,19 @@ impl PlaybackError {
 enum Menu {
     Video,
     Audio,
+    VideoRoutes,
+    AudioRoutes,
+    Translation,
     Speed,
     Time,
     Markers,
     End,
     Order,
     Sound,
+    AudioDelay,
     Fit,
+    Decode,
+    SuperResolution,
     Caption(captions::Panel),
     Comments(Option<Control>),
 }
@@ -815,13 +834,19 @@ impl Menu {
         match self {
             Self::Video => "画质与编码",
             Self::Audio => "音轨",
+            Self::VideoRoutes => "视频线路",
+            Self::AudioRoutes => "音频线路",
+            Self::Translation => "原声翻译",
             Self::Speed => "播放速度",
             Self::Time => "时间与分享",
             Self::Markers => "片段标记",
             Self::End => "本次播放 · 播完后",
             Self::Order => "播放顺序",
             Self::Sound => "播放器音量",
+            Self::AudioDelay => "音画同步",
             Self::Fit => "画面比例与方向",
+            Self::Decode => "本次播放 · 解码方式",
+            Self::SuperResolution => "本次播放 · 超分辨率",
             Self::Caption(panel) => panel.title(),
             Self::Comments(None) => "本次播放 · 弹幕",
             Self::Comments(Some(control)) => control.label(),
@@ -852,12 +877,21 @@ impl FullscreenDrawerTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::features) enum MoreToolAction {
     Video,
+    VideoRoutes,
+    AudioRoutes,
+    Translation,
     AudioOnly,
     Speed,
     Captions,
     Danmaku,
+    DanmakuList,
     Sound,
+    AudioDelay,
     Fit,
+    Decode,
+    SuperResolution,
+    Screenshot,
+    Cast,
     EndBehavior,
     TimeShare,
     Markers,
@@ -958,7 +992,12 @@ impl Toolbar {
         match tool {
             Tool::Play | Tool::More => true,
             Tool::Next => self.has_next && !self.phone && !self.compact,
-            Tool::DanmakuList => self.full && !self.phone && (!self.offline || !self.audio_only),
+            Tool::DanmakuList => {
+                !self.tv
+                    && self.full
+                    && (!self.phone || !self.compact)
+                    && (!self.offline || !self.audio_only)
+            }
             Tool::DanmakuSettings => self.wide && !self.phone && !self.audio_only,
             Tool::Expand => !self.tv || !self.full,
             Tool::Sound => !self.compact || self.audio_only,
@@ -1078,6 +1117,7 @@ pub(super) struct Launch {
 }
 
 type ExitCallback = Stored<Option<Rc<dyn Fn()>>>;
+type WatchLaterCompleteCallback = Stored<Option<Rc<dyn Fn(bool)>>>;
 type ReplaceCallback = Stored<Rc<dyn Fn(mobile_client::catalog::Target, Option<Transfer>)>>;
 
 #[derive(Clone, Copy)]
@@ -1121,6 +1161,8 @@ pub(super) struct Player {
     rates: Stored<Vec<u16>>,
     speed: Signal<f64>,
     picture: Signal<Picture>,
+    decode_override: Signal<Option<media_core::playback::HardwareDecode>>,
+    sr_override: Signal<Option<mobile_client::preferences::SuperResolutionMode>>,
     source_aspect: Signal<f32>,
     hold: hold::Hold,
     video: ElementRef,
@@ -1147,7 +1189,11 @@ pub(super) struct Player {
     more_entries: Signal<Vec<kit::player_chrome::ToolEntry>>,
     more_actions: Stored<Vec<Option<MoreToolAction>>>,
     more_focus: Signal<usize>,
+    audio_delay_save: Task,
+    audio_delay_dirty: Stored<Option<i32>>,
     exit_detail: ExitCallback,
+    watch_later_complete: WatchLaterCompleteCallback,
+    watch_later_auto_removed: Stored<bool>,
     pub(in crate::features) compose: ExitCallback,
     pub(in crate::features) reactions: ExitCallback,
     danmaku: Signal<Comments>,
@@ -1155,6 +1201,9 @@ pub(super) struct Player {
     clear_hint: Task,
     scrub: Signal<Option<u64>>,
     guide: timeline::Guide,
+    watched: timeline::Watched,
+    cast: cast::CastState,
+    translation_task: Task,
     story: story::Story,
 }
 
@@ -1220,6 +1269,7 @@ impl Player {
             | PlayerSurface::Story
             | PlayerSurface::SleepTimer
             | PlayerSurface::Statistics
+            | PlayerSurface::Cast
             | PlayerSurface::MoreTools
             | PlayerSurface::Menu { .. }
             | PlayerSurface::Transcript { .. } => None,
@@ -1235,6 +1285,7 @@ impl Player {
             | PlayerSurface::Story
             | PlayerSurface::SleepTimer
             | PlayerSurface::Statistics
+            | PlayerSurface::Cast
             | PlayerSurface::MoreTools
             | PlayerSurface::Menu { .. }
             | PlayerSurface::Transcript { .. } => None,
@@ -1254,6 +1305,7 @@ impl Player {
             | PlayerSurface::Story
             | PlayerSurface::SleepTimer
             | PlayerSurface::Statistics
+            | PlayerSurface::Cast
             | PlayerSurface::MoreTools
             | PlayerSurface::Drawer(_)
             | PlayerSurface::Transcript { .. } => None,
@@ -1269,6 +1321,7 @@ impl Player {
             | PlayerSurface::Story
             | PlayerSurface::SleepTimer
             | PlayerSurface::Statistics
+            | PlayerSurface::Cast
             | PlayerSurface::MoreTools
             | PlayerSurface::Drawer(_)
             | PlayerSurface::Transcript { .. } => None,
@@ -1284,6 +1337,7 @@ impl Player {
             | PlayerSurface::Story
             | PlayerSurface::SleepTimer
             | PlayerSurface::Statistics
+            | PlayerSurface::Cast
             | PlayerSurface::MoreTools
             | PlayerSurface::Drawer(_)
             | PlayerSurface::Transcript { .. } => None,
@@ -1444,6 +1498,13 @@ impl Player {
                             json!(self.levels.volume.get().fraction())
                         }
                     })
+                    .prop("audioDelayMs", move || {
+                        json!(if self.shell.tv {
+                            self.shell.preferences.with(|p| p.audio_delay_ms)
+                        } else {
+                            0
+                        })
+                    })
                     .prop("windowBrightness", move || {
                         let override_level =
                             !ctx.get().is_tv() && !self.audio_only() && !self.shell.in_pip.get();
@@ -1575,6 +1636,7 @@ impl Player {
                     self.audio_only(),
                     move || self.hide_statistics(),
                 )),
+                PlayerSurface::Cast => Some(self.cast_panel()),
                 PlayerSurface::MoreTools => Some(kit::player_chrome::tools_menu(
                     ctx,
                     "更多播放工具",
@@ -1589,6 +1651,11 @@ impl Player {
                 PlayerSurface::Menu { kind: menu, .. } => {
                     if menu == Menu::Time
                         && let Some(layer) = self.time_overlay()
+                    {
+                        return Some(layer);
+                    }
+                    if menu == Menu::Markers
+                        && let Some(layer) = self.markers_panel()
                     {
                         return Some(layer);
                     }
@@ -1645,7 +1712,13 @@ mod tests {
         assert_eq!(bar.step(Some(Tool::Forward), true), Some(Tool::Episodes));
         assert_eq!(bar.step(Some(Tool::Episodes), true), Some(Tool::Comments));
         bar.phone = true;
+        assert_eq!(
+            bar.step(Some(Tool::Episodes), true),
+            Some(Tool::DanmakuList)
+        );
+        bar.compact = true;
         assert_eq!(bar.step(Some(Tool::Episodes), true), Some(Tool::Danmaku));
+        bar.compact = false;
         bar.phone = false;
         bar.full = false;
         assert!(!bar.visible(Tool::Rewind));
@@ -1666,6 +1739,7 @@ mod tests {
         assert!(!tv_full.visible(Tool::Lock));
         assert!(!tv_full.visible(Tool::Rewind));
         assert!(!tv_full.visible(Tool::Forward));
+        assert!(!tv_full.visible(Tool::DanmakuList));
         assert!(tv_full.visible(Tool::Play));
         assert!(tv_full.visible(Tool::Episodes));
         assert!(tv_full.visible(Tool::Comments));
@@ -1679,10 +1753,10 @@ mod tests {
             .count();
         assert!(tv_full.visible(Tool::Sound));
         assert!(tv_full.visible(Tool::Subtitles));
-        assert_eq!(count, 10);
+        assert_eq!(count, 9);
         assert_eq!(
             tv_full.step(Some(Tool::Comments), true),
-            Some(Tool::DanmakuList)
+            Some(Tool::Danmaku)
         );
         let wide = Toolbar {
             wide: true,
@@ -1694,9 +1768,30 @@ mod tests {
             wide.step(Some(Tool::Danmaku), true),
             Some(Tool::DanmakuSettings)
         );
+        assert!(!wide.visible(Tool::DanmakuList));
+        assert!(
+            Toolbar {
+                tv: false,
+                phone: true,
+                compact: false,
+                ..wide
+            }
+            .visible(Tool::DanmakuList)
+        );
+        assert!(
+            !Toolbar {
+                tv: false,
+                phone: true,
+                compact: true,
+                ..wide
+            }
+            .visible(Tool::DanmakuList)
+        );
         assert!(
             !Toolbar {
                 phone: true,
+                full: false,
+                compact: false,
                 ..wide
             }
             .visible(Tool::DanmakuList)
@@ -1853,6 +1948,16 @@ mod tests {
         assert!(speed_menu.is_menu_open());
         assert!(!speed_menu.dismisses_on_background_or_pip());
 
+        let audio_delay_menu = PlayerSurface::Menu {
+            kind: Menu::AudioDelay,
+            parent: Some(MoreToolAction::AudioDelay),
+        };
+        assert_eq!(Menu::AudioDelay.title(), "音画同步");
+        assert!(audio_delay_menu.is_menu_open());
+        assert!(audio_delay_menu.is_selecting());
+        assert!(audio_delay_menu.blocks_auto_hide());
+        assert!(!audio_delay_menu.dismisses_on_background_or_pip());
+
         let drawer = PlayerSurface::Drawer(FullscreenDrawerTab::Episodes);
         assert!(drawer.is_menu_open());
         assert!(drawer.is_selecting());
@@ -1892,6 +1997,16 @@ mod tests {
         });
         assert_eq!(ready_paused.state, NativeState::Paused);
         assert!(ready_paused.is_ready());
+        assert!(!ready_paused.output_ready());
+
+        let painted_early = NativeStatus::from(RawStatus {
+            id: 7,
+            phase: "loading".into(),
+            first_frame: false,
+            rendered_frames: 1,
+            ..RawStatus::default()
+        });
+        assert!(painted_early.output_ready());
 
         let buffering = NativeStatus::from(RawStatus {
             phase: "buffering".into(),

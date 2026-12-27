@@ -104,13 +104,14 @@ impl Client {
         let Identity::Saved(uid) = history.identity else {
             return None;
         };
-        if !history.recording.is_current() || detail.video.interactive || detail.local().is_some() {
+        if !history.recording.is_current()
+            || detail.video.interactive
+            || detail.local().is_some()
+            || detail.is_course()
+        {
             return None;
         }
         let season = if let Some(series) = detail.series() {
-            if series.info.kind == app_core::pgc::SeasonKind::Course {
-                return None;
-            }
             let episode = series.episode(series.active_index())?;
             Some(SeasonWatch {
                 season: series.info.id,

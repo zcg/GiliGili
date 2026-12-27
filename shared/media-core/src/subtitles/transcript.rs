@@ -129,6 +129,10 @@ impl Transcript {
         &self.cues
     }
 
+    pub fn into_cues(self) -> Vec<Cue> {
+        self.cues
+    }
+
     pub fn current(&self, position: Duration) -> Option<usize> {
         let next = self
             .changes

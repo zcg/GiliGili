@@ -78,12 +78,10 @@ pub(super) fn help(shell: Shell, close: impl Fn() + Copy + 'static) -> View {
     if available(shell, Shortcut::ToggleSidebar) {
         add(&mut navigation, app::TOGGLE_SIDEBAR);
     }
-    let (primary, range) = if shell.family == UiFamily::LargeScreen {
-        ("切换前五个侧栏入口", "1–5")
-    } else {
-        ("切换首页、动态和我的", "1–3")
-    };
-    navigation.add(primary, vec![vec![format!("{} + {range}", modifier())]]);
+    navigation.add(
+        "切换前五个侧栏入口",
+        vec![vec![format!("{} + 1–5", modifier())]],
+    );
     navigation.add("打开投稿菜单", vec![vec!["长按 Enter".into()]]);
     navigation.add("逐层返回", vec![vec!["Esc".into()], vec!["Alt + ←".into()]]);
     navigation.add("播放位置", vec![vec!["0–9".into()]]);
@@ -103,11 +101,9 @@ pub(super) fn help(shell: Shell, close: impl Fn() + Copy + 'static) -> View {
     }
     let focus = signal(0usize);
     let count = groups.iter().map(|g| g.rows.len()).sum();
-    on_host_event("giligili.key", move |e| {
-        if let Some(key) = e.as_str() {
-            shell.note_key_event(key);
-            sheet_key(key, focus, count, close, |_| close());
-        }
+    shell.on_key(move |key| {
+        shell.note_key_event(key);
+        sheet_key(key, focus, count, close, |_| close());
     });
     on_back_press(move || {
         close();

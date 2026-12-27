@@ -3,6 +3,8 @@
 mod credentials;
 #[cfg(target_os = "ios")]
 mod documents;
+#[cfg(target_os = "ios")]
+mod qr_scan;
 mod video;
 pub use native_overlay::{
     giligili_next_motion, giligili_plan_comments, picture::giligili_picture_size,
@@ -29,23 +31,41 @@ use std::{
 static CAN_ROTATE: AtomicBool = AtomicBool::new(false);
 static ROTATE_ID: AtomicU64 = AtomicU64::new(1);
 static ROTATE_CALLS: Mutex<Option<HashMap<u64, HostCall>>> = Mutex::new(None);
+static PIP_ID: AtomicU64 = AtomicU64::new(1);
+static PIP_CALLS: Mutex<Option<HashMap<u64, HostCall>>> = Mutex::new(None);
+static CLEAR_ID: AtomicU64 = AtomicU64::new(1);
+static CLEAR_CALLS: Mutex<Option<HashMap<u64, HostCall>>> = Mutex::new(None);
+static SAVE_MEDIA_ID: AtomicU64 = AtomicU64::new(1);
+static SAVE_MEDIA_CALLS: Mutex<Option<HashMap<u64, HostCall>>> = Mutex::new(None);
 
 struct Log;
 impl log::Log for Log {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        matches!(
-            metadata.target(),
-            "ui_nsh::features::player::session"
-                | "ui_nsh::features::player::layers"
-                | "ui_nsh::features::detail"
-                | "ui_nsh::features::feed"
-                | "ui_nsh::features::live"
-        )
+        metadata.level() <= log::Level::Warn
+            || matches!(
+                metadata.target(),
+                "ui_nsh::features::player::session"
+                    | "ui_nsh::features::player::layers"
+                    | "ui_nsh::features::detail"
+                    | "ui_nsh::features::feed"
+                    | "ui_nsh::features::live"
+            )
     }
     fn log(&self, record: &log::Record<'_>) {
-        if self.enabled(record.metadata()) {
-            eprintln!("[giligili] {}", record.args());
+        if !self.enabled(record.metadata()) {
+            return;
         }
+        let message = record.args().to_string();
+        if record.level() <= log::Level::Warn {
+            storage::error_log::record(
+                &format!("[{}] {}", record.level(), record.target()),
+                &message,
+            );
+        }
+        eprintln!(
+            "[giligili] {}",
+            storage::error_log::sanitize_detail(&message)
+        );
     }
     fn flush(&self) {}
 }
@@ -56,25 +76,36 @@ impl log::Log for Log {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn giligili_install(
     parent: *mut UIView,
+    files: *const c_char,
     cache: *const c_char,
 ) -> *mut AppView {
     let Some(mtm) = MainThreadMarker::new() else {
         return ptr::null_mut();
     };
-    // SAFETY: GiliGiliController owns its view and lends the NUL-terminated cache path.
-    let (parent, cache) = unsafe { (&*parent, CStr::from_ptr(cache)) };
-    let Ok(cache) = cache.to_str() else {
+    if parent.is_null() || files.is_null() || cache.is_null() {
+        return ptr::null_mut();
+    }
+    let (parent, files, cache) =
+        unsafe { (&*parent, CStr::from_ptr(files), CStr::from_ptr(cache)) };
+    let (Ok(files), Ok(cache)) = (files.to_str(), cache.to_str()) else {
         return ptr::null_mut();
     };
-    let base = PathBuf::from(cache).join("giligili");
-    if !base.is_absolute() {
+    let files = PathBuf::from(files);
+    let cache = PathBuf::from(cache);
+    if !files.is_absolute() || !cache.is_absolute() || files == cache {
         return ptr::null_mut();
+    }
+    let _ = storage::set_roots(files.join("giligili"), cache.join("giligili"));
+    storage::error_log::install_panic_hook();
+    if let Err(error) = storage::reset::run_pending() {
+        storage::error_log::record("应用数据重置未完成", &error);
     }
     if log::set_logger(&Log).is_ok() {
         log::set_max_level(log::LevelFilter::Info);
+        storage::error_log::mark_logger_persisting();
     }
     let mut options = SurfaceOptions::default();
-    options.support_dir = Some(base.join("runtime"));
+    options.support_dir = Some(cache.join("giligili").join("runtime"));
     options.limits = nsh_engine::Limits::standalone();
     const TV: bool = cfg!(target_os = "tvos");
     const UI_SCALE: f64 = if TV { 1.85 } else { 1.0 };
@@ -92,15 +123,23 @@ pub unsafe extern "C" fn giligili_install(
         "tv": TV,
         "device_kind": if TV { "apple_tv" } else { "handheld" },
         "smallest_width_dp": smallest_width_dp,
-        "files": base.join("library"),
-        "cache": base.join("cache"),
+        "files": files,
+        "cache": cache,
         "secure_storage": credentials::install(),
-        "offline": false,
+        "offline": !TV,
+        "background_download": !TV,
+        "online_audio": !TV,
+        "background_audio": !TV,
+        "system_media": true,
         "audio_disconnect": true,
         "playback_tuning": true,
         "caption_drag": true,
+        "pip": !TV,
         "can_rotate": !TV,
+        "incoming": !TV,
         "clipboard": !TV,
+        "qr_scan": !TV,
+        "screenshot": !TV,
         "system_menu": TV,
         "fullscreen_input": TV,
     });
@@ -131,6 +170,9 @@ pub unsafe extern "C" fn giligili_install(
     {
         host.handle("giligili.exportSettings", move |call| {
             documents::export(parent_id, call)
+        });
+        host.handle("giligili.scanQr", move |call| {
+            qr_scan::start(parent_id, call)
         });
     }
     host.handle("giligili.secure", |call| {
@@ -176,23 +218,199 @@ pub unsafe extern "C" fn giligili_install(
         }
         unsafe { giligili_rotate_request(id, parent_id, mode.as_ptr(), mode.len()) };
     });
+    host.handle("giligili.pip", move |call| {
+        if TV {
+            call.resolve(Value::Bool(false));
+            return;
+        }
+        let Some(active) = call.data().as_bool() else {
+            call.resolve(Value::Bool(false));
+            return;
+        };
+        let id = PIP_ID.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut pending = PIP_CALLS.lock().unwrap_or_else(|e| e.into_inner());
+            pending.get_or_insert_with(HashMap::new).insert(id, call);
+        }
+        unsafe extern "C" {
+            fn giligili_pip_request(id: u64, parent: usize, active: bool);
+        }
+        unsafe { giligili_pip_request(id, parent_id, active) };
+    });
+    let clear_files = files.clone();
+    let clear_cache = cache.clone();
+    host.handle("giligili.clearAppData", move |call| {
+        let Ok(files_c) = std::ffi::CString::new(clear_files.to_string_lossy().as_bytes()) else {
+            call.resolve(Value::Bool(false));
+            return;
+        };
+        let Ok(cache_c) = std::ffi::CString::new(clear_cache.to_string_lossy().as_bytes()) else {
+            call.resolve(Value::Bool(false));
+            return;
+        };
+        let id = CLEAR_ID.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut pending = CLEAR_CALLS.lock().unwrap_or_else(|e| e.into_inner());
+            pending.get_or_insert_with(HashMap::new).insert(id, call);
+        }
+        unsafe extern "C" {
+            fn giligili_clear_app_data(id: u64, files: *const c_char, cache: *const c_char);
+        }
+        unsafe { giligili_clear_app_data(id, files_c.as_ptr(), cache_c.as_ptr()) };
+    });
+    host.handle("giligili.saveMedia", move |call| {
+        if TV {
+            call.resolve(json!({"ok": false, "message": "当前设备不支持保存到相册"}));
+            return;
+        }
+        let Some(path) = call.data().get("path").and_then(Value::as_str) else {
+            call.resolve(json!({"ok": false, "message": "导出参数无效"}));
+            return;
+        };
+        let Ok(path_c) = std::ffi::CString::new(path.as_bytes()) else {
+            call.resolve(json!({"ok": false, "message": "导出路径无效"}));
+            return;
+        };
+        let is_video = call
+            .data()
+            .get("video")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let id = SAVE_MEDIA_ID.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut pending = SAVE_MEDIA_CALLS.lock().unwrap_or_else(|e| e.into_inner());
+            pending.get_or_insert_with(HashMap::new).insert(id, call);
+        }
+        unsafe extern "C" {
+            fn giligili_save_media(id: u64, path: *const c_char, is_video: bool);
+        }
+        unsafe { giligili_save_media(id, path_c.as_ptr(), is_video) };
+    });
+    host.handle("giligili.backgroundDownload", |call| {
+        let active = call
+            .data()
+            .get("active")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let waiting = call
+            .data()
+            .get("waitingForWifi")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        unsafe extern "C" {
+            fn giligili_background_download_state(active: bool, waiting_for_wifi: bool);
+        }
+        unsafe { giligili_background_download_state(active, waiting) };
+        call.resolve(Value::Bool(true));
+    });
     host.handle("giligili.finish", |call| call.resolve(Value::Null));
     view.set_ui_scale(UI_SCALE as f32);
     view.set_font_scale(Some(1.0));
     view.register_component("giligili.video", Rc::new(video::make));
     parent.addSubview(view.view());
-    view.run(Root::of::<ui_nsh::App>()
-        .app_id(if TV { "io.github.giligili.tv" } else { "io.github.giligili.ios" })
-        .appearance(Appearance::Dark)
-        .capabilities_json(r#"{
-          "host":["giligili.environment","giligili.getEnvironment","giligili.key","giligili.keyUp","giligili.shortcut","giligili.codecs","giligili.fullscreen","giligili.rotate","giligili.canRotate","giligili.finish","giligili.secure","giligili.exportSettings","giligili.canBack"],
-          "picker":true,
-          "clipboard":true,
-          "webview":{"hosts":[]},
-          "openUrl":{"schemes":["https"]},
-          "network":{"hosts":["hdslb.com","*.hdslb.com"]}
-        }"#));
+    let mut capabilities = json!({
+        "host": [
+            "giligili.environment",
+            "giligili.getEnvironment",
+            "giligili.key",
+            "giligili.keyUp",
+            "giligili.shortcut",
+            "giligili.codecs",
+            "giligili.fullscreen",
+            "giligili.rotate",
+            "giligili.canRotate",
+            "giligili.pip",
+            "giligili.pipMode",
+            "giligili.finish",
+            "giligili.secure",
+            "giligili.exportSettings",
+            "giligili.scanQr",
+            "giligili.saveMedia",
+            "giligili.clearAppData",
+            "giligili.backgroundDownload",
+            "giligili.backgroundDownloadControl",
+            "giligili.canBack"
+        ],
+        "picker": true,
+        "clipboard": true,
+        "notifications": !TV,
+        "webview": {"hosts": []},
+        "openUrl": {"schemes": ["https"]},
+        "network": {"hosts": ["hdslb.com", "*.hdslb.com"]}
+    });
+    if !TV && let Ok(media) = storage::offline::media_root() {
+        capabilities["fs"] = json!({"read": [media]});
+    }
+    let mut links = ui_nsh::incoming_links();
+    if !TV {
+        links.set_schemes(["giligili"]);
+    }
+    view.run(
+        Root::of::<ui_nsh::App>()
+            .app_id(if TV {
+                "io.github.giligili.tv"
+            } else {
+                "io.github.giligili.ios"
+            })
+            .links(links)
+            .appearance(Appearance::Dark)
+            .capabilities_json(&capabilities.to_string()),
+    );
     Box::into_raw(Box::new(view))
+}
+
+/// # Safety
+/// The handle must come from giligili_install and still be owned by GiliGiliController.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn giligili_pip_mode(host: *mut AppView, active: bool) {
+    if host.is_null() {
+        return;
+    }
+    let view = unsafe { &*host };
+    let _ = view.host().send("giligili.pipMode", Value::Bool(active));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn giligili_clear_app_data_result(request: u64, ok: bool) {
+    let call = CLEAR_CALLS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|pending| pending.remove(&request));
+    if let Some(call) = call {
+        call.resolve(Value::Bool(ok));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn giligili_suspend_background_downloads() {
+    ui_nsh::suspend_background_downloads();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn giligili_pip_result(request: u64, ok: bool) {
+    let call = PIP_CALLS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|pending| pending.remove(&request));
+    if let Some(call) = call {
+        call.resolve(Value::Bool(ok));
+    }
+}
+
+/// # Safety
+/// The handle must come from giligili_install and still be owned by GiliGiliController.
+/// The URL string remains valid during this synchronous call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn giligili_open_url(host: *mut AppView, url: *const c_char) {
+    if host.is_null() || url.is_null() {
+        return;
+    }
+    let (view, url) = unsafe { (&*host, CStr::from_ptr(url)) };
+    if let Ok(url) = url.to_str() {
+        view.open_url(url);
+    }
 }
 
 /// # Safety
@@ -216,6 +434,31 @@ pub extern "C" fn giligili_rotate_result(request: u64, ok: bool) {
         .and_then(|pending| pending.remove(&request));
     if let Some(call) = call {
         call.resolve(Value::Bool(ok));
+    }
+}
+
+/// # Safety
+/// `message` must be either null or a valid NUL-terminated UTF-8 string for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn giligili_save_media_result(
+    request: u64,
+    ok: bool,
+    message: *const c_char,
+) {
+    let text = if message.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(message) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let call = SAVE_MEDIA_CALLS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|pending| pending.remove(&request));
+    if let Some(call) = call {
+        call.resolve(json!({"ok": ok, "message": text}));
     }
 }
 

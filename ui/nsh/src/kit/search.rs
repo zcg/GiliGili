@@ -103,13 +103,31 @@ pub fn query_button(
         .items_center()
         .gap(px(tokens::space::XS))
         .px(px(tokens::space::MD))
-        .rounded(px(tokens::radius::PILL))
-        .border(move || px(crate::kit::focus::focus_border_width(ctx.get())))
+        .rounded(px(tokens::radius::SM))
+        .hit_slop(move || {
+            if ctx.get().is_phone() {
+                EdgeInsets {
+                    top: px(6.),
+                    bottom: px(6.),
+                    left: px(2.),
+                    right: px(2.),
+                }
+            } else {
+                EdgeInsets::default()
+            }
+        })
+        .border(move || {
+            px(if shows_focus(ctx.get(), query_focused()) {
+                crate::kit::focus::focus_border_width(ctx.get())
+            } else {
+                1. / pixel_ratio().max(1.)
+            })
+        })
         .border_color(move || {
             if shows_focus(ctx.get(), query_focused()) {
                 tokens::FOCUS_RING.rgba()
             } else {
-                tokens::hairline()
+                tokens::BORDER.rgba()
             }
         })
         .bg(move || {
@@ -165,14 +183,20 @@ pub fn query_field(
             .items_center()
             .gap(px(8.))
             .px(px(10.))
-            .rounded(px(4.))
-            .bg(tokens::BORDER)
-            .border_1()
+            .rounded(px(tokens::radius::SM))
+            .bg(tokens::SURFACE)
+            .border(move || {
+                px(if shows_focus(ctx.get(), focused()) {
+                    crate::kit::focus::focus_border_width(ctx.get())
+                } else {
+                    1. / pixel_ratio().max(1.)
+                })
+            })
             .border_color(move || {
                 (if shows_focus(ctx.get(), focused()) {
                     tokens::FOCUS_RING
                 } else {
-                    tokens::INPUT
+                    tokens::BORDER
                 })
                 .rgba()
             })

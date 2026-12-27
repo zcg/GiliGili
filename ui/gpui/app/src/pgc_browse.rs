@@ -43,7 +43,7 @@ use crate::{
     browse_nav::{BrowseSubpage, FilmTab, PgcCardList as CardList, PgcMode as Mode},
     content::{
         BrowseCardLayout, CardGrid, GridSelection, PaginationTrigger, TitleLayout, adjacent_category,
-        selection_outline,
+        plain_browse_grid, selection_outline,
     },
     navigation::{Route, Subpage, chrome::ToolbarTab},
     shortcuts::GridCommand,
@@ -1337,8 +1337,7 @@ impl MainView {
                         ))
                         .child(self.pgc_card_list(kind, CardList::Recommendations, cards, palette, cx)),
                 ),
-            Mode::Cards(list) => BrowseSections::new()
-                .render()
+            Mode::Cards(list) => plain_browse_grid(self.settings.scale())
                 .child(self.pgc_card_list(kind, list, cards, palette, cx)),
             Mode::Schedule => self.pgc_schedule(page, &state.schedule, cards, palette, cx),
         }
@@ -1423,7 +1422,7 @@ impl MainView {
             AppendPage::Loading { .. } => Some(ui::append_loading(cx).into_any_element()),
             AppendPage::Failed { error, .. } => {
                 let visit = Rc::downgrade(page);
-                let retry = ui::button("pgc-load-cards", "重新加载", false).on_click(cx.listener(
+                let retry = ui::button("pgc-load-cards", "重新加载", empty).on_click(cx.listener(
                     move |view, _, _, cx| {
                         if let Some(page) = view.active_page(&visit) {
                             Self::load_pgc_cards(&page, kind, list, cx);
@@ -1431,7 +1430,7 @@ impl MainView {
                     },
                 ));
                 Some(
-                    ui::notice(palette, "列表加载失败", Some(&error.to_string()))
+                    ui::status(palette, ui::Notice::Error, "列表加载失败", Some(&error.to_string()))
                         .child(retry)
                         .into_any_element(),
                 )
@@ -1488,8 +1487,8 @@ impl MainView {
         };
         if let Read::Failed(error) = status {
             let visit = Rc::downgrade(page);
-            ui::notice(palette, failed, Some(&error.to_string())).child(
-                ui::button("pgc-filter-retry", "重新加载", false).on_click(cx.listener(
+            ui::status(palette, ui::Notice::Error, failed, Some(&error.to_string())).child(
+                ui::button("pgc-filter-retry", "重新加载", true).on_click(cx.listener(
                     move |view, _, _, cx| {
                         if let Some(page) = view.active_page(&visit) {
                             Self::load_pgc_filters(&page, kind, LoadMode::Refresh, cx);
@@ -1639,7 +1638,7 @@ impl MainView {
     ) -> Div {
         let refresh = || {
             let visit = Rc::downgrade(page);
-            ui::button("pgc-refresh-schedule", "刷新时间表", false).on_click(cx.listener(
+            ui::button("pgc-refresh-schedule", "刷新时间表", true).on_click(cx.listener(
                 move |view, _, _, cx| {
                     if let Some(page) = view.active_page(&visit) {
                         Self::load_pgc_schedule(&page, LoadMode::Refresh, cx);
@@ -1650,11 +1649,12 @@ impl MainView {
         let Read::Ready(days) = &state.days.read else {
             let notice = match &state.days.read {
                 Read::Failed(error) => {
-                    ui::notice(palette, "时间表加载失败", Some(&error.to_string())).child(refresh())
+                    ui::status(palette, ui::Notice::Error, "时间表加载失败", Some(&error.to_string()))
+                        .child(refresh())
                 }
                 _ => ui::notice(palette, "正在加载时间表…", None),
             };
-            return BrowseSections::new().render().child(notice);
+            return plain_browse_grid(self.settings.scale()).child(notice);
         };
         let contents = match state.selected_day() {
             Some(day) if !day.cards.is_empty() => cards,

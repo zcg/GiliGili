@@ -31,6 +31,34 @@ use crate::playlist::EndBehavior;
 pub const SEEK_SECONDS: i32 = 5;
 pub const NORMAL_RATE: u16 = 100;
 pub const DEFAULT_RATES: &[u16] = &[50, 75, NORMAL_RATE, 125, 150, 175, 200, 250, 300];
+pub const AUDIO_DELAY_MIN_MS: i32 = -2000;
+pub const AUDIO_DELAY_MAX_MS: i32 = 2000;
+pub const AUDIO_DELAY_STEP_MS: i32 = 25;
+pub const AUDIO_DELAY_COARSE_STEP_MS: i32 = 100;
+
+pub fn clamp_audio_delay_ms(ms: i32) -> i32 {
+    ms.clamp(AUDIO_DELAY_MIN_MS, AUDIO_DELAY_MAX_MS)
+}
+
+pub fn normalize_audio_delay_ms(ms: i32) -> i32 {
+    let clamped = clamp_audio_delay_ms(ms);
+    let half = AUDIO_DELAY_STEP_MS / 2;
+    let snapped = if clamped >= 0 {
+        ((clamped + half) / AUDIO_DELAY_STEP_MS) * AUDIO_DELAY_STEP_MS
+    } else {
+        ((clamped - half) / AUDIO_DELAY_STEP_MS) * AUDIO_DELAY_STEP_MS
+    };
+    clamp_audio_delay_ms(snapped)
+}
+
+pub fn format_audio_delay_ms(ms: i32) -> String {
+    let ms = clamp_audio_delay_ms(ms);
+    if ms > 0 {
+        format!("+{ms} ms")
+    } else {
+        format!("{ms} ms")
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -46,6 +74,46 @@ pub fn step_rate(rates: &[u16], current: u16, direction: Direction) -> Option<u1
         Direction::Forward => rates.iter().find(|&&rate| rate > current),
     }
     .copied()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SubtitleDelay(i16);
+
+impl SubtitleDelay {
+    pub const STEP: Self = Self(100);
+    const LIMIT_MS: i16 = 10_000;
+
+    pub fn step(self, direction: Direction) -> Self {
+        let next = match direction {
+            Direction::Backward => self.0 - Self::STEP.0,
+            Direction::Forward => self.0 + Self::STEP.0,
+        };
+        Self(next.clamp(-Self::LIMIT_MS, Self::LIMIT_MS))
+    }
+
+    pub fn seconds(self) -> f64 {
+        f64::from(self.0) / 1000.
+    }
+
+    fn magnitude(self) -> Duration {
+        Duration::from_millis(u64::from(self.0.unsigned_abs()))
+    }
+
+    pub fn playback_time(self, cue: Duration) -> Duration {
+        if self.0 < 0 {
+            cue.saturating_sub(self.magnitude())
+        } else {
+            cue.saturating_add(self.magnitude())
+        }
+    }
+
+    pub fn subtitle_time(self, playback: Duration) -> Option<Duration> {
+        if self.0 < 0 {
+            playback.checked_add(self.magnitude())
+        } else {
+            playback.checked_sub(self.magnitude())
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -85,16 +153,29 @@ pub enum Command<C = std::convert::Infallible> {
     TogglePause,
     SetPaused(bool),
     Suspend,
-    Resume { paused: bool },
+    Resume {
+        paused: bool,
+    },
     SetSpeed(f64),
     SetVolume(u16),
+    SetAudioDelay(i32),
     SetSegmentMute(bool),
     Video(VideoCommand),
     CaptureFrame(C),
     Rotate(u16),
-    SetSubtitle { file: Option<SubtitleFile>, revision: u64 },
-    SeekTo { position: f64, revision: u64 },
-    Replay { revision: u64 },
+    SetSubtitle {
+        file: Option<SubtitleFile>,
+        delay: SubtitleDelay,
+        revision: u64,
+    },
+    SetSubtitleDelay(SubtitleDelay),
+    SeekTo {
+        position: f64,
+        revision: u64,
+    },
+    Replay {
+        revision: u64,
+    },
 }
 
 pub enum VideoCommand {
@@ -393,6 +474,7 @@ pub struct OutputOptions {
     pub interpolation: Interpolation,
     pub buffer: Buffer,
     pub volume: Volume,
+    pub audio_delay_ms: i32,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -702,5 +784,38 @@ mod rate_tests {
         for invalid in ["4.01", "0.24", "NaN", "1.0", "1.5,broken"] {
             assert!(parse_rates(invalid).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod audio_delay_tests {
+    use super::{
+        AUDIO_DELAY_MAX_MS, AUDIO_DELAY_MIN_MS, AUDIO_DELAY_STEP_MS, clamp_audio_delay_ms,
+        format_audio_delay_ms, normalize_audio_delay_ms,
+    };
+
+    #[test]
+    fn clamps_normalizes_and_formats_audio_delay() {
+        assert_eq!(clamp_audio_delay_ms(0), 0);
+        assert_eq!(clamp_audio_delay_ms(-2500), AUDIO_DELAY_MIN_MS);
+        assert_eq!(clamp_audio_delay_ms(9999), AUDIO_DELAY_MAX_MS);
+        assert_eq!(clamp_audio_delay_ms(i32::MIN), AUDIO_DELAY_MIN_MS);
+        assert_eq!(clamp_audio_delay_ms(i32::MAX), AUDIO_DELAY_MAX_MS);
+
+        assert_eq!(normalize_audio_delay_ms(0), 0);
+        assert_eq!(normalize_audio_delay_ms(12), 0);
+        assert_eq!(normalize_audio_delay_ms(13), AUDIO_DELAY_STEP_MS);
+        assert_eq!(normalize_audio_delay_ms(-12), 0);
+        assert_eq!(normalize_audio_delay_ms(-13), -AUDIO_DELAY_STEP_MS);
+        assert_eq!(normalize_audio_delay_ms(-163), -175);
+        assert_eq!(normalize_audio_delay_ms(163), 175);
+        assert_eq!(normalize_audio_delay_ms(5000), AUDIO_DELAY_MAX_MS);
+        assert_eq!(normalize_audio_delay_ms(-5000), AUDIO_DELAY_MIN_MS);
+
+        assert_eq!(format_audio_delay_ms(0), "0 ms");
+        assert_eq!(format_audio_delay_ms(-150), "-150 ms");
+        assert_eq!(format_audio_delay_ms(200), "+200 ms");
+        assert_eq!(format_audio_delay_ms(3000), "+2000 ms");
+        assert_eq!(format_audio_delay_ms(-3000), "-2000 ms");
     }
 }

@@ -17,11 +17,13 @@ import android.view.WindowInsetsController;
 import android.widget.EditText;
 import io.github.giligili.BuildConfig;
 import io.github.giligili.HostDevice;
+import io.github.giligili.DownloadService;
 import io.github.giligili.VideoSurface;
 import io.github.giligili.VideoCodecs;
 import io.github.giligili.ListeningService;
 import io.github.giligili.WindowRotation;
 import io.github.giligili.CredentialStore;
+import io.github.giligili.MediaExport;
 import io.github.giligili.PlayerPictureInPicture;
 import java.io.File;
 import java.util.HashMap;
@@ -29,9 +31,13 @@ import java.util.Map;
 
 public final class MainActivity extends Activity {
     private static native void prepareStorage(String files, String cache);
-    private record Retained(NshView app, SettingsDocument documents) {}
+    private static native void suspendBackgroundDownloads();
+    private record Retained(NshView app, SettingsDocument documents, QrScanBridge qrScan, VoiceSearchBridge voiceSearch, boolean keyboardNavigation) {}
     private NshView app;
     private SettingsDocument documents;
+    private QrScanBridge qrScan;
+    private VoiceSearchBridge voiceSearch;
+    private boolean keyboardNavigation;
     private boolean fullscreen;
     private WindowRotation rotation;
     private Boolean canRotate;
@@ -57,6 +63,9 @@ public final class MainActivity extends Activity {
         if (retained instanceof Retained previous) {
             app = previous.app();
             documents = previous.documents();
+            qrScan = previous.qrScan();
+            voiceSearch = previous.voiceSearch();
+            keyboardNavigation = previous.keyboardNavigation();
             retainedView = true;
             if (state != null && state.getBoolean("secure")) {
                 getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
@@ -71,6 +80,8 @@ public final class MainActivity extends Activity {
         // A cold restart has no retained player, even with saved window state.
         rotation.release();
         documents = new SettingsDocument();
+        qrScan = new QrScanBridge();
+        voiceSearch = new VoiceSearchBridge();
         app = new NshView(new MutableContextWrapper(this));
         app.useStandaloneLimits();
         app.ownSystemBars();
@@ -80,13 +91,17 @@ public final class MainActivity extends Activity {
         setContentView(app);
         // The engine fixes the local media roots before mounting the Rust UI.
         prepareStorage(getFilesDir().getAbsolutePath(), getCacheDir().getAbsolutePath());
-        if (state == null) receive(getIntent());
+        if (state == null) {
+            app.handleNotificationIntent(getIntent());
+            receive(getIntent());
+        }
         app.runRustApp("nsh");
         if (launchTiming != null) launchTiming.started();
     }
 
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if (app != null) app.handleNotificationIntent(intent);
         receive(intent);
     }
 
@@ -123,10 +138,13 @@ public final class MainActivity extends Activity {
 
     private Map<String, Object> environmentPayload() {
         Map<String, Object> launch = new HashMap<>();
+        Configuration config = getResources().getConfiguration();
+        boolean tv = HostDevice.isTelevision(this);
         launch.put("report_home", launchTiming != null);
         launch.put("secure_storage", CredentialStore.initialize());
-        launch.put("offline", true);
-        launch.put("online_audio", true);
+        launch.put("offline", !tv);
+        launch.put("online_audio", !tv);
+        launch.put("background_download", !tv && DownloadService.supported(this));
         launch.put("system_media", true);
         launch.put("audio_disconnect", true);
         launch.put("playback_tuning", true);
@@ -140,9 +158,10 @@ public final class MainActivity extends Activity {
         launch.put("can_rotate", canRotate);
         launch.put("files", getFilesDir().getAbsolutePath());
         launch.put("cache", getCacheDir().getAbsolutePath());
-        Configuration config = getResources().getConfiguration();
-        boolean tv = HostDevice.isTelevision(this);
         launch.put("tv", tv);
+        launch.put("qr_scan", !tv);
+        launch.put("voice_search", tv && VoiceSearchBridge.isAvailable(this));
+        launch.put("screenshot", !tv);
         launch.put("device_kind", tv ? "android_tv" : "handheld");
         int smallestWidth = config.smallestScreenWidthDp;
         if (!tv && (isInMultiWindowMode() || isInPictureInPictureMode() || smallestWidth <= 0)) {
@@ -158,11 +177,19 @@ public final class MainActivity extends Activity {
         return launch;
     }
 
+    static boolean supportsKeyboardNavigation(boolean tv, int smallestWidthDp) {
+        return tv || smallestWidthDp >= 600;
+    }
+
     private void connect(boolean starting) {
         if (starting) {
             // NshView queues events until the app starts. A retained engine
             // keeps its launch configuration and receives rotation updates.
-            app.send("giligili.environment", environmentPayload());
+            Map<String, Object> launch = environmentPayload();
+            boolean tv = Boolean.TRUE.equals(launch.get("tv"));
+            int smallestWidth = launch.get("smallest_width_dp") instanceof Number n ? n.intValue() : 0;
+            keyboardNavigation = supportsKeyboardNavigation(tv, smallestWidth);
+            app.send("giligili.environment", launch);
         }
         // Always serve pull requests even when reattaching a retained NshView so
         // bootstrap cannot stall if the initial push arrived across a wake/config change.
@@ -174,6 +201,9 @@ public final class MainActivity extends Activity {
             if (launchTiming != null && app != null) launchTiming.visible(this, app, value);
         });
         app.handle("giligili.exportSettings", (value, reply) -> documents.create(this, value, reply));
+        app.handle("giligili.scanQr", (ignored, reply) -> qrScan.start(this, reply));
+        app.handle("giligili.voiceSearch", (value, reply) -> voiceSearch.start(this, value, reply));
+        app.handle("giligili.saveMedia", (value, reply) -> MediaExport.save(getApplication(), value, reply::resolve));
         app.handle("giligili.codecs", (ignored, reply) -> {
             Thread t = new Thread(() -> reply.resolve(VideoCodecs.discover()), "giligili-codecs");
             t.start();
@@ -207,7 +237,53 @@ public final class MainActivity extends Activity {
             reply.resolve(mode != null && (releasing || fullscreen) && rotation.request(mode));
         });
         app.handle("giligili.pip", (value, reply) -> reply.resolve(Boolean.TRUE.equals(value) && pip.request()));
+        app.handle("giligili.backgroundDownload", (value, reply) -> {
+            DownloadService.update(
+                    getApplicationContext(),
+                    DownloadService.Snapshot.fromMap(value),
+                    MainActivity::suspendBackgroundDownloads);
+            reply.resolve(true);
+        });
+        app.handle("giligili.clearAppData", (ignored, reply) -> {
+            File cacheDir = getCacheDir();
+            Thread t = new Thread(() -> {
+                boolean cleared = CredentialStore.clear();
+                clearHostCaches(cacheDir);
+                reply.resolve(cleared);
+            }, "giligili-clear-data");
+            t.start();
+        });
         app.handle("giligili.finish", (ignored, reply) -> finish());
+    }
+
+    private static void clearHostCaches(File cacheDir) {
+        try {
+            android.webkit.CookieManager cookies = android.webkit.CookieManager.getInstance();
+            cookies.removeAllCookies(null);
+            cookies.flush();
+            android.webkit.WebStorage.getInstance().deleteAllData();
+        } catch (RuntimeException | LinkageError ignored) {
+        }
+        if (cacheDir == null) return;
+        File[] children = cacheDir.listFiles();
+        if (children == null) return;
+        for (File child : children) {
+            if ("giligili".equals(child.getName())) continue;
+            deleteRecursively(child);
+        }
+    }
+
+    private static void deleteRecursively(File target) {
+        if (target == null) return;
+        if (target.isDirectory()) {
+            File[] children = target.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    deleteRecursively(child);
+                }
+            }
+        }
+        target.delete();
     }
 
     private void nudgeLaunchFrame(String reason, boolean alwaysNudge) {
@@ -229,8 +305,16 @@ public final class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        DownloadService.onForeground(getApplicationContext());
         if (pip != null) pip.onResumed();
         nudgeLaunchFrame("resume", true);
+    }
+
+    @Override protected void onPause() {
+        if (!isChangingConfigurations() && !isFinishing()) {
+            DownloadService.onBackground(getApplicationContext(), MainActivity::suspendBackgroundDownloads);
+        }
+        super.onPause();
     }
 
     private void updateRotation() {
@@ -283,6 +367,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
+        if (!keyboardNavigation) return super.dispatchKeyEvent(e);
         if (confirmDown != KeyEvent.KEYCODE_UNKNOWN && e.getKeyCode() == confirmDown
                 && e.getAction() == KeyEvent.ACTION_UP) {
             confirmDown = KeyEvent.KEYCODE_UNKNOWN;
@@ -336,6 +421,7 @@ public final class MainActivity extends Activity {
             case KeyEvent.KEYCODE_PAGE_DOWN, KeyEvent.KEYCODE_CHANNEL_DOWN -> "pageDown";
             case KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_BUTTON_B -> "back";
             case KeyEvent.KEYCODE_SEARCH -> "search";
+            case KeyEvent.KEYCODE_VOICE_ASSIST -> "voiceSearch";
             case KeyEvent.KEYCODE_MENU -> "menu";
             default -> null;
         };
@@ -379,11 +465,21 @@ public final class MainActivity extends Activity {
             documents.finish(getApplicationContext().getContentResolver(), result, data);
             return;
         }
+        if (request == QrScanBridge.SCAN_QR) {
+            qrScan.finish(result, data);
+            return;
+        }
+        if (request == VoiceSearchBridge.VOICE_SEARCH) {
+            voiceSearch.finish(result, data);
+            return;
+        }
         super.onActivityResult(request, result, data);
     }
 
     @Override public Object onRetainNonConfigurationInstance() {
-        return app != null && app.canMove() ? new Retained(app, documents) : null;
+        return app != null && app.canMove()
+                ? new Retained(app, documents, qrScan, voiceSearch, keyboardNavigation)
+                : null;
     }
 
     @Override protected void onDestroy() {

@@ -233,7 +233,7 @@ fn menus(state: &Snapshot) -> [Menu; 8] {
         Menu::new("窗口").window_menu().items([
             MenuItem::action("最小化", Command::Minimize),
             MenuItem::action("缩放", Command::Zoom),
-            MenuItem::action("在独立窗口播放", ui_core::actions::DetachPlayer)
+            MenuItem::action(ui_core::actions::DETACH_PLAYER_LABEL, ui_core::actions::DetachPlayer)
                 .disabled(state.playback.is_none()),
             MenuItem::action("窗口置顶", Command::Pin)
                 .checked(state.playback.as_ref().is_some_and(|state| state.controls.pinned))

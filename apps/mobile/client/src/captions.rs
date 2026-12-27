@@ -24,17 +24,42 @@ const MAX_CACHED: usize = 2;
 pub struct Track {
     pub label: String,
     pub automatic: bool,
+    pub local: bool,
 }
 
 impl Track {
     fn new(label: &str, automatic: bool) -> Self {
         let (label, automatic) = app_core::subtitles::track_label(label, automatic);
         let label: String = label.chars().filter(|c| !c.is_control()).take(96).collect();
-        Self { label, automatic }
+        Self {
+            label,
+            automatic,
+            local: false,
+        }
+    }
+
+    pub fn local(label: &str) -> Self {
+        let cleaned: String = label
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(96)
+            .collect();
+        Self {
+            label: if cleaned.is_empty() {
+                "本地字幕".to_owned()
+            } else {
+                cleaned
+            },
+            automatic: false,
+            local: true,
+        }
     }
 
     pub fn title(&self) -> String {
-        if self.automatic
+        if self.local {
+            format!("{}  ·  本地", self.label)
+        } else if self.automatic
             && app_core::subtitles::translated_language(&self.label).is_none()
             && !self.label.to_ascii_uppercase().contains("AI")
         {
@@ -43,6 +68,85 @@ impl Track {
             self.label.clone()
         }
     }
+}
+
+pub const MAX_LOCAL_SUBTITLE_BYTES: usize = 4 * 1024 * 1024;
+
+pub fn parse_local_subtitle(
+    app: &Application,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<(Track, Arc<Transcript>), RequestError> {
+    parse_local_subtitle_with(filename, bytes, |source| app.subtitles().import_bcc(source))
+}
+
+fn parse_local_subtitle_with(
+    filename: &str,
+    bytes: &[u8],
+    import_bcc: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<(Track, Arc<Transcript>), RequestError> {
+    if bytes.is_empty() || bytes.len() > MAX_LOCAL_SUBTITLE_BYTES {
+        return Err(RequestError::Unavailable(
+            "请选择 4 MiB 以内的非空字幕文件。".into(),
+        ));
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| RequestError::Unavailable("字幕文件不是有效的 UTF-8 文本。".into()))?;
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase());
+    let doc = match ext.as_deref() {
+        Some("vtt") => {
+            let parsed = media_core::subtitles::Transcript::parse(
+                text,
+                media_core::subtitles::TranscriptFormat::WebVtt,
+            )
+            .map_err(|_| invalid())?;
+            from_media_transcript(parsed)?
+        }
+        Some("srt") => {
+            let parsed = media_core::subtitles::Transcript::parse(
+                text,
+                media_core::subtitles::TranscriptFormat::Srt,
+            )
+            .map_err(|_| invalid())?;
+            from_media_transcript(parsed)?
+        }
+        Some("ass" | "ssa") => {
+            let parsed = media_core::subtitles::Transcript::parse(
+                text,
+                media_core::subtitles::TranscriptFormat::SubStation,
+            )
+            .map_err(|_| invalid())?;
+            from_media_transcript(parsed)?
+        }
+        Some("json" | "bcc" | "subtitle") => {
+            let vtt = import_bcc(text).map_err(|_| invalid())?;
+            let parsed = media_core::subtitles::Transcript::parse(
+                &vtt,
+                media_core::subtitles::TranscriptFormat::WebVtt,
+            )
+            .map_err(|_| invalid())?;
+            from_media_transcript(parsed)?
+        }
+        _ => {
+            return Err(RequestError::Unavailable(
+                "请选择 VTT、SRT、ASS、SSA 或哔哩哔哩 JSON 字幕。".into(),
+            ));
+        }
+    };
+    Ok((Track::local(filename), Arc::new(doc)))
+}
+
+fn from_media_transcript(
+    transcript: media_core::subtitles::Transcript,
+) -> Result<Transcript, RequestError> {
+    Transcript::new(
+        transcript
+            .into_cues()
+            .into_iter()
+            .map(media_core::subtitles::Cue::into_parts),
+    )
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -233,6 +337,7 @@ mod tests {
                     settings: crate::comments::Comments::default(),
                     cloud: None,
                     fullscreen: false,
+                    advanced: true,
                     offset_ms: 0,
                     caption_scale: 120,
                     caption_style: crate::preferences::subtitles::CaptionStyle {
@@ -299,5 +404,46 @@ mod tests {
             secondary: None,
         };
         assert_eq!(off.resolve(&tracks, policy, true), None);
+    }
+
+    #[test]
+    fn parses_local_vtt_srt_ass_and_bcc_subtitles_and_rejects_invalid_inputs() {
+        let (track, vtt) = parse_local_subtitle_with(
+            "demo.vtt",
+            b"WEBVTT\n\n00:00:01.000 --> 00:00:03.500\nHello VTT\n",
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert!(track.local);
+        assert_eq!(track.title(), "demo.vtt  ·  本地");
+        assert_eq!(vtt.lines().len(), 1);
+        assert_eq!(vtt.lines()[0].text, "Hello VTT");
+
+        let (_, srt) = parse_local_subtitle_with(
+            "demo.srt",
+            b"1\n00:00:02,000 --> 00:00:04,000\nHello SRT\n",
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(srt.lines()[0].start_ms, 2000);
+        assert_eq!(srt.lines()[0].text, "Hello SRT");
+
+        let ass_src = "[Script Info]\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:05.00,0:00:08.50,Default,,0,0,0,,{\\b1}Hello ASS\\NLine2\n";
+        let (_, ass) =
+            parse_local_subtitle_with("demo.ass", ass_src.as_bytes(), |_| unreachable!()).unwrap();
+        assert_eq!(ass.lines()[0].start_ms, 5000);
+        assert_eq!(ass.lines()[0].text, "Hello ASS\nLine2");
+
+        let (_, bcc) = parse_local_subtitle_with(
+            "demo.json",
+            br#"{"body":[{"from":1.0,"to":2.5,"content":"BCC line"}]}"#,
+            |_| Ok("WEBVTT\n\n00:00:01.000 --> 00:00:02.500\nBCC line\n".into()),
+        )
+        .unwrap();
+        assert_eq!(bcc.lines()[0].text, "BCC line");
+
+        assert!(parse_local_subtitle_with("demo.txt", b"hello", |_| unreachable!()).is_err());
+        assert!(parse_local_subtitle_with("demo.srt", b"", |_| unreachable!()).is_err());
+        assert!(parse_local_subtitle_with("demo.srt", &[0xff, 0xfe], |_| unreachable!()).is_err());
     }
 }

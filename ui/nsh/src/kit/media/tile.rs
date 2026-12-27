@@ -80,9 +80,9 @@ impl VideoTile {
                         .items_center()
                         .gap(px(4.))
                         .px(px(6.))
-                        .rounded(px(12.))
+                        .rounded(px(tokens::radius::XS))
                         .bg(rgb(0x101318).opacity(0.76))
-                        .child(view().size(px(5.)).rounded(px(3.)).bg(rgb(0xff797d)))
+                        .child(view().size(px(5.)).rounded_full().bg(rgb(0xff797d)))
                 } else {
                     base.px(px(5.))
                         .rounded(px(4.))
@@ -289,7 +289,6 @@ impl VideoTile {
     ) -> View {
         let geo = self.metrics;
         let data = self.cover.data;
-        let line = move || geo.get().title * design::TITLE_LINE / design::CARD_TITLE;
         let meta_height = move || design::METADATA_HEIGHT * geo.get().scale;
         let menu = move || {
             if state.get().has_menu {
@@ -346,7 +345,7 @@ impl VideoTile {
             move || data.get().title.clone(),
             move || ui_nsh_widgets::TitleMetrics {
                 size: geo.get().title,
-                line_height: line(),
+                line_height: geo.get().title_line(),
                 single_line: state.get().single_line,
             },
             FontWeight(design::CARD_WEIGHT),

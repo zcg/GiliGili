@@ -73,6 +73,18 @@ fn dynamic_range_needs_reported_color_metadata() {
 }
 
 #[test]
+fn source_fps_falls_back_to_container_fps() {
+    assert_eq!(source_fps(Some(23.976), Some(24.)), Some(23.976));
+    assert_eq!(source_fps(None, Some(59.94)), Some(59.94));
+    assert_eq!(source_fps(Some(0.), Some(50.)), Some(50.));
+    assert_eq!(source_fps(Some(-1.), Some(25.)), Some(25.));
+    assert_eq!(source_fps(Some(f64::NAN), Some(60.)), Some(60.));
+    assert_eq!(source_fps(Some(f64::INFINITY), Some(30.)), Some(30.));
+    assert_eq!(source_fps(None, None), None);
+    assert_eq!(source_fps(Some(0.), Some(f64::NAN)), None);
+}
+
+#[test]
 fn profiling_separates_submission_from_delivery_and_resets_between_streams() {
     let mut measurements = Measurements::default();
     let start = Instant::now();

@@ -3,39 +3,86 @@ use std::ffi::{CStr, CString, c_char};
 
 pub(super) struct Target(i64);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Runtime {
+    pub audio_only: bool,
+    pub hardware: DecodeMode,
+}
+
 impl Target {
+    pub(super) fn runtime(&self, request: &Request) -> Runtime {
+        Runtime {
+            audio_only: request.audio_only || self.0 == 0,
+            hardware: request.hardware,
+        }
+    }
+
     pub(super) fn configure(
         &self,
         init: &libmpv2::MpvInitializer,
-        _: &Request,
+        request: &Request,
     ) -> libmpv2::Result<()> {
+        if request.audio_only || self.0 == 0 {
+            return init.set_option("vid", "no");
+        }
         init.set_option("wid", self.0)?;
         init.set_option("vo", "gpu-next")?;
         init.set_option("gpu-api", "vulkan")?;
         init.set_option("gpu-context", "moltenvk")?;
         init.set_option("keepaspect", false)?;
-        init.set_option("hwdec", "videotoolbox")?;
-        init.set_option("hwdec-codecs", "all")
+        match request.hardware {
+            DecodeMode::Software => {
+                init.set_option("hwdec", "no")?;
+            }
+            DecodeMode::Compatible => {
+                init.set_option("hwdec", "videotoolbox-copy")?;
+                init.set_option("hwdec-codecs", "all")?;
+            }
+            DecodeMode::Auto => {
+                init.set_option("hwdec", "videotoolbox")?;
+                init.set_option("hwdec-codecs", "all")?;
+            }
+        }
+        if request.hdr.enabled() {
+            set_optional(init, "target-colorspace-hint", "yes")?;
+        }
+        Ok(())
     }
 }
 
-pub(super) fn validate(mpv: &Mpv) -> Result<(), String> {
+pub(super) fn validate(mpv: &Mpv, runtime: &Runtime) -> Result<(), String> {
+    if runtime.audio_only {
+        return Ok(());
+    }
     if mpv.get_property::<String>("current-vo").as_deref() != Ok("gpu-next") {
         return Err("Metal video output unavailable".into());
+    }
+    if runtime.hardware == DecodeMode::Software {
+        let hwdec = mpv
+            .get_property::<String>("hwdec-current")
+            .unwrap_or_default();
+        if !matches!(hwdec.as_str(), "" | "no") {
+            return Err("software decoder unavailable".into());
+        }
     }
     Ok(())
 }
 
+pub(super) fn resize(_: &Mpv, _: &Runtime, _: u32, _: u32) {}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn giligili_mpv_open(layer: i64, request: *const c_char) -> i64 {
-    if layer == 0 || request.is_null() {
+    if request.is_null() {
         return 0;
     }
     let bytes = unsafe { CStr::from_ptr(request) }.to_bytes();
     let Ok(request) = serde_json::from_slice::<Request>(bytes) else {
         return 0;
     };
-    open(Target(layer), request)
+    if !request.audio_only && layer == 0 {
+        return 0;
+    }
+    open(Target(if request.audio_only { 0 } else { layer }), request)
 }
 
 #[unsafe(no_mangle)]

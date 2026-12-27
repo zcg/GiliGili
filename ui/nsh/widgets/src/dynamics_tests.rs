@@ -3,7 +3,9 @@ use crate::{
     rich_text::Run,
     test_support::{has_text as shows, node},
 };
-use nsh_core::{ApproxTextEngine, Core, EventKind, EventPayload, element::Root, prelude::*};
+use nsh_core::{
+    ApproxTextEngine, Core, EventKind, EventPayload, MountItem, element::Root, prelude::*,
+};
 
 #[component]
 fn Family() -> impl IntoElement {
@@ -136,5 +138,86 @@ fn forwarded_media_links_bubbles_notices_and_author_actions() -> Result<(), Stri
         );
         assert!(shows(&core.commit().ok_or(id)?, want), "{id}");
     }
+    Ok(())
+}
+
+#[component]
+fn DmSystemAndComposer() -> impl IntoElement {
+    let draft = signal(String::new());
+    let busy = signal(false);
+    let sent = signal(String::new());
+    let send = move |s: &'static str| sent.set(s.into());
+    view()
+        .w_full()
+        .child(text(move || sent.get()))
+        .child(
+            m::Bubble {
+                outgoing: true,
+                system: true,
+                timestamp: Some("12-27 12:29".into()),
+                body: vec![
+                    Run::Plain("对方主动回复或关注你前，最多发送1条消息".into()),
+                    Run::link("了解更多", "help"),
+                ],
+                ..Default::default()
+            }
+            .render(|| 360., 14., send),
+        )
+        .child(m::composer(draft, busy, move || send("submit")))
+}
+
+#[test]
+fn dm_system_notice_centers_without_outgoing_bubble_and_composer_pads_vertically()
+-> Result<(), String> {
+    let mut core = Core::new(
+        ApproxTextEngine,
+        Size {
+            width: px(360.),
+            height: px(600.),
+        },
+    );
+    core.mount_root(&Root::of::<DmSystemAndComposer>());
+    let batch = core.commit().ok_or("mount")?;
+    let notice = node(&batch, "chat-system-notice").ok_or("chat-system-notice")?;
+    assert!(node(&batch, "chat-bubble-outgoing").is_none());
+    assert!(node(&batch, "chat-bubble-incoming").is_none());
+    assert!(shows(
+        &batch,
+        "对方主动回复或关注你前，最多发送1条消息了解更多"
+    ));
+    let notice_frame = batch
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Frame { id, frame } if *id == notice => Some(*frame),
+            _ => None,
+        })
+        .ok_or("notice frame")?;
+    assert!((notice_frame.size.width.0 - 360.).abs() <= 1.);
+    let input = node(&batch, "message-input").ok_or("message-input")?;
+    let input_frame = batch
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Frame { id, frame } if *id == input => Some(*frame),
+            _ => None,
+        })
+        .ok_or("input frame")?;
+    assert!(input_frame.size.height.0 >= 38.);
+    let input_content = batch
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::InputContent { id, content } if *id == input => Some(*content),
+            _ => None,
+        })
+        .ok_or("message-input content bounds")?;
+    let top_inset = input_content.origin.y.0;
+    let bottom_inset =
+        input_frame.size.height.0 - (input_content.origin.y.0 + input_content.size.height.0);
+    assert!(
+        top_inset >= 8.5 && bottom_inset >= 8.5 && (top_inset - bottom_inset).abs() <= 1.,
+        "message-input should center text vertically (top={top_inset}, bottom={bottom_inset})"
+    );
     Ok(())
 }

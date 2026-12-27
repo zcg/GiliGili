@@ -1,3 +1,4 @@
+pub mod authorize;
 pub mod native;
 
 use std::{fmt, time::Instant};
@@ -92,6 +93,10 @@ impl std::error::Error for AuthError {}
 
 pub trait Authentication {
     fn native_login(&self) -> Option<&dyn native::NativeLogin> {
+        None
+    }
+
+    fn device_authorization(&self) -> Option<&dyn authorize::DeviceAuthorization> {
         None
     }
 

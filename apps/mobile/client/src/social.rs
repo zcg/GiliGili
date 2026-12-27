@@ -3,21 +3,28 @@
 use std::{
     collections::HashSet,
     fmt,
+    io::Write,
     num::{NonZeroU32, NonZeroU64},
+    sync::Arc,
     time::Duration,
 };
 
 use app_core::{
     Application, RequestError,
     accounts::{Identity, Purpose},
-    dynamics::{self, FeedItem, FeedPage, Person, Source, Stats, TopicSort},
+    comments::Picture,
+    dynamics::{
+        self, Access, CommentMode, Draft, DynamicAction, DynamicId, FeedItem, FeedPage,
+        OTHER_REPORT_REASON, Person, Post, Reservation, ReservationControl, ReservationUpdate,
+        Segment, Source, Stats, Topic, TopicAction, TopicSort, Vote,
+    },
     links::PageLink,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::{
-    article::{self, social_card},
+    article::{self, social_card, video_card},
     catalog::{Card, Cursor, Loaded, Page, Target, image_source},
 };
 
@@ -36,6 +43,13 @@ pub struct PostPreview {
     pub stats: Stats,
     pub commercial: bool,
     pub folded: Option<String>,
+    pub pinned: bool,
+    pub private: bool,
+    pub owned: bool,
+    pub topic: Option<Topic>,
+    pub vote: Option<(NonZeroU64, Option<String>)>,
+    pub reservation: Option<Reservation>,
+    pub post: Option<Arc<Post>>,
 }
 
 #[derive(Clone)]
@@ -140,7 +154,11 @@ impl Link {
             Self::Topic(id) => Stream::Topic { id, sort: None },
             Self::Following(id) => Stream::Following(id),
         };
-        Query { stream, title }
+        Query {
+            stream,
+            title,
+            video_only: false,
+        }
     }
 }
 
@@ -231,6 +249,7 @@ impl Stream {
 pub struct Query {
     pub stream: Stream,
     pub title: String,
+    pub video_only: bool,
 }
 
 impl From<Stream> for Query {
@@ -238,11 +257,27 @@ impl From<Stream> for Query {
         Self {
             stream,
             title: String::new(),
+            video_only: false,
         }
     }
 }
 
 impl Query {
+    pub fn video_timeline() -> Self {
+        Self {
+            stream: Stream::Timeline(Filter::Video),
+            title: String::new(),
+            video_only: true,
+        }
+    }
+
+    pub fn followed_videos(uid: NonZeroU64, title: String) -> Self {
+        Self {
+            stream: Stream::Following(uid),
+            title,
+            video_only: true,
+        }
+    }
     pub fn topics(keyword: &str) -> Self {
         let keyword = keyword
             .trim()
@@ -310,10 +345,15 @@ impl Order {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct Heading {
+    pub id: NonZeroU64,
     pub title: String,
     pub description: String,
     pub likes: u64,
+    pub liked: bool,
+    pub favorite: bool,
+    pub signed_in: bool,
 }
 
 pub fn topic(app: &Application, id: NonZeroU64) -> Result<Heading, RequestError> {
@@ -326,6 +366,7 @@ pub fn topic(app: &Application, id: NonZeroU64) -> Result<Heading, RequestError>
         account.uid.map_or(Identity::Guest, Identity::Saved),
     )?;
     Ok(Heading {
+        id: detail.topic.id,
         title: detail
             .topic
             .name
@@ -336,7 +377,348 @@ pub fn topic(app: &Application, id: NonZeroU64) -> Result<Heading, RequestError>
             .collect(),
         description: detail.description.trim().chars().take(2048).collect(),
         likes: detail.likes,
+        liked: detail.liked,
+        favorite: detail.favorite,
+        signed_in: account.uid.is_some(),
     })
+}
+
+pub fn topic_report_url(id: NonZeroU64, name: &str) -> Url {
+    dynamics::topic_report_url(&Topic {
+        id,
+        name: name.trim().trim_matches('#').to_owned(),
+    })
+}
+
+pub fn topic_action(
+    app: &Application,
+    id: NonZeroU64,
+    action: TopicAction,
+) -> Result<(), RequestError> {
+    let (session, buvid) = app.selected_session(Purpose::Main)?;
+    let session = session.ok_or_else(|| RequestError::SignIn("登录主账号后可操作话题。".into()))?;
+    let cookie = session.cookie_header(buvid.as_ref());
+    app.dynamic_write()
+        .dynamic_topic_action(&session, &cookie, id, action)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReactionKind {
+    Likes,
+    Reposts,
+}
+
+impl ReactionKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Likes => "点赞",
+            Self::Reposts => "转发",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReactionItem {
+    pub person: Person,
+    pub action: String,
+    pub post: Option<DynamicId>,
+    pub text: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReactionPage {
+    pub items: Vec<ReactionItem>,
+    pub next: Option<String>,
+}
+
+fn sanitize_reactions(
+    page: dynamics::Page<dynamics::Reaction>,
+    filter: Option<ReactionKind>,
+    offset: Option<&str>,
+) -> ReactionPage {
+    let items = page
+        .items
+        .into_iter()
+        .filter(|row| match filter {
+            None => true,
+            Some(ReactionKind::Likes) => row.action.contains('赞'),
+            Some(ReactionKind::Reposts) => row.post.is_some() || row.action.contains("转发"),
+        })
+        .take(100)
+        .map(|row| ReactionItem {
+            person: Person {
+                id: row.person.id,
+                name: row.person.name.trim().chars().take(128).collect(),
+                avatar: row.person.avatar.as_deref().and_then(image_source),
+            },
+            action: row.action.trim().chars().take(64).collect(),
+            post: row.post,
+            text: row
+                .text
+                .map(|s| s.trim().chars().take(512).collect::<String>())
+                .filter(|s| !s.is_empty()),
+        })
+        .collect();
+    let next = page
+        .next
+        .filter(|s| !s.is_empty() && s.len() <= 8192 && Some(s.as_str()) != offset);
+    ReactionPage { items, next }
+}
+
+pub fn reactions(
+    app: &Application,
+    id: DynamicId,
+    kind: ReactionKind,
+    offset: Option<&str>,
+) -> Result<ReactionPage, RequestError> {
+    if let Some(cursor) = offset
+        && (cursor.is_empty() || cursor.len() > 8192)
+    {
+        return Err(invalid());
+    }
+    let (session, buvid) = app.selected_session(Purpose::Main)?;
+    let identity = session
+        .as_ref()
+        .map_or(Identity::Guest, |s| Identity::Saved(s.account().mid));
+    let cookie = session.as_ref().map(|s| s.cookie_header(buvid.as_ref()));
+    let access_key = session
+        .as_ref()
+        .and_then(|s| s.access_key())
+        .map(str::to_owned);
+    let (page, filter) = if let Some(key) = access_key.as_deref() {
+        let page = match kind {
+            ReactionKind::Likes => app
+                .dynamic_reactions()
+                .dynamic_likes(id, offset, Some(key))?,
+            ReactionKind::Reposts => {
+                app.dynamic_reactions()
+                    .dynamic_reposts(id, offset, Some(key))?
+            }
+        };
+        (page, None)
+    } else {
+        let page = app
+            .dynamic_feed()
+            .dynamic_reactions(id, offset, cookie.as_ref())?;
+        (page, Some(kind))
+    };
+    app.verify_reader(Purpose::Main, identity)?;
+    Ok(sanitize_reactions(page, filter, offset))
+}
+
+pub fn vote(app: &Application, id: NonZeroU64) -> Result<Vote, RequestError> {
+    let account = app.playback_account_for(Purpose::Main)?;
+    let identity = account.uid.map_or(Identity::Guest, Identity::Saved);
+    let mut vote = app
+        .dynamic_feed()
+        .dynamic_vote(id, account.cookie.as_ref())?;
+    app.verify_reader(Purpose::Main, identity)?;
+    vote.title = vote.title.trim().chars().take(128).collect();
+    for option in &mut vote.options {
+        option.text = option.text.trim().chars().take(128).collect();
+        option.image = option.image.as_deref().and_then(image_source);
+    }
+    Ok(vote)
+}
+
+pub fn vote_ended(vote: &Vote, now: i64) -> bool {
+    vote.ends_at.is_some_and(|end| end <= now)
+}
+
+pub fn is_vote_ended(vote: &Vote) -> bool {
+    vote_ended(vote, chrono::Utc::now().timestamp())
+}
+
+pub fn format_vote_deadline(ends_at: i64) -> Option<String> {
+    chrono::DateTime::from_timestamp(ends_at, 0).map(|end| {
+        format!(
+            "截止 {}",
+            end.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")
+        )
+    })
+}
+
+pub fn cast_vote(
+    app: &Application,
+    post: DynamicId,
+    vote: NonZeroU64,
+    choices: Vec<NonZeroU64>,
+) -> Result<(), RequestError> {
+    let mut unique = Vec::with_capacity(choices.len());
+    for id in choices {
+        if !unique.contains(&id) {
+            unique.push(id);
+        }
+    }
+    if unique.is_empty() {
+        return Err(RequestError::Unavailable("请至少选择一个投票选项。".into()));
+    }
+    let (session, buvid) = app.selected_session(Purpose::Main)?;
+    let session = session.ok_or_else(|| RequestError::SignIn("登录主账号后可参与投票。".into()))?;
+    let cookie = session.cookie_header(buvid.as_ref());
+    app.dynamic_attachments()
+        .cast_dynamic_vote(&session, &cookie, post, vote, unique)
+}
+
+pub fn toggle_reservation(
+    app: &Application,
+    post: DynamicId,
+    reservation: &Reservation,
+) -> Result<ReservationUpdate, RequestError> {
+    if !matches!(reservation.control, ReservationControl::Toggle(_)) {
+        return Err(RequestError::Unavailable("当前预约不可操作。".into()));
+    }
+    let (session, buvid) = app.selected_session(Purpose::Main)?;
+    let session = session.ok_or_else(|| RequestError::SignIn("登录主账号后可预约直播。".into()))?;
+    let cookie = session.cookie_header(buvid.as_ref());
+    app.dynamic_attachments()
+        .click_dynamic_reservation(&session, &cookie, post, reservation)
+}
+
+pub fn apply_reservation_update(reservation: &mut Reservation, update: &ReservationUpdate) {
+    if let ReservationControl::Toggle(toggle) = &mut reservation.control {
+        toggle.status = update.status;
+    }
+    if let Some(total) = update.total {
+        reservation.total = Some(total);
+    }
+    if let Some(participation) = &update.participation {
+        reservation.participation = Some(participation.clone());
+    }
+}
+
+const MAX_UPLOAD_PICTURE_BYTES: usize = 20 * 1024 * 1024;
+
+pub fn validate_upload_picture(bytes: &[u8]) -> Result<&'static str, RequestError> {
+    if bytes.is_empty() {
+        return Err(RequestError::Unavailable("图片文件为空。".into()));
+    }
+    if bytes.len() > MAX_UPLOAD_PICTURE_BYTES {
+        return Err(RequestError::Unavailable(
+            "单张图片大小不能超过 20 MiB。".into(),
+        ));
+    }
+    let format = image::guess_format(bytes)
+        .map_err(|_| RequestError::Unavailable("仅支持 PNG、JPG、GIF 或 WebP 图片。".into()))?;
+    let ext = match format {
+        image::ImageFormat::Png => ".png",
+        image::ImageFormat::Jpeg => ".jpg",
+        image::ImageFormat::Gif => ".gif",
+        image::ImageFormat::WebP => ".webp",
+        _ => {
+            return Err(RequestError::Unavailable(
+                "仅支持 PNG、JPG、GIF 或 WebP 图片。".into(),
+            ));
+        }
+    };
+    Ok(ext)
+}
+
+pub fn upload_picture_bytes(app: &Application, bytes: &[u8]) -> Result<Picture, RequestError> {
+    let ext = validate_upload_picture(bytes)?;
+    let (session, buvid) = app.selected_session(Purpose::Main)?;
+    let session = session.ok_or_else(|| RequestError::SignIn("登录主账号后可上传图片。".into()))?;
+    let cookie = session.cookie_header(buvid.as_ref());
+    let dir = storage::offline::media_root()
+        .ok()
+        .and_then(|media| {
+            media
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|d| d.join("upload-tmp"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let mut temp = tempfile::Builder::new()
+        .prefix("giligili-dyn-")
+        .suffix(ext)
+        .tempfile_in(&dir)
+        .map_err(|error| RequestError::Unavailable(format!("无法准备上传图片：{error}")))?;
+    temp.as_file_mut()
+        .write_all(bytes)
+        .map_err(|error| RequestError::Unavailable(format!("无法写入临时图片：{error}")))?;
+    app.dynamic_write()
+        .upload_dynamic_picture(&session, &cookie, temp.path())
+}
+
+pub fn build_draft(
+    title: &str,
+    text: &str,
+    pictures: Vec<Picture>,
+    topic: Option<Topic>,
+    access: Access,
+    comments: CommentMode,
+    repost: Option<DynamicId>,
+) -> Result<Draft, RequestError> {
+    let body = if text.is_empty() {
+        Vec::new()
+    } else {
+        vec![Segment::Text(text.to_owned())]
+    };
+    let draft = Draft {
+        title: title.trim().to_owned(),
+        body,
+        pictures,
+        topic,
+        access,
+        comments,
+        scheduled_at: None,
+        vote: None,
+        reservation: None,
+        repost,
+    };
+    draft.validate()?;
+    Ok(draft)
+}
+
+pub fn publish(app: &Application, draft: Draft) -> Result<Option<DynamicId>, RequestError> {
+    draft.validate()?;
+    let (session, buvid) = app.selected_session(Purpose::Main)?;
+    let session = session.ok_or_else(|| RequestError::SignIn("登录主账号后可发布动态。".into()))?;
+    let cookie = session.cookie_header(buvid.as_ref());
+    app.dynamic_write()
+        .publish_dynamic(&session, &cookie, draft)
+}
+
+pub fn edit(app: &Application, id: DynamicId, draft: Draft) -> Result<(), RequestError> {
+    draft.validate()?;
+    let (session, buvid) = app.selected_session(Purpose::Main)?;
+    let session = session.ok_or_else(|| RequestError::SignIn("登录主账号后可编辑动态。".into()))?;
+    let cookie = session.cookie_header(buvid.as_ref());
+    app.dynamic_write()
+        .edit_dynamic(&session, &cookie, id, draft)
+}
+
+pub fn search_topics(app: &Application, keyword: Option<&str>) -> Result<Vec<Topic>, RequestError> {
+    let keyword = keyword
+        .map(|s| s.trim().trim_matches('#').trim())
+        .filter(|s| !s.is_empty());
+    let account = app.playback_account_for(Purpose::Main)?;
+    let identity = account.uid.map_or(Identity::Guest, Identity::Saved);
+    let topics = app
+        .dynamic_feed()
+        .dynamic_topics(keyword, account.cookie.as_ref())?;
+    app.verify_reader(Purpose::Main, identity)?;
+    Ok(topics.into_iter().take(40).collect())
+}
+
+pub fn validate_action(action: &DynamicAction) -> Result<(), RequestError> {
+    if let DynamicAction::Report { reason, detail, .. } = action
+        && *reason == OTHER_REPORT_REASON
+        && detail.trim().is_empty()
+    {
+        return Err(RequestError::Unavailable("请填写举报说明。".into()));
+    }
+    Ok(())
+}
+
+pub fn action(app: &Application, id: DynamicId, action: DynamicAction) -> Result<(), RequestError> {
+    validate_action(&action)?;
+    let (session, buvid) = app.selected_session(Purpose::Main)?;
+    let session = session.ok_or_else(|| RequestError::SignIn("登录主账号后可操作动态。".into()))?;
+    let cookie = session.cookie_header(buvid.as_ref());
+    app.dynamic_write()
+        .dynamic_action(&session, &cookie, id, action)
 }
 
 fn invalid() -> RequestError {
@@ -461,7 +843,13 @@ pub fn load(
                             FeedItem::Post(mut post) => {
                                 if filters.allows(&post, &|id| blocked.contains_key(&id)) {
                                     apply_cards(filters, &mut post);
-                                    items.push(social_card(*post, identity));
+                                    if query.video_only {
+                                        if let Some(card) = video_card(*post) {
+                                            items.push(card);
+                                        }
+                                    } else {
+                                        items.push(social_card(*post, identity));
+                                    }
                                 }
                             }
                             FeedItem::Folded(_) => order.folded = true,
@@ -495,6 +883,7 @@ pub fn load(
     Ok(Loaded {
         bios: Default::default(),
         favorite_ids: Default::default(),
+        watch_later_aids: Default::default(),
         issue: None,
         weekly_issues: Vec::new(),
         page: Page { items, next },
@@ -593,5 +982,139 @@ mod tests {
         assert!(parse("https://www.bilibili.com/v/topic/detail?topic_id=0").is_none());
         assert!(parse("https://user@www.bilibili.com/v/topic/detail?topic_id=3").is_none());
         assert!(parse("https://example.test/v/topic/detail?topic_id=3").is_none());
+    }
+
+    #[test]
+    fn reactions_sanitize_filter_and_guard_cursors() {
+        let raw = dynamics::Page {
+            items: vec![
+                dynamics::Reaction {
+                    person: Person {
+                        id: NonZeroU64::MIN,
+                        name: "  点赞用户  ".into(),
+                        avatar: Some("https://i0.hdslb.com/a.jpg".into()),
+                    },
+                    action: "赞了".into(),
+                    post: None,
+                    text: None,
+                },
+                dynamics::Reaction {
+                    person: Person {
+                        id: NonZeroU64::new(2).unwrap(),
+                        name: "转发用户".into(),
+                        avatar: Some("https://evil.invalid/a.jpg".into()),
+                    },
+                    action: "转发了".into(),
+                    post: Some(DynamicId(NonZeroU64::new(9).unwrap())),
+                    text: Some("  好耶  ".into()),
+                },
+            ],
+            next: Some("next-cursor".into()),
+        };
+        let likes = sanitize_reactions(raw.clone(), Some(ReactionKind::Likes), None);
+        assert_eq!(likes.items.len(), 1);
+        assert_eq!(likes.items[0].person.name, "点赞用户");
+        assert!(likes.items[0].person.avatar.is_some());
+        assert_eq!(likes.next.as_deref(), Some("next-cursor"));
+
+        let reposts = sanitize_reactions(
+            raw.clone(),
+            Some(ReactionKind::Reposts),
+            Some("next-cursor"),
+        );
+        assert_eq!(reposts.items.len(), 1);
+        assert!(reposts.items[0].person.avatar.is_none());
+        assert_eq!(reposts.items[0].text.as_deref(), Some("好耶"));
+        assert!(reposts.next.is_none());
+    }
+
+    #[test]
+    fn draft_report_vote_and_reservation_helpers_enforce_rules() {
+        assert!(
+            build_draft(
+                "",
+                "   ",
+                vec![],
+                None,
+                Access::Public,
+                CommentMode::Open,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            build_draft(
+                "",
+                "",
+                vec![],
+                None,
+                Access::Public,
+                CommentMode::Open,
+                Some(DynamicId(NonZeroU64::MIN))
+            )
+            .is_ok()
+        );
+        assert!(
+            build_draft(
+                &"标".repeat(dynamics::TITLE_LIMIT + 1),
+                "正文",
+                vec![],
+                None,
+                Access::Public,
+                CommentMode::Open,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            validate_action(&DynamicAction::Report {
+                author: NonZeroU64::MIN,
+                reason: OTHER_REPORT_REASON,
+                detail: "   ".into(),
+            })
+            .is_err()
+        );
+        assert!(
+            validate_action(&DynamicAction::Report {
+                author: NonZeroU64::MIN,
+                reason: OTHER_REPORT_REASON,
+                detail: "包含违规外链".into(),
+            })
+            .is_ok()
+        );
+        assert!(validate_upload_picture(&[]).is_err());
+        assert!(validate_upload_picture(b"not-an-image").is_err());
+
+        let mut reservation = Reservation {
+            id: NonZeroU64::MIN,
+            title: "晚间直播".into(),
+            time: Some("今晚 20:00".into()),
+            participation: Some("100 人预约".into()),
+            total: Some(100),
+            control: ReservationControl::Toggle(dynamics::ReservationToggle {
+                status: 0,
+                checked_status: 1,
+                check_label: "已预约".into(),
+                uncheck_label: "预约".into(),
+            }),
+        };
+        apply_reservation_update(
+            &mut reservation,
+            &ReservationUpdate {
+                status: 1,
+                total: Some(101),
+                participation: Some("101 人预约".into()),
+            },
+        );
+        assert_eq!(reservation.total, Some(101));
+        assert_eq!(reservation.participation.as_deref(), Some("101 人预约"));
+        assert!(matches!(
+            reservation.control,
+            ReservationControl::Toggle(ref t) if t.reserved()
+        ));
+
+        let url = topic_report_url(NonZeroU64::new(77).unwrap(), "#测试话题#");
+        assert!(url.as_str().contains("topic_id=77"));
+        assert!(url.as_str().contains("topic-report"));
     }
 }

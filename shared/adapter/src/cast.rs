@@ -49,6 +49,22 @@ impl Receiver for dlna::Device {
 }
 
 impl ReceiverPlayback for dlna::Session {
+    fn play(&self) -> Result<(), String> {
+        dlna::Session::play_resume(self)
+    }
+
+    fn pause(&self) -> Result<(), String> {
+        dlna::Session::pause(self)
+    }
+
+    fn seek(&self, position: f64) -> Result<(), String> {
+        dlna::Session::seek(self, position)
+    }
+
+    fn set_volume(&self, volume: u8) -> Result<(), String> {
+        dlna::Session::set_volume(self, volume)
+    }
+
     fn stop(self: Box<Self>) -> Result<(), String> {
         dlna::Session::stop(&self)
     }
@@ -68,6 +84,22 @@ impl Receiver for ChromecastReceiver {
 }
 
 impl ReceiverPlayback for chromecast::Session {
+    fn play(&self) -> Result<(), String> {
+        chromecast::Session::play(self)
+    }
+
+    fn pause(&self) -> Result<(), String> {
+        chromecast::Session::pause(self)
+    }
+
+    fn seek(&self, position: f64) -> Result<(), String> {
+        chromecast::Session::seek(self, position)
+    }
+
+    fn set_volume(&self, volume: u8) -> Result<(), String> {
+        chromecast::Session::set_volume(self, volume)
+    }
+
     fn stop(self: Box<Self>) -> Result<(), String> {
         chromecast::Session::stop(*self)
     }

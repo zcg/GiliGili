@@ -155,9 +155,11 @@ fn ChatFixture() -> impl IntoElement {
         })
     });
     let sent = signal(String::new());
+    let selected_message = signal(String::new());
     view()
         .size_full()
         .child(text(move || sent.get()))
+        .child(text(move || selected_message.get()))
         .child(chat_panel(
             computed(ControlStyle::default),
             computed(move || state.get()),
@@ -175,6 +177,7 @@ fn ChatFixture() -> impl IntoElement {
                     sent.set(s);
                     state.update(|s| s.composer.gate = Gate::Cooldown)
                 }
+                Action::Message(key) => selected_message.set(format!("selected:{key}")),
                 Action::Tab(tab) => state.update(|s| s.tab = tab),
                 _ => {}
             },
@@ -285,5 +288,21 @@ fn short_chat_rests_above_the_composer() -> Result<(), &'static str> {
     assert!((0.0..40.).contains(&gap), "gap {gap}");
     node(&batch, "在线").ok_or("在线")?;
     node(&batch, "公告").ok_or("公告")?;
+    Ok(())
+}
+
+#[test]
+fn pressing_chat_row_emits_message_action() -> Result<(), &'static str> {
+    let mut core = Core::new(
+        ApproxTextEngine,
+        Size {
+            width: px(340.),
+            height: px(620.),
+        },
+    );
+    core.mount_root(&Root::of::<ChatFixture>());
+    let batch = core.commit().ok_or("chat")?;
+    let updated = crate::test_support::press(&mut core, &batch, "live-row-7")?;
+    assert!(has_text(&updated, "selected:7"));
     Ok(())
 }

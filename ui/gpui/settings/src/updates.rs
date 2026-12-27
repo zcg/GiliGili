@@ -1,6 +1,8 @@
 use std::time::{Duration, Instant};
 
-use app_core::updates::{Check, DownloadOutcome, DownloadProgress, Release, UpdateChannel, check_update};
+use app_core::updates::{
+    Check, DownloadOutcome, DownloadProgress, Release, UpdateChannel, UpdatePlatform, check_update,
+};
 use chrono::{DateTime, Local};
 use gpui_kit::{
     App, Div, Global, Task,
@@ -419,7 +421,7 @@ impl SettingsView {
             },
             cx,
         )
-        .dropdown(rems(8.))
+        .dropdown(super::controls::SELECT_WIDTH)
         .disabled(busy(cx))
     }
 
@@ -438,14 +440,11 @@ impl SettingsView {
 }
 
 fn update_button() -> Button {
-    Button::new("app-update").small().font_features(tabular_numbers())
+    crate::controls::action_button("app-update").font_features(tabular_numbers())
 }
 
 fn cancel_button(label: &'static str) -> Button {
-    Button::new("cancel-app-update")
-        .small()
-        .secondary()
-        .outline()
+    crate::controls::secondary_button("cancel-app-update")
         .label(label)
         .on_click(|_, _, cx| cx.update_global::<AppUpdate, _>(|update, _| update.0.cancel()))
 }
@@ -487,7 +486,7 @@ fn start_check(cx: &mut App) {
                 } else {
                     UpdateChannel::Stable
                 };
-                check_update(app.updates(), VERSION, channel, kind)
+                check_update(app.updates(), VERSION, UpdatePlatform::Desktop, channel, kind)
             })
             .await;
         cx.update(|cx| {
@@ -665,6 +664,7 @@ mod tests {
         ] {
             let release = Release {
                 version: "1.2.3".parse().unwrap(),
+                build: None,
                 notes_url: "https://example.com/release".parse().unwrap(),
                 package: Some(Box::new(Package {
                     url: "https://example.com/package".parse().unwrap(),

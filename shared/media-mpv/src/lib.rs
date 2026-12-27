@@ -4,6 +4,7 @@ pub mod diagnostics;
 mod load_file;
 mod options;
 mod output;
+pub mod shaders;
 pub mod wake;
 #[cfg(test)]
 mod tests;
@@ -21,7 +22,7 @@ use libmpv2::{
 };
 use media_core::{
     playback::{
-        Command, Mode, Options, Phase, StartupStage, StartupTrace, Status, SubtitleFile,
+        Command, Mode, Options, Phase, StartupStage, StartupTrace, Status, SubtitleDelay, SubtitleFile,
         session::{OutputGate, Reporter},
         stream::{PositionSample, Retry, START_TIMEOUT, StreamError, StreamEvent, StreamState},
     },
@@ -69,6 +70,7 @@ pub struct Job<T, F, C> {
 #[derive(Default)]
 struct SubtitlePlayback {
     file: Option<SubtitleFile>,
+    delay: SubtitleDelay,
     revision: u64,
     error: Option<String>,
 }
@@ -76,6 +78,8 @@ struct SubtitlePlayback {
 impl SubtitlePlayback {
     fn apply(&mut self, mpv: &Mpv) {
         self.error = (|| {
+            mpv.set_property("sub-delay", self.delay.seconds())
+                .map_err(|error| error.to_string())?;
             if let Some(file) = &self.file {
                 let path = local_path(file.path())?;
                 mpv.command("sub-add", &[path, "select"])
@@ -453,6 +457,10 @@ fn play<T, V: VideoOutput>(
         mpv.set_property("speed", f64::from(video.rate) / 100.)?;
         mpv.set_property("video-rotate", i64::from(video.rotation))?;
         mpv.set_property("volume", f64::from(output.volume.level))?;
+        mpv.set_property(
+            "audio-delay",
+            f64::from(media_core::playback::clamp_audio_delay_ms(output.audio_delay_ms)) / 1000.,
+        )?;
         mpv.set_property("mute", false)?;
         mpv.set_property("sid", "no")?;
         if let Some(referer) = &referer {
@@ -811,10 +819,20 @@ impl<V: VideoOutput> Playback<'_, V> {
 
             Command::Video(command) => return Ok(self.video.command(command, phase, measurements)),
             Command::CaptureFrame(request) => self.video.capture(request),
-            Command::SetSubtitle { file, revision } => {
-                self.subtitle = SubtitlePlayback { file, revision, error: None };
+            Command::SetSubtitle { file, delay, revision } => {
+                self.subtitle = SubtitlePlayback { file, delay, revision, error: None };
                 if stream.ready() {
                     self.subtitle.apply(mpv);
+                }
+                changes.status = true;
+            }
+            Command::SetSubtitleDelay(delay) => {
+                self.subtitle.delay = delay;
+                if stream.ready()
+                    && self.subtitle.error.is_none()
+                    && let Err(error) = mpv.set_property("sub-delay", delay.seconds())
+                {
+                    self.subtitle.error = Some(error.to_string());
                 }
                 changes.status = true;
             }
@@ -842,6 +860,11 @@ impl<V: VideoOutput> Playback<'_, V> {
             Command::SetSegmentMute(muted) => self.segment_muted = muted,
             Command::SetVolume(volume) => {
                 mpv.set_property("volume", f64::from(volume))?;
+                changes.status = true;
+            }
+            Command::SetAudioDelay(ms) => {
+                let seconds = f64::from(media_core::playback::clamp_audio_delay_ms(ms)) / 1000.;
+                mpv.set_property("audio-delay", seconds)?;
                 changes.status = true;
             }
             Command::Rotate(degrees) => {

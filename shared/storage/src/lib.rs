@@ -1,12 +1,12 @@
 pub mod accounts;
 pub mod backup;
 pub mod cache;
-mod error_log;
+pub mod error_log;
 pub mod history;
 pub mod offline;
 mod paths;
 pub use paths::set_roots;
-mod reset;
+pub mod reset;
 pub mod settings;
 pub mod snapshots;
 pub mod uninstall;

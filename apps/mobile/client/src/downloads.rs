@@ -2,15 +2,17 @@ mod selection;
 pub use selection::{Batch, Field, Item, MAX_BATCH, Selection};
 
 use std::{
+    collections::BTreeSet,
     path::{Component, Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard, atomic::Ordering},
     thread,
+    time::{Duration, Instant},
 };
 
-pub use app_core::offline::{Key, Options, Progress, State};
+pub use app_core::offline::{Key, Options, Progress, State, UpdateKind};
 use app_core::{
     Application, RequestError, VideoDetail,
-    offline::{Entry, GroupKey, Metadata, Query, QueueStore, Scheduler, UpdateKind},
+    offline::{Entry, FetchContext, GroupKey, Metadata, Query, QueueStore, Scheduler},
     streams::VideoQuality,
 };
 use media_core::source::{LocalMedia, LocalTracks};
@@ -42,6 +44,26 @@ impl NetworkState {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackgroundProgress {
+    pub active: bool,
+    pub background_running: bool,
+    pub waiting_for_wifi: bool,
+    pub active_count: usize,
+    pub current_title: Option<String>,
+    pub bytes: u64,
+    pub total: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BatchReport {
+    pub succeeded: usize,
+    pub skipped: usize,
+    pub failed: usize,
+}
+
+type BackgroundObserver = Arc<dyn Fn(BackgroundProgress) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Downloads(Arc<Owner>);
 
@@ -59,7 +81,7 @@ struct Shared {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum QueueLifecycle {
     Background,
-    Foreground { updating: Option<Key> },
+    Foreground { updating: BTreeSet<Key> },
     Shutdown,
 }
 
@@ -74,7 +96,14 @@ impl QueueLifecycle {
 
     fn is_updating(&self, key: &Key) -> bool {
         match self {
-            Self::Foreground { updating } => updating.as_ref() == Some(key),
+            Self::Foreground { updating } => updating.contains(key),
+            Self::Background | Self::Shutdown => false,
+        }
+    }
+
+    fn is_any_updating(&self) -> bool {
+        match self {
+            Self::Foreground { updating } => !updating.is_empty(),
             Self::Background | Self::Shutdown => false,
         }
     }
@@ -82,30 +111,30 @@ impl QueueLifecycle {
     fn set_foreground(&mut self, foreground: bool) {
         match (&mut *self, foreground) {
             (Self::Shutdown, _) => {}
-            (Self::Background, true) => *self = Self::Foreground { updating: None },
+            (Self::Background, true) => {
+                *self = Self::Foreground {
+                    updating: BTreeSet::new(),
+                }
+            }
             (Self::Foreground { .. }, true) => {}
             (Self::Foreground { .. } | Self::Background, false) => *self = Self::Background,
         }
     }
 
-    fn begin_update(&mut self, key: Key) -> Result<(), RequestError> {
+    fn begin_updates(&mut self, keys: impl IntoIterator<Item = Key>) -> Result<(), RequestError> {
         match self {
-            Self::Foreground { updating: None } => {
-                *self = Self::Foreground {
-                    updating: Some(key),
-                };
+            Self::Foreground { updating } if updating.is_empty() => {
+                updating.extend(keys);
                 Ok(())
             }
-            Self::Foreground { updating: Some(_) } => {
-                Err(failure("已有更新正在进行，请稍后重试。"))
-            }
+            Self::Foreground { .. } => Err(failure("已有更新正在进行，请稍后重试。")),
             Self::Background | Self::Shutdown => Err(failure("请在前台更新离线信息。")),
         }
     }
 
     fn end_update(&mut self) {
         match self {
-            Self::Foreground { updating } => *updating = None,
+            Self::Foreground { updating } => updating.clear(),
             Self::Background | Self::Shutdown => {}
         }
     }
@@ -119,9 +148,13 @@ struct Queue {
     store: Box<dyn QueueStore>,
     scheduler: Scheduler,
     lifecycle: QueueLifecycle,
+    background_supported: bool,
+    background_active: bool,
     wifi_only: bool,
     network: NetworkState,
     notice: Option<String>,
+    observer: Option<BackgroundObserver>,
+    last_emit: Option<Instant>,
 }
 
 impl Queue {
@@ -129,17 +162,75 @@ impl Queue {
         self.wifi_only && !self.network.allows_wifi_only()
     }
 
+    fn has_active_transfers(&self) -> bool {
+        self.store
+            .entries()
+            .iter()
+            .any(|entry| matches!(entry.state, State::Queued | State::Downloading))
+    }
+
     fn waiting_for_wifi(&self) -> bool {
-        self.wifi_blocked()
-            && self
-                .store
-                .entries()
-                .iter()
-                .any(|entry| matches!(entry.state, State::Queued | State::Downloading))
+        self.wifi_blocked() && self.has_active_transfers()
+    }
+
+    fn background_download_active(&self) -> bool {
+        self.background_supported && self.background_active && !self.lifecycle.is_shutdown()
     }
 
     fn can_start(&self) -> bool {
-        self.lifecycle.is_foreground() && !self.wifi_blocked()
+        (self.lifecycle.is_foreground() || self.background_download_active())
+            && !self.wifi_blocked()
+    }
+
+    fn background_progress(&self) -> BackgroundProgress {
+        if self.lifecycle.is_shutdown() {
+            return BackgroundProgress::default();
+        }
+        let mut active_count = 0usize;
+        let mut current: Option<&Entry> = None;
+        for entry in self.store.entries() {
+            if matches!(entry.state, State::Queued | State::Downloading) {
+                active_count += 1;
+                if entry.state == State::Downloading || current.is_none() {
+                    current = Some(entry);
+                }
+            }
+        }
+        let active = active_count > 0;
+        let current_title = current.map(|entry| {
+            if entry.episode.title.is_empty() || entry.episode.title == entry.episode.video_title {
+                entry.episode.video_title.clone()
+            } else {
+                format!("{} · {}", entry.episode.title, entry.episode.video_title)
+            }
+        });
+        BackgroundProgress {
+            active,
+            background_running: active
+                && !self.lifecycle.is_foreground()
+                && self.background_download_active(),
+            waiting_for_wifi: self.waiting_for_wifi(),
+            active_count,
+            current_title,
+            bytes: current.map_or(0, |entry| entry.progress.bytes),
+            total: current.and_then(|entry| entry.progress.total),
+        }
+    }
+
+    fn take_notification(
+        &mut self,
+        throttled: bool,
+    ) -> Option<(BackgroundObserver, BackgroundProgress)> {
+        let observer = self.observer.clone()?;
+        if throttled
+            && self
+                .last_emit
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(500))
+        {
+            return None;
+        }
+        self.last_emit = Some(Instant::now());
+        Some((observer, self.background_progress()))
     }
 }
 
@@ -234,12 +325,29 @@ fn queue_error(message: String) -> RequestError {
 
 impl Shared {
     fn start_update(&self, key: &Key) -> Result<(Entry, UpdateGuard<'_>), RequestError> {
-        let mut queue = self.lock()?;
-        let entry = Scheduler::refresh_entries(queue.store.as_ref(), std::slice::from_ref(key))
+        let (mut entries, guard) = self.start_updates(std::slice::from_ref(key))?;
+        let entry = entries
             .pop()
             .ok_or_else(|| failure("任务尚未完成或已删除。"))?;
-        queue.lifecycle.begin_update(key.clone())?;
-        Ok((entry, UpdateGuard(self)))
+        Ok((entry, guard))
+    }
+
+    fn start_updates(&self, keys: &[Key]) -> Result<(Vec<Entry>, UpdateGuard<'_>), RequestError> {
+        let mut queue = self.lock()?;
+        if !queue.lifecycle.is_foreground() {
+            return Err(failure("请在前台更新离线信息。"));
+        }
+        if queue.lifecycle.is_any_updating() {
+            return Err(failure("已有更新正在进行，请稍后重试。"));
+        }
+        let entries = Scheduler::refresh_entries(queue.store.as_ref(), keys);
+        if entries.is_empty() {
+            return Err(failure("所选任务尚未完成或已删除。"));
+        }
+        queue
+            .lifecycle
+            .begin_updates(entries.iter().map(Entry::key))?;
+        Ok((entries, UpdateGuard(self)))
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Queue>, RequestError> {
@@ -249,13 +357,24 @@ impl Shared {
     }
 }
 
+fn emit_background(notification: Option<(BackgroundObserver, BackgroundProgress)>) {
+    if let Some((observer, progress)) = notification {
+        observer(progress);
+    }
+}
+
 impl Drop for Owner {
     fn drop(&mut self) {
-        if let Ok(mut queue) = self.shared.state.lock() {
+        let notification = if let Ok(mut queue) = self.shared.state.lock() {
             let _ = pause_all(&mut queue);
+            queue.background_active = false;
             queue.lifecycle.shutdown();
-        }
+            queue.take_notification(false)
+        } else {
+            None
+        };
         self.shared.wake.notify_all();
+        emit_background(notification);
     }
 }
 
@@ -315,9 +434,13 @@ impl Downloads {
             store,
             scheduler: Scheduler::default(),
             lifecycle: QueueLifecycle::Background,
+            background_supported: false,
+            background_active: false,
             wifi_only: false,
             network: NetworkState::default(),
             notice: None,
+            observer: None,
+            last_emit: None,
         };
         pause_all(&mut queue).map_err(queue_error)?;
         let shared = Arc::new(Shared {
@@ -391,14 +514,64 @@ impl Downloads {
         })
     }
 
+    pub fn set_background_supported(&self, supported: bool) -> Result<(), RequestError> {
+        let mut queue = self.0.shared.lock()?;
+        queue.background_supported = supported;
+        if !supported && queue.background_active {
+            queue.background_active = false;
+            pause_all(&mut queue).map_err(queue_error)?;
+        }
+        let notification = queue.take_notification(false);
+        drop(queue);
+        self.0.shared.wake.notify_one();
+        emit_background(notification);
+        Ok(())
+    }
+
+    pub fn set_background_observer(
+        &self,
+        observer: BackgroundObserver,
+    ) -> Result<(), RequestError> {
+        let mut queue = self.0.shared.lock()?;
+        queue.observer = Some(observer);
+        queue.last_emit = None;
+        let notification = queue.take_notification(false);
+        drop(queue);
+        emit_background(notification);
+        Ok(())
+    }
+
+    pub fn background_progress(&self) -> Result<BackgroundProgress, RequestError> {
+        let queue = self.0.shared.lock()?;
+        Ok(queue.background_progress())
+    }
+
+    pub fn suspend_background(&self) -> Result<(), RequestError> {
+        let mut queue = self.0.shared.lock()?;
+        queue.background_active = false;
+        pause_all(&mut queue).map_err(queue_error)?;
+        let notification = queue.take_notification(false);
+        drop(queue);
+        self.0.shared.wake.notify_one();
+        emit_background(notification);
+        Ok(())
+    }
+
     pub fn set_foreground(&self, foreground: bool) -> Result<(), RequestError> {
         let mut queue = self.0.shared.lock()?;
         queue.lifecycle.set_foreground(foreground);
-        if !foreground {
+        if foreground {
+            queue.background_active = false;
+        } else if queue.background_supported && queue.has_active_transfers() {
+            queue.background_active = true;
+        } else {
+            queue.background_active = false;
             pause_all(&mut queue).map_err(queue_error)?;
         }
+        let notification = queue.take_notification(false);
         drop(queue);
         self.0.shared.wake.notify_one();
+        emit_background(notification);
         Ok(())
     }
 
@@ -411,8 +584,10 @@ impl Downloads {
         if queue.wifi_blocked() {
             hold_active(&mut queue).map_err(queue_error)?;
         }
+        let notification = queue.take_notification(false);
         drop(queue);
         self.0.shared.wake.notify_one();
+        emit_background(notification);
         Ok(())
     }
 
@@ -425,14 +600,16 @@ impl Downloads {
         if queue.wifi_blocked() {
             hold_active(&mut queue).map_err(queue_error)?;
         }
+        let notification = queue.take_notification(false);
         drop(queue);
         self.0.shared.wake.notify_one();
+        emit_background(notification);
         Ok(())
     }
 
     pub fn set_paused(&self, paused: bool) -> Result<(), RequestError> {
         let mut queue = self.0.shared.lock()?;
-        if !paused && !queue.lifecycle.is_foreground() {
+        if !paused && !queue.lifecycle.is_foreground() && !queue.background_download_active() {
             return Err(failure("请返回应用前台后继续下载。"));
         }
         let Queue {
@@ -441,8 +618,13 @@ impl Downloads {
         scheduler
             .set_paused(store.as_mut(), paused)
             .map_err(queue_error)?;
+        if paused && !queue.lifecycle.is_foreground() {
+            queue.background_active = false;
+        }
+        let notification = queue.take_notification(false);
         drop(queue);
         self.0.shared.wake.notify_one();
+        emit_background(notification);
         Ok(())
     }
 
@@ -462,12 +644,18 @@ impl Downloads {
             entry.state = State::Paused;
             queue.store.replace(entry).map_err(queue_error)?;
         }
+        if !queue.lifecycle.is_foreground() && !queue.has_active_transfers() {
+            queue.background_active = false;
+        }
+        let notification = queue.take_notification(false);
+        drop(queue);
+        emit_background(notification);
         Ok(())
     }
 
     pub fn resume(&self, key: &Key) -> Result<(), RequestError> {
         let mut queue = self.0.shared.lock()?;
-        if !queue.lifecycle.is_foreground() {
+        if !queue.lifecycle.is_foreground() && !queue.background_download_active() {
             return Err(failure("请返回应用前台后继续下载。"));
         }
         let state = queue
@@ -492,8 +680,10 @@ impl Downloads {
                 return Err(failure("请先完成任务删除。"));
             }
         }
+        let notification = queue.take_notification(false);
         drop(queue);
         self.0.shared.wake.notify_one();
+        emit_background(notification);
         Ok(())
     }
 
@@ -506,7 +696,104 @@ impl Downloads {
             scheduler, store, ..
         } = &mut *queue;
         scheduler.remove(store.as_mut(), key).map_err(queue_error)?;
+        if !queue.lifecycle.is_foreground() && !queue.has_active_transfers() {
+            queue.background_active = false;
+        }
+        let notification = queue.take_notification(false);
+        drop(queue);
+        emit_background(notification);
         Ok(())
+    }
+
+    pub fn remove_many(&self, keys: &[Key]) -> Result<BatchReport, RequestError> {
+        if keys.is_empty() {
+            return Err(failure("请先选择要删除的离线任务。"));
+        }
+        let mut report = BatchReport::default();
+        let mut seen = BTreeSet::new();
+        for key in keys {
+            if !seen.insert(key) {
+                continue;
+            }
+            match self.remove(key) {
+                Ok(()) => report.succeeded += 1,
+                Err(_) => report.failed += 1,
+            }
+        }
+        Ok(report)
+    }
+
+    fn refresh_one(
+        &self,
+        entry: &Entry,
+        kind: UpdateKind,
+        sponsor_server: Option<&url::Url>,
+    ) -> Result<(), RequestError> {
+        let change = if kind == UpdateKind::Sponsor && entry.episode.episode_id.is_none() {
+            self.0
+                .app
+                .refresh_offline(
+                    entry,
+                    kind,
+                    FetchContext {
+                        cookie: None,
+                        sponsor_server,
+                    },
+                )
+                .map_err(queue_error)?
+        } else {
+            self.0
+                .app
+                .refresh_download(entry, kind)
+                .map_err(queue_error)?
+        };
+        if matches!(change, app_core::offline::RefreshChange::Group(_)) {
+            let mut queue = self.0.shared.lock()?;
+            Scheduler::record_refresh(queue.store.as_mut(), &entry.key(), change)
+                .map_err(queue_error)?;
+        }
+        Ok(())
+    }
+
+    pub fn refresh_entry(
+        &self,
+        key: &Key,
+        kind: UpdateKind,
+        sponsor_server: Option<&url::Url>,
+    ) -> Result<(), RequestError> {
+        if kind == UpdateKind::PlayInfo && key.kind != app_core::offline::Kind::Video {
+            return Err(RequestError::Unavailable(
+                "仅音频任务不下载字幕和分段。".into(),
+            ));
+        }
+        let (entry, _guard) = self.0.shared.start_update(key)?;
+        self.refresh_one(&entry, kind, sponsor_server)
+    }
+
+    pub fn refresh_entries(
+        &self,
+        keys: &[Key],
+        kind: UpdateKind,
+        sponsor_server: Option<&url::Url>,
+    ) -> Result<BatchReport, RequestError> {
+        if keys.is_empty() {
+            return Err(failure("请先选择要更新的离线任务。"));
+        }
+        let (entries, _guard) = self.0.shared.start_updates(keys)?;
+        let mut report = BatchReport::default();
+        for entry in entries {
+            if kind == UpdateKind::PlayInfo
+                && entry.options.kind() != app_core::offline::Kind::Video
+            {
+                report.skipped += 1;
+                continue;
+            }
+            match self.refresh_one(&entry, kind, sponsor_server) {
+                Ok(()) => report.succeeded += 1,
+                Err(_) => report.failed += 1,
+            }
+        }
+        Ok(report)
     }
 
     pub fn update_play_info(&self, key: &Key) -> Result<Updated, RequestError> {
@@ -623,7 +910,7 @@ impl Downloads {
 
 fn run(shared: Arc<Shared>, app: Application) {
     loop {
-        let (entry, cancelled) = {
+        let (entry, cancelled, start_note) = {
             let Ok(mut queue) = shared.state.lock() else {
                 return;
             };
@@ -636,10 +923,14 @@ fn run(shared: Arc<Shared>, app: Application) {
                         scheduler, store, ..
                     } = &mut *queue;
                     match scheduler.start(store.as_mut()) {
-                        Ok(Some(job)) => break job,
+                        Ok(Some((entry, stop))) => {
+                            let note = queue.take_notification(false);
+                            break (entry, stop, note);
+                        }
                         Ok(None) => {}
                         Err(message) => {
                             queue.notice = Some(safe_error(message));
+                            queue.background_active = false;
                             queue.lifecycle.set_foreground(false);
                         }
                     }
@@ -650,27 +941,43 @@ fn run(shared: Arc<Shared>, app: Application) {
                 queue = next;
             }
         };
+        emit_background(start_note);
         let key = entry.key();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             app.download_offline(&entry, None, &cancelled, |progress| {
-                if let Ok(mut queue) = shared.state.lock() {
+                let note = if let Ok(mut queue) = shared.state.lock() {
                     queue.store.progress(&key, progress);
-                }
+                    queue.take_notification(true)
+                } else {
+                    None
+                };
+                emit_background(note);
             })
         }))
         .unwrap_or_else(|_| Err("离线工作线程意外终止，请重试。".into()))
         .map_err(safe_error);
-        let Ok(mut queue) = shared.state.lock() else {
-            return;
+        let (finish_note, shutdown) = {
+            let Ok(mut queue) = shared.state.lock() else {
+                return;
+            };
+            let Queue {
+                scheduler, store, ..
+            } = &mut *queue;
+            if let Err(message) = scheduler.finish(store.as_mut(), &key, result) {
+                queue.notice = Some(safe_error(message));
+                queue.background_active = false;
+                queue.lifecycle.set_foreground(false);
+            }
+            if !queue.lifecycle.is_foreground() && !queue.has_active_transfers() {
+                queue.background_active = false;
+            }
+            (
+                queue.take_notification(false),
+                cancelled.load(Ordering::Relaxed) && queue.lifecycle.is_shutdown(),
+            )
         };
-        let Queue {
-            scheduler, store, ..
-        } = &mut *queue;
-        if let Err(message) = scheduler.finish(store.as_mut(), &key, result) {
-            queue.notice = Some(safe_error(message));
-            queue.lifecycle.set_foreground(false);
-        }
-        if cancelled.load(Ordering::Relaxed) && queue.lifecycle.is_shutdown() {
+        emit_background(finish_note);
+        if shutdown {
             return;
         }
     }
@@ -750,10 +1057,16 @@ mod tests {
             state: Mutex::new(Queue {
                 store: Box::new(store),
                 scheduler: Scheduler::default(),
-                lifecycle: QueueLifecycle::Foreground { updating: None },
+                lifecycle: QueueLifecycle::Foreground {
+                    updating: BTreeSet::new(),
+                },
+                background_supported: false,
+                background_active: false,
                 wifi_only: false,
                 network: NetworkState::default(),
                 notice: None,
+                observer: None,
+                last_emit: None,
             }),
             wake: Condvar::new(),
         };
@@ -784,13 +1097,13 @@ mod tests {
         };
         let mut lifecycle = QueueLifecycle::Background;
         assert!(!lifecycle.is_foreground());
-        assert!(lifecycle.begin_update(key.clone()).is_err());
+        assert!(lifecycle.begin_updates([key.clone()]).is_err());
 
         lifecycle.set_foreground(true);
         assert!(lifecycle.is_foreground());
-        assert!(lifecycle.begin_update(key.clone()).is_ok());
+        assert!(lifecycle.begin_updates([key.clone()]).is_ok());
         assert!(lifecycle.is_updating(&key));
-        assert!(lifecycle.begin_update(key.clone()).is_err());
+        assert!(lifecycle.begin_updates([key.clone()]).is_err());
 
         lifecycle.set_foreground(false);
         assert!(!lifecycle.is_foreground());
@@ -801,7 +1114,7 @@ mod tests {
         lifecycle.set_foreground(true);
         assert!(lifecycle.is_shutdown());
         assert!(!lifecycle.is_foreground());
-        assert!(lifecycle.begin_update(key).is_err());
+        assert!(lifecycle.begin_updates([key]).is_err());
     }
 
     #[test]
@@ -896,10 +1209,16 @@ mod tests {
         let mut queue = Queue {
             store: Box::new(store),
             scheduler: Scheduler::default(),
-            lifecycle: QueueLifecycle::Foreground { updating: None },
+            lifecycle: QueueLifecycle::Foreground {
+                updating: BTreeSet::new(),
+            },
+            background_supported: false,
+            background_active: false,
             wifi_only: false,
             network: NetworkState::default(),
             notice: None,
+            observer: None,
+            last_emit: None,
         };
         let (_, cancelled) = queue
             .scheduler
@@ -951,9 +1270,13 @@ mod tests {
             store: Box::new(store),
             scheduler: Scheduler::default(),
             lifecycle: QueueLifecycle::Background,
+            background_supported: false,
+            background_active: false,
             wifi_only: false,
             network: NetworkState::default(),
             notice: None,
+            observer: None,
+            last_emit: None,
         };
         pause_all(&mut queue).unwrap();
         queue
@@ -1035,10 +1358,16 @@ mod tests {
         let mut queue = Queue {
             store: Box::new(store),
             scheduler: Scheduler::default(),
-            lifecycle: QueueLifecycle::Foreground { updating: None },
+            lifecycle: QueueLifecycle::Foreground {
+                updating: BTreeSet::new(),
+            },
+            background_supported: false,
+            background_active: false,
             wifi_only: true,
             network: NetworkState::new(NetworkKind::Wifi, false),
             notice: None,
+            observer: None,
+            last_emit: None,
         };
         assert!(queue.can_start());
         assert!(!queue.waiting_for_wifi());
@@ -1103,10 +1432,16 @@ mod tests {
         let mut queue = Queue {
             store: Box::new(store),
             scheduler: Scheduler::default(),
-            lifecycle: QueueLifecycle::Foreground { updating: None },
+            lifecycle: QueueLifecycle::Foreground {
+                updating: BTreeSet::new(),
+            },
+            background_supported: false,
+            background_active: false,
             wifi_only: true,
             network: NetworkState::new(NetworkKind::Cellular, true),
             notice: None,
+            observer: None,
+            last_emit: None,
         };
         assert!(queue.wifi_blocked());
         assert!(queue.waiting_for_wifi());
@@ -1130,5 +1465,138 @@ mod tests {
             .unwrap();
         assert_eq!(started.key().cid, episode().cid);
         assert_eq!(queue.store.entries()[0].state, State::Downloading);
+    }
+
+    #[test]
+    fn background_continuation_keeps_active_downloads_and_respects_wifi_only_and_expiration() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = storage::offline::Queue::open(dir.path()).unwrap();
+        let mut second = episode();
+        second.cid = NonZeroU64::new(42).unwrap();
+        store
+            .enqueue(
+                vec![episode(), second],
+                Options::Video {
+                    video: 64,
+                    audio: None,
+                    play_info: true,
+                },
+                Identity::Guest,
+                dir.path(),
+            )
+            .unwrap();
+        let mut queue = Queue {
+            store: Box::new(store),
+            scheduler: Scheduler::default(),
+            lifecycle: QueueLifecycle::Foreground {
+                updating: BTreeSet::new(),
+            },
+            background_supported: true,
+            background_active: false,
+            wifi_only: true,
+            network: NetworkState::new(NetworkKind::Wifi, false),
+            notice: None,
+            observer: None,
+            last_emit: None,
+        };
+        let (active, stop) = queue
+            .scheduler
+            .start(queue.store.as_mut())
+            .unwrap()
+            .unwrap();
+
+        queue.lifecycle.set_foreground(false);
+        queue.background_active = queue.background_supported && queue.has_active_transfers();
+        assert!(queue.background_download_active());
+        assert!(queue.can_start());
+        assert!(!stop.load(Ordering::Relaxed));
+        let progress = queue.background_progress();
+        assert!(progress.active);
+        assert!(progress.background_running);
+        assert_eq!(progress.active_count, 2);
+
+        queue.network = NetworkState::new(NetworkKind::Cellular, true);
+        assert!(queue.wifi_blocked());
+        assert!(!queue.can_start());
+        assert!(queue.waiting_for_wifi());
+        hold_active(&mut queue).unwrap();
+        assert!(stop.load(Ordering::Relaxed));
+        queue
+            .scheduler
+            .finish(queue.store.as_mut(), &active.key(), Err("cancelled".into()))
+            .unwrap();
+
+        queue.network = NetworkState::new(NetworkKind::Wifi, false);
+        assert!(queue.can_start());
+        let (_, resumed_stop) = queue
+            .scheduler
+            .start(queue.store.as_mut())
+            .unwrap()
+            .unwrap();
+
+        queue.background_active = false;
+        pause_all(&mut queue).unwrap();
+        assert!(resumed_stop.load(Ordering::Relaxed));
+        assert!(!queue.can_start());
+        assert!(
+            queue
+                .store
+                .entries()
+                .iter()
+                .all(|entry| entry.state == State::Paused)
+        );
+    }
+
+    #[test]
+    fn batch_updates_reserve_all_selected_completed_entries_and_block_concurrent_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = storage::offline::Queue::open(dir.path()).unwrap();
+        let mut second = episode();
+        second.cid = NonZeroU64::new(42).unwrap();
+        store
+            .enqueue(
+                vec![episode(), second],
+                Options::Video {
+                    video: 16,
+                    audio: None,
+                    play_info: false,
+                },
+                Identity::Guest,
+                dir.path(),
+            )
+            .unwrap();
+        let mut first_entry = store.entries()[0].clone();
+        first_entry.state = State::Complete;
+        store.replace(first_entry.clone()).unwrap();
+        let first_key = first_entry.key();
+        let second_key = store.entries()[1].key();
+
+        let shared = Shared {
+            state: Mutex::new(Queue {
+                store: Box::new(store),
+                scheduler: Scheduler::default(),
+                lifecycle: QueueLifecycle::Foreground {
+                    updating: BTreeSet::new(),
+                },
+                background_supported: false,
+                background_active: false,
+                wifi_only: false,
+                network: NetworkState::default(),
+                notice: None,
+                observer: None,
+                last_emit: None,
+            }),
+            wake: Condvar::new(),
+        };
+        let (entries, guard) = shared
+            .start_updates(&[first_key.clone(), second_key.clone()])
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].key(), first_key);
+        assert!(shared.lock().unwrap().lifecycle.is_updating(&first_key));
+        assert!(!shared.lock().unwrap().lifecycle.is_updating(&second_key));
+        assert!(shared.start_update(&first_key).is_err());
+        drop(guard);
+        assert!(!shared.lock().unwrap().lifecycle.is_any_updating());
     }
 }

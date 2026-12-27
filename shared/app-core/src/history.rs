@@ -209,6 +209,9 @@ pub trait PlaybackHistory {
         identity: Identity,
         seasons: &[NonZeroU64],
     ) -> HistoryResult<Vec<(crate::pgc_browse::PgcWatch, NonZeroU32)>>;
+    fn season_ids_for_bvids(&self, _bvids: &[Bvid]) -> HistoryResult<HashMap<Bvid, NonZeroU64>> {
+        Ok(HashMap::new())
+    }
     fn save_metadata(&self, detail: &crate::VideoDetail, part: NonZeroU32) -> HistoryResult<()>;
     fn guest_history(
         &self,

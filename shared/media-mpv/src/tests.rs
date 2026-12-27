@@ -277,6 +277,7 @@ fn seek_during_opening_defers_until_file_loaded_without_failing() {
                 interpolation: Default::default(),
                 buffer: Buffer::VOD,
                 volume: Volume::default(),
+                audio_delay_ms: 0,
             },
             mode_switch: false,
             startup_trace: None,
@@ -415,6 +416,7 @@ fn session_reuses_mpv_across_jobs_with_different_gains_and_supports_labeled_af()
                     interpolation: Default::default(),
                     buffer: Buffer::VOD,
                     volume: Volume::default(),
+                    audio_delay_ms: 0,
                 },
                 mode_switch: false,
                 startup_trace: None,
@@ -593,6 +595,7 @@ fn hidden_video_transitions_cover_grace_pause_seek_audio_only_and_suspend() {
                 interpolation: Default::default(),
                 buffer: Buffer::VOD,
                 volume: Volume::default(),
+                audio_delay_ms: 0,
             },
             mode_switch: false,
             startup_trace: None,
@@ -728,6 +731,136 @@ fn hidden_video_transitions_cover_grace_pause_seek_audio_only_and_suspend() {
 }
 
 #[test]
+fn audio_delay_applies_at_start_and_updates_in_real_time() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+    use media_core::{
+        playback::{
+            AUDIO_DELAY_MIN_MS, Buffer, OutputOptions, Start, VideoOptions, Volume, session::Updates,
+        },
+        source::LocalMedia,
+    };
+
+    let path = std::env::temp_dir().join(format!("giligili-mpv-delay-{}.wav", std::process::id()));
+    write_test_wav(&path, 8);
+    load_test_libmpv();
+
+    let mpv = Mpv::with_initializer(|init| {
+        init.set_option("vo", "null")?;
+        init.set_option("ao", "null")?;
+        init.set_option("config", "no")?;
+        init.set_option("terminal", "no")?;
+        Ok(())
+    })
+    .unwrap();
+    let (mut updates, reporter) = Updates::channel();
+    let reporter = Arc::new(reporter);
+    let (tx, rx) = mpsc::channel();
+
+    let job = Job {
+        relay: None,
+        media: Source::Local(LocalMedia {
+            tracks: LocalTracks::Audio(path.clone()),
+            volume: None,
+        }),
+        options: Options {
+            window_id: 0,
+            target: None::<()>,
+            mode: Mode::vod(true),
+            output: OutputOptions {
+                hardware: Default::default(),
+                super_resolution: Default::default(),
+                hdr: Default::default(),
+                interpolation: Default::default(),
+                buffer: Buffer::VOD,
+                volume: Volume::default(),
+                audio_delay_ms: -175,
+            },
+            mode_switch: false,
+            startup_trace: None,
+            start: Start { position: None, paused: true },
+            video: VideoOptions::default(),
+        },
+        initial_read_ahead: None,
+        title: "audio-delay".into(),
+        reporter: reporter.clone(),
+        commands: rx,
+        gate: OutputGate::default(),
+    };
+
+    let worker_thread = std::thread::current();
+    updates.wake_worker_on_close(worker_thread.clone());
+
+    let mpv_ptr = (&mpv as *const Mpv) as usize;
+    let driver = std::thread::spawn(move || {
+        let wait_ready = |updates: &mut Updates<()>| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let mut next = pin!(updates.next());
+                let mut cx = Context::from_waker(Waker::noop());
+                if let Poll::Ready(Some(update)) = next.as_mut().poll(&mut cx)
+                    && let Some(status) = update.status
+                    && matches!(status.phase, Phase::Paused | Phase::Playing)
+                {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for paused/playing status");
+        };
+        let wait_volume = |updates: &mut Updates<()>, target: u16| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let mut next = pin!(updates.next());
+                let mut cx = Context::from_waker(Waker::noop());
+                if let Poll::Ready(Some(update)) = next.as_mut().poll(&mut cx)
+                    && update.status.as_ref().is_some_and(|s| s.volume == Some(target))
+                {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for volume {target}");
+        };
+        wait_ready(&mut updates);
+        let mpv_ref = unsafe { &*(mpv_ptr as *const Mpv) };
+        assert!((mpv_ref.get_property::<f64>("audio-delay").unwrap() - (-0.175)).abs() < 1e-6);
+
+        tx.send(Command::SetAudioDelay(250)).unwrap();
+        tx.send(Command::SetVolume(81)).unwrap();
+        worker_thread.unpark();
+        wait_volume(&mut updates, 81);
+        assert!((mpv_ref.get_property::<f64>("audio-delay").unwrap() - 0.25).abs() < 1e-6);
+
+        tx.send(Command::SetAudioDelay(-9999)).unwrap();
+        tx.send(Command::SetVolume(82)).unwrap();
+        worker_thread.unpark();
+        wait_volume(&mut updates, 82);
+        let expected_min = f64::from(AUDIO_DELAY_MIN_MS) / 1000.;
+        assert!((mpv_ref.get_property::<f64>("audio-delay").unwrap() - expected_min).abs() < 1e-6);
+
+        tx.send(Command::SetAudioDelay(0)).unwrap();
+        tx.send(Command::SetVolume(83)).unwrap();
+        worker_thread.unpark();
+        wait_volume(&mut updates, 83);
+        assert!(mpv_ref.get_property::<f64>("audio-delay").unwrap().abs() < 1e-6);
+
+        drop(updates);
+        drop(tx);
+        worker_thread.unpark();
+    });
+
+    let mut session = Session::new(&mpv, 0.0).unwrap();
+    let result = session.play(job, |_, _| Ok(NullOutput));
+    driver.join().unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(result.is_ok(), "unexpected error: {result:?}");
+}
+
+#[test]
 fn non_error_and_early_play_exits_restore_capped_cache_limits() {
     use std::{
         future::Future,
@@ -768,6 +901,7 @@ fn non_error_and_early_play_exits_restore_capped_cache_limits() {
             interpolation: Default::default(),
             buffer: Buffer::VOD,
             volume: Volume::default(),
+            audio_delay_ms: 0,
         },
         mode_switch: false,
         startup_trace: None,

@@ -1,8 +1,8 @@
 use super::*;
 use crate::kit::{controls::switch_indicator, sheet::step_slider};
 use Control::{
-    Area, Bottom, Colored, Enabled, FullscreenSize, Merge, Opacity, Scroll, Subjects, Top, Weight,
-    WindowSize,
+    Advanced, Area, Bottom, Colored, Enabled, FullscreenSize, Merge, Opacity, Scroll, Subjects,
+    Top, Weight, WindowSize,
 };
 
 fn line() -> View {
@@ -169,23 +169,31 @@ impl Player {
                 "弹幕字号",
             ))
             .child(self.adjust(Control::Duration, "滚动速度"));
+        let types: &[(Control, &str)] = if self.shell.policy_untracked().is_phone() {
+            &[
+                (Scroll, "滚动"),
+                (Top, "顶部"),
+                (Bottom, "底部"),
+                (Colored, "彩色"),
+            ]
+        } else {
+            &[
+                (Scroll, "滚动"),
+                (Top, "顶部"),
+                (Bottom, "底部"),
+                (Colored, "彩色"),
+                (Advanced, "高级"),
+            ]
+        };
         for (name, items) in [
             (
                 "显示区域",
-                [(Area, "1/4"), (Area, "半屏"), (Area, "3/4"), (Area, "全屏")],
+                &[(Area, "1/4"), (Area, "半屏"), (Area, "3/4"), (Area, "全屏")][..],
             ),
-            (
-                "显示类型",
-                [
-                    (Scroll, "滚动"),
-                    (Top, "顶部"),
-                    (Bottom, "底部"),
-                    (Colored, "彩色"),
-                ],
-            ),
+            ("显示类型", types),
         ] {
-            body = body
-                .child(named(name).children(items.into_iter().enumerate().map(
+            body =
+                body.child(named(name).children(items.iter().copied().enumerate().map(
                     move |(i, (c, label))| {
                         let active = move || {
                             self.danmaku

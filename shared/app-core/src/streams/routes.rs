@@ -44,10 +44,27 @@ impl Application {
         host: Option<&str>,
         audio_only: bool,
     ) -> Media {
+        self.vod_media_with_hosts(catalog, selection, host, None, audio_only)
+    }
+
+    pub fn vod_media_with_hosts(
+        &self,
+        catalog: &StreamCatalog,
+        selection: Selection,
+        video_host: Option<&str>,
+        audio_host: Option<&str>,
+        audio_only: bool,
+    ) -> Media {
         let Ok(routes) = self.vod_routes.lock() else {
-            return catalog.media(selection, host, audio_only);
+            return catalog.media_with_hosts(selection, video_host, audio_host, audio_only);
         };
-        catalog.media_with_routes(selection, host, audio_only, routes.recent(Instant::now()))
+        catalog.media_with_routes(
+            selection,
+            video_host,
+            audio_host,
+            audio_only,
+            routes.recent(Instant::now()),
+        )
     }
 
     pub fn remember_vod_routes(&self, info: &PlaybackInfo) {
@@ -188,15 +205,30 @@ mod tests {
             now,
         );
         let selection = Selection { video: 0, audio: Some(0) };
-        let recent = catalog.media_with_routes(selection, None, false, history.recent(now));
+        let recent = catalog.media_with_routes(selection, None, None, false, history.recent(now));
         assert_eq!(recent.candidates[0].url, video_backup);
         assert_eq!(recent.candidates[0].audio.as_ref().unwrap().primary, audio_backup);
-        let manual =
-            catalog.media_with_routes(selection, Some("video.example"), false, history.recent(now));
+        let manual = catalog.media_with_routes(
+            selection,
+            Some("video.example"),
+            None,
+            false,
+            history.recent(now),
+        );
         assert_eq!(manual.candidates[0].url, video);
         assert_eq!(manual.candidates[0].audio.as_ref().unwrap().primary, audio_backup);
+        let manual_both = catalog.media_with_routes(
+            selection,
+            Some("backup.example"),
+            Some("video.example"),
+            false,
+            history.recent(now),
+        );
+        assert_eq!(manual_both.candidates[0].url, video_backup);
+        assert_eq!(manual_both.candidates[0].audio.as_ref().unwrap().primary, audio);
+        assert_eq!(catalog.audio_cdn_hosts(selection), vec!["video.example", "audio.example"]);
         let expired =
-            catalog.media_with_routes(selection, None, false, history.recent(now + ROUTE_MEMORY));
+            catalog.media_with_routes(selection, None, None, false, history.recent(now + ROUTE_MEMORY));
         assert_eq!(expired.candidates[0].url, video);
         assert_eq!(expired.candidates[0].audio.as_ref().unwrap().primary, audio);
     }

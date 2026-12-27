@@ -1,7 +1,10 @@
+mod authorize;
 mod login;
 
+use authorize::Authorize;
 use login::Form;
 use std::{
+    collections::HashMap,
     num::NonZeroU64,
     time::{Duration, Instant},
 };
@@ -67,12 +70,17 @@ enum LoginState {
 enum AccountMode {
     Directory { remove: Option<NonZeroU64> },
     Login(LoginState),
+    Authorize,
     Saving,
 }
 
 impl AccountMode {
     fn is_login(&self) -> bool {
         matches!(self, Self::Login(_))
+    }
+
+    fn is_authorize(&self) -> bool {
+        matches!(self, Self::Authorize)
     }
 
     fn is_saving(&self) -> bool {
@@ -83,7 +91,7 @@ impl AccountMode {
         match self {
             Self::Saving => true,
             Self::Login(LoginState::Native(step)) => step.is_submitting() || step.is_captcha(),
-            Self::Directory { .. } | Self::Login(LoginState::Qr(_)) => false,
+            Self::Directory { .. } | Self::Login(LoginState::Qr(_)) | Self::Authorize => false,
         }
     }
 
@@ -99,21 +107,27 @@ impl AccountMode {
     fn remove_target(&self) -> Option<NonZeroU64> {
         match self {
             Self::Directory { remove } => *remove,
-            Self::Login(_) | Self::Saving => None,
+            Self::Login(_) | Self::Authorize | Self::Saving => None,
         }
     }
 
     fn phone_confirm(&self) -> Option<String> {
         match self {
             Self::Login(LoginState::Native(step)) => step.phone_confirm().map(str::to_owned),
-            Self::Directory { .. } | Self::Login(LoginState::Qr(_)) | Self::Saving => None,
+            Self::Directory { .. }
+            | Self::Login(LoginState::Qr(_))
+            | Self::Authorize
+            | Self::Saving => None,
         }
     }
 
     fn is_captcha(&self) -> bool {
         match self {
             Self::Login(LoginState::Native(step)) => step.is_captcha(),
-            Self::Directory { .. } | Self::Login(LoginState::Qr(_)) | Self::Saving => false,
+            Self::Directory { .. }
+            | Self::Login(LoginState::Qr(_))
+            | Self::Authorize
+            | Self::Saving => false,
         }
     }
 }
@@ -133,7 +147,10 @@ struct AccountPage<C: Fn() + Copy + 'static> {
     focus: Signal<usize>,
     message: Signal<String>,
     reading: Signal<bool>,
+    session_health: Stored<HashMap<NonZeroU64, String>>,
+    check_request: Task,
     form: Form,
+    authorize: Authorize,
     image: Signal<Option<Matrix>>,
     flow: Stored<Option<QrLogin>>,
     foreground: Stored<Option<QrForeground>>,
@@ -160,12 +177,15 @@ pub(super) fn scoped_page(
     purpose: Option<Purpose>,
     close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
+    let purpose = if shell.tv { None } else { purpose };
     let mode = signal(AccountMode::Directory { remove: None });
     let form = Form::new();
+    let authorize = Authorize::new();
     let page = AccountPage {
         form,
+        authorize,
         rail: PageRail::new(browser, Primary::Mine, move || {
-            mode.with(AccountMode::is_busy)
+            mode.with(AccountMode::is_busy) || authorize.is_busy()
         }),
         shell,
         close,
@@ -179,6 +199,8 @@ pub(super) fn scoped_page(
         focus: signal(2),
         message: signal(String::new()),
         reading: signal(true),
+        session_health: stored(HashMap::new()),
+        check_request: Task::new(),
         image: signal_with(None, SignalEquals::Never),
         flow: stored(None),
         foreground: stored(None),
@@ -237,10 +259,7 @@ pub(super) fn scoped_page(
     cleanup(move || {
         host_post("giligili.secure", Value::Bool(false));
     });
-    on_host_event("giligili.key", move |event| {
-        let Some(key) = event.as_str() else {
-            return;
-        };
+    shell.on_key(move |key| {
         let key = step_key(key, false);
         page.shell.note_key_event(key);
         if key == "back" {
@@ -249,6 +268,9 @@ pub(super) fn scoped_page(
         }
         if page.mode.with_untracked(AccountMode::is_login) {
             page.login_key(key);
+            return;
+        }
+        if page.mode.with_untracked(AccountMode::is_authorize) {
             return;
         }
         if page.rail.key(key, page.focus.get_untracked() == 0) {
@@ -283,12 +305,14 @@ pub(super) fn scoped_page(
     });
     let ctx = shell.ui_ctx;
     let in_login = move || page.mode.with(AccountMode::is_login);
+    let in_authorize = move || page.mode.with(AccountMode::is_authorize);
+    let in_subpage = move || in_login() || in_authorize();
 
     view()
         .absolute()
         .inset_0()
         .bg(tokens::BG)
-        .child(when(in_login, move || {
+        .child(when(in_subpage, move || {
             view()
                 .w_full()
                 .flex_none()
@@ -311,7 +335,7 @@ pub(super) fn scoped_page(
                 )
         }))
         .child(when(
-            move || !in_login(),
+            move || !in_subpage(),
             move || {
                 toolbar(
                     ctx,
@@ -327,11 +351,15 @@ pub(super) fn scoped_page(
                         },
                     )
                     .test_id("account-back"),
-                    text("账号管理")
-                        .text_size(move || px(TypeScale::for_distance(ctx.get().distance).section))
-                        .text_color(tokens::INK)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .number_of_lines(1),
+                    text(if shell.tv {
+                        "切换成员与游客"
+                    } else {
+                        "账号管理"
+                    })
+                    .text_size(move || px(TypeScale::for_distance(ctx.get().distance).section))
+                    .text_color(tokens::INK)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .number_of_lines(1),
                     toolbar_button(
                         ctx,
                         REFRESH,
@@ -355,7 +383,7 @@ pub(super) fn scoped_page(
                     .min_h_0()
                     .child(when(
                         move || {
-                            !in_login() && (page.reading.get() || !page.message.get().is_empty())
+                            !in_subpage() && (page.reading.get() || !page.message.get().is_empty())
                         },
                         move || {
                             view()
@@ -380,8 +408,9 @@ pub(super) fn scoped_page(
                         },
                     ))
                     .child(when(in_login, move || page.login_view()))
+                    .child(when(in_authorize, move || page.authorize_view()))
                     .child(when(
-                        move || !in_login(),
+                        move || !in_subpage(),
                         move || {
                             view()
                                 .flex_1()
@@ -468,11 +497,16 @@ impl<C: Fn() + Copy + 'static> AccountPage<C> {
                 self.message.set(String::new());
                 self.focus.set(2);
             }
+            AccountMode::Authorize => {
+                if !self.authorize.is_busy() {
+                    self.cancel_authorize();
+                }
+            }
             AccountMode::Directory { remove } => {
                 if self.rail.key("back", false) {
                     return;
                 }
-                if self.shell.family == UiFamily::LargeScreen && remove.is_some() {
+                if remove.is_some() {
                     self.mode.set(AccountMode::Directory { remove: None });
                     self.rebuild();
                     return;
@@ -515,7 +549,12 @@ impl<C: Fn() + Copy + 'static> AccountPage<C> {
                 .map(|s| {
                     s.accounts
                         .iter()
-                        .map(|p| Profile::new(p.mid, p.name.clone()))
+                        .map(|p| {
+                            let status = self
+                                .session_health
+                                .with(|health| health.get(&p.mid).cloned());
+                            Profile::new(p.mid, p.name.clone()).with_status(status)
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -531,13 +570,20 @@ impl<C: Fn() + Copy + 'static> AccountPage<C> {
                         }),
                 })
                 .to_vec();
-            Manager { profiles, roles }.rows(
-                scope,
-                self.mode.with_untracked(AccountMode::remove_target),
-                self.shell.family == UiFamily::LargeScreen,
-                saved.is_some(),
-                target,
-            )
+            let manager = Manager { profiles, roles };
+            let remove = self.mode.with_untracked(AccountMode::remove_target);
+            if self.shell.tv {
+                manager.family_rows(remove, saved.is_some())
+            } else {
+                manager.rows(
+                    scope,
+                    remove,
+                    self.shell.family == UiFamily::LargeScreen,
+                    saved.is_some(),
+                    target,
+                    self.can_authorize_device(),
+                )
+            }
         });
         self.focus
             .set(self.focus.get_untracked().min(rows.len() + 1));
@@ -584,6 +630,7 @@ impl<C: Fn() + Copy + 'static> AccountPage<C> {
         };
         match command {
             Command::Login => self.begin(),
+            Command::AuthorizeDevice => self.begin_authorize(),
             Command::Scope(scope) => {
                 self.scope.set(scope);
                 self.message.set(match scope {
@@ -596,31 +643,121 @@ impl<C: Fn() + Copy + 'static> AccountPage<C> {
             }
             Command::Select(uid) => {
                 let identity = uid.map_or(Identity::Guest, Identity::Saved);
-                let scope = self.scope.get_untracked();
+                let scope = if self.shell.tv {
+                    None
+                } else {
+                    self.scope.get_untracked()
+                };
                 self.write(move |app| {
                     account::select(app, scope, identity)
                         .map(|_| ())
                         .map_err(account_error)
                 });
             }
+            Command::CheckSession(mid) => self.check_session(mid),
             Command::Remove(mid) => {
                 self.stop_qr();
                 self.mode.set(AccountMode::Directory { remove: Some(mid) });
                 self.rebuild();
             }
-            Command::ConfirmRemove(mid) => {
-                self.write(move |app| account::forget_local(app, mid).map_err(account_error))
+            Command::ConfirmLocalRemove(mid) => {
+                self.session_health.with(|health| {
+                    health.remove(&mid);
+                });
+                self.write_with(
+                    "正在移除本机凭据…",
+                    "已移除本机凭据。",
+                    move |app| account::forget_local(app, mid).map_err(account_error),
+                );
+            }
+            Command::ConfirmCloudLogout(mid) => {
+                self.logout_cloud(mid);
             }
         }
+    }
+
+    fn check_session(self, mid: NonZeroU64) {
+        self.session_health.with(|health| {
+            health.insert(mid, "正在检查会话…".into());
+        });
+        self.message.set("正在检查登录会话…".into());
+        self.rebuild();
+        self.shell.load(
+            self.check_request,
+            Priority::Interactive,
+            move |app| account::recheck_session(app, mid).map_err(account_error),
+            move |result| {
+                let status = match result {
+                    Ok(checked) => format!("登录会话有效（{}）", checked.name),
+                    Err(error) => format!("会话检查失败：{}", message(&error)),
+                };
+                self.session_health.with(|health| {
+                    health.insert(mid, status.clone());
+                });
+                self.message.set(status);
+                self.rebuild();
+            },
+        );
+    }
+
+    fn logout_cloud(self, mid: NonZeroU64) {
+        self.stop_qr();
+        self.mode.set(AccountMode::Saving);
+        self.message.set("正在同步云端登出…".into());
+        let client = self.shell.client.get();
+        Owner::detached().run(|| {
+            spawn(async move {
+                let result = client
+                    .write(move |app| account::logout_cloud(app, mid))
+                    .await;
+                if let Some(epoch) = self.shell.identity_epoch.try_get() {
+                    self.shell.identity_epoch.try_set(epoch.wrapping_add(1));
+                }
+                if self.owner.is_live() {
+                    self.mode.set(AccountMode::Directory { remove: None });
+                    match &result {
+                        Ok(true) => {
+                            self.session_health.with(|health| {
+                                health.remove(&mid);
+                            });
+                            self.message.set("已同步云端登出并移除本机凭据。".into());
+                        }
+                        Ok(false) => {
+                            self.session_health.with(|health| {
+                                health.remove(&mid);
+                            });
+                            self.message.set("之前的登录会话已退出。".into());
+                        }
+                        Err(error) => {
+                            let text = message(error);
+                            self.session_health.with(|health| {
+                                health.insert(mid, format!("云端登出失败：{text}"));
+                            });
+                            self.message.set(text);
+                        }
+                    }
+                    self.reload();
+                }
+            });
+        });
     }
 
     fn write(
         self,
         write: impl FnOnce(&app_core::Application) -> Result<(), RequestError> + Send + 'static,
     ) {
+        self.write_with("正在保存账号选择…", "账号选择已保存。", write);
+    }
+
+    fn write_with(
+        self,
+        pending: &'static str,
+        done: &'static str,
+        write: impl FnOnce(&app_core::Application) -> Result<(), RequestError> + Send + 'static,
+    ) {
         self.stop_qr();
         self.mode.set(AccountMode::Saving);
-        self.message.set("正在保存账号选择…".into());
+        self.message.set(pending.into());
         let client = self.shell.client.get();
         Owner::detached().run(|| {
             spawn(async move {
@@ -630,11 +767,8 @@ impl<C: Fn() + Copy + 'static> AccountPage<C> {
                 }
                 if self.owner.is_live() {
                     self.mode.set(AccountMode::Directory { remove: None });
-                    self.message.set(
-                        result
-                            .as_ref()
-                            .map_or_else(message, |_| "账号选择已保存。".into()),
-                    );
+                    self.message
+                        .set(result.as_ref().map_or_else(message, |_| done.into()));
                     self.reload();
                 }
             });
@@ -769,11 +903,18 @@ impl<C: Fn() + Copy + 'static> AccountPage<C> {
         self.expiry.cancel();
         self.mode.set(AccountMode::Saving);
         self.message.set("已确认，正在安全保存账号…".into());
+        let tv = self.shell.tv;
         let client = self.shell.client.get();
         Owner::detached().run(|| {
             spawn(async move {
                 let result = client
-                    .write(move |app| save(app).map_err(account_error))
+                    .write(move |app| {
+                        let account = save(app).map_err(account_error)?;
+                        if tv {
+                            let _ = account::select(app, None, Identity::Saved(account.mid));
+                        }
+                        Ok(account)
+                    })
                     .await;
                 if let Some(epoch) = self.shell.identity_epoch.try_get() {
                     self.shell.identity_epoch.try_set(epoch.wrapping_add(1));

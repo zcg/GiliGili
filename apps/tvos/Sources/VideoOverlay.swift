@@ -83,6 +83,9 @@ final class GiliGiliVideoOverlay: UIView {
     private var nextChange = Double.infinity
     private var lastPosition = 0.0
     private var visible: [Int: GiliGiliOverlayGlyphLayer] = [:]
+    private var advancedVisible: [Int: GiliGiliOverlayGlyphLayer] = [:]
+    private var advancedBatch: [Double] = []
+    private var advancedAnimating = false
     private var moving: [GiliGiliOverlayComment] = []
     private var subtitle: GiliGiliOverlayGlyphLayer?
     private var subtitleIndex: Int?
@@ -122,7 +125,7 @@ final class GiliGiliVideoOverlay: UIView {
         }
     }
 
-    var visibleLayerCount: Int { visible.count + (subtitle == nil ? 0 : 1) }
+    var visibleLayerCount: Int { visible.count + advancedVisible.count + (subtitle == nil ? 0 : 1) }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -293,6 +296,7 @@ final class GiliGiliVideoOverlay: UIView {
         cancelLayoutTasks()
         layoutState = .disposed
         lastJSON = ""
+        advancedBatch = []
         clearLayers()
         let preparation = preparation
         Task { await preparation.clear() }
@@ -328,6 +332,7 @@ final class GiliGiliVideoOverlay: UIView {
         preparedScale = max(1, min(2, traitCollection.displayScale))
         guard !lastJSON.isEmpty, bounds.width > 0, bounds.height > 0 else {
             layoutState = .empty
+            advancedBatch = []
             clearLayers()
             cancelSchedule()
             return
@@ -343,12 +348,14 @@ final class GiliGiliVideoOverlay: UIView {
                 guard let self, case .preparing = self.layoutState, self.generation == token else { return }
                 let matched = self.subjectKey == key && self.viewport == crop
                 self.layoutState = .ready(layout: result, subjectChanges: matched ? changes : [:], maskTask: nil)
+                self.advancedBatch = result.advancedBatch
                 self.clearLayers()
                 self.refresh()
                 if !matched { self.updateSubjects() }
             } catch {
                 guard let self, case .preparing = self.layoutState, self.generation == token else { return }
                 self.layoutState = .empty
+                self.advancedBatch = []
                 self.clearLayers()
                 self.cancelSchedule()
             }
@@ -403,7 +410,7 @@ final class GiliGiliVideoOverlay: UIView {
             return
         }
         let now = position()
-        if (!moving.isEmpty && !isAnimating) || now < lastPosition || now >= nextChange { refresh() }
+        if ((!moving.isEmpty || advancedAnimating) && !isAnimating) || now < lastPosition || now >= nextChange { refresh() }
     }
 
     private func refresh() {
@@ -459,6 +466,7 @@ final class GiliGiliVideoOverlay: UIView {
             if subtitleIndex != cueIndex {
                 subtitle?.removeFromSuperlayer()
                 let layer = GiliGiliOverlayGlyphLayer(cue.glyph, subtitle: true, scale: preparedScale)
+                layer.zPosition = 10_000
                 self.layer.addSublayer(layer)
                 subtitle = layer
                 subtitleIndex = cueIndex
@@ -509,24 +517,79 @@ final class GiliGiliVideoOverlay: UIView {
             }
         }
         for id in Array(visible.keys) where !keep.contains(id) { visible.removeValue(forKey: id)?.removeFromSuperlayer() }
+        updateAdvanced(layout: layout, now: now, updateBoundary: true)
         CATransaction.commit()
         schedule(playing: playing)
     }
 
+    private func updateAdvanced(layout: GiliGiliOverlayLayout, now: Double, updateBoundary: Bool) {
+        advancedAnimating = false
+        guard danmakuEnabled, !layout.advanced.isEmpty, !advancedBatch.isEmpty else {
+            for layer in advancedVisible.values { layer.removeFromSuperlayer() }
+            advancedVisible.removeAll(keepingCapacity: false)
+            return
+        }
+        advancedBatch[1] = now
+        let valid = advancedBatch.withUnsafeMutableBufferPointer { giligili_plan_comments($0.baseAddress, $0.count) }
+        guard valid != 0 else { return }
+        var keep: Set<Int> = []
+        var bytes = 0.0
+        for (index, item) in layout.advanced.enumerated() {
+            let offset = 6 + index * 26
+            let change = advancedBatch[offset + 25]
+            if updateBoundary && change >= 0 {
+                nextChange = min(nextChange, change)
+            }
+            guard advancedBatch[offset + 20] != 0 else { continue }
+            let cost = Double(item.glyph.width * item.glyph.height * preparedScale * preparedScale * 4)
+            guard keep.count < 64, bytes + cost <= 16 * 1024 * 1024 else { continue }
+            bytes += cost
+            keep.insert(index)
+            let layer: GiliGiliOverlayGlyphLayer
+            if let existing = advancedVisible[index] {
+                layer = existing
+            } else {
+                layer = GiliGiliOverlayGlyphLayer(item.glyph, subtitle: false, scale: preparedScale)
+                layer.anchorPoint = CGPoint(x: item.glyph.insetX / max(1, item.glyph.width),
+                                            y: item.glyph.insetY / max(1, item.glyph.height))
+                layer.zPosition = CGFloat(index + 1)
+                let transform = CGAffineTransform.identity
+                    .rotated(by: item.rotateZ * .pi / 180)
+                    .scaledBy(x: item.horizontalScale, y: 1)
+                layer.transform = CATransform3DMakeAffineTransform(transform)
+                self.layer.insertSublayer(layer, below: subtitle)
+                advancedVisible[index] = layer
+            }
+            layer.position = CGPoint(x: CGFloat(advancedBatch[offset + 21]), y: CGFloat(advancedBatch[offset + 22]))
+            layer.opacity = Float(advancedBatch[offset + 23])
+            if advancedBatch[offset + 24] != 0 { advancedAnimating = true }
+        }
+        for id in Array(advancedVisible.keys) where !keep.contains(id) {
+            advancedVisible.removeValue(forKey: id)?.removeFromSuperlayer()
+        }
+    }
+
     fileprivate func frameTick(timestamp: CFTimeInterval) {
-        guard eligible(), playing else { refresh(); return }
+        guard eligible(), playing, case .ready(let layout, _, _) = layoutState else { refresh(); return }
         let now = position(timestamp: timestamp)
         if now >= nextChange || now < lastPosition - 100 { refresh(); return }
         lastPosition = now
+        let wasAnimating = advancedAnimating
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for comment in moving { visible[comment.id]?.frame = comment.frame(now: now) }
+        if !layout.advanced.isEmpty {
+            updateAdvanced(layout: layout, now: now, updateBoundary: false)
+        }
         CATransaction.commit()
+        if wasAnimating && !advancedAnimating && moving.isEmpty {
+            refresh()
+        }
     }
 
     private func schedule(playing: Bool) {
         guard playing else { cancelSchedule(); return }
-        if !moving.isEmpty {
+        if !moving.isEmpty || advancedAnimating {
             switch renderSchedule {
             case .displayLink:
                 return
@@ -614,6 +677,9 @@ final class GiliGiliVideoOverlay: UIView {
         publishCaption(.null, margin: 0)
         for layer in visible.values { layer.removeFromSuperlayer() }
         visible.removeAll(keepingCapacity: false)
+        for layer in advancedVisible.values { layer.removeFromSuperlayer() }
+        advancedVisible.removeAll(keepingCapacity: false)
+        advancedAnimating = false
         moving.removeAll(keepingCapacity: false)
         subtitle?.removeFromSuperlayer()
         subtitle = nil
@@ -640,8 +706,18 @@ private struct GiliGiliOverlayGlyph {
     let width: CGFloat
     let height: CGFloat
     let lineHeight: CGFloat
+    let insetX: CGFloat
+    let insetY: CGFloat
+    let textWidth: CGFloat
+    let textHeight: CGFloat
     let backgroundOpacity: CGFloat
     let hasOutline: Bool
+}
+
+private struct GiliGiliOverlayAdvancedComment {
+    let rotateZ: CGFloat
+    let horizontalScale: CGFloat
+    let glyph: GiliGiliOverlayGlyph
 }
 
 private struct GiliGiliOverlayComment {
@@ -669,6 +745,8 @@ private struct GiliGiliOverlayLayout: @unchecked Sendable {
     let id: Int64
     let opacity: Float
     let comments: [GiliGiliOverlayComment]
+    let advanced: [GiliGiliOverlayAdvancedComment]
+    let advancedBatch: [Double]
     let subtitles: [GiliGiliOverlayCue]
     let captionMargin: CGFloat
 }
@@ -694,12 +772,40 @@ private actor GiliGiliOverlayPreparation {
         init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             id = try values.decode(Int64.self, forKey: .id)
-            danmaku = Array(try values.decodeIfPresent([Comment].self, forKey: .danmaku)?.prefix(800) ?? [])
+            danmaku = Array(try values.decodeIfPresent([Comment].self, forKey: .danmaku)?.prefix(1056) ?? [])
             subtitles = Array(try values.decodeIfPresent([Cue].self, forKey: .subtitles)?.prefix(400) ?? [])
             style = try values.decodeIfPresent(Style.self, forKey: .style)
             captionScale = try values.decodeIfPresent(Int.self, forKey: .captionScale) ?? 100
             captionStyle = try values.decodeIfPresent(CaptionStyle.self, forKey: .captionStyle)
         }
+    }
+    private struct TrajectoryPayload: Decodable {
+        let kind: String
+        let fromX: Double?
+        let fromXRel: Bool?
+        let fromY: Double?
+        let fromYRel: Bool?
+        let toX: Double?
+        let toXRel: Bool?
+        let toY: Double?
+        let toYRel: Bool?
+        let points: [[Double]]?
+    }
+    private struct AdvancedPayload: Decodable {
+        let durationMs: Int64
+        let travelMs: Int64
+        let delayMs: Int64
+        let alphaStart: Double
+        let alphaEnd: Double
+        let easeIn: Bool
+        let outline: Bool
+        let rotateZ: Double
+        let horizontalScale: Double
+        let fontSize: Int
+        let family: String?
+        let layerSegment: Int64
+        let layerOrder: Int
+        let trajectory: TrajectoryPayload
     }
     private struct Comment: Decodable {
         let timeMs: Int64
@@ -707,15 +813,21 @@ private actor GiliGiliOverlayPreparation {
         let mode: String
         let color: UInt32
         let own: Bool
-        enum CodingKeys: CodingKey { case timeMs, text, mode, color, own }
+        let advanced: AdvancedPayload?
+        enum CodingKeys: CodingKey { case timeMs, text, mode, color, own, advanced }
         init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             timeMs = max(0, try values.decode(Int64.self, forKey: .timeMs))
-            text = String(try values.decode(String.self, forKey: .text).prefix(240))
-                .replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
             mode = try values.decodeIfPresent(String.self, forKey: .mode) ?? "scroll"
+            let rawText = String(try values.decode(String.self, forKey: .text).prefix(240))
+            if mode == "advanced" {
+                text = rawText.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            } else {
+                text = rawText.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+            }
             own = try values.decodeIfPresent(Bool.self, forKey: .own) ?? false
             color = try values.decodeIfPresent(UInt32.self, forKey: .color) ?? 0xffffff
+            advanced = try values.decodeIfPresent(AdvancedPayload.self, forKey: .advanced)
         }
     }
     private struct Cue: Decodable {
@@ -813,13 +925,17 @@ private actor GiliGiliOverlayPreparation {
         let comments = try prepareComments(timeline, font: font, size: size,
             captionHeight: subtitles.map(\.glyph.height).max().map { $0 + margin } ?? 0)
         let opacity = Float(max(0, min(100, style?.opacity ?? 100))) / 100
-        return GiliGiliOverlayLayout(id: timeline.id, opacity: opacity, comments: comments, subtitles: subtitles, captionMargin: margin)
+        let (advanced, advancedBatch) = try prepareAdvanced(timeline, size: size, opacity: opacity)
+        return GiliGiliOverlayLayout(id: timeline.id, opacity: opacity, comments: comments, advanced: advanced,
+                                    advancedBatch: advancedBatch, subtitles: subtitles, captionMargin: margin)
     }
 
     private func prepareComments(_ timeline: Timeline, font: CTFont, size: CGSize,
                                  captionHeight: CGFloat) throws -> [GiliGiliOverlayComment] {
         let style = timeline.style
         if timeline.danmaku.isEmpty || style?.opacity == 0 { return [] }
+        let regular = timeline.danmaku.filter { $0.mode != "advanced" }.prefix(800)
+        if regular.isEmpty { return [] }
         let fontSize = CTFontGetSize(font)
         let lane = fontSize * CGFloat(max(10, min(30, style?.lineHeight ?? 16))) / 10
         let area = size.height * CGFloat(max(10, min(100, style?.area ?? 50))) / 100
@@ -829,9 +945,9 @@ private actor GiliGiliOverlayPreparation {
         var batch: [Double] = [1, Double(size.width), Double(max(1, min(area, available))), Double(lane),
             Double(style?.scrollMs ?? 7000), Double(style?.fixedMs ?? 4000),
             style?.fixedSpeed == true ? 1 : 0, style?.massive == true ? 1 : 0]
-        batch.reserveCapacity(8 + timeline.danmaku.count * 4)
+        batch.reserveCapacity(8 + regular.count * 4)
         var measured: [(start: Double, glyph: GiliGiliOverlayGlyph)] = []
-        let ordered = timeline.danmaku.enumerated().sorted {
+        let ordered = regular.enumerated().sorted {
             ($0.element.timeMs, $0.offset) < ($1.element.timeMs, $1.offset)
         }
         for (_, comment) in ordered {
@@ -867,6 +983,156 @@ private actor GiliGiliOverlayPreparation {
         return comments
     }
 
+    private func prepareAdvanced(_ timeline: Timeline, size: CGSize, opacity: Float) throws -> ([GiliGiliOverlayAdvancedComment], [Double]) {
+        guard opacity > 0 else { return ([], []) }
+        let candidates = timeline.danmaku.enumerated().compactMap { (index, comment) -> (Int, Comment, AdvancedPayload)? in
+            guard comment.mode == "advanced", let adv = comment.advanced, !comment.text.isEmpty, adv.durationMs > 0 else { return nil }
+            return (index, comment, adv)
+        }.sorted { lhs, rhs in
+            if lhs.2.layerSegment != rhs.2.layerSegment { return lhs.2.layerSegment < rhs.2.layerSegment }
+            if lhs.2.layerOrder != rhs.2.layerOrder { return lhs.2.layerOrder < rhs.2.layerOrder }
+            return lhs.0 < rhs.0
+        }.prefix(256)
+        if candidates.isEmpty { return ([], []) }
+        let outlineFactor = Double(max(0, min(50, timeline.style?.outline ?? 15))) / 15
+        var items: [GiliGiliOverlayAdvancedComment] = []
+        var rows: [[Double]] = []
+        var pathCoords: [Double] = []
+        for (_, comment, adv) in candidates {
+            try Task.checkCancellation()
+            let fontSize = CGFloat(max(1, min(256, adv.fontSize)))
+            let font = advancedFont(family: adv.family, size: fontSize)
+            let stroke = adv.outline ? 7.0 * outlineFactor : 0.0
+            let glyph = makeAdvancedGlyph(comment.text, font: font, color: comment.color, stroke: stroke)
+            guard !glyph.lines.isEmpty else { continue }
+            var row = [Double](repeating: 0, count: 26)
+            row[0] = Double(comment.timeMs)
+            row[1] = Double(max(1, min(60_000, adv.durationMs)))
+            row[2] = Double(max(0, min(60_000, adv.delayMs)))
+            row[3] = Double(max(0, min(60_000, adv.travelMs)))
+            row[4] = adv.alphaStart.isFinite ? max(0, min(1, adv.alphaStart)) : 1
+            row[5] = adv.alphaEnd.isFinite ? max(0, min(1, adv.alphaEnd)) : row[4]
+            row[6] = adv.easeIn ? 1 : 0
+            row[7] = Double(glyph.textWidth)
+            row[8] = Double(glyph.textHeight)
+            let rotateZ = adv.rotateZ.isFinite ? adv.rotateZ : 0
+            let horizontalScale = adv.horizontalScale.isFinite ? adv.horizontalScale : 1
+            row[9] = rotateZ
+            row[10] = horizontalScale
+            if adv.trajectory.kind == "path" {
+                guard let points = adv.trajectory.points, !points.isEmpty else { continue }
+                let offset = pathCoords.count
+                var count = 0
+                for pair in points where pathCoords.count / 2 < 4096 {
+                    guard pair.count >= 2, pair[0].isFinite, pair[1].isFinite else { continue }
+                    pathCoords.append(pair[0])
+                    pathCoords.append(pair[1])
+                    count += 1
+                }
+                guard count > 0 else { continue }
+                row[11] = 1
+                row[12] = Double(offset)
+                row[13] = Double(count)
+            } else {
+                let fx = adv.trajectory.fromX.flatMap { $0.isFinite ? $0 : nil } ?? 0
+                let fy = adv.trajectory.fromY.flatMap { $0.isFinite ? $0 : nil } ?? 0
+                let tx = adv.trajectory.toX.flatMap { $0.isFinite ? $0 : nil } ?? fx
+                let ty = adv.trajectory.toY.flatMap { $0.isFinite ? $0 : nil } ?? fy
+                let fxRel = adv.trajectory.fromXRel ?? false
+                let fyRel = adv.trajectory.fromYRel ?? false
+                let txRel = adv.trajectory.toXRel ?? fxRel
+                let tyRel = adv.trajectory.toYRel ?? fyRel
+                row[11] = 0
+                row[12] = fx
+                row[13] = fxRel ? 1 : 0
+                row[14] = fy
+                row[15] = fyRel ? 1 : 0
+                row[16] = tx
+                row[17] = txRel ? 1 : 0
+                row[18] = ty
+                row[19] = tyRel ? 1 : 0
+            }
+            items.append(GiliGiliOverlayAdvancedComment(rotateZ: CGFloat(rotateZ), horizontalScale: CGFloat(horizontalScale), glyph: glyph))
+            rows.append(row)
+        }
+        guard !rows.isEmpty else { return ([], []) }
+        var batch: [Double] = [5, 0, Double(max(1, size.width)), Double(max(1, size.height)), Double(opacity), Double(rows.count)]
+        batch.reserveCapacity(6 + rows.count * 26 + pathCoords.count)
+        for row in rows { batch.append(contentsOf: row) }
+        batch.append(contentsOf: pathCoords)
+        return (items, batch)
+    }
+
+    private func advancedFont(family: String?, size: CGFloat) -> CTFont {
+        let fallbackBase = CTFontCreateUIFontForLanguage(.system, size, nil)
+            ?? CTFontCreateWithName("Helvetica" as CFString, size, nil)
+        let boldTraits = [kCTFontWeightTrait as String: UIFont.Weight.bold.rawValue]
+        let boldDescriptor = CTFontDescriptorCreateWithAttributes([kCTFontTraitsAttribute as String: boldTraits] as CFDictionary)
+        let fallback = CTFontCreateCopyWithAttributes(fallbackBase, size, nil, boldDescriptor)
+        guard let raw = family?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return fallback
+        }
+        let candidates: [String]
+        switch raw.lowercased() {
+        case "simsun", "nsimsun", "宋体":
+            candidates = ["Songti SC", "STSong", raw]
+        case "fangsong", "仿宋":
+            candidates = ["STFangsong", "Songti SC", raw]
+        case "kaiti", "楷体":
+            candidates = ["Kaiti SC", "STKaiti", raw]
+        case "simhei", "黑体", "microsoft yahei", "microsoft yahei ui", "微软雅黑":
+            candidates = ["PingFang SC", "Heiti SC", raw]
+        case "monospace", "courier", "courier new", "consolas":
+            candidates = ["Menlo", "Courier New", raw]
+        default:
+            candidates = [raw]
+        }
+        for name in candidates {
+            let descriptor = CTFontDescriptorCreateWithAttributes([
+                kCTFontFamilyNameAttribute as String: name,
+                kCTFontTraitsAttribute as String: boldTraits,
+            ] as CFDictionary)
+            let matched = CTFontCreateWithFontDescriptor(descriptor, size, nil)
+            let actual = CTFontCopyFamilyName(matched) as String
+            if actual.caseInsensitiveCompare(name) == .orderedSame {
+                return matched
+            }
+        }
+        return fallback
+    }
+
+    private func makeAdvancedGlyph(_ text: String, font: CTFont, color: UInt32, stroke: Double) -> GiliGiliOverlayGlyph {
+        let ink = CGColor(red: CGFloat((color >> 16) & 255) / 255, green: CGFloat((color >> 8) & 255) / 255,
+                          blue: CGFloat(color & 255) / 255, alpha: 1)
+        let attributes: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): ink,
+        ]
+        let luminance = 299 * ((color >> 16) & 255) + 587 * ((color >> 8) & 255) + 114 * (color & 255)
+        var contour = attributes
+        contour[NSAttributedString.Key(kCTStrokeColorAttributeName as String)] = CGColor(gray: luminance < 72_000 ? 1 : 0, alpha: 0.96)
+        contour[NSAttributedString.Key(kCTStrokeWidthAttributeName as String)] = stroke
+        let fontSize = CTFontGetSize(font)
+        let lineHeight = fontSize
+        var result: [GiliGiliOverlayTextLine] = []
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false).prefix(32) {
+            let piece = String(rawLine)
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: piece, attributes: attributes) as CFAttributedString)
+            let outlineLine = CTLineCreateWithAttributedString(NSAttributedString(string: piece, attributes: contour) as CFAttributedString)
+            var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
+            let measured = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+            let centeredAscent = (lineHeight + ascent - descent) / 2
+            result.append(GiliGiliOverlayTextLine(line: line, outline: outlineLine, width: max(0, measured), ascent: centeredAscent))
+        }
+        let textWidth = max(1, result.map(\.width).max() ?? 1)
+        let textHeight = lineHeight * CGFloat(max(1, result.count))
+        let pad = ceil(fontSize * 0.25) + 4
+        return GiliGiliOverlayGlyph(lines: result, width: ceil(textWidth + pad * 2),
+                                    height: ceil(textHeight + pad * 2), lineHeight: lineHeight,
+                                    insetX: pad, insetY: pad, textWidth: textWidth, textHeight: textHeight,
+                                    backgroundOpacity: 0, hasOutline: stroke > 0)
+    }
+
     private func makeGlyph(_ text: String, font: CTFont, color: UInt32, width: CGFloat,
                            multiline: Bool, stroke: Double = 7, background: CGFloat = 0) -> GiliGiliOverlayGlyph {
         let ink = CGColor(red: CGFloat((color >> 16) & 255) / 255, green: CGFloat((color >> 8) & 255) / 255,
@@ -900,8 +1166,11 @@ private actor GiliGiliOverlayPreparation {
             offset += count
         } while multiline && offset < attributed.length && result.count < 3
         let lineHeight = ceil(CTFontGetSize(font) * 1.35)
-        return GiliGiliOverlayGlyph(lines: result, width: ceil((result.map(\.width).max() ?? 1) + 16),
-                               height: lineHeight * CGFloat(max(1, result.count)) + 8, lineHeight: lineHeight,
+        let textWidth = result.map(\.width).max() ?? 1
+        let textHeight = lineHeight * CGFloat(max(1, result.count))
+        return GiliGiliOverlayGlyph(lines: result, width: ceil(textWidth + 16),
+                               height: textHeight + 8, lineHeight: lineHeight,
+                               insetX: 8, insetY: 4, textWidth: textWidth, textHeight: textHeight,
                                backgroundOpacity: background, hasOutline: stroke > 0)
     }
 }
@@ -941,8 +1210,8 @@ private final class GiliGiliOverlayGlyphLayer: CALayer {
         for (index, line) in glyph.lines.enumerated() {
             // A single negative stroke width overpaints narrow CJK stems.
             // Draw the contour first, then refill at the exact same baseline.
-            let point = CGPoint(x: subtitle ? (glyph.width - line.width) / 2 : 8,
-                                y: bounds.height - 4 - line.ascent - CGFloat(index) * glyph.lineHeight)
+            let point = CGPoint(x: subtitle ? (glyph.width - line.width) / 2 : glyph.insetX,
+                                y: bounds.height - glyph.insetY - line.ascent - CGFloat(index) * glyph.lineHeight)
             context.setLineJoin(.round)
             context.textPosition = point
             if glyph.hasOutline { CTLineDraw(line.outline, context) }

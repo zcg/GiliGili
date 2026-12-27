@@ -113,7 +113,7 @@ impl Parts {
         for image in post.pictures {
             self.blocks.push(ArticleBlock::Image(ArticleImage {
                 still: image.url,
-                motion: None,
+                motion: image.motion,
                 size: Some((image.width, image.height)),
             }));
         }
@@ -199,12 +199,59 @@ pub(super) fn document(
     {
         return Err(unavailable());
     }
+    let snapshot = Arc::new(post.clone());
+    let owned = post
+        .author
+        .as_ref()
+        .is_some_and(|author| identity == Identity::Saved(author.id));
+    let dynamic_meta = DynamicMeta {
+        id: post.id,
+        owned,
+        pinned: post.pinned,
+        private: post.private,
+        topic: post.topic.clone(),
+        vote: post.vote.map(|id| (id, post.vote_title.clone())),
+        reservation: post.reservation.clone(),
+        comments_closed: post.comments_closed,
+        comments_selected: post.comments_selected,
+        forwards: post.stats.forwards,
+        post: snapshot,
+    };
+    let share_card = Some(app_core::messages::ShareCard {
+        title: if post.title.is_empty() {
+            post.author
+                .as_ref()
+                .map_or_else(|| "动态".into(), |author| format!("{} 的动态", author.name))
+        } else {
+            post.title.clone()
+        },
+        description: post
+            .body
+            .iter()
+            .map(|seg| match seg {
+                Segment::Text(s) | Segment::Emoji { token: s, .. } => s.as_str(),
+                Segment::Mention(p) => p.name.as_str(),
+                Segment::Topic(t) => t.name.as_str(),
+                Segment::Link { label, .. } | Segment::Lottery { label, .. } => label.as_str(),
+            })
+            .collect::<String>()
+            .chars()
+            .take(160)
+            .collect(),
+        cover: post
+            .pictures
+            .first()
+            .map(|picture| picture.url.clone())
+            .or_else(|| post.media.as_ref().and_then(|media| media.cover.clone())),
+        url: post.id.url().to_string(),
+        source: app_core::messages::ShareSource::Dynamic,
+    });
     let author = post.author.take();
     let title = std::mem::take(&mut post.title);
     let topic = post
         .comment_subject
         .filter(|_| !post.comments_closed)
-        .map(|subject| Topic::main(subject, identity));
+        .map(|subject| Topic::main(subject, identity, author.as_ref().map(|a| a.id)));
     let published = (!post.published.is_empty()).then(|| std::mem::take(&mut post.published));
     let comments = Some(post.stats.comments);
     let interactions = Interactions {
@@ -229,6 +276,8 @@ pub(super) fn document(
         comments,
         interactions,
         topic,
+        dynamic: Some(dynamic_meta),
+        share_card,
         body,
     })
 }
@@ -385,10 +434,14 @@ fn preview_spans(post: &Post) -> Vec<ArticleSpan> {
     spans
 }
 
-fn preview(post: &Post, include_original: bool) -> PostPreview {
+fn preview(post: &Post, include_original: bool, identity: Identity) -> PostPreview {
     let folded = post.folded.as_deref().filter(|s| !s.is_empty());
     let hidden = folded.is_some();
     let spans = if hidden { vec![] } else { preview_spans(post) };
+    let owned = post
+        .author
+        .as_ref()
+        .is_some_and(|author| identity == Identity::Saved(author.id));
     PostPreview {
         source: Source::post(post.id),
         author: post.author.as_ref().map(|p| Person {
@@ -423,18 +476,82 @@ fn preview(post: &Post, include_original: bool) -> PostPreview {
             .original
             .as_deref()
             .filter(|_| include_original && !hidden)
-            .map(|source| Box::new(preview(source, false))),
+            .map(|source| Box::new(preview(source, false, identity))),
         stats: post.stats,
         commercial: post.commercial,
         folded: folded.map(|s| s.chars().take(128).collect()),
+        pinned: post.pinned,
+        private: post.private,
+        owned,
+        topic: post.topic.clone(),
+        vote: (!hidden)
+            .then(|| post.vote.map(|id| (id, post.vote_title.clone())))
+            .flatten(),
+        reservation: (!hidden).then(|| post.reservation.clone()).flatten(),
+        post: Some(Arc::new(post.clone())),
     }
 }
 
 pub(crate) fn social_card(post: Post, identity: Identity) -> crate::catalog::Card {
-    let preview = Arc::new(preview(&post, true));
+    let preview = Arc::new(preview(&post, true, identity));
     let mut card = post_card(post, identity);
     card.post = Some(preview);
     card
+}
+
+pub(crate) fn video_card(post: Post) -> Option<crate::catalog::Card> {
+    if post.original.is_some() || post.folded.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        return None;
+    }
+    let media = post.media.as_ref()?;
+    let MediaKind::Video { duration, .. } = &media.kind else {
+        return None;
+    };
+    let target = media_target(media)?;
+    if !matches!(
+        target,
+        Target::Online(_) | Target::Series(_) | Target::TimedSeries(..)
+    ) {
+        return None;
+    }
+    let title = {
+        let label = media.label.trim();
+        if !label.is_empty() && label != "查看内容" {
+            label.chars().take(150).collect()
+        } else {
+            summary(&post).filter(|s| !s.is_empty())?
+        }
+    };
+    let owner = match (
+        post.author
+            .as_ref()
+            .map(|p| p.name.trim().chars().take(128).collect::<String>())
+            .filter(|s| !s.is_empty()),
+        Some(post.published.trim()).filter(|s| !s.is_empty()),
+    ) {
+        (Some(name), Some(when)) => format!("{name} · {when}"),
+        (Some(name), None) => name,
+        (None, Some(when)) => when.chars().take(64).collect(),
+        (None, None) => String::new(),
+    };
+    let owner_id = post.author.as_ref().map(|p| p.id);
+    let cover = media.cover.as_deref().and_then(image_source);
+    Some(crate::catalog::Card {
+        target,
+        title,
+        owner,
+        cover,
+        badge: None,
+        document: None,
+        post: None,
+        published: None,
+        progress: None,
+        duration: *duration,
+        views: None,
+        owner_id,
+        danmaku: None,
+        history_key: None,
+    })
 }
 
 fn post_cover(post: &Post) -> Option<String> {
@@ -527,6 +644,8 @@ mod tests {
             topic: None,
             interactions: Default::default(),
             comments: None,
+            dynamic: None,
+            share_card: None,
             body: Body::default(),
         })
     }
@@ -638,7 +757,7 @@ mod tests {
             .collect();
         entry.pictures[0].url = "file:///private".into();
         entry.original = Some(Box::new(post(2)));
-        let visible = preview(&entry, true);
+        let visible = preview(&entry, true, Identity::Guest);
         assert_eq!(visible.pictures.len(), 14);
         let doc = document(visible.source, entry.clone(), Identity::Guest).unwrap();
         assert!(
@@ -649,8 +768,19 @@ mod tests {
         );
         assert_eq!(visible.pictures[0].url, "https://i0.hdslb.com/1.jpg");
         assert_eq!(visible.pictures[0].size, Some((720, 480)));
+        entry.pictures[1].motion = Some("https://i0.hdslb.com/1.mp4".parse().unwrap());
+        let with_live = preview(&entry, true, Identity::Guest);
+        assert_eq!(
+            with_live.pictures[0].motion().as_deref(),
+            Some("https://i0.hdslb.com/1.mp4")
+        );
+        let live_doc = document(with_live.source, entry.clone(), Identity::Guest).unwrap();
+        assert_eq!(
+            live_doc.body.images[0].motion().as_deref(),
+            Some("https://i0.hdslb.com/1.mp4")
+        );
         entry.folded = Some("已折叠".into());
-        let hidden = preview(&entry, true);
+        let hidden = preview(&entry, true, Identity::Guest);
         assert!(hidden.text.is_empty() && hidden.pictures.is_empty());
         assert!(hidden.media.is_none() && hidden.original.is_none());
     }

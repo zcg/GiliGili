@@ -24,7 +24,22 @@ impl Player {
                 },
             ));
             [
-                self.touch_top_bar(None),
+                self.touch_top_bar(Some(
+                    when(
+                        move || bar.get().visible(Tool::DanmakuList),
+                        move || {
+                            hud_chip(
+                                ctx,
+                                "弹幕列表",
+                                move || self.tool.get() == Some(Tool::DanmakuList),
+                                move || self.drawer_tab() == Some(FullscreenDrawerTab::Danmaku),
+                                move || self.hud_press(Tool::DanmakuList),
+                            )
+                            .test_id("player-drawer-danmaku")
+                        },
+                    )
+                    .into_element(),
+                )),
                 self.bottom_panel(self.playback_actions(row, bar)),
             ]
         })

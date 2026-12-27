@@ -1,4 +1,6 @@
 mod journey;
+#[cfg(all(target_os = "macos", feature = "screenshots"))]
+mod screenshots;
 pub(crate) use journey::track_cover;
 use std::{
     io,
@@ -19,6 +21,8 @@ pub enum Input {
     Tray(PathBuf),
     Journey(PathBuf, PathBuf),
     Online(Bvid),
+    #[cfg(all(target_os = "macos", feature = "screenshots"))]
+    Screenshots(PathBuf, String),
 }
 
 async fn measure(
@@ -28,6 +32,8 @@ async fn measure(
     report: impl Fn(Sample) -> bool,
 ) -> gpui_kit::Result<()> {
     match input {
+        #[cfg(all(target_os = "macos", feature = "screenshots"))]
+        Input::Screenshots(root, group) => return screenshots::run(main, root, &group, cx).await,
         Input::Journey(first, second) => return journey::run(main, first, second, cx).await,
         #[cfg(target_os = "linux")]
         Input::Tray(path) => return check_tray(&main, path, cx).await,
@@ -48,6 +54,7 @@ async fn measure(
             if let Some(root) = std::env::var_os("GILIGILI_PLAYBACK_OUTPUT") {
                 return check_picture(PathBuf::from(root), cx).await;
             }
+            check_stage_input(&detail, cx).await?;
             check_audio_shortcuts(&main, &detail, cx).await?;
             check_episode_shortcuts(&main, cx).await?;
             return check_playback_windows(&main, path, cx).await;
@@ -93,6 +100,8 @@ pub fn run(
 ) {
     let backend = move |_: app_core::Application| backend;
     let background = match &input {
+        #[cfg(all(target_os = "macos", feature = "screenshots"))]
+        Input::Screenshots(_, group) if matches!(group.as_str(), "media" | "room") => false,
         Input::Tray(_) => false,
         Input::Journey(..) => !cfg!(target_os = "macos"),
         Input::Controls(_) => std::env::var_os("GILIGILI_PLAYBACK_TOUCH").is_none(),
@@ -231,6 +240,73 @@ async fn check_controls(detail: &Detail, cx: &mut AsyncWindowContext) -> gpui_ki
         start = Instant::now();
         key(PLAYBACK_SPACE, cx)?;
     }
+}
+
+async fn check_stage_input(detail: &Detail, cx: &mut AsyncWindowContext) -> gpui_kit::Result<()> {
+    let sample = |cx: &mut AsyncWindowContext| {
+        detail.update_in(cx, |view, window, cx| view.sample_controls(window, cx))
+    };
+    detail.update_in(cx, |view, window, cx| view.sample_fullscreen(window, cx))?;
+    draw_frame(cx).await?;
+    let revision = sample(cx)?.revision;
+    let keystroke = gpui::Keystroke::parse("right")?;
+    cx.update(|window, cx| window.dispatch_keystroke(keystroke.clone(), cx))?;
+    let start = Instant::now();
+    while !sample(cx)?.holding {
+        draw_frame(cx).await?;
+        if start.elapsed() > Duration::from_secs(2) {
+            return Err(io::Error::other("全屏长按右键未加速").into());
+        }
+    }
+    if detail.read_with(cx, |view, _| view.sampled_hint().is_some())? {
+        return Err(io::Error::other("全屏长按加速时出现额外提示").into());
+    }
+    cx.update(|window, cx| {
+        window.dispatch_event(gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }), cx);
+    })?;
+    while sample(cx)?.holding && start.elapsed() < Duration::from_secs(3) {
+        draw_frame(cx).await?;
+    }
+    if sample(cx)?.holding || sample(cx)?.revision != revision {
+        return Err(io::Error::other("全屏长按松开后仍在加速或额外快进").into());
+    }
+    key("right", cx)?;
+    wait_for_audio(detail, cx, "全屏短按快进", |s| s.seek_revision == revision + 1).await?;
+    let hint = format!("快进 {} 秒", media_core::playback::SEEK_SECONDS);
+    if !detail.read_with(cx, |view, _| view.sampled_hint() == Some(hint.as_str()))? {
+        return Err(io::Error::other("全屏短按未提示快进").into());
+    }
+    let size = cx.update(|window, _| window.viewport_size())?;
+    let center = size.center();
+    let left = gpui::point(size.width * 0.2, center.y);
+    click(left, cx)?;
+    click_button(left, gpui::MouseButton::Left, 2, cx)?;
+    wait_for_audio(detail, cx, "双击左侧快退", |s| {
+        s.seek_revision == revision + 2 && s.phase == Phase::Playing
+    })
+    .await?;
+    let start = Instant::now();
+    click(center, cx)?;
+    while sample(cx)?.pending_click {
+        if start.elapsed() > Duration::from_millis(400) {
+            return Err(io::Error::other("单击画面后等待双击的时间过长").into());
+        }
+        draw_frame(cx).await?;
+    }
+    let delay = start.elapsed();
+    wait_for_audio(detail, cx, "单击暂停", |s| s.phase == Phase::Paused).await?;
+    click_button(center, gpui::MouseButton::Left, 2, cx)?;
+    wait_for_audio(detail, cx, "超过双击间隔后再次单击恢复播放", |s| {
+        s.phase == Phase::Playing
+    })
+    .await?;
+    click(center, cx)?;
+    click_button(center, gpui::MouseButton::Left, 2, cx)?;
+    if detail.update_in(cx, |view, window, _| view.is_player_fullscreen(window))? {
+        return Err(io::Error::other("双击中央未退出全屏").into());
+    }
+    println!("已验证全屏长按、短按快进、单击暂停（等待 {delay:?}）、双击快退和退出全屏");
+    Ok(())
 }
 
 fn send_touch(
@@ -942,7 +1018,7 @@ async fn check_detach(
         point.y -= gpui::px(90.);
         point
     })?;
-    click_button(center, gpui::MouseButton::Right, cx)?;
+    click_button(center, gpui::MouseButton::Right, 1, cx)?;
     for action in ["up", "up", "enter"] {
         draw_frame(cx).await?;
         key(action, cx)?;
@@ -1007,12 +1083,13 @@ fn other_player(
 }
 
 fn click(position: gpui::Point<gpui::Pixels>, cx: &mut AsyncWindowContext) -> gpui_kit::Result<()> {
-    click_button(position, gpui::MouseButton::Left, cx)
+    click_button(position, gpui::MouseButton::Left, 1, cx)
 }
 
 fn click_button(
     position: gpui::Point<gpui::Pixels>,
     button: gpui::MouseButton,
+    click_count: usize,
     cx: &mut AsyncWindowContext,
 ) -> gpui_kit::Result<()> {
     use gpui::{MouseDownEvent, MouseUpEvent, MouseMoveEvent, PlatformInput};
@@ -1025,7 +1102,7 @@ fn click_button(
             PlatformInput::MouseDown(MouseDownEvent {
                 button,
                 position,
-                click_count: 1,
+                click_count,
                 ..Default::default()
             }),
             cx,
@@ -1034,7 +1111,7 @@ fn click_button(
             PlatformInput::MouseUp(MouseUpEvent {
                 button,
                 position,
-                click_count: 1,
+                click_count,
                 ..Default::default()
             }),
             cx,

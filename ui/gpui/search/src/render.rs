@@ -20,7 +20,7 @@ use app_core::{
 use ui_core::{content_links::NativePageLink, network::Priority};
 
 use ui_kit::{
-    gallery::{CardMenu, VideoCardMenu, VideoCreator, VideoTile},
+    gallery::{CardMenu, CardOpen, VideoCardMenu, VideoCreator, VideoTile},
     ui::{
         self,
         browse::{BrowseSections, StripPlacement, sub_tab, sub_tab_bar, sub_tab_row},
@@ -484,11 +484,11 @@ impl SearchView {
             menu.metrics(video.duration, video.views, None)
                 .on_window(cx.listener({
                     let target = target.clone();
-                    move |view, mode, _, cx| view.open_result(index, &target, false, Some(*mode), cx)
+                    move |view, _, _, cx| view.open_result(index, &target, CardOpen::NewWindow, cx)
                 }))
-                .on_play(
-                    cx.listener(move |view, _, _, cx| view.open_result(index, &target, true, None, cx)),
-                ),
+                .on_play(cx.listener(move |view, _, _, cx| {
+                    view.open_result(index, &target, CardOpen::Play, cx)
+                })),
         )
     }
 
@@ -546,6 +546,9 @@ impl SearchView {
         let width = self.layout.grid.width;
         let stacked = width < 320. * scale;
         let accent = self.palette.accent;
+        let menu = focus
+            .as_ref()
+            .and_then(|_| CardMenu::managed(None, Some(&item.target), None));
         let element = div()
             .w_full()
             .min_w_0()
@@ -573,7 +576,11 @@ impl SearchView {
             }))
             .child(
                 div()
-                    .when(stacked, |details| details.w_full())
+                    .when(stacked, |details| {
+                        details
+                            .w_full()
+                            .when(menu.is_some(), |details| details.pr(ui::rem(18.)))
+                    })
                     .when(!stacked, |details| details.flex_1())
                     .min_w_0()
                     .flex()
@@ -593,12 +600,9 @@ impl SearchView {
         let card = element
             .id(("search-result", index))
             .when(!subtitle.is_empty(), |row| row.aria_description(subtitle.to_owned()));
-        let menu = focus
-            .as_ref()
-            .and_then(|_| CardMenu::managed(None, Some(&item.target), None));
         let card = self.open_card(card, result, cx);
         match menu {
-            Some(menu) => menu.attach(card.pr(ui::rem(26.))),
+            Some(menu) => menu.attach(card.when(!stacked, |card| card.pr(ui::rem(26.)))),
             None => card.into_any_element(),
         }
     }

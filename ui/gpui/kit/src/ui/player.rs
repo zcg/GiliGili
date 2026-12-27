@@ -333,6 +333,17 @@ pub fn sidebar_toolbar(summary: impl IntoElement, actions: Div, palette: Palette
         .child(actions.flex_none().flex().items_center().gap(px(2.)))
 }
 
+pub fn detail_tool_button(id: impl Into<ElementId>, icon: &'static str, label: &str) -> Button {
+    Button::new(id)
+        .ghost()
+        .rounded(px(16.))
+        .h(px(32.))
+        .flex_none()
+        .icon(control_glyph(icon).size(px(18.)))
+        .tooltip(label.to_owned())
+        .accessibility_label(label.to_owned())
+}
+
 pub fn sidebar_tool_button(
     id: impl Into<ElementId>,
     icon: &'static str,
@@ -586,6 +597,13 @@ impl Hint {
         self.timer.take();
         self.content = None;
         self.visible = false;
+    }
+
+    pub fn active_text(&self) -> Option<&str> {
+        match &self.content {
+            Some(HintContent::Text(text)) if self.visible => Some(text),
+            _ => None,
+        }
     }
 
     pub fn active_volume(&self) -> Option<VolumeHint> {

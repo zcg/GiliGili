@@ -1,6 +1,7 @@
 mod parallel;
 
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::{self, Read, Seek, Write},
     sync::Arc,
@@ -8,7 +9,8 @@ use std::{
 };
 
 use app_core::updates::{
-    DownloadOutcome, DownloadProgress, Package, PackageKind, Release, UpdateChannel, Updates,
+    DownloadOutcome, DownloadProgress, Package, PackageKind, Release, UpdateChannel, UpdatePlatform,
+    Updates,
 };
 use reqwest::{StatusCode, blocking::Response, header};
 use semver::Version;
@@ -24,9 +26,116 @@ use super::{
 const REPOSITORY: &str = "mengdehong/GiliGili";
 const ORANGE_ORIGIN: &str = "https://orange.giligili.wenmou.top:8443";
 const MIRROR_ORIGIN: &str = "https://download.giligili.wenmou.top";
+const MANIFEST_SCHEMA: u32 = 1;
 const RELEASE_LIMIT: u64 = 1024 * 1024;
 const PACKAGE_LIMIT: u64 = 1024 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Deserialize)]
+struct UpdateManifest {
+    schema: u32,
+    platform: UpdatePlatform,
+    channel: UpdateChannel,
+    version: String,
+    tag: String,
+    build: Option<u64>,
+    notes_url: String,
+    packages: BTreeMap<String, ManifestPackage>,
+}
+
+#[derive(Deserialize)]
+struct ManifestPackage {
+    name: String,
+    url: String,
+    size: u64,
+    sha256: String,
+}
+
+impl UpdateManifest {
+    fn into_release(
+        mut self,
+        expected_platform: UpdatePlatform,
+        expected_channel: UpdateChannel,
+        package: Option<PackageKind>,
+    ) -> Result<Release, String> {
+        if self.schema != MANIFEST_SCHEMA
+            || self.platform != expected_platform
+            || self.channel != expected_channel
+        {
+            return Err("更新清单与当前平台或渠道不匹配。".into());
+        }
+        let version = Version::parse(&self.version).map_err(|_| "更新清单返回了无效的版本号。")?;
+        if UpdateChannel::for_version(&version) != Some(expected_channel)
+            || self.tag != format!("v{version}")
+        {
+            return Err("更新清单的版本与标签不一致。".into());
+        }
+        let expected_notes = format!("https://github.com/{REPOSITORY}/releases/tag/{}", self.tag);
+        if self.notes_url != expected_notes {
+            return Err("更新清单的更新日志地址无效。".into());
+        }
+        let notes_url = Url::parse(&self.notes_url).map_err(|_| "更新日志地址无效。")?;
+        let package = match package {
+            Some(kind) => {
+                if kind.platform() != expected_platform {
+                    return Err("安装包类型与当前平台不匹配。".into());
+                }
+                let entry = self
+                    .packages
+                    .remove(kind.manifest_key())
+                    .or_else(|| self.packages.into_values().find(|item| item.name == kind.asset_name()));
+                entry
+                    .map(|item| parse_package(&self.tag, &item.name, &item.url, item.size, &item.sha256))
+                    .transpose()?
+                    .map(Box::new)
+            }
+            None => None,
+        };
+        Ok(Release { version, build: self.build, notes_url, package })
+    }
+}
+
+fn parse_package(
+    tag: &str,
+    name: &str,
+    download_url: &str,
+    size: u64,
+    sha256_hex: &str,
+) -> Result<Package, String> {
+    let url = Url::parse(download_url).map_err(|_| "安装包下载地址无效。")?;
+    let path = format!("/{REPOSITORY}/releases/download/{tag}/{name}");
+    if !public_url(&url)
+        || url.host_str() != Some("github.com")
+        || url.path() != path
+        || url.query().is_some()
+        || !(1..=PACKAGE_LIMIT).contains(&size)
+    {
+        return Err("发布源返回了无效的安装包信息。".into());
+    }
+    if sha256_hex.len() != 64 {
+        return Err("安装包缺少有效的 SHA-256 校验值。".into());
+    }
+    let mut sha256 = [0; 32];
+    for (index, byte) in sha256.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(sha256_hex.get(index * 2..index * 2 + 2).unwrap_or_default(), 16)
+            .map_err(|_| "安装包的 SHA-256 校验值无效。")?;
+    }
+    Ok(Package { url, size, sha256 })
+}
+
+fn asset_belongs_to_platform(name: &str, platform: UpdatePlatform) -> bool {
+    match platform {
+        UpdatePlatform::Desktop => {
+            name.starts_with("giligili-linux-")
+                || name.starts_with("giligili-macos-")
+                || name.starts_with("giligili-windows-")
+                || name.starts_with("giligili-arch-")
+        }
+        UpdatePlatform::Android => name.starts_with("giligili-android-"),
+        UpdatePlatform::Ios => name.starts_with("giligili-ios-"),
+        UpdatePlatform::Tvos => name.starts_with("giligili-tvos-"),
+    }
+}
 
 #[derive(Deserialize)]
 struct ReleaseResponse {
@@ -41,6 +150,18 @@ impl ReleaseResponse {
         let version = Version::parse(self.tag_name.strip_prefix('v')?).ok()?;
         let channel = UpdateChannel::for_version(&version)?;
         (!self.draft && self.prerelease == (channel == UpdateChannel::Preview)).then_some(channel)
+    }
+
+    fn matches_platform(&self, platform: UpdatePlatform, package: Option<PackageKind>) -> bool {
+        match package {
+            Some(kind) => self
+                .assets
+                .iter()
+                .any(|asset| asset.name == kind.asset_name() && asset.state == "uploaded"),
+            None => self.assets.iter().any(|asset| {
+                asset.state == "uploaded" && asset_belongs_to_platform(&asset.name, platform)
+            }),
+        }
     }
 
     fn into_release(self, package: Option<PackageKind>) -> Result<Release, String> {
@@ -58,7 +179,7 @@ impl ReleaseResponse {
             .map(|asset| asset.package(tag))
             .transpose()?
             .map(Box::new);
-        Ok(Release { version, notes_url, package })
+        Ok(Release { version, build: None, notes_url, package })
     }
 }
 
@@ -73,29 +194,111 @@ struct Asset {
 
 impl Asset {
     fn package(self, tag: &str) -> Result<Package, String> {
-        let url = Url::parse(&self.browser_download_url).map_err(|_| "安装包下载地址无效。")?;
-        let path = format!("/{REPOSITORY}/releases/download/{tag}/{}", self.name);
-        if !public_url(&url)
-            || url.host_str() != Some("github.com")
-            || url.path() != path
-            || url.query().is_some()
-            || !(1..=PACKAGE_LIMIT).contains(&self.size)
-        {
-            return Err("发布源返回了无效的安装包信息。".into());
-        }
         let digest = self
             .digest
             .as_deref()
             .and_then(|digest| digest.strip_prefix("sha256:"))
-            .filter(|digest| digest.len() == 64)
             .ok_or("安装包缺少有效的 SHA-256 校验值。")?;
-        let mut sha256 = [0; 32];
-        for (index, byte) in sha256.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(digest.get(index * 2..index * 2 + 2).unwrap_or_default(), 16)
-                .map_err(|_| "安装包的 SHA-256 校验值无效。")?;
-        }
-        Ok(Package { url, size: self.size, sha256 })
+        parse_package(tag, &self.name, &self.browser_download_url, self.size, digest)
     }
+}
+
+enum ManifestFetch {
+    Found(Release),
+    NotFound,
+    Unavailable,
+}
+
+fn fetch_manifest(
+    requests: &UpdateRequests,
+    platform: UpdatePlatform,
+    channel: UpdateChannel,
+    package: Option<PackageKind>,
+) -> ManifestFetch {
+    let mut saw_not_found = false;
+    for origin in [MIRROR_ORIGIN, ORANGE_ORIGIN] {
+        let Ok(url) =
+            Url::parse(&format!("{origin}/updates/{}/{}.json", platform.as_str(), channel.as_str()))
+        else {
+            continue;
+        };
+        let Ok(request) = requests.get(url) else {
+            continue;
+        };
+        let Ok(mut response) = request.header(header::CACHE_CONTROL, "no-cache").call_allow_not_found()
+        else {
+            continue;
+        };
+        if response.status() == StatusCode::NOT_FOUND {
+            saw_not_found = true;
+            continue;
+        }
+        let Ok(manifest) = response.read_json_limited::<UpdateManifest>(RELEASE_LIMIT) else {
+            continue;
+        };
+        if let Ok(release) = manifest.into_release(platform, channel, package) {
+            return ManifestFetch::Found(release);
+        }
+    }
+    if saw_not_found {
+        ManifestFetch::NotFound
+    } else {
+        ManifestFetch::Unavailable
+    }
+}
+
+fn fetch_github_releases(
+    requests: &UpdateRequests,
+    platform: UpdatePlatform,
+    channel: UpdateChannel,
+    package: Option<PackageKind>,
+) -> Result<Vec<Release>, String> {
+    let fetch = |suffix: &str| {
+        let url = Url::parse(&format!("https://api.github.com/repos/{REPOSITORY}/releases{suffix}"))
+            .map_err(|_| "发布源地址无效。".to_string())?;
+        requests
+            .get(url)
+            .map(|request| request.header("Accept", "application/vnd.github+json"))
+    };
+    let mut releases = Vec::new();
+    let mut has_stable = false;
+    let mut latest = fetch("/latest")?.call_allow_not_found().map_err(|e| e.to_string())?;
+    if latest.status() != StatusCode::NOT_FOUND {
+        let release: ReleaseResponse =
+            latest.read_json_limited(RELEASE_LIMIT).map_err(|e| e.to_string())?;
+        if release.channel() != Some(UpdateChannel::Stable) {
+            return Err("发布源返回了无效的正式版本。".into());
+        }
+        if release.matches_platform(platform, package) {
+            has_stable = true;
+            releases.push(release.into_release(package)?);
+        }
+    }
+    if !has_stable || channel == UpdateChannel::Preview {
+        let recent: Vec<ReleaseResponse> = fetch("?per_page=20")?
+            .call()
+            .map_err(|e| e.to_string())?
+            .read_json_limited(RELEASE_LIMIT)
+            .map_err(|e| e.to_string())?;
+        for release in recent {
+            match release.channel() {
+                Some(UpdateChannel::Stable)
+                    if !has_stable && release.matches_platform(platform, package) =>
+                {
+                    has_stable = true;
+                    releases.push(release.into_release(package)?);
+                }
+                Some(UpdateChannel::Preview)
+                    if channel == UpdateChannel::Preview
+                        && release.matches_platform(platform, package) =>
+                {
+                    releases.push(release.into_release(package)?);
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(releases)
 }
 
 impl Updates for Api {
@@ -112,40 +315,27 @@ impl Updates for Api {
 
     fn releases(
         &self,
+        platform: UpdatePlatform,
         channel: UpdateChannel,
         package: Option<PackageKind>,
     ) -> Result<Vec<Release>, String> {
         let requests = self.transport.update_requests()?;
-        let fetch = |suffix: &str| {
-            let url = Url::parse(&format!("https://api.github.com/repos/{REPOSITORY}/releases{suffix}"))
-                .map_err(|_| "发布源地址无效。".to_string())?;
-            requests
-                .get(url)
-                .map(|request| request.header("Accept", "application/vnd.github+json"))
-        };
-        let mut releases = Vec::new();
-        let mut latest = fetch("/latest")?.call_allow_not_found().map_err(|e| e.to_string())?;
-        if latest.status() != StatusCode::NOT_FOUND {
-            let release: ReleaseResponse =
-                latest.read_json_limited(RELEASE_LIMIT).map_err(|e| e.to_string())?;
-            if release.channel() != Some(UpdateChannel::Stable) {
-                return Err("发布源返回了无效的正式版本。".into());
-            }
-            releases.push(release.into_release(package)?);
+        let mut manifests = Vec::new();
+        if let ManifestFetch::Found(release) =
+            fetch_manifest(&requests, platform, UpdateChannel::Stable, package)
+        {
+            manifests.push(release);
         }
-        if channel == UpdateChannel::Preview {
-            let recent: Vec<ReleaseResponse> = fetch("?per_page=10")?
-                .call()
-                .map_err(|e| e.to_string())?
-                .read_json_limited(RELEASE_LIMIT)
-                .map_err(|e| e.to_string())?;
-            for release in recent {
-                if release.channel() == Some(UpdateChannel::Preview) {
-                    releases.push(release.into_release(package)?);
-                }
-            }
+        if channel == UpdateChannel::Preview
+            && let ManifestFetch::Found(release) =
+                fetch_manifest(&requests, platform, UpdateChannel::Preview, package)
+        {
+            manifests.push(release);
         }
-        Ok(releases)
+        if !manifests.is_empty() {
+            return Ok(manifests);
+        }
+        fetch_github_releases(&requests, platform, channel, package)
     }
 
     fn download_update(
@@ -636,5 +826,98 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn manifest_validates_platform_channel_tag_and_package_integrity() {
+        let digest = format!("{:x}", Sha256::digest(b"apk"));
+        let make = |platform, channel, version: &str, tag: &str, url: &str| UpdateManifest {
+            schema: 1,
+            platform,
+            channel,
+            version: version.into(),
+            tag: tag.into(),
+            build: Some(7),
+            notes_url: format!("https://github.com/{REPOSITORY}/releases/tag/{tag}"),
+            packages: BTreeMap::from([(
+                "android-universal-apk".into(),
+                ManifestPackage {
+                    name: "giligili-android-universal.apk".into(),
+                    url: url.into(),
+                    size: 3,
+                    sha256: digest.clone(),
+                },
+            )]),
+        };
+        let valid_url = format!(
+            "https://github.com/{REPOSITORY}/releases/download/v0.2.2/giligili-android-universal.apk"
+        );
+        let release =
+            make(UpdatePlatform::Android, UpdateChannel::Stable, "0.2.2", "v0.2.2", &valid_url)
+                .into_release(
+                    UpdatePlatform::Android,
+                    UpdateChannel::Stable,
+                    Some(PackageKind::AndroidUniversalApk),
+                )
+                .unwrap();
+        assert_eq!(release.version.to_string(), "0.2.2");
+        assert_eq!(release.build, Some(7));
+        assert_eq!(release.package.unwrap().size, 3);
+
+        assert!(
+            make(UpdatePlatform::Android, UpdateChannel::Stable, "0.2.2", "v0.2.2", &valid_url,)
+                .into_release(
+                    UpdatePlatform::Desktop,
+                    UpdateChannel::Stable,
+                    Some(PackageKind::DmgArm64),
+                )
+                .is_err()
+        );
+        assert!(
+            make(UpdatePlatform::Android, UpdateChannel::Preview, "0.2.2", "v0.2.2", &valid_url,)
+                .into_release(UpdatePlatform::Android, UpdateChannel::Preview, None)
+                .is_err()
+        );
+        assert!(
+            make(
+                UpdatePlatform::Android,
+                UpdateChannel::Stable,
+                "0.2.2",
+                "v0.2.2",
+                "https://evil.example/giligili-android-universal.apk",
+            )
+            .into_release(
+                UpdatePlatform::Android,
+                UpdateChannel::Stable,
+                Some(PackageKind::AndroidUniversalApk),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn github_fallback_filters_releases_by_platform_assets() {
+        let digest = format!("sha256:{:x}", Sha256::digest(b"apk"));
+        let android_only = ReleaseResponse {
+            tag_name: "v0.2.2".into(),
+            draft: false,
+            prerelease: false,
+            assets: vec![Asset {
+                name: "giligili-android-universal.apk".into(),
+                state: "uploaded".into(),
+                size: 3,
+                digest: Some(digest),
+                browser_download_url: format!(
+                    "https://github.com/{REPOSITORY}/releases/download/v0.2.2/giligili-android-universal.apk"
+                ),
+            }],
+        };
+        assert!(android_only.matches_platform(UpdatePlatform::Android, None));
+        assert!(
+            android_only
+                .matches_platform(UpdatePlatform::Android, Some(PackageKind::AndroidUniversalApk))
+        );
+        assert!(!android_only.matches_platform(UpdatePlatform::Desktop, None));
+        assert!(!android_only.matches_platform(UpdatePlatform::Desktop, Some(PackageKind::AppImageX64)));
     }
 }

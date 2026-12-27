@@ -48,14 +48,11 @@ fn checkpoint(
     Ok(start)
 }
 
-fn mode(ui: &mut Headless, forward: bool) -> Result<(), &'static str> {
+fn mode(ui: &mut Headless) -> Result<(), &'static str> {
     ui.press("id:rail-settings").map_err(|_| "settings")?;
     open_setting(ui, "id:settings-remember")?;
-    expect(ui, "id:settings-picker")?;
-    key(ui, if forward { "down" } else { "up" })?;
-    key(ui, "ok")?;
     ui.wait_until("settings committed", Duration::from_secs(3), |s| {
-        s.id("id:settings-picker").is_err() && s.id("text:已保存").is_ok()
+        s.id("text:已保存").is_ok()
     })
     .map_err(|_| "save")?;
     key(ui, "back")
@@ -71,17 +68,12 @@ fn playing_without_history_keeps_earlier_resume_point_and_hides_system_title()
     play(&mut ui)?;
     let normal = wait_media(&mut ui, 0)?;
     assert_eq!(checkpoint(&mut ui, normal, false, 8_205)?, 0);
-    ui.press("id:card-more-0").map_err(|_| "actions")?;
-    expect(&mut ui, "text:不记进度播放")?;
-    ui.press("text:不记进度播放").map_err(|_| "launch")?;
-    let once = wait_media(&mut ui, normal)?;
-    assert_eq!(checkpoint(&mut ui, once, true, 17_621)?, 0);
-    mode(&mut ui, true)?;
-    expect(&mut ui, "text:本次不记")?;
+    mode(&mut ui)?;
+    expect(&mut ui, "text:始终不记")?;
     play(&mut ui)?;
-    let paused = wait_media(&mut ui, once)?;
+    let paused = wait_media(&mut ui, normal)?;
     assert_eq!(checkpoint(&mut ui, paused, true, 11_222)?, 0);
-    mode(&mut ui, false)?;
+    mode(&mut ui)?;
     play(&mut ui)?;
     let restored = wait_media(&mut ui, paused)?;
     assert_eq!(checkpoint(&mut ui, restored, false, 8_205)?, 8_205);

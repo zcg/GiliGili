@@ -29,10 +29,8 @@ fn tablet_playback_uses_the_selected_meter_and_consumes_fullscreen_once() -> Res
     ui.wait_for("id:settings-viewing")?;
     ui.press("id:settings-viewing")?;
     wait_selected(&mut ui, "id:settings-progress-style-option-0")?;
-    ui.press("id:settings-hold")?;
-    ui.wait_for("id:setting-choice-4 >> text:1.50×")?;
-    ui.press("id:setting-choice-4")?;
-    ui.wait_for("id:settings-hold >> text:1.50×")?;
+    ui.press("id:settings-hold-option-0")?;
+    wait_selected(&mut ui, "id:settings-hold-option-0")?;
     ui.press("id:settings-enter-fullscreen")?;
     ui.wait_for("text:已保存")?;
     ui.press("id:settings-end-behavior")?;

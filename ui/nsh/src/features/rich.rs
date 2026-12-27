@@ -32,6 +32,7 @@ pub(super) struct Links {
     pub gallery: Gallery,
     before_gallery: Stored<Rc<dyn Fn()>>,
     pub follow: bool,
+    tv: bool,
 }
 
 impl Links {
@@ -44,6 +45,7 @@ impl Links {
             gallery: Gallery::new(shell),
             before_gallery: stored(Rc::new(before_gallery)),
             follow,
+            tv: shell.tv,
         }
     }
 
@@ -58,6 +60,9 @@ impl Links {
     }
 
     pub fn pictures(self, images: Vec<Picture>, at: usize) {
+        if self.tv {
+            return;
+        }
         self.before_gallery.with(|before| before());
         self.gallery.show(images, at);
     }
@@ -93,7 +98,7 @@ impl Links {
         if let Some((label, open)) = comment {
             add(Item::Comment(open), label.into(), "");
         }
-        if !pictures.is_empty() {
+        if !self.tv && !pictures.is_empty() {
             add(
                 Item::Pictures(pictures.to_vec()),
                 format!("查看图片  ·  {} 张", pictures.len()),
@@ -108,6 +113,14 @@ impl Links {
             );
         }
         for item in choices {
+            if self.tv
+                && matches!(
+                    &item.action,
+                    Action::Open(Target::Reading(_) | Target::Social(_) | Target::Note(_))
+                )
+            {
+                continue;
+            }
             let hint = match &item.action {
                 Action::Jump(_) => "跳到视频位置",
                 Action::Open(Target::Creator(_)) => "主页",
@@ -183,7 +196,7 @@ impl Links {
         let mut runs = Vec::with_capacity(body.runs.len());
         for run in &body.runs {
             match run {
-                Run::Text(s) if self.follow && s.contains("cv") => {
+                Run::Text(s) if !self.tv && self.follow && s.contains("cv") => {
                     runs.extend(rich_text::references(s, |label| {
                         let id = label.strip_prefix("cv")?.parse().ok()?;
                         Some(Action::Open(Target::Reading(
@@ -194,7 +207,20 @@ impl Links {
                 Run::Text(s) => runs.push(Span::Plain(s.clone())),
                 Run::Link(label, index) => runs.push(body.choices.get(*index).map_or_else(
                     || Span::Plain(label.clone()),
-                    |item| Span::link(label, item.action.clone()),
+                    |item| {
+                        if self.tv
+                            && matches!(
+                                &item.action,
+                                Action::Open(
+                                    Target::Reading(_) | Target::Social(_) | Target::Note(_)
+                                )
+                            )
+                        {
+                            Span::Plain(label.clone())
+                        } else {
+                            Span::link(label, item.action.clone())
+                        }
+                    },
                 )),
                 Run::Emote {
                     source,
@@ -212,6 +238,9 @@ impl Links {
     }
 
     pub fn gallery_grid(self, sources: &[Picture], size: f32) -> View {
+        if self.tv {
+            return view();
+        }
         use ui_nsh_widgets::comments::{pictures, thumbnail_size};
         let originals = Arc::new(sources.to_vec());
         pictures(

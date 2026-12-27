@@ -2,6 +2,7 @@ use std::{collections::BTreeSet, future::Future, num::NonZeroU64};
 
 use app_core::{
     Application, RequestError,
+    accounts::Identity,
     favorites::Folder,
     list::{
         HistoryKey, List, ListAction, ListItem, ListKey, Progress, WatchLaterCleanup, WatchLaterTransfer,
@@ -42,7 +43,7 @@ pub(super) enum Change {
 }
 
 impl Change {
-    fn confirm(&self) -> Option<(String, Option<SharedString>, ConfirmAction)> {
+    fn confirm(&self, local: Option<Identity>) -> Option<(String, Option<SharedString>, ConfirmAction)> {
         let (title, detail, action) = match self {
             Self::RemoveLater(aids) => (
                 format!("从稍后再看删除 {} 项？", aids.len()),
@@ -62,13 +63,24 @@ impl Change {
                 Some("这些视频将从稍后再看移除。".into()),
                 ConfirmAction::Primary("移动"),
             ),
-            Self::RemoveHistory(keys) => (
-                format!("删除 {} 条观看记录？", keys.len()),
-                None,
-                ConfirmAction::Danger("删除"),
-            ),
-            Self::ClearHistory => {
-                ("清空账号的全部观看记录？".into(), None, ConfirmAction::Danger("清空"))
+            Self::RemoveHistory(_) | Self::ClearHistory => {
+                let (scope, detail) = match local {
+                    Some(Identity::Guest) => ("本机游客", Some("对应的续播进度也会删除。".into())),
+                    Some(Identity::Saved(_)) => (
+                        "本机",
+                        Some("仅影响当前账号在本机的记录和续播进度，云端记录不受影响。".into()),
+                    ),
+                    None => ("云端", Some("将删除 B 站账号的记录，本机记录不受影响。".into())),
+                };
+                if let Self::RemoveHistory(keys) = self {
+                    (
+                        format!("删除 {} 条{scope}观看记录？", keys.len()),
+                        detail,
+                        ConfirmAction::Danger("删除"),
+                    )
+                } else {
+                    (format!("清空全部{scope}观看记录？"), detail, ConfirmAction::Danger("清空"))
+                }
             }
             Self::PauseHistory(_) | Self::TransferLater(_, _, WatchLaterTransfer::Copy) => {
                 return None;
@@ -317,16 +329,15 @@ impl LibraryView {
     }
 
     pub(super) fn change(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_act(cx) {
+        if !self.can_act(cx) || self.entries().is_none() {
             return;
         }
-        let account = self.account.clone();
-        if account.is_none()
-            && (!self.local_history()
-                || !matches!(change, Change::ClearHistory | Change::RemoveHistory(_)))
-        {
-            return;
-        }
+        let local = self.local_history();
+        let account = match local {
+            Some(_) if matches!(change, Change::ClearHistory | Change::RemoveHistory(_)) => None,
+            Some(_) => return,
+            None => self.account.clone(),
+        };
         match &change {
             Change::RemoveLater(aids) | Change::TransferLater(aids, _, _) if aids.is_empty() => {
                 return;
@@ -334,18 +345,13 @@ impl LibraryView {
             Change::RemoveHistory(keys) if keys.is_empty() => return,
             _ => {}
         }
-        let Some((title, detail, action)) = change.confirm() else {
+        let Some((title, detail, action)) = change.confirm(local) else {
             if let Some(account) = account {
                 self.submit_change(change, account, window, cx);
             }
             return;
         };
         let revision = self.account_revision;
-        let title = if account.is_none() && matches!(change, Change::ClearHistory) {
-            "清空本机全部游客观看记录和续播进度？".into()
-        } else {
-            title
-        };
         let answer = confirm(window, cx, title, detail, action);
         self.actions.work = Some(cx.spawn_in(window, async move |view, cx| {
             let confirmed = answer.recv().await == Ok(true);
@@ -358,7 +364,7 @@ impl LibraryView {
                 if confirmed {
                     if let Some(account) = account {
                         view.submit_change(change, account, window, cx);
-                    } else {
+                    } else if let Some(identity) = local {
                         let operation = change.clone();
                         view.run_action(
                             window,
@@ -371,7 +377,7 @@ impl LibraryView {
                                 };
                                 api.history()
                                     .map_err(RequestError::Unavailable)?
-                                    .delete_guest_history(keys)
+                                    .delete_local_history(identity, keys)
                                     .map_err(|_| RequestError::Unavailable("无法删除本机记录".into()))
                             },
                             move |view, result, window, cx| {

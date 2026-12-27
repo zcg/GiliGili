@@ -28,8 +28,7 @@ pub(super) fn page(browser: Browser) -> View {
         d.back();
         true
     });
-    on_host_event("giligili.key", move |e| {
-        let Some(key) = e.as_str() else { return };
+    browser.shell.on_key(move |key| {
         if d.loaded.get_untracked() {
             d.picker.key(key, move || d.back(), move |i| d.choose(i));
         } else if key == "back" {
@@ -83,18 +82,7 @@ impl Directory {
     fn roots(self, focus: Option<usize>) {
         self.parent.replace(None);
         let active = self.current();
-        let mut items = vec![Choice::new("热门直播", "", active == Section::Hot)];
-        self.areas.with(|areas| {
-            items.extend(areas.iter().map(|a| {
-                let selected = matches!(active, Section::Area { parent, .. } if parent == a.id);
-                let detail = if a.children.is_empty() {
-                    String::new()
-                } else {
-                    format!("{} 个分区", a.children.len())
-                };
-                Choice::new(a.name.clone(), detail, selected)
-            }));
-        });
+        let items = self.areas.with(|areas| root_choices(areas, active));
         self.picker.set("直播分区", items, focus);
     }
 
@@ -167,5 +155,55 @@ impl Directory {
                 self.picker.set(area.name.clone(), items, None);
             });
         }
+    }
+}
+
+fn root_choices(areas: &[LiveArea], active: Section) -> Vec<Choice> {
+    let mut items = vec![Choice::new("热门直播", "", active == Section::Hot)];
+    items.extend(areas.iter().map(|a| {
+        let selected = matches!(active, Section::Area { parent, .. } if parent == a.id);
+        let has_children = !a.children.is_empty();
+        let detail = if has_children {
+            format!("{} 个分区", a.children.len())
+        } else {
+            String::new()
+        };
+        Choice::new(a.name.clone(), detail, selected).submenu(has_children)
+    }));
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mobile_client::live::LiveSubarea;
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn root_choices_mark_only_parent_categories_as_submenu() {
+        let areas = vec![
+            LiveArea {
+                id: NonZeroU32::new(2).unwrap(),
+                name: "网游".into(),
+                children: vec![LiveSubarea {
+                    id: NonZeroU32::new(86).unwrap(),
+                    name: "英雄联盟".into(),
+                }],
+            },
+            LiveArea {
+                id: NonZeroU32::new(3).unwrap(),
+                name: "电台".into(),
+                children: vec![],
+            },
+        ];
+        let items = root_choices(&areas, Section::Hot);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].label, "热门直播");
+        assert!(!items[0].submenu);
+        assert_eq!(items[1].label, "网游");
+        assert_eq!(items[1].detail, "1 个分区");
+        assert!(items[1].submenu);
+        assert_eq!(items[2].label, "电台");
+        assert!(!items[2].submenu);
     }
 }

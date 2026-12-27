@@ -139,6 +139,34 @@ impl Player {
         !self.can_step(true)
     }
 
+    pub(super) fn maybe_auto_remove_watch_later(self, outcome: &Finish, show_hint: bool) {
+        let detail = self.detail.get();
+        let part = self.part.get_untracked();
+        let queued = self.playlist.queued();
+        let has_next_part = detail.adjacent(part, true, true).is_some();
+        let enabled = self
+            .shell
+            .preferences
+            .with_untracked(|p| p.watch_later_auto_remove);
+        if !should_auto_remove_watch_later(
+            self.shell.tv,
+            self.shell.secure_storage,
+            enabled,
+            detail.is_upload(),
+            detail.local().is_some(),
+            queued,
+            has_next_part,
+            self.watch_later_auto_removed.get(),
+            outcome,
+        ) {
+            return;
+        }
+        self.watch_later_auto_removed.replace(true);
+        if let Some(cb) = self.watch_later_complete.get() {
+            cb(show_hint);
+        }
+    }
+
     pub(super) fn finished(self) {
         let finished = self.trail.with(|trail| {
             self.playlist.queue.with(|queue| {
@@ -153,6 +181,7 @@ impl Player {
                 })
             })
         });
+        self.maybe_auto_remove_watch_later(&finished, matches!(finished, Finish::Stop));
         match finished {
             Finish::Stop => self.stop_at_end(),
             Finish::Replay => self.command("play", Value::Null),
@@ -351,9 +380,198 @@ impl Player {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn should_auto_remove_watch_later(
+    tv: bool,
+    secure_storage: bool,
+    enabled: bool,
+    is_upload: bool,
+    is_local: bool,
+    queued: bool,
+    has_next_part: bool,
+    already_removed: bool,
+    outcome: &Finish,
+) -> bool {
+    if !tv || !secure_storage || !enabled || !is_upload || is_local || already_removed {
+        return false;
+    }
+    match outcome {
+        Finish::Replay | Finish::Local(Destination::Part(_)) => false,
+        Finish::Stop | Finish::NoRecommendation if !queued && has_next_part => false,
+        Finish::Stop
+        | Finish::NoRecommendation
+        | Finish::Queue(_)
+        | Finish::Related(_)
+        | Finish::Local(Destination::Episode(_)) => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::num::NonZeroU64;
+
+    #[test]
+    fn watch_later_auto_remove_respects_platform_setting_parts_and_finish_mode() {
+        let next_target = Target::Online(
+            mobile_client::catalog::direct("https://www.bilibili.com/video/av170001").unwrap(),
+        );
+        let queue_finish = Finish::Queue(next_target.clone());
+        let related_finish = Finish::Related(next_target);
+        let next_part = Finish::Local(Destination::Part(NonZeroU32::new(2).unwrap()));
+        let next_ep = Finish::Local(Destination::Episode(NonZeroU64::MIN));
+
+        assert!(should_auto_remove_watch_later(
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            &Finish::Stop
+        ));
+        assert!(should_auto_remove_watch_later(
+            true,
+            true,
+            true,
+            true,
+            false,
+            true,
+            true,
+            false,
+            &queue_finish
+        ));
+        assert!(should_auto_remove_watch_later(
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            &related_finish
+        ));
+        assert!(should_auto_remove_watch_later(
+            true,
+            true,
+            true,
+            true,
+            false,
+            true,
+            true,
+            false,
+            &Finish::Stop
+        ));
+        assert!(should_auto_remove_watch_later(
+            true, true, true, true, false, false, false, false, &next_ep
+        ));
+
+        assert!(!should_auto_remove_watch_later(
+            false,
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            &Finish::Stop
+        ));
+        assert!(!should_auto_remove_watch_later(
+            true,
+            false,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            &Finish::Stop
+        ));
+        assert!(!should_auto_remove_watch_later(
+            true,
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            &Finish::Stop
+        ));
+        assert!(!should_auto_remove_watch_later(
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            &Finish::Stop
+        ));
+        assert!(!should_auto_remove_watch_later(
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            &Finish::Stop
+        ));
+        assert!(!should_auto_remove_watch_later(
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            true,
+            &Finish::Stop
+        ));
+        assert!(!should_auto_remove_watch_later(
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            &Finish::Replay
+        ));
+        assert!(!should_auto_remove_watch_later(
+            true, true, true, true, false, false, true, false, &next_part
+        ));
+        assert!(!should_auto_remove_watch_later(
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+            true,
+            false,
+            &Finish::Stop
+        ));
+        assert!(!should_auto_remove_watch_later(
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+            true,
+            false,
+            &Finish::NoRecommendation
+        ));
+    }
 
     #[test]
     fn skip_preserves_pause_and_buffering_while_selection_starts_playback() {

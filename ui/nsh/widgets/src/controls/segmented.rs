@@ -1,0 +1,282 @@
+use super::*;
+
+#[derive(Clone)]
+pub struct SegmentedItem {
+    pub label: Reactive<SharedString>,
+    pub accessible_label: Option<SharedString>,
+    pub test_id: Option<SharedString>,
+}
+
+impl SegmentedItem {
+    pub fn new(label: impl IntoReactive<SharedString>) -> Self {
+        Self {
+            label: label.into_reactive(),
+            accessible_label: None,
+            test_id: None,
+        }
+    }
+
+    pub fn with_test_id(mut self, id: impl Into<SharedString>) -> Self {
+        self.test_id = Some(id.into());
+        self
+    }
+
+    pub fn with_accessible_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.accessible_label = Some(label.into());
+        self
+    }
+}
+
+pub fn segment_thumb_layer(radius: impl IntoReactive<f32> + Copy + 'static) -> View {
+    let radius = radius.into_reactive();
+    view()
+        .absolute()
+        .inset_0()
+        .pointer_events(PointerEvents::None)
+        .child(dynamic(move || {
+            let radius = radius.clone();
+            let shadow = tokens::segment_thumb_shadow();
+            view()
+                .absolute()
+                .inset_0()
+                .rounded(move || px(radius.get()))
+                .bg(tokens::SEGMENT_THUMB)
+                .border(move || px(1. / pixel_ratio().max(1.)))
+                .border_color(tokens::SEGMENT_THUMB_BORDER)
+                .shadow([shadow])
+        }))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SegmentedControl {
+    equal_width: bool,
+    compact: bool,
+    full_width: bool,
+    role: AccessibilityRole,
+    max_item_width: Option<f32>,
+}
+
+impl Default for SegmentedControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SegmentedControl {
+    pub fn new() -> Self {
+        Self {
+            equal_width: false,
+            compact: false,
+            full_width: false,
+            role: AccessibilityRole::Button,
+            max_item_width: None,
+        }
+    }
+
+    pub fn equal_width(mut self, equal: bool) -> Self {
+        self.equal_width = equal;
+        self
+    }
+
+    pub fn compact(mut self, compact: bool) -> Self {
+        self.compact = compact;
+        self
+    }
+
+    pub fn full_width(mut self, full: bool) -> Self {
+        self.full_width = full;
+        self
+    }
+
+    pub fn role(mut self, role: AccessibilityRole) -> Self {
+        self.role = role;
+        self
+    }
+
+    pub fn max_item_width(mut self, width: f32) -> Self {
+        self.max_item_width = Some(width);
+        self
+    }
+
+    pub fn view<S: Into<Option<usize>>>(
+        self,
+        ctx: Memo<impl ControlContext>,
+        items: Vec<SegmentedItem>,
+        selected: impl Fn() -> S + Copy + 'static,
+        focused: impl Fn(usize) -> bool + Copy + 'static,
+        enabled: impl Fn() -> bool + Copy + 'static,
+        on_select: impl Fn(usize) + Copy + 'static,
+    ) -> View {
+        let selected = move || selected().into();
+        let compact = self.compact;
+        let equal_width = self.equal_width;
+        let role = self.role;
+        let max_item_width = self.max_item_width;
+
+        view()
+            .flex_row()
+            .items_center()
+            .when(self.full_width, |v| v.w_full())
+            .when(!self.full_width, |v| v.flex_none())
+            .h(move || {
+                let layout = ctx.get().controls().layout;
+                px(match layout {
+                    ControlLayout::Tv => 42.,
+                    ControlLayout::Desktop if compact => 26.,
+                    ControlLayout::Desktop => 32.,
+                    ControlLayout::Phone if compact => 30.,
+                    ControlLayout::Phone => 34.,
+                })
+            })
+            .p(move || {
+                px(
+                    if compact && ctx.get().controls().layout != ControlLayout::Tv {
+                        2.
+                    } else {
+                        3.
+                    },
+                )
+            })
+            .gap(move || {
+                px(if ctx.get().controls().layout == ControlLayout::Tv {
+                    3.
+                } else {
+                    2.
+                })
+            })
+            .rounded(move || {
+                let radii = ctx.get().controls().radii;
+                px(
+                    if compact && ctx.get().controls().layout == ControlLayout::Desktop {
+                        radii.small
+                    } else {
+                        radii.medium
+                    },
+                )
+            })
+            .bg(tokens::SEGMENT_TROUGH)
+            .children(items.into_iter().enumerate().map(move |(index, item)| {
+                let is_selected = move || selected() == Some(index);
+                let is_focused = move || shows_focus(ctx.get(), focused(index));
+                let a11y_label = item.accessible_label.clone();
+                let label_for_a11y = item.label.clone();
+                let mut option = view()
+                    .relative()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .h_full()
+                    .when(equal_width, |v| v.flex_1().min_w_0())
+                    .when(!equal_width, |v| v.flex_none())
+                    .when_some(max_item_width, |v, max| v.max_w(px(max)))
+                    .px(move || {
+                        let layout = ctx.get().controls().layout;
+                        px(match layout {
+                            ControlLayout::Tv => 12.,
+                            _ if equal_width => 6.,
+                            _ if compact => 8.,
+                            _ => 10.,
+                        })
+                    })
+                    .rounded(move || px(ctx.get().controls().radii.small))
+                    .border(move || {
+                        px(if is_focused() {
+                            focus_border_width(ctx.get())
+                        } else {
+                            0.
+                        })
+                    })
+                    .border_color(move || {
+                        if is_focused() {
+                            tokens::FOCUS_RING.rgba()
+                        } else {
+                            tokens::transparent()
+                        }
+                    })
+                    .bg(move || {
+                        if is_focused() && !is_selected() {
+                            tokens::FOCUS_SURFACE.rgba()
+                        } else {
+                            tokens::transparent()
+                        }
+                    })
+                    .hover(move |s| {
+                        s.bg(move || {
+                            if is_selected() {
+                                tokens::transparent()
+                            } else {
+                                tokens::INK.rgba().opacity(0.04)
+                            }
+                        })
+                    })
+                    .active(|s| s.opacity(0.76))
+                    .hit_slop(move || {
+                        if ctx.get().controls().layout == ControlLayout::Phone {
+                            let vertical = if compact { 9. } else { 8. };
+                            EdgeInsets {
+                                top: px(vertical),
+                                bottom: px(vertical),
+                                left: px(2.),
+                                right: px(2.),
+                            }
+                        } else {
+                            EdgeInsets::default()
+                        }
+                    })
+                    .role(role)
+                    .label(move || a11y_label.clone().unwrap_or_else(|| label_for_a11y.get()))
+                    .disabled(move || !enabled())
+                    .opacity(move || if enabled() { 1. } else { 0.45_f32 })
+                    .accessibility_state(move || AccessibilityState {
+                        disabled: !enabled(),
+                        ..selection(is_selected() || is_focused())
+                    })
+                    .on_press(move || {
+                        if enabled() {
+                            on_select(index);
+                        }
+                    })
+                    .child(when(is_selected, move || {
+                        segment_thumb_layer(move || ctx.get().controls().radii.small)
+                    }))
+                    .child(dynamic(move || {
+                        let style = ctx.get().controls();
+                        let active = is_selected();
+                        let focused_now = is_focused();
+                        let weight = if active {
+                            if style.layout == ControlLayout::Tv {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            }
+                        } else {
+                            FontWeight::NORMAL
+                        };
+                        let font_size = match style.layout {
+                            ControlLayout::Tv => style.typography.label,
+                            ControlLayout::Desktop if compact => 12.5,
+                            _ if compact => 12.5,
+                            _ => tokens::TypeScale::HANDHELD.label,
+                        };
+                        text(item.label.clone())
+                            .text_size(px(font_size))
+                            .font_weight(weight)
+                            .number_of_lines(1)
+                            .text_color(move || {
+                                (if active {
+                                    tokens::ACCENT
+                                } else if focused_now {
+                                    tokens::INK
+                                } else {
+                                    tokens::MUTED
+                                })
+                                .rgba()
+                            })
+                    }));
+                if let Some(id) = item.test_id {
+                    option = option.test_id(&id);
+                }
+                option
+            }))
+    }
+}

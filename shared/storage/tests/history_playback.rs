@@ -839,6 +839,16 @@ fn season_progress_matches_episode_ids_and_keeps_skipped_episodes_empty() -> His
             point: WatchPoint { cid, progress: WatchProgress::Completed },
         },
     )?;
+    let page = reader.local_history(identity, "", None)?;
+    assert_eq!(
+        page.items[0].target,
+        LinkTarget::parse("https://www.bilibili.com/bangumi/play/ep20?start_progress=0")
+    );
+    assert!(!page.items[0].queueable);
+    assert!(matches!(page.items[1].target, Some(LinkTarget::Video(_))));
+    let parts = reader.local_history(identity, "P1", None)?;
+    assert_eq!(parts.items.len(), 1);
+    assert_eq!(parts.items[0].target, page.items[1].target);
     let seasons = reader.season_activity(identity, &[work.id])?;
     assert_eq!(seasons.len(), 1);
     assert_eq!(seasons[0].0.episode, current.id);

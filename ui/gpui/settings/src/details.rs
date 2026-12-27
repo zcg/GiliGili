@@ -55,6 +55,34 @@ impl SettingsBreadcrumb {
 }
 
 impl SettingsDetail {
+    #[cfg(all(target_os = "macos", feature = "screenshots"))]
+    pub fn screenshot_pages() -> impl Iterator<Item = (Self, &'static str)> {
+        [
+            Self::Engine,
+            Self::Interaction,
+            Self::Sponsor,
+            Self::DanmakuRules,
+            Self::DanmakuMotion,
+            Self::Filter(Filter::Video),
+            Self::Filter(Filter::Comments),
+            Self::Filter(Filter::Dynamics),
+            Self::Privacy,
+            Self::Messages(Panel::Inbox),
+            Self::Messages(Panel::Keywords),
+            Self::ErrorLog,
+            Self::Cdn,
+            Self::Uninstall,
+            Self::NetworkData(NetworkPage::Proxy),
+            Self::NetworkData(NetworkPage::Cache),
+            Self::NetworkData(NetworkPage::LocalBackup),
+            Self::NetworkData(NetworkPage::WebDav),
+            Self::NetworkData(NetworkPage::Cleanup),
+        ]
+        .into_iter()
+        .chain(crate::shortcuts::Group::all().map(Self::Shortcuts))
+        .map(|page| (page, page.title()))
+    }
+
     pub(super) fn parent(self) -> Card {
         match self {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]

@@ -333,6 +333,54 @@ impl MessagesView {
         cx.notify();
     }
 
+    #[cfg(feature = "screenshots")]
+    pub fn sample_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = NonZeroU64::new(72001).unwrap();
+        let peer = NonZeroU64::MIN;
+        self.open_chat(Peer::direct(peer, "星空读书会".into(), None), window, cx);
+        let entries = ["星空读书会", "旅行手记", "观测站"]
+            .into_iter()
+            .zip(1_u64..)
+            .map(|(name, id)| {
+                InboxEntry::Conversation(Conversation {
+                    id: ConversationId::Direct(id.try_into().unwrap()),
+                    name: name.into(),
+                    avatar: Some(format!("https://i0.hdslb.com/bfs/archive/{id}.jpg")),
+                    preview: "周六傍晚见！".into(),
+                    unread: 0,
+                    pinned: false,
+                    muted: false,
+                    timestamp: 1640995200,
+                })
+            })
+            .collect();
+        self.inbox.entries = Paged::default();
+        self.inbox
+            .complete_page(Ok(Inbox { entries, next: None, menu: InboxMenu::default() }), true);
+        let chat = self.inbox.chat.as_mut().unwrap();
+        let messages = [
+            "周末的观测活动还在灯塔附近吗？",
+            "是的，傍晚六点集合。记得带件外套，海边风大。",
+            "好的，我带上相机和三脚架。",
+            "周六傍晚见！",
+        ]
+        .into_iter()
+        .zip(1_u64..)
+        .map(|(text, id)| Message {
+            sender: Some(if id % 2 == 0 { owner } else { peer }),
+            owner,
+            timestamp: 1640995200 + id * 60,
+            conversation: chat.peer.id,
+            key: NonZeroU64::new(id),
+            body: app_core::messages::MessageBody::Text(text.into()),
+        })
+        .collect();
+        chat.messages = Paged::default();
+        chat.messages.complete(Ok((messages, None)), true);
+        chat.messages.rows.scroll_to_end();
+        cx.notify();
+    }
+
     pub fn message_user(
         &mut self,
         uid: NonZeroU64,

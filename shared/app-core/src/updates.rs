@@ -12,6 +12,13 @@ pub enum UpdateChannel {
 }
 
 impl UpdateChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Preview => "preview",
+        }
+    }
+
     pub fn for_version(version: &Version) -> Option<Self> {
         if !version.build.is_empty() {
             return None;
@@ -35,6 +42,37 @@ impl UpdateChannel {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdatePlatform {
+    Desktop,
+    Android,
+    Ios,
+    Tvos,
+}
+
+impl UpdatePlatform {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Android => "android",
+            Self::Ios => "ios",
+            Self::Tvos => "tvos",
+        }
+    }
+
+    pub fn current() -> Self {
+        #[cfg(target_os = "android")]
+        return Self::Android;
+        #[cfg(target_os = "ios")]
+        return Self::Ios;
+        #[cfg(target_os = "tvos")]
+        return Self::Tvos;
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+        Self::Desktop
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PackageKind {
     AppImageX64,
@@ -43,6 +81,11 @@ pub enum PackageKind {
     DmgX64,
     WindowsX64,
     WindowsArm64,
+    AndroidUniversalApk,
+    AndroidArm64Apk,
+    AndroidX86_64Apk,
+    IosArm64App,
+    TvosArm64App,
 }
 
 impl PackageKind {
@@ -54,6 +97,43 @@ impl PackageKind {
             Self::DmgX64 => "giligili-macos-x64.dmg",
             Self::WindowsArm64 => "giligili-windows-arm64.exe",
             Self::WindowsX64 => "giligili-windows-x64.exe",
+            Self::AndroidUniversalApk => "giligili-android-universal.apk",
+            Self::AndroidArm64Apk => "giligili-android-arm64-v8a.apk",
+            Self::AndroidX86_64Apk => "giligili-android-x86_64.apk",
+            Self::IosArm64App => "giligili-ios-arm64.app.zip",
+            Self::TvosArm64App => "giligili-tvos-arm64.app.zip",
+        }
+    }
+
+    pub fn manifest_key(self) -> &'static str {
+        match self {
+            Self::AppImageArm64 => "linux-arm64-appimage",
+            Self::AppImageX64 => "linux-x64-appimage",
+            Self::DmgArm64 => "macos-arm64-dmg",
+            Self::DmgX64 => "macos-x64-dmg",
+            Self::WindowsArm64 => "windows-arm64-exe",
+            Self::WindowsX64 => "windows-x64-exe",
+            Self::AndroidUniversalApk => "android-universal-apk",
+            Self::AndroidArm64Apk => "android-arm64-v8a-apk",
+            Self::AndroidX86_64Apk => "android-x86_64-apk",
+            Self::IosArm64App => "ios-arm64-app",
+            Self::TvosArm64App => "tvos-arm64-app",
+        }
+    }
+
+    pub fn platform(self) -> UpdatePlatform {
+        match self {
+            Self::AppImageX64
+            | Self::AppImageArm64
+            | Self::DmgArm64
+            | Self::DmgX64
+            | Self::WindowsX64
+            | Self::WindowsArm64 => UpdatePlatform::Desktop,
+            Self::AndroidUniversalApk | Self::AndroidArm64Apk | Self::AndroidX86_64Apk => {
+                UpdatePlatform::Android
+            }
+            Self::IosArm64App => UpdatePlatform::Ios,
+            Self::TvosArm64App => UpdatePlatform::Tvos,
         }
     }
 }
@@ -67,6 +147,7 @@ pub struct Package {
 
 pub struct Release {
     pub version: Version,
+    pub build: Option<u64>,
     pub notes_url: Url,
     pub package: Option<Box<Package>>,
 }
@@ -95,6 +176,7 @@ pub trait Updates {
     fn download_component(&self, tag: &str, name: &str) -> Result<Box<dyn Read>, String>;
     fn releases(
         &self,
+        platform: UpdatePlatform,
         channel: UpdateChannel,
         package: Option<PackageKind>,
     ) -> Result<Vec<Release>, String>;
@@ -111,11 +193,12 @@ pub trait Updates {
 pub fn check_update(
     updates: &dyn Updates,
     current: &str,
+    platform: UpdatePlatform,
     channel: UpdateChannel,
     package: Option<PackageKind>,
 ) -> Result<Check, String> {
     let current = Version::parse(current).map_err(|_| "当前版本号格式无效。")?;
-    let releases = updates.releases(channel, package)?;
+    let releases = updates.releases(platform, channel, package)?;
     Ok(select_update(releases, &current, channel))
 }
 
@@ -160,10 +243,16 @@ mod tests {
             unreachable!()
         }
 
-        fn releases(&self, _: UpdateChannel, _: Option<PackageKind>) -> Result<Vec<Release>, String> {
+        fn releases(
+            &self,
+            _: UpdatePlatform,
+            _: UpdateChannel,
+            _: Option<PackageKind>,
+        ) -> Result<Vec<Release>, String> {
             self.requested.set(true);
             Ok(vec![Release {
                 version: Version::new(1, 0, 0),
+                build: Some(1),
                 notes_url: Url::parse("https://example.com/releases/1.0.0").unwrap(),
                 package: None,
             }])
@@ -186,6 +275,7 @@ mod tests {
             .iter()
             .map(|v| Release {
                 version: v.parse().unwrap(),
+                build: None,
                 notes_url: Url::parse("https://example.com/releases").unwrap(),
                 package: Some(Box::new(Package {
                     url: Url::parse("https://example.com/package").unwrap(),
@@ -227,7 +317,16 @@ mod tests {
     fn invalid_current_version_is_rejected_before_request() {
         let updates = ReleaseSource { requested: Cell::new(false) };
 
-        assert!(check_update(&updates, "invalid-version", UpdateChannel::Stable, None).is_err());
+        assert!(
+            check_update(
+                &updates,
+                "invalid-version",
+                UpdatePlatform::Desktop,
+                UpdateChannel::Stable,
+                None
+            )
+            .is_err()
+        );
         assert!(!updates.requested.get());
     }
 }

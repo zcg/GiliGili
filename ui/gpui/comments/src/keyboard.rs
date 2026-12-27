@@ -6,7 +6,7 @@ use ui_core::{
     snapshot::Load,
 };
 
-use super::{CommentsView, Id, Panel, thread};
+use super::{CommentsView, Id, Panel, scroll_to, thread};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -248,6 +248,7 @@ impl CommentsView {
             }
             CommentCommand::Compose => {
                 if self.work.is_none() {
+                    scroll_to(&self.scroll.active().draft, window, cx);
                     self.focus_composer(window, cx);
                 }
             }

@@ -1,6 +1,115 @@
 //! Map the shared feed to playable mobile targets. The recommendation cursor
 //! is opaque: refreshing, opening and appending have different wire semantics.
 use super::*;
+use app_core::feed::{AppFeedback, FeedbackReason};
+use std::{
+    collections::VecDeque,
+    sync::{Mutex, OnceLock},
+};
+
+const MAX_FEEDBACK_CACHE: usize = app_core::feed::MAX_FEED_CARDS * 2;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CardFeedback {
+    pub app: Option<AppFeedback>,
+    pub aid: Option<NonZeroU64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FeedbackTarget {
+    App(AppFeedback, FeedbackReason),
+    WebDislike(NonZeroU64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeedbackReceipt {
+    pub uid: NonZeroU64,
+    pub target: FeedbackTarget,
+}
+
+impl FeedbackTarget {
+    fn purpose(&self) -> Purpose {
+        match self {
+            Self::App(..) => Purpose::Recommendations,
+            Self::WebDislike(_) => Purpose::Main,
+        }
+    }
+}
+
+fn feedback_cache() -> &'static Mutex<VecDeque<(String, CardFeedback)>> {
+    static CACHE: OnceLock<Mutex<VecDeque<(String, CardFeedback)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+pub fn remember_feedback(key: String, feedback: CardFeedback) {
+    if feedback.app.is_none() && feedback.aid.is_none() {
+        return;
+    }
+    let mut cache = feedback_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = cache.iter().position(|(existing, _)| existing == &key) {
+        cache.remove(pos);
+    }
+    while cache.len() >= MAX_FEEDBACK_CACHE {
+        cache.pop_front();
+    }
+    cache.push_back((key, feedback));
+}
+
+pub fn card_feedback(card: &Card) -> CardFeedback {
+    let key = card.target.key();
+    let mut info = feedback_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .rev()
+        .find(|(existing, _)| existing == &key)
+        .map(|(_, info)| info.clone())
+        .unwrap_or_default();
+    if info.aid.is_none()
+        && let Target::Online(link) = &card.target
+        && let VideoId::Av(aid) = link.id
+    {
+        info.aid = Some(aid);
+    }
+    info
+}
+
+pub fn submit_feedback(
+    app: &Application,
+    target: &FeedbackTarget,
+) -> Result<FeedbackReceipt, RequestError> {
+    let reader = Reader::selected(app, target.purpose())?;
+    let uid = reader
+        .uid()
+        .ok_or_else(|| RequestError::SignIn("请先登录并选择对应账号用途。".into()))?;
+    let key = reader.access_key()?;
+    match target {
+        FeedbackTarget::App(menu, reason) => {
+            app.feed_actions().app_feedback(key, menu, reason, false)?
+        }
+        FeedbackTarget::WebDislike(aid) => app.feed_actions().web_dislike(key, *aid, false)?,
+    }
+    Ok(FeedbackReceipt {
+        uid,
+        target: target.clone(),
+    })
+}
+
+pub fn undo_feedback(app: &Application, receipt: &FeedbackReceipt) -> Result<(), RequestError> {
+    let reader = Reader::selected(app, receipt.target.purpose())?;
+    if reader.uid() != Some(receipt.uid) {
+        return Err(RequestError::Unavailable(
+            "请切回提交反馈时使用的账号。".into(),
+        ));
+    }
+    let key = reader.access_key()?;
+    match &receipt.target {
+        FeedbackTarget::App(menu, reason) => {
+            app.feed_actions().app_feedback(key, menu, reason, true)
+        }
+        FeedbackTarget::WebDislike(aid) => app.feed_actions().web_dislike(key, *aid, true),
+    }
+}
 
 pub(crate) fn home_page(
     app: &Application,
@@ -84,13 +193,25 @@ pub(super) fn list(
 ) -> Result<Page, RequestError> {
     let page = listing.fetch(app, request, reader)?;
     let scope = listing.scope();
+    let record_feedback = matches!(listing, Listing::Recommended(_));
+    let mut items = Vec::with_capacity(page.cards.len());
+    for card in page.cards {
+        if !filters.allows(&card, scope) {
+            continue;
+        }
+        let meta = record_feedback.then(|| CardFeedback {
+            app: card.app_feedback.clone(),
+            aid: card.aid,
+        });
+        if let Some(mapped) = Card::feed(card) {
+            if let Some(meta) = meta {
+                remember_feedback(mapped.target.key(), meta);
+            }
+            items.push(mapped);
+        }
+    }
     Ok(Page {
-        items: page
-            .cards
-            .into_iter()
-            .filter(|card| filters.allows(card, scope))
-            .filter_map(Card::feed)
-            .collect(),
+        items,
         next: match listing {
             Listing::Recommended(_) => page.next.map(Cursor::Recommendation),
             _ => page.next.and_then(NonZeroU32::new).map(Cursor::Page),
@@ -101,6 +222,8 @@ pub(super) fn list(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use app_core::feed::FeedbackKind;
+
     #[test]
     fn refresh_is_distinct_from_append_and_cross_feed_cursors_fail() {
         let next = Cursor::Recommendation(17);
@@ -115,5 +238,58 @@ mod tests {
         assert!(request(Home::Recommended, Some(&next), Some(1)).is_err());
         assert!(request(Home::Popular, Some(&next), None).is_err());
         assert!(request(Home::Ranking, Some(&Cursor::Page(NonZeroU32::MIN)), None).is_err());
+    }
+
+    #[test]
+    fn feedback_metadata_is_retained_by_card_key_and_falls_back_to_av_id()
+    -> Result<(), &'static str> {
+        let aid = NonZeroU64::new(424242).ok_or("aid")?;
+        let reason = FeedbackReason {
+            label: "不感兴趣".into(),
+            kind: FeedbackKind::Dislike,
+            id: NonZeroU64::MIN,
+            extend: None,
+        };
+        let app_menu = AppFeedback {
+            goto: "av".into(),
+            id: aid,
+            reasons: vec![reason.clone()],
+        };
+        let link = direct("https://www.bilibili.com/video/BV1B7411m7LV").ok_or("link")?;
+        let card = Card {
+            target: Target::Online(link),
+            title: "测试推荐".into(),
+            owner: "作者".into(),
+            published: None,
+            owner_id: None,
+            danmaku: None,
+            cover: None,
+            duration: None,
+            views: None,
+            document: None,
+            post: None,
+            history_key: None,
+            progress: None,
+            badge: None,
+        };
+        remember_feedback(
+            card.target.key(),
+            CardFeedback {
+                app: Some(app_menu.clone()),
+                aid: Some(aid),
+            },
+        );
+        let found = card_feedback(&card);
+        assert_eq!(found.app, Some(app_menu));
+        assert_eq!(found.aid, Some(aid));
+
+        let av_card = Card {
+            target: Target::Online(direct("av998877").ok_or("av link")?),
+            ..card
+        };
+        let av_found = card_feedback(&av_card);
+        assert!(av_found.app.is_none());
+        assert_eq!(av_found.aid, NonZeroU64::new(998877));
+        Ok(())
     }
 }

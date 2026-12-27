@@ -1,6 +1,6 @@
 use ui_model::design::{self, ActionLeading, VideoActionLayout};
 
-use crate::policy::{self, UiContext, UiFamily};
+use crate::policy::{self, UiContext, UiFamily, WindowClass};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) struct Layout {
@@ -79,6 +79,10 @@ impl Layout {
         };
         if !full {
             match ctx.family() {
+                UiFamily::Phone if ctx.window == WindowClass::ShortWide => {
+                    frame.player_w = ctx.phone_landscape_player_width();
+                    frame.player_h = h;
+                }
                 UiFamily::Phone => frame.player_h = Self::inline_height(w, h, aspect),
                 UiFamily::LargeScreen => frame.workspace(ctx),
             }

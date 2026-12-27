@@ -2,6 +2,10 @@ name: Publish Flatpak repository
 
 on:
   workflow_call:
+    inputs:
+      tag:
+        type: string
+        default: ''
     secrets:
       FLATPAK_GPG_PRIVATE_KEY:
         required: false
@@ -23,7 +27,7 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        if: github.event_name == 'workflow_dispatch'
+        if: inputs.tag == ''
         with:
           persist-credentials: false
 
@@ -33,12 +37,17 @@ jobs:
           sudo apt-get install -y --no-install-recommends flatpak ostree
 
       - name: Fetch latest stable Flatpak
-        if: github.event_name == 'workflow_dispatch'
+        if: inputs.tag == ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > release.json
-          tag=$(jq -er '.tag_name' release.json)
+          tag=$(curl -fsS --retry 3 https://download.giligili.wenmou.top/updates/desktop/stable.json 2>/dev/null | jq -r '.tag // empty' || true)
+          if [[ -n "$tag" ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > release.json
+          else
+            gh api "repos/$GITHUB_REPOSITORY/releases/latest" > release.json
+            tag=$(jq -er '.tag_name' release.json)
+          fi
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           bundle=giligili-linux-x64.flatpak
           digest=$(jq -er --arg name "$bundle" '.assets[] | select(.name == $name) | .digest' release.json)
@@ -48,12 +57,12 @@ jobs:
           echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
 
       - name: Rebuild repository from release
-        if: github.event_name == 'workflow_dispatch'
+        if: inputs.tag == ''
         env:
           FLATPAK_GPG_PRIVATE_KEY: ${{ secrets.FLATPAK_GPG_PRIVATE_KEY }}
         run: bash scripts/desktop/linux/sign-flatpak giligili-linux-x64.flatpak "$PWD/repo"
 
-      - if: github.event_name == 'push'
+      - if: inputs.tag != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: flatpak-repo
@@ -61,6 +70,7 @@ jobs:
       - name: Upload signed repository to R2
         id: deploy
         env:
+          CALLER_TAG: ${{ inputs.tag }}
           R2_BUCKET: ${{ vars.R2_BUCKET }}
           AWS_ENDPOINT_URL_S3: ${{ vars.R2_ENDPOINT }}
           AWS_REGION: auto
@@ -71,12 +81,12 @@ jobs:
           : "${AWS_ACCESS_KEY_ID:?Missing R2_ACCESS_KEY_ID}"
           : "${AWS_SECRET_ACCESS_KEY:?Missing R2_SECRET_ACCESS_KEY}"
           remote="s3://${R2_BUCKET:?}/flatpak/"
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+          if [[ -n "$CALLER_TAG" ]]; then
             mkdir repo
             tar -xf flatpak.tar -C repo
           fi
           aws s3 sync "$remote" current/ --exclude '*' --include version
-          tag=${RELEASE_TAG:-$GITHUB_REF_NAME}
+          tag=${CALLER_TAG:-${RELEASE_TAG:-$GITHUB_REF_NAME}}
           version=${tag#v}
           if [[ -f current/version ]] && dpkg --compare-versions "$(cat current/version)" gt "$version"; then
             echo "Skipping older Flatpak release $version"
