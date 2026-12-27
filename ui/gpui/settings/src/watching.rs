@@ -59,6 +59,18 @@ pub(super) fn matches_setting(card: Card, title: &str, query: &str) -> bool {
                 || title == "播完后" && any(&["跟随来源", "按播放入口"])
                 || title == playback::SPEED
                     && any(&["默认倍速", "长按倍速", Detail::Rates.label(), "恢复默认倍速列表"])
+                || title == playback::ONLINE_VIEWERS
+                    && any(&[
+                        "在看人数",
+                        "同时观看",
+                        "在线人数",
+                        "同时在线",
+                        "左上角",
+                        "右上角",
+                        "左下角",
+                        "右下角",
+                        "角标",
+                    ])
         }
         Card::AutoSkip => title == segments::SPONSOR_BLOCK_TITLE && segments::matches(query),
         Card::Screenshot => screenshot::matches_setting(title, query),
@@ -268,6 +280,8 @@ mod tests {
             (Card::PlaybackBehavior, playback::SPEED, "长按倍速"),
             (Card::PlaybackBehavior, playback::SPEED, "恢复默认倍速列表"),
             (Card::PlaybackBehavior, playback::SPEED, "自定义倍速"),
+            (Card::PlaybackBehavior, playback::ONLINE_VIEWERS, "在看人数"),
+            (Card::PlaybackBehavior, playback::ONLINE_VIEWERS, "右上角"),
             (Card::DanmakuDefaults, danmaku::STYLE, "自定义弹幕样式"),
             (Card::SubtitleStyle, "字体大小", "字幕精细排版"),
             (Card::AutoSkip, segments::SPONSOR_BLOCK_TITLE, "服务器地址"),
