@@ -335,6 +335,11 @@ fn apply_colors(theme: &mut Theme, palette: Palette) {
     colors.button_info_foreground = colors.info_foreground;
     colors.button_info_hover = colors.info;
     colors.button_info_active = colors.info;
+
+    theme.tokens.background = colors.popover.into();
+    theme.tokens.popover = colors.popover.into();
+    theme.tokens.secondary = colors.secondary.into();
+    theme.tokens.muted = colors.muted.into();
 }
 
 pub use ui_core::design::{COVER_TIME, player};
@@ -373,6 +378,8 @@ mod tests {
                 assert_eq!(theme.border.a, palette.panel_border().a);
                 assert_eq!(theme.colors.list.a, palette.interface_alpha());
                 assert_eq!(theme.popover.a, palette.popover_fill().a);
+                assert_eq!(theme.tokens.background.color.a, palette.popover_fill().a);
+                assert_eq!(theme.tokens.popover.color.a, palette.popover_fill().a);
                 assert_eq!(theme.foreground.a, 1.);
                 assert_eq!(theme.ring.a, 1.);
             }
