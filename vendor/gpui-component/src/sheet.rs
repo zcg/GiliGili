@@ -217,7 +217,7 @@ impl RenderOnce for Sheet {
             .when(self.overlay, |this| {
                 this.a11y_synthetic_children(|builder| builder.parent_node().set_modal())
             })
-            .bg(cx.theme().tokens.background)
+            .bg(cx.theme().popover)
             .border_color(cx.theme().border)
             .shadow_xl()
             .refine_style(&self.style)

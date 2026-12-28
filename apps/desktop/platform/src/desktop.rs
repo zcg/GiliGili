@@ -190,9 +190,7 @@ impl WindowMaterial {
             Self::Solid => WindowBackgroundAppearance::Opaque,
             Self::Mica => WindowBackgroundAppearance::MicaBackdrop,
             Self::MicaAlt => WindowBackgroundAppearance::MicaAltBackdrop,
-            Self::Acrylic | Self::AcrylicThin if Self::supports_mica() => {
-                WindowBackgroundAppearance::MicaBackdrop
-            }
+            Self::Acrylic if Self::supports_mica() => WindowBackgroundAppearance::MicaBackdrop,
             Self::Acrylic | Self::AcrylicThin => WindowBackgroundAppearance::Blurred,
         }
     }
@@ -746,10 +744,12 @@ impl<T: DesktopView> Desktop<T> {
         });
     }
 
-    pub fn apply_window_material(window: &Window, material: WindowMaterial, dark: bool) {
+    pub fn apply_window_material(window: &mut Window, material: WindowMaterial, dark: bool) {
         #[cfg(windows)]
         {
-            window.set_background_appearance(material.background_appearance());
+            if native_window::material_style_changed(window, material) {
+                window.set_background_appearance(material.background_appearance());
+            }
             native_window::apply_window_material(window, material, dark);
         }
         #[cfg(not(windows))]

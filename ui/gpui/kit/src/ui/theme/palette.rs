@@ -69,6 +69,33 @@ pub struct Palette {
     pub(super) primary_active: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaterialPreview {
+    pub opacity: Option<u8>,
+    pub effect: Option<u8>,
+}
+
+thread_local! {
+    static PREVIEW: std::cell::RefCell<Option<MaterialPreview>> = const { std::cell::RefCell::new(None) };
+}
+
+impl MaterialPreview {
+    pub fn read() -> Option<Self> {
+        PREVIEW.with(|cell| *cell.borrow())
+    }
+
+    pub fn set(preview: Option<MaterialPreview>) -> bool {
+        PREVIEW.with(|cell| {
+            let mut current = cell.borrow_mut();
+            if *current == preview {
+                return false;
+            }
+            *current = preview.filter(|p| p.opacity.is_some() || p.effect.is_some());
+            true
+        })
+    }
+}
+
 impl Palette {
     pub const LIGHT: Self = Self::for_light(LightTheme::DEFAULT);
     pub const DARK: Self = Self::for_dark(DarkTheme::DEFAULT);
@@ -521,6 +548,24 @@ impl Palette {
         Self::for_mode(theme, theme.effective_mode(window.appearance()))
     }
 
+    pub fn with_preview(self, preview: Option<MaterialPreview>) -> Self {
+        let Some(preview) = preview else {
+            return self;
+        };
+        if self.material.is_solid() {
+            return self;
+        }
+        let opacity = preview.opacity.unwrap_or_else(|| {
+            if self.panel.is_some() {
+                self.panel.map_or(100, |panel| panel.opacity)
+            } else {
+                self.material.default_opacity(self.is_dark())
+            }
+        });
+        let effect = preview.effect.unwrap_or(self.material_effect);
+        self.with_material(self.material, Some(opacity.min(100)), Some(effect.min(100)))
+    }
+
     pub fn preset(theme: &ThemeSettings, preset: ThemePreset) -> Self {
         if let Some(seed) = theme.seed() {
             match preset {
@@ -573,10 +618,12 @@ impl Palette {
     }
 
     pub fn window_fill(self) -> Rgba {
-        let backdrop = if self.is_dark() { 0x202020 } else { 0xf3f3f3 };
         match self.material {
             WindowMaterial::Solid => rgb(self.background),
-            _ => rgb(backdrop).opacity(1. - f32::from(self.material_effect) / 100.),
+            _ => {
+                let effect = f32::from(self.material_effect) / 100.;
+                rgb(self.background).opacity((1. - effect).max(0.))
+            }
         }
     }
 
@@ -1068,5 +1115,54 @@ mod tests {
         ] {
             assert!(Palette::for_mode(&theme, theme.effective_mode(appearance)) == expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod material_tests {
+    use super::*;
+    use ui_core::preferences::ThemeSettings;
+
+    fn mode() -> ThemeMode {
+        ThemeMode::Dark
+    }
+
+    #[test]
+    fn window_backdrop_follows_theme_background_and_material_effect() {
+        for effect in [0u8, 25, 50, 75, 100] {
+            let mut theme = ThemeSettings::default();
+            theme.material = WindowMaterial::Mica;
+            theme.material_opacity = Some(30);
+            theme.material_effect = Some(effect);
+            let palette = Palette::for_mode(&theme, mode());
+            let fill = palette.window_fill();
+            let expected_alpha = 1. - f32::from(effect) / 100.;
+            assert!((fill.a - expected_alpha).abs() < 0.01, "effect={effect} fill={fill:?}");
+            assert!((palette.background_fill().a - 0.3).abs() < 0.001);
+        }
+        let solid = Palette::for_mode(&ThemeSettings::default(), mode());
+        assert_eq!(solid.window_fill().a, 1.0);
+    }
+
+    #[test]
+    fn material_preview_applies_without_mutating_saved_preferences() {
+        let mut theme = ThemeSettings::default();
+        theme.material = WindowMaterial::Mica;
+        theme.material_opacity = Some(40);
+        theme.material_effect = Some(80);
+        MaterialPreview::set(None);
+        let base = Palette::for_mode(&theme, mode());
+        assert!((base.interface_alpha() - 0.4).abs() < 0.001);
+
+        MaterialPreview::set(Some(MaterialPreview { opacity: Some(15), effect: Some(95) }));
+        let previewed = Palette::for_mode(&theme, mode()).with_preview(MaterialPreview::read());
+        assert!((previewed.interface_alpha() - 0.15).abs() < 0.001);
+        assert!((previewed.window_fill().a - 0.05).abs() < 0.01);
+
+        MaterialPreview::set(None);
+        let restored = Palette::for_mode(&theme, mode()).with_preview(MaterialPreview::read());
+        assert!((restored.interface_alpha() - 0.4).abs() < 0.001);
+        assert_eq!(theme.material_opacity, Some(40));
+        assert_eq!(theme.material_effect, Some(80));
     }
 }

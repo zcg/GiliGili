@@ -1722,3 +1722,24 @@ mod tests {
         assert_eq!(loaded.media.screenshot.template, "{time}_{id}");
     }
 }
+
+#[cfg(test)]
+mod material_persistence_tests {
+    use super::*;
+
+    #[test]
+    fn switching_material_preserves_explicit_values_in_serialized_settings() {
+        let mut theme = ThemeSettings {
+            material: WindowMaterial::AcrylicThin,
+            material_opacity: Some(18),
+            material_effect: Some(100),
+            ..ThemeSettings::default()
+        };
+        theme.material = WindowMaterial::Mica;
+        let json = serde_json::to_string(&theme).unwrap();
+        let loaded: ThemeSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.material, WindowMaterial::Mica);
+        assert_eq!(loaded.material_opacity, Some(18));
+        assert_eq!(loaded.material_effect, Some(100));
+    }
+}

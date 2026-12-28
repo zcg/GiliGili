@@ -2,7 +2,7 @@ mod fonts;
 mod palette;
 
 pub use fonts::{InterfaceFonts, PreparedInterfaceFonts};
-pub use palette::{Palette, StatusColor};
+pub use palette::{MaterialPreview, Palette, StatusColor};
 
 use std::{cell::RefCell, time::Duration};
 
@@ -42,6 +42,7 @@ pub fn apply(theme: &ThemeSettings, window: &Window, family: &str, cx: &mut App)
         motion::configure(&mut theme.motion);
 
         apply_colors(theme, palette);
+        theme.tokens = theme.colors.into();
     });
     let player_palette = palette.player();
     cx.set_global(PlayerTheme {
@@ -87,6 +88,28 @@ pub fn apply(theme: &ThemeSettings, window: &Window, family: &str, cx: &mut App)
         .with_motion(motion.with_idle(Duration::ZERO));
     cx.set_global(EdgeScrollbarTheme(RenderScope::default().with_global(edge)));
     cx.set_global(WallpaperTheme::default());
+}
+
+thread_local! {
+    static ROOT_BACKDROPS: std::cell::RefCell<std::collections::HashMap<gpui_kit::AnyWindowHandle, gpui_kit::Rgba>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+pub fn sync_window_backdrop(fill: gpui_kit::Rgba, window: &mut Window, cx: &mut App) {
+    let handle = window.window_handle();
+    let unchanged = ROOT_BACKDROPS.with(|cache| cache.borrow().get(&handle).copied() == Some(fill));
+    if unchanged {
+        return;
+    }
+    if let Some(Some(root)) = window.root::<gpui_kit::component::Root>() {
+        root.update(cx, |root, _| {
+            gpui_kit::Styled::style(root).background = Some(fill.into());
+        });
+        ROOT_BACKDROPS.with(|cache| {
+            cache.borrow_mut().insert(handle, fill);
+        });
+        window.refresh();
+    }
 }
 
 pub struct EdgeScrollbarTheme(RenderScope);
@@ -200,7 +223,7 @@ fn apply_colors(theme: &mut Theme, palette: Palette) {
     theme.segmented_thumb = palette.segment_fill().map(Into::into);
     theme.input_surface = palette.has_wallpaper().then(|| palette.control_fill().into());
     let colors = &mut theme.colors;
-    let background = palette.window_fill().into();
+    let background = rgb(palette.background).into();
     let chrome = palette.navigation_fill().into();
     let ink = rgb(palette.ink).into();
     let muted = rgb(palette.muted).into();
@@ -335,11 +358,6 @@ fn apply_colors(theme: &mut Theme, palette: Palette) {
     colors.button_info_foreground = colors.info_foreground;
     colors.button_info_hover = colors.info;
     colors.button_info_active = colors.info;
-
-    theme.tokens.background = colors.popover.into();
-    theme.tokens.popover = colors.popover.into();
-    theme.tokens.secondary = colors.secondary.into();
-    theme.tokens.muted = colors.muted.into();
 }
 
 pub use ui_core::design::{COVER_TIME, player};
@@ -378,8 +396,6 @@ mod tests {
                 assert_eq!(theme.border.a, palette.panel_border().a);
                 assert_eq!(theme.colors.list.a, palette.interface_alpha());
                 assert_eq!(theme.popover.a, palette.popover_fill().a);
-                assert_eq!(theme.tokens.background.color.a, palette.popover_fill().a);
-                assert_eq!(theme.tokens.popover.color.a, palette.popover_fill().a);
                 assert_eq!(theme.foreground.a, 1.);
                 assert_eq!(theme.ring.a, 1.);
             }

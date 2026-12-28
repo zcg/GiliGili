@@ -628,6 +628,8 @@ pub(super) fn is_frontmost(window: &Window) -> bool {
 }
 
 #[cfg(windows)]
+const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+#[cfg(windows)]
 const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
 #[cfg(windows)]
 const DWMSBT_NONE: u32 = 1;
@@ -650,56 +652,112 @@ fn accent_color(r: u8, g: u8, b: u8, a: u8) -> u32 {
 }
 
 #[cfg(windows)]
+fn applied_materials() -> &'static std::sync::Mutex<
+    std::collections::HashMap<gpui_kit::AnyWindowHandle, (WindowMaterial, bool)>,
+> {
+    static APPLIED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<gpui_kit::AnyWindowHandle, (WindowMaterial, bool)>>,
+    > = std::sync::OnceLock::new();
+    APPLIED.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(windows)]
+pub(super) fn material_style_changed(window: &Window, material: WindowMaterial) -> bool {
+    if hwnd(window).is_none() {
+        return false;
+    }
+    let material = material.effective();
+    applied_materials()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&window.window_handle()).copied())
+        .map_or(true, |(prev, _)| prev != material)
+}
+
+#[cfg(windows)]
 pub(super) fn apply_window_material(window: &Window, material: WindowMaterial, dark: bool) {
-    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 
     let Some(hwnd) = hwnd(window) else {
         return;
     };
     let material = material.effective();
     let system_backdrop = WindowMaterial::supports_mica();
-    unsafe {
-        let dark_mode: i32 = i32::from(dark);
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-            &dark_mode as *const _ as *const _,
-            std::mem::size_of::<i32>() as u32,
-        );
-        match material {
-            WindowMaterial::Solid => {
+    let previous = applied_materials()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&window.window_handle()).copied());
+    let dark_changed = previous.is_some_and(|(_, prev_dark)| prev_dark != dark);
+    let style_changed = previous.map_or(true, |(prev, _)| prev != material);
+    if dark_changed || previous.is_none() {
+        unsafe {
+            let dark_mode: i32 = i32::from(dark);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark_mode as *const _ as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+    if style_changed {
+        unsafe { apply_backdrop_policy(hwnd, material, dark, system_backdrop) };
+        if let Ok(mut map) = applied_materials().lock() {
+            map.insert(window.window_handle(), (material, dark));
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn apply_backdrop_policy(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    material: WindowMaterial,
+    dark: bool,
+    system_backdrop: bool,
+) {
+    match material {
+        WindowMaterial::Solid => {
+            unsafe {
                 set_legacy_accent(hwnd, ACCENT_DISABLED, 0);
-                if system_backdrop {
-                    set_system_backdrop(hwnd, DWMSBT_NONE);
-                }
+            };
+            if system_backdrop {
+                unsafe { set_system_backdrop(hwnd, DWMSBT_NONE) };
             }
-            WindowMaterial::Mica
-            | WindowMaterial::MicaAlt
-            | WindowMaterial::Acrylic
-            | WindowMaterial::AcrylicThin => {
-                if system_backdrop {
-                    set_legacy_accent(hwnd, ACCENT_DISABLED, 0);
-                    let backdrop = match material {
-                        WindowMaterial::Mica => DWMSBT_MAINWINDOW,
-                        WindowMaterial::MicaAlt => DWMSBT_TABBEDWINDOW,
-                        _ => DWMSBT_TRANSIENTWINDOW,
-                    };
-                    set_system_backdrop(hwnd, backdrop);
+        }
+        WindowMaterial::Mica | WindowMaterial::MicaAlt | WindowMaterial::Acrylic => {
+            unsafe {
+                set_legacy_accent(hwnd, ACCENT_DISABLED, 0);
+            };
+            if system_backdrop {
+                let backdrop = match material {
+                    WindowMaterial::Mica => DWMSBT_MAINWINDOW,
+                    WindowMaterial::MicaAlt => DWMSBT_TABBEDWINDOW,
+                    _ => DWMSBT_TRANSIENTWINDOW,
+                };
+                unsafe { set_system_backdrop(hwnd, backdrop) };
+            } else {
+                let tint = if dark {
+                    accent_color(20, 20, 20, 0xcc)
                 } else {
-                    let tint = if matches!(material, WindowMaterial::AcrylicThin) {
-                        if dark {
-                            accent_color(20, 20, 20, 0x40)
-                        } else {
-                            accent_color(243, 243, 243, 0xCC)
-                        }
-                    } else if dark {
-                        accent_color(20, 20, 20, 0xCC)
-                    } else {
-                        accent_color(243, 243, 243, 0xCC)
-                    };
+                    accent_color(243, 243, 243, 0xcc)
+                };
+                unsafe {
                     set_legacy_accent(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, tint);
-                }
+                };
             }
+        }
+        WindowMaterial::AcrylicThin => {
+            if system_backdrop {
+                unsafe { set_system_backdrop(hwnd, DWMSBT_NONE) };
+            }
+            let tint = if dark {
+                accent_color(20, 20, 20, 0x26)
+            } else {
+                accent_color(243, 243, 243, 0x59)
+            };
+            unsafe {
+                set_legacy_accent(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, tint);
+            };
         }
     }
 }

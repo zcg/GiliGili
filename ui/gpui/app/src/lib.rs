@@ -2263,7 +2263,11 @@ impl Render for MainView {
         } else {
             None
         };
-        let palette = preview.unwrap_or_else(|| self.palette(window));
+        let material_preview = ui_kit::ui::theme::MaterialPreview::read()
+            .filter(|_| matches!(self.history.current(), Route::List(Page::Settings(_), _)));
+        let palette = preview
+            .unwrap_or_else(|| self.palette(window))
+            .with_preview(material_preview);
         let (palette, background) = if let Some((image, adjustments)) = wallpaper {
             let playback = matches!(self.history.current(), Route::Detail { .. } | Route::Live { .. });
             let (palette, layer) = ui::wallpaper::layer(
@@ -2693,6 +2697,7 @@ impl Render for MainView {
             .children(self.gallery.clone())
             .children(self.lightbox.clone())
             .children(self.scale_hud(player_fullscreen, window, cx));
+        ui::theme::sync_window_backdrop(palette.window_fill(), window, cx);
         ui::theme::workspace(palette, preview.is_some(), workspace, cx)
     }
 }

@@ -196,11 +196,7 @@ impl SettingsView {
                 material,
                 |view, material, window, cx| {
                     view.edit_settings(window, cx, |settings| {
-                        if settings.theme.material != material {
-                            settings.theme.material = material;
-                            settings.theme.material_opacity = None;
-                            settings.theme.material_effect = None;
-                        }
+                        settings.theme.material = material;
                     });
                 },
                 cx,
@@ -212,62 +208,49 @@ impl SettingsView {
             if !material.is_solid() {
                 use gpui_kit::base::slider::SliderState;
                 use gpui_kit::component::slider::Slider;
-                let dark = palette.is_dark();
-                let mut push_slider = |label: &'static str,
-                                       caption: &'static str,
-                                       slider: &Entity<SliderState>,
-                                       value: u8| {
-                    if !matches(Card::Theme, label) {
-                        return;
-                    }
-                    let control = div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .w(rems(23.))
-                        .max_w_full()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_3()
-                                .child(
-                                    div().flex_1().min_w_0().px_1().child(
-                                        Slider::new(slider)
-                                            .accessibility_label(label)
-                                            .bg(rgb(palette.primary_fill())),
+                let mut push_slider =
+                    |label: &'static str, caption: &'static str, slider: &Entity<SliderState>| {
+                        if !matches(Card::Theme, label) {
+                            return;
+                        }
+                        let control = div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .w(rems(23.))
+                            .max_w_full()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div().flex_1().min_w_0().px_1().child(
+                                            Slider::new(slider)
+                                                .accessibility_label(label)
+                                                .bg(rgb(palette.primary_fill())),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(rems(3.))
+                                            .text_sm()
+                                            .text_right()
+                                            .child(format!("{:.0}%", slider.read(cx).value().end())),
                                     ),
-                                )
-                                .child(
-                                    div().w(rems(3.)).text_sm().text_right().child(format!("{value}%")),
-                                ),
-                        )
-                        .child(div().text_xs().text_color(rgb(palette.meta)).child(caption));
-                    rows.push((Card::Theme, SettingRow::new(label, control).render(cx).id(label)));
-                };
-                let opacity = self
-                    .settings
-                    .theme
-                    .material_opacity
-                    .unwrap_or_else(|| material.default_opacity(dark))
-                    .min(100);
-                let effect = self
-                    .settings
-                    .theme
-                    .material_effect
-                    .unwrap_or_else(|| material.default_effect(dark))
-                    .min(100);
+                            )
+                            .child(div().text_xs().text_color(rgb(palette.meta)).child(caption));
+                        rows.push((Card::Theme, SettingRow::new(label, control).render(cx).id(label)));
+                    };
                 push_slider(
                     MATERIAL_OPACITY_LABEL,
                     "0% 面板全透明 · 100% 面板不透明",
                     &self.material_opacity,
-                    opacity,
                 );
                 push_slider(
                     MATERIAL_EFFECT_LABEL,
                     "0% 纯色背景 · 100% 完全透出材质",
                     &self.material_effect,
-                    effect,
                 );
             }
         }

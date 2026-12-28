@@ -16,6 +16,7 @@ use ui_core::{
     accounts::AccountChanges, incognito::Incognito, playback::CdnSample,
     preferences::changes::DataRestored,
 };
+use ui_kit::ui::theme::MaterialPreview;
 use ui_kit::ui::{Palette, wallpaper::PreparedWallpaper};
 
 use crate::{
@@ -240,7 +241,7 @@ impl Render for SettingsView {
         };
         let palette = Palette::current(window, cx);
         self.wallpaper.sync_opacity_slider(palette, window, cx);
-        self.sync_material_sliders(palette, window, cx);
+        self.sync_material_sliders(window, cx);
         ui_kit::ui::page::scaled_content(
             self.content_scale(),
             self.settings_page(active, self.width, palette, cx),
@@ -310,20 +311,16 @@ impl SettingsView {
                 .default_value(f32::from(material_effect_value))
         });
         let subscriptions = vec![
-            cx.subscribe_in(&material_opacity, window, |view, _, event, window, cx| {
-                if let SliderEvent::Change(value) = event {
-                    let opacity = (value.end().round() as u8).min(100);
-                    view.edit_settings(window, cx, |settings| {
-                        settings.theme.material_opacity = Some(opacity);
-                    });
+            cx.subscribe_in(&material_opacity, window, |view, _, event, window, cx| match event {
+                SliderEvent::Change(_) => view.preview_material_sliders(window, cx),
+                SliderEvent::Release(value) => {
+                    view.persist_material_sliders(Some(value.end()), None, window, cx);
                 }
             }),
-            cx.subscribe_in(&material_effect, window, |view, _, event, window, cx| {
-                if let SliderEvent::Change(value) = event {
-                    let effect = (value.end().round() as u8).min(100);
-                    view.edit_settings(window, cx, |settings| {
-                        settings.theme.material_effect = Some(effect);
-                    });
+            cx.subscribe_in(&material_effect, window, |view, _, event, window, cx| match event {
+                SliderEvent::Change(_) => view.preview_material_sliders(window, cx),
+                SliderEvent::Release(value) => {
+                    view.persist_material_sliders(None, Some(value.end()), window, cx);
                 }
             }),
             cx.subscribe_in(&toolbar_height, window, |view, _, event, window, cx| match event {
@@ -348,7 +345,10 @@ impl SettingsView {
             cx.observe(&ui_core::watch_sync::global(cx).clone(), |_, _, cx| cx.notify()),
             cx.subscribe(&cloud_privacy, |_, _, detail, cx| cx.emit(*detail)),
             cx.subscribe(&message_settings, |_, _, detail, cx| cx.emit(*detail)),
-            cx.observe_global_in::<CurrentSettings>(window, Self::settings_synced),
+            cx.observe_global_in::<CurrentSettings>(window, |view, window, cx| {
+                MaterialPreview::set(None);
+                view.settings_synced(window, cx);
+            }),
             cx.on_release(|view, cx| view.wallpaper.clear_images(cx)),
             cx.observe_global_in::<DataRestored>(window, Self::data_restored),
             cx.observe_global_in::<AccountChanges>(window, |view, window, cx| {
@@ -475,6 +475,7 @@ impl SettingsView {
     }
 
     pub fn deactivate(&mut self) {
+        MaterialPreview::set(None);
         self.active = None;
         self.theme_editor = None;
         self.shortcut_editor.cancel_capture();
@@ -541,12 +542,50 @@ impl SettingsView {
         self.sync_toolbar_height(window, cx);
     }
 
-    fn sync_material_sliders(&self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) {
+    fn preview_material_sliders(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let opacity = self.material_opacity.read(cx).value().end().round().clamp(0., 100.) as u8;
+        let effect = self.material_effect.read(cx).value().end().round().clamp(0., 100.) as u8;
+        if MaterialPreview::set(Some(MaterialPreview { opacity: Some(opacity), effect: Some(effect) })) {
+            window.refresh();
+        }
+        cx.notify();
+    }
+
+    fn persist_material_sliders(
+        &mut self,
+        opacity: Option<f32>,
+        effect: Option<f32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        MaterialPreview::set(None);
+        let opacity = opacity.map(|value| value.round().clamp(0., 100.) as u8);
+        let effect = effect.map(|value| value.round().clamp(0., 100.) as u8);
+        let changed = opacity.is_some_and(|next| self.settings.theme.material_opacity != Some(next))
+            || effect.is_some_and(|next| self.settings.theme.material_effect != Some(next));
+        if changed {
+            self.edit_settings(window, cx, |settings| {
+                if let Some(opacity) = opacity {
+                    settings.theme.material_opacity = Some(opacity);
+                }
+                if let Some(effect) = effect {
+                    settings.theme.material_effect = Some(effect);
+                }
+            });
+        }
+        self.sync_material_sliders(window, cx);
+    }
+
+    fn sync_material_sliders(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if MaterialPreview::read().is_some() {
+            return;
+        }
         let material = self.settings.theme.material.effective();
         if material.is_solid() {
             return;
         }
-        let dark = palette.is_dark();
+        let dark = self.settings.theme.effective_mode(window.appearance())
+            == gpui_kit::component::ThemeMode::Dark;
         let opacity = f32::from(
             self.settings
                 .theme
