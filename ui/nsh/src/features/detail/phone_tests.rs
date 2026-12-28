@@ -294,6 +294,10 @@ fn phone_missing_owner_fallback_and_dislike_report_menu() -> Result<(), String> 
     ui.wait_for("id:detail-more")?;
     ui.send_host_event("test.status", json!("guest"))?;
     assert!(ui.screen().id("id:detail-creator").is_err());
+    assert!(ui.screen().matches("id:detail-duration >> text:05:00")?);
+    assert!(ui.screen().matches("id:detail-like >> text:320")?);
+    assert!(ui.screen().matches("id:detail-coin >> text:18")?);
+    assert!(ui.screen().matches("id:detail-favorite >> text:64")?);
 
     let title = ui
         .screen()
@@ -327,6 +331,7 @@ fn phone_missing_owner_fallback_and_dislike_report_menu() -> Result<(), String> 
     assert!(ui.shows("在浏览器打开"));
     assert!(ui.shows("弹幕列表"));
     assert!(ui.shows("查看笔记"));
+    assert!(ui.shows("新建/编辑笔记"));
 
     ui.press("text:点踩")?;
     ui.wait_for("text:需要登录主账号")?;
@@ -358,6 +363,33 @@ fn phone_missing_owner_fallback_and_dislike_report_menu() -> Result<(), String> 
     ui.press("text:举报视频")?;
     ui.wait_for_gone("id:detail-actions-menu", Duration::from_secs(2))?;
     assert!(!ui.shows("需要登录主账号"));
+    Ok(())
+}
+
+#[test]
+fn phone_comment_tabs_and_sort_fit_one_row() -> Result<(), String> {
+    let (_dir, mut ui) = start_fixture::<PhoneWithOwner>(320., 680., 320)?;
+    ui.wait_for("id:detail-tab-1")?;
+    assert!(ui.shows("简介") && ui.shows("评论"));
+    assert!(ui.screen().id("id:comment-sort-hot").is_err());
+    ui.press("id:detail-tab-1")?;
+    ui.wait_for("id:comment-sort-hot")?;
+    assert!(ui.shows("最热") && ui.shows("最新"));
+    let tab = ui.screen().layout("id:detail-tab-1")?.ok_or("tab")?.bounds;
+    for id in [
+        "id:comment-sort-hot",
+        "id:comment-sort-new",
+        "id:comment-refresh",
+    ] {
+        assert_eq!(ui.screen().count(id)?, 1);
+        let control = ui.screen().layout(id)?.ok_or(id)?;
+        assert!(!control.hidden && !control.clipped);
+        assert!(control.bounds.origin.x.0 >= tab.origin.x.0 + tab.size.width.0);
+        assert!((control.bounds.origin.y.0 - tab.origin.y.0).abs() <= 4.);
+    }
+    ui.press("id:detail-tab-0")?;
+    ui.wait_for("id:detail-title")?;
+    assert!(ui.screen().id("id:comment-sort-hot").is_err());
     Ok(())
 }
 
@@ -542,9 +574,16 @@ fn phone_public_notes_edge_states_pagination_rotation_and_back() -> Result<(), S
 
     ui.press("id:detail-more")?;
     ui.wait_for("text:查看笔记")?;
+    assert!(ui.shows("新建/编辑笔记"));
     assert!(ui.screen().id("id:detail-tab-0").is_ok());
     ui.press("text:查看笔记")?;
     ui.wait_for("id:video-notes")?;
+    ui.wait_for("id:open-note-editor")?;
+    let editor_btn = ui
+        .screen()
+        .layout("id:open-note-editor")?
+        .ok_or("open-note-editor")?;
+    assert!(!editor_btn.hidden && !editor_btn.clipped);
     assert!(ui.screen().id("id:phone-detail-subheader").is_ok());
     assert!(ui.screen().id("id:detail-tab-0").is_err());
     assert!(ui.screen().id("id:detail-tab-1").is_err());
@@ -812,6 +851,7 @@ fn tablet_upload_non_regression_menus_and_action_bar() -> Result<(), String> {
     ui.press("id:detail-more")?;
     ui.wait_for("id:detail-actions-menu")?;
     assert!(ui.shows("查看笔记"));
+    assert!(ui.shows("新建/编辑笔记"));
     assert!(ui.shows("点踩"));
     assert!(ui.shows("举报视频"));
     assert!(!ui.shows("弹幕列表"));
@@ -823,8 +863,45 @@ fn tablet_upload_non_regression_menus_and_action_bar() -> Result<(), String> {
     ui.press("id:player-more")?;
     ui.wait_for("id:player-more-tools")?;
     assert!(ui.screen().id("id:more-danmaku-list").is_err());
+    assert!(ui.screen().id("id:more-decode").is_ok());
+    assert!(ui.screen().id("id:more-super-resolution").is_ok());
     send_key(&mut ui, "back")?;
     ui.wait_for_gone("id:player-more-tools", Duration::from_secs(2))?;
+    Ok(())
+}
+
+#[test]
+fn phone_player_more_exposes_manual_decode_and_super_resolution() -> Result<(), String> {
+    let (_dir, mut ui) = start_fixture::<PhoneWithOwner>(390., 844., 390)?;
+    ui.wait_for("id:player-more")?;
+    ui.press("id:player-more")?;
+    ui.wait_for("id:player-more-tools")?;
+    ui.wait_for("id:more-decode")?;
+    ui.press("id:more-decode")?;
+    ui.wait_for("id:player-options")?;
+    assert!(ui.shows("自动硬解"));
+    assert!(ui.shows("兼容硬解"));
+    assert!(ui.shows("软件解码"));
+    send_key(&mut ui, "back")?;
+    ui.wait_for("id:more-super-resolution")?;
+    ui.press("id:more-super-resolution")?;
+    ui.wait_for("id:player-options")?;
+    assert!(ui.shows("关闭（原画）"));
+    assert!(ui.shows("性能 · 通用增强"));
+    assert!(ui.shows("质量 · 通用增强"));
+    Ok(())
+}
+
+#[test]
+fn phone_player_inline_danmaku_exposes_advanced_toggle() -> Result<(), String> {
+    let (_dir, mut ui) = start_fixture::<PhoneWithOwner>(390., 844., 390)?;
+    ui.wait_for("id:player-more")?;
+    ui.press("id:player-more")?;
+    ui.wait_for("id:player-more-tools")?;
+    ui.press("id:more-danmaku")?;
+    ui.wait_for("id:player-options")?;
+    let advanced = ui.screen().layout("label:高级")?.ok_or("label:高级")?;
+    assert!(!advanced.hidden && !advanced.clipped);
     Ok(())
 }
 
@@ -1041,5 +1118,101 @@ fn phone_section_rows_show_full_width_collection_and_parts_info_bars() -> Result
     ui.press("id:detail-parts")?;
     ui.wait_for("id:phone-detail-subheader")?;
     assert!(ui.shows("第一话") && ui.shows("第二话"));
+    Ok(())
+}
+
+#[component]
+fn AudioBrowser() -> impl IntoElement {
+    crate::with_shell(|shell| {
+        let nav = Navigation::new();
+        let mut data = sample_upload(false);
+        let Some(upload) = Arc::get_mut(&mut data) else {
+            unreachable!()
+        };
+        upload.video.parts.push(VideoPart {
+            number: NonZeroU32::new(2).unwrap_or(NonZeroU32::MIN),
+            cid: NonZeroU64::new(7002).unwrap_or(NonZeroU64::MIN),
+            title: "第二话".into(),
+            duration: Some(Duration::from_secs(300)),
+        });
+        nav.listen(Target::Online(data.requested.clone()));
+        view()
+            .size_full()
+            .child(
+                list(100, move |at| {
+                    view()
+                        .h(px(64.))
+                        .bind_test_id(move || format!("browse-row-{}", at.index()))
+                        .child(text(move || format!("推荐 {}", at.index())))
+                })
+                .test_id("browse-rows")
+                .estimated_item_size(px(64.))
+                .flex_1(),
+            )
+            .child(nav.audio_strip(shell))
+            .child(dynamic(move || {
+                if !nav.route.with(DetailRoute::is_open) {
+                    return None;
+                }
+                Some(untracked(|| {
+                    let d = Details::new(
+                        shell,
+                        data.clone(),
+                        nav,
+                        stored(Rc::new(|_, _| {})),
+                        None,
+                        None,
+                        LaunchMode::Fresh {
+                            start_audio: true,
+                            follow: None,
+                            watch_later: false,
+                        },
+                    );
+                    d.render()
+                        .absolute()
+                        .inset_0()
+                        .style_when(move || !nav.is_open(), |s| s.invisible())
+                }))
+            }))
+            .child(nav.audio_queue(shell))
+    })
+}
+
+#[test]
+fn audio_strip_switches_parts_without_replacing_the_browse_list() -> Result<(), String> {
+    let (_dir, mut ui) = start_fixture::<AudioBrowser>(390., 844., 390)?;
+    ui.wait_for("id:native-player")?;
+    let player = ui.screen().id("id:native-player")?;
+    ui.back()?;
+    ui.wait_for("id:audio-strip")?;
+    ui.scroll("id:browse-rows", px(1500.))?;
+    let anchor = "id:browse-row-26";
+    ui.wait_for(anchor)?;
+    let before = ui.screen().layout(anchor)?.ok_or("browse row")?.bounds;
+    ui.press("id:audio-strip-list")?;
+    ui.wait_for("id:audio-episode-1")?;
+    ui.back()?;
+    assert!(ui.screen().id("id:audio-queue").is_err());
+    ui.press("id:audio-strip-list")?;
+    ui.press("id:audio-episode-1")?;
+    ui.wait_for("id:audio-strip-resume")?;
+    assert!(
+        ui.screen()
+            .texts()
+            .iter()
+            .any(|title| title.contains("P2 · 第二话"))
+    );
+    assert!(ui.screen().id("id:audio-queue").is_err());
+    assert_eq!(
+        ui.screen().layout(anchor)?.ok_or("browse row")?.bounds,
+        before
+    );
+    ui.press("id:audio-strip-resume")?;
+    assert!(ui.screen().id("id:audio-strip").is_err());
+    assert_eq!(ui.screen().id("id:native-player")?, player);
+    ui.back()?;
+    ui.press("id:audio-strip-close")?;
+    assert!(ui.screen().id("id:audio-strip").is_err());
+    assert!(ui.screen().id("id:native-player").is_err());
     Ok(())
 }

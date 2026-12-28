@@ -2,30 +2,72 @@ use super::*;
 use crate::kit::media::{TileState, VideoCover, VideoTile};
 impl Browser {
     pub(super) fn card(self, at: Position, directory: bool) -> View {
+        let index = move || {
+            self.history_sections.with(|s| {
+                s.as_ref().map_or_else(
+                    || Some(self.geometry.get().card_index(at.index())),
+                    |g| g.item(at.index()),
+                )
+            })
+        };
+        if self.shell.tv || directory {
+            return self.video_card(
+                move || self.geometry.get().card_index(at.index()),
+                Some(at),
+                directory,
+            );
+        }
+        view()
+            .w_full()
+            .child(dynamic(move || {
+                let groups = self.history_sections.get()?;
+                let title = groups.heading(at.index(), self.geometry.get().columns)?;
+                Some(
+                    text(title)
+                        .text_color(tokens::INK)
+                        .font_weight(tokens::TITLE_WEIGHT)
+                        .text_size(px(16.))
+                        .h(px(32.))
+                        .pl(px(3.)),
+                )
+            }))
+            .child(when(
+                move || index().is_some(),
+                move || self.video_card(move || index().unwrap_or(usize::MAX), Some(at), directory),
+            ))
+    }
+
+    pub(super) fn video_card(
+        self,
+        index: impl Fn() -> usize + Copy + 'static,
+        position: Option<Position>,
+        directory: bool,
+    ) -> View {
         let ctx = self.shell.ui_ctx;
-        let focused = move || self.focused(Focus::Card(at.index()));
+        let focused = move || self.focused(Focus::Card(index()));
         let ranked = move || {
             self.shell.family == UiFamily::Phone
                 && self.route.with(Browse::tab) == Some(Home::Ranking)
         };
         let read = move || {
             self.revision.get();
-            let index = at.index();
+            let index = index();
             self.rows.with(|r| r.items.get(index).cloned())
         };
-        if directory
-            && self.shell.policy_untracked().is_tablet()
-            && self.route.with_untracked(filters::users)
+        if let Some(at) = position
+            && directory
         {
-            return view().child(dynamic(move || {
-                let card = read()?;
-                Some(
-                    filters::user_card(self, card, focused, move || self.show(at.index()))
-                        .bind_test_id(move || format!("video-card-{}", at.index())),
-                )
-            }));
-        }
-        if directory {
+            if self.shell.policy_untracked().is_tablet()
+                && self.route.with_untracked(filters::users)
+            {
+                return view().child(dynamic(move || {
+                    let card = read()?;
+                    Some(
+                        filters::user_card(self, card, focused, move || self.show(at.index()))
+                            .bind_test_id(move || format!("video-card-{}", at.index())),
+                    )
+                }));
+            }
             let tile = social::tile(self, at, read, focused);
             if ctx.get_untracked().is_tv() {
                 return tile;
@@ -55,8 +97,9 @@ impl Browser {
             ));
         }
         let geo = self.geometry;
+        let metrics = computed(move || geo.get().card_metrics(ctx.get(), index()));
         let cover_size = computed(move || {
-            let layout = geo.get();
+            let layout = metrics.get();
             let display = layout.width * pixel_ratio();
             let width = if display <= 352. {
                 352
@@ -74,24 +117,15 @@ impl Browser {
             let (width, portrait) = cover_size.get();
             let cover = catalog::cover_url(card.cover.as_deref(), width, portrait);
             let mut item = video_item(&card, cover);
-            if ctx.get().is_tablet() && self.route.with(library::history) {
+            if !ctx.get().is_tv() && self.route.with(library::history) {
                 item.history = true;
-                if self.history.list_mode.get() {
-                    let date = item.badge.take();
-                    let progress = ui_model::format::history_duration(item.duration, item.progress);
-                    item.owner = [Some(item.owner), date, progress]
-                        .into_iter()
-                        .flatten()
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" · ");
-                }
-                if item.progress == Some(app_core::list::Progress::Completed) {
-                    item.badge = Some(
-                        item.badge
-                            .map_or_else(|| "已看完".into(), |date| format!("已看完 · {date}")),
-                    );
-                }
+                item.views = None;
+                item.danmaku = None;
+                item.badge = history::time(
+                    card.viewed_at,
+                    self.history.list_mode.get(),
+                    metrics.get().width,
+                );
             }
             if self.shell.family == UiFamily::LargeScreen
                 && let Some(tab @ (Home::Anime | Home::Film)) = self.route.with(Browse::tab)
@@ -123,30 +157,33 @@ impl Browser {
                 && read().is_some_and(|c| matches!(c.target, Target::Online(_)))
         };
         let single = computed(move || {
-            if self.shell.family == UiFamily::Phone {
-                return false;
-            }
             self.revision.get();
             let layout = geo.get();
-            let row = at.index() / layout.columns * layout.columns;
+            if let Some(groups) = self.history_sections.get() {
+                let row = layout.row(groups.position(index()));
+                return self.rows.with(|rows| {
+                    row.filter_map(|cell| groups.item(cell))
+                        .filter_map(|i| rows.items.get(i))
+                        .all(|c| metrics.get().fits_title(&c.display_title()))
+                });
+            }
+            let row = layout.row(index());
             self.rows.with(|rows| {
+                if row.end > rows.items.len() {
+                    self.count.get();
+                }
                 rows.items
                     .iter()
-                    .skip(row)
-                    .take(layout.columns)
-                    .all(|c| layout.metrics.fits_title(&c.display_title()))
+                    .skip(row.start)
+                    .take(row.len())
+                    .all(|c| metrics.get().fits_title(&c.display_title()))
             })
         });
-        let tile = VideoTile {
-            cover,
-            metrics: computed(move || geo.get().metrics),
-        };
+        let tile = VideoTile { cover, metrics };
         let list_mode = move || {
             self.route.with(|r| {
                 (library::favorites::active(ctx.get(), r) && self.favorites.list_mode.get())
-                    || (ctx.get().is_tablet()
-                        && library::history(r)
-                        && self.history.list_mode.get())
+                    || (library::uses_rows(ctx.get(), r) && self.history.list_mode.get())
             })
         };
         let is_dismissed = move || {
@@ -170,7 +207,7 @@ impl Browser {
                     .items_center()
                     .justify_center()
                     .gap(px(8.))
-                    .bind_test_id(move || format!("feed-dismissed-{}", at.index()))
+                    .bind_test_id(move || format!("feed-dismissed-{}", index()))
                     .child(
                         view()
                             .flex_row()
@@ -192,7 +229,7 @@ impl Browser {
                                     .hover(|s| s.bg(tokens::HOVER))
                                     .role(AccessibilityRole::Button)
                                     .label("撤销")
-                                    .bind_test_id(move || format!("feed-undo-{}", at.index()))
+                                    .bind_test_id(move || format!("feed-undo-{}", index()))
                                     .on_press(move || {
                                         self.shell.note_touch_input();
                                         if let Some(card) = read() {
@@ -226,26 +263,24 @@ impl Browser {
                         || false,
                         move || {
                             self.shell.note_touch_input();
-                            self.show(at.index())
+                            self.show(index())
                         },
                     )
-                    .bind_test_id(move || format!("video-card-{}", at.index()))
-                    .on_long_press(move || {
-                        self.shell.note_touch_input();
-                        self.options(at.index());
-                    })
-                    .on_context_menu(move |_: &ContextMenuEvent| {
-                        self.shell.note_touch_input();
-                        self.options(at.index());
+                    .bind_test_id(move || format!("video-card-{}", index()))
+                    .map(move |card| {
+                        crate::kit::controls::with_card_menu(card, move || {
+                            self.shell.note_touch_input();
+                            self.options(index());
+                        })
                     })
                 })
                 .otherwise(move || {
                     tile.grid(
-                        move || at.index(),
+                        index,
                         move || TileState {
                             focused: focused(),
                             ranked: ranked(),
-                            editing: self.history.editing.get(),
+                            editing: ctx.get().is_tv() && self.history.editing.get(),
                             has_menu: has_menu(),
                             creator: !self.history.editing.get()
                                 && read()
@@ -254,16 +289,16 @@ impl Browser {
                         },
                         move || {
                             self.shell.note_touch_input();
-                            self.show(at.index())
+                            self.show(index())
                         },
                         move || {
                             self.shell.note_touch_input();
-                            self.options(at.index())
+                            self.options(index())
                         },
                         move || {
                             if let Some(uid) = read().and_then(|c| c.owner_id) {
                                 self.shell.note_touch_input();
-                                self.focus.set(Focus::Card(at.index()));
+                                self.focus.set(Focus::Card(index()));
                                 self.open(Target::Creator(uid.into()));
                             }
                         },
@@ -271,6 +306,9 @@ impl Browser {
                 })
             }),
         );
+        if position.is_none() {
+            return card;
+        }
         let card = card
             .child(when(
                 move || {
@@ -303,10 +341,10 @@ impl Browser {
                         .role(AccessibilityRole::Button)
                         .label("移出稍后再看")
                         .tooltip(crate::kit::controls::icon_hint("移出稍后再看"))
-                        .bind_test_id(move || format!("watch-later-remove-{}", at.index()))
+                        .bind_test_id(move || format!("watch-later-remove-{}", index()))
                         .on_press(move || {
                             self.shell.note_touch_input();
-                            self.remove_watch_later(at.index());
+                            self.remove_watch_later(index());
                         })
                         .child(icon(CLOSE, 15., || rgb(tokens::player::INK)))
                 },
@@ -316,6 +354,7 @@ impl Browser {
                     !ctx.get().is_tv()
                         && self.shell.secure_storage
                         && self.route.with(library::cloud_history)
+                        && self.cloud_history.can_manage(self)
                         && !self.cloud_history.selecting.get()
                         && read().is_some_and(|c| c.history_key.is_some())
                 },
@@ -334,7 +373,7 @@ impl Browser {
                         .role(AccessibilityRole::Button)
                         .label("删除观看记录")
                         .tooltip(crate::kit::controls::icon_hint("删除观看记录"))
-                        .bind_test_id(move || format!("cloud-history-remove-{}", at.index()))
+                        .bind_test_id(move || format!("cloud-history-remove-{}", index()))
                         .on_press(move || {
                             self.shell.note_touch_input();
                             if let Some(key) = read().and_then(|c| c.history_key.clone()) {
@@ -348,20 +387,111 @@ impl Browser {
                 move || {
                     self.route.with(library::watch_later) && self.watch_later_batch.selecting.get()
                 },
-                move || self.watch_later_batch.mark(self, at),
+                move || self.watch_later_batch.mark(self, index),
             ))
             .child(when(
                 move || {
                     self.route.with(library::cloud_history) && self.cloud_history.selecting.get()
                 },
-                move || self.cloud_history.mark(self, at),
+                move || self.cloud_history.mark(self, index),
             ));
         if ctx.get_untracked().is_tv() {
             return card;
         }
         card.child(when(
-            move || self.favorites.selecting.get(),
-            move || self.favorites.mark(self, at),
+            move || self.history.editing.get(),
+            move || self.history.mark(self, index),
         ))
+        .child(when(
+            move || self.favorites.selecting.get(),
+            move || self.favorites.mark(self, index),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::platform::Os;
+    use nsh_engine::EngineConfig;
+    use nsh_testing::{Headless, windowed_root};
+    use serde_json::json;
+
+    #[component]
+    fn PhoneCards() -> impl IntoElement {
+        crate::with_shell(|shell| {
+            let b = browser(shell);
+            b.route.set(Browse::Home(Home::Recommended));
+            let items = (1..=5)
+                .map(|id| {
+                    let mut card = super::super::tests::sample_page(id).items.remove(0);
+                    card.title = if id == 5 {
+                        "一个需要折行显示的长标题".repeat(4)
+                    } else {
+                        format!("短标题{id}")
+                    };
+                    card.owner = format!("作者{id}");
+                    card
+                })
+                .collect();
+            b.display(catalog::Page { items, next: None }.into(), Load::Open);
+            view().size_full().child(b.grid(false, false))
+        })
+    }
+
+    #[test]
+    fn phone_recommendations_fit_titles_by_row_and_reflow_on_rotation() -> Result<(), String> {
+        let root = windowed_root::<PhoneCards>()
+            .app_id("io.github.giligili.phonecards")
+            .capabilities_json(
+                r#"{"host":["giligili.environment","giligili.getEnvironment","giligili.codecs"]}"#,
+            );
+        let mut cfg = EngineConfig::new(root);
+        cfg.environment.os = Os::Android;
+        cfg.viewport = Size {
+            width: px(390.),
+            height: px(844.),
+        };
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        cfg.support_dir = Some(dir.path().join("runtime"));
+        cfg.data_dir = Some(dir.path().join("state"));
+        cfg.host.send("giligili.environment", json!({
+            "tv":false, "smallest_width_dp":390, "secure_storage":false,
+            "files":crate::fixture_storage().join("files"),"cache":crate::fixture_storage().join("cache")
+        }))?;
+        cfg.host
+            .handle("giligili.codecs", |call| call.resolve(json!(["video/avc"])));
+        let mut ui = Headless::start(cfg).map_err(|e| e.to_string())?;
+        ui.first_render()?;
+        ui.wait_for("id:video-card-4")?;
+        let bounds = |ui: &Headless, id: &str| {
+            ui.screen()
+                .layout(id)?
+                .map(|item| item.bounds)
+                .ok_or_else(|| id.to_owned())
+        };
+        let first = bounds(&ui, "id:video-card-0")?;
+        let left = bounds(&ui, "id:video-card-1")?;
+        let right = bounds(&ui, "id:video-card-2")?;
+        let mixed = bounds(&ui, "id:video-card-3")?;
+        assert_eq!(first.origin.x, left.origin.x);
+        assert!(first.size.width.0 >= left.size.width.0 * 2.);
+        assert_eq!(left.origin.y, right.origin.y);
+        assert!(right.origin.x > left.origin.x);
+        assert!(mixed.size.height.0 > left.size.height.0 + 12.);
+        assert_eq!(
+            bounds(&ui, "text:作者4")?.origin.y,
+            bounds(&ui, "text:作者5")?.origin.y
+        );
+        ui.set_viewport(Size {
+            width: px(844.),
+            height: px(390.),
+        })?;
+        ui.wait_for("id:video-card-0")?;
+        assert_eq!(
+            bounds(&ui, "id:video-card-0")?.origin.y,
+            bounds(&ui, "id:video-card-1")?.origin.y
+        );
+        Ok(())
     }
 }

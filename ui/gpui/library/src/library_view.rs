@@ -8,7 +8,10 @@ use app_core::{
     Application, RequestError,
     accounts::{Identity, Purpose},
     links::LinkTarget,
-    list::{Cursor, HistoryCategory, List, ListItem, ListKey, ListPage, Progress, WatchLaterQuery},
+    list::{
+        Cursor, HistoryCategory, List, ListItem, ListKey, ListPage, MergedHistory, Progress,
+        WatchLaterQuery,
+    },
 };
 use gpui_kit::{
     App, Context, Entity, EventEmitter, ScrollHandle, Subscription, Task, Window,
@@ -28,34 +31,86 @@ pub enum LibraryList {
     WatchLater,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-enum HistoryFilter {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HistorySource {
+    All,
     Local,
-    Cloud(Option<HistoryCategory>),
+    Cloud,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct HistoryFilter {
+    source: HistorySource,
+    category: Option<HistoryCategory>,
 }
 
 impl HistoryFilter {
     fn initial(cx: &App) -> Self {
-        if cx.global::<ui_core::services::CurrentSettings>().0.watch_sync_enabled() {
-            Self::Cloud(None)
+        let source = if cx.global::<ui_core::services::CurrentSettings>().0.watch_sync_enabled() {
+            HistorySource::All
         } else {
-            Self::Local
-        }
+            HistorySource::Local
+        };
+        Self { source, category: None }
     }
 
     fn local_identity(&self, uid: Option<NonZeroU64>) -> Option<Identity> {
         match uid {
             None => Some(Identity::Guest),
-            Some(uid) if *self == Self::Local => Some(Identity::Saved(uid)),
+            Some(uid) if self.source == HistorySource::Local => Some(Identity::Saved(uid)),
             Some(_) => None,
         }
     }
 
-    fn category(&self) -> Option<&HistoryCategory> {
-        match self {
-            Self::Local => None,
-            Self::Cloud(category) => category.as_ref(),
-        }
+    fn merge_local(&self) -> bool {
+        self.source == HistorySource::All
+            && self
+                .category
+                .as_ref()
+                .is_none_or(|category| matches!(category.kind.as_str(), "archive" | "pgc"))
+    }
+}
+
+struct LoadedPage {
+    page: ListPage,
+    stale: bool,
+    merged: Option<Box<MergedHistory>>,
+    unavailable: Option<&'static str>,
+}
+
+impl LoadedPage {
+    fn single(page: ListPage, stale: bool) -> Self {
+        Self { page, stale, merged: None, unavailable: None }
+    }
+
+    fn combined(
+        local: Result<ListPage, RequestError>,
+        cloud: Result<(ListPage, bool), RequestError>,
+    ) -> Result<Self, RequestError> {
+        let (local, cloud, stale, unavailable) = match (local, cloud) {
+            (Ok(local), Ok((cloud, stale))) => (local, cloud, stale, None),
+            (Ok(local), Err(error)) => {
+                let message = if error.needs_sign_in() {
+                    "请重新登录以查看云端记录"
+                } else {
+                    "云端记录加载失败"
+                };
+                (local, Self::empty(), false, Some(message))
+            }
+            (Err(_), Ok((cloud, stale))) => (Self::empty(), cloud, stale, Some("本机记录加载失败")),
+            (Err(_), Err(error)) => return Err(error),
+        };
+        let (merged, page) = MergedHistory::start(local, cloud);
+        Ok(Self {
+            page,
+            stale,
+            merged: Some(Box::new(merged)),
+            unavailable,
+        })
+    }
+
+    fn empty() -> ListPage {
+        ListPage { items: Vec::new(), next: None, categories: None }
     }
 }
 
@@ -129,7 +184,7 @@ pub enum LibraryEvent {
         play_now: bool,
     },
     Playlist(ui_core::playback::ListPlayback),
-    WatchSync(bool),
+    ManageAccounts,
 }
 
 #[derive(Clone)]
@@ -141,49 +196,100 @@ struct LibraryAccount {
 
 enum Contents {
     Guest,
-    Entries(Entries),
+    Entries(Box<Entries>),
 }
 
 enum Append {
     Ready(Cursor),
-    Loading { _task: Task<()> },
+    Loading { cursor: Cursor, _task: Task<()> },
     Failed { cursor: Cursor, error: RequestError },
     Finished,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SelectionPreset {
+    All,
+    Completed,
+}
+
+impl SelectionPreset {
+    fn keys(self, entries: &Entries) -> &BTreeSet<ListKey> {
+        match self {
+            Self::All => &entries.keys,
+            Self::Completed => &entries.completed,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Selection {
+    keys: BTreeSet<ListKey>,
+    preset: Option<SelectionPreset>,
+}
+
+impl Selection {
+    fn active(&self, entries: &Entries) -> Option<SelectionPreset> {
+        if self.keys.is_empty() {
+            return None;
+        }
+        let preset = self.preset.unwrap_or(SelectionPreset::All);
+        (self.keys.len() == preset.keys(entries).len()).then_some(preset)
+    }
+}
+
 struct Entries {
     preview: Option<LibraryList>,
+    merged: Option<Box<MergedHistory>>,
+    unavailable: Option<&'static str>,
     empty_pages: usize,
     items: Vec<ListItem>,
     keys: BTreeSet<ListKey>,
-    has_completed: bool,
+    completed: BTreeSet<ListKey>,
     history: Box<render::HistoryGroups>,
+    later_rows: ui_kit::ui::grid::VideoRows,
     next: Append,
     consumed: Vec<Cursor>,
     removed: Vec<NonZeroU64>,
 }
 
 impl Entries {
-    const MAX_EMPTY_PREVIEW_PAGES: usize = 3;
+    const MAX_EMPTY_PAGES: usize = 3;
 
-    fn new(page: ListPage, removed: Vec<NonZeroU64>, preview: Option<LibraryList>) -> Self {
+    fn boxed(page: ListPage, removed: Vec<NonZeroU64>, preview: Option<LibraryList>) -> Box<Self> {
         let mut entries = Self {
             preview,
+            merged: None,
+            unavailable: None,
             empty_pages: 0,
             items: Vec::new(),
             keys: BTreeSet::new(),
-            has_completed: false,
+            completed: BTreeSet::new(),
             history: Default::default(),
+            later_rows: Default::default(),
             next: Append::Finished,
             consumed: Vec::new(),
             removed,
         };
         entries.append(page);
-        entries
+        Box::new(entries)
+    }
+
+    fn play_from(&self, link: &app_core::links::VideoLink) -> Option<ui_core::playback::ListPlayback> {
+        let episodes: Vec<_> = self
+            .items
+            .iter()
+            .cloned()
+            .filter_map(ListItem::into_queued_episode)
+            .collect();
+        ui_core::playback::ListPlayback::from_video(
+            ui_core::playback::ListOrigin::WatchLater,
+            episodes,
+            link,
+        )
     }
 
     fn prefetch(&self) -> bool {
-        matches!(self.next, Append::Ready(_)) && self.empty_pages < Self::MAX_EMPTY_PREVIEW_PAGES
+        matches!(self.next, Append::Ready(_)) && self.empty_pages < Self::MAX_EMPTY_PAGES
     }
 
     fn append(&mut self, page: ListPage) {
@@ -196,14 +302,17 @@ impl Entries {
             };
             fresh && self.preview.is_none_or(|list| list.preview_item(item))
         }));
-        if self.preview.is_some() && start == self.items.len() {
+        if start == self.items.len() {
             self.empty_pages += 1;
         } else {
             self.empty_pages = 0;
         }
-        self.has_completed |= self.items[start..].iter().any(|item| {
-            matches!(item.key, Some(ListKey::History(_))) && item.progress == Some(Progress::Completed)
-        });
+        self.completed.extend(self.items[start..].iter().filter_map(|item| {
+            match (&item.key, item.progress) {
+                (Some(key @ ListKey::History(_)), Some(Progress::Completed)) => Some(key.clone()),
+                _ => None,
+            }
+        }));
         self.next = page
             .next
             .filter(|cursor| !self.consumed.contains(cursor))
@@ -276,7 +385,7 @@ pub struct LibraryView {
     hovered: Option<usize>,
     contents: ContentsState,
     actions: actions::Actions,
-    selection: Option<BTreeSet<ListKey>>,
+    selection: Option<Selection>,
     layout: MediaLayout,
     scroll: ScrollHandle,
     palette: Palette,
@@ -369,7 +478,7 @@ impl LibraryView {
     pub fn session_offset(&self) -> f32 {
         if self.keyword.is_empty()
             && self.watch_later == WatchLaterQuery::default()
-            && self.history_filter.category().is_none()
+            && self.history_filter.category.is_none()
         {
             self.scroll.offset().y.into()
         } else {
@@ -410,10 +519,7 @@ impl LibraryView {
             cx.notify();
         }
         let settings = &cx.global::<ui_core::services::CurrentSettings>().0;
-        let later = matches!(self.list, LibraryList::WatchLater);
-        self.layout
-            .row_grid_with_metadata(content_width.unwrap_or(width), settings, later)
-            .0
+        self.layout.row_grid(content_width.unwrap_or(width), settings)
     }
 
     pub fn refresh_account(&mut self, cx: &mut Context<Self>) {
@@ -428,6 +534,7 @@ impl LibraryView {
             && !self.contents.is_revalidating()
             && self.entries().is_some()
             && (self.local_history().is_some()
+                || self.entries().is_some_and(|entries| entries.merged.is_some())
                 || self.last_checked.elapsed() >= app_core::snapshots::LIBRARY_FRESH
                 || history
                     && self.account.as_ref().is_some_and(|account| {
@@ -467,7 +574,9 @@ impl LibraryView {
         if self.refreshing() {
             return;
         }
-        self.refresh_history_status(cx);
+        if matches!(self.list, LibraryList::History) && !self.actions.working() {
+            watch_sync::refresh(true, cx);
+        }
         self.first_page(&[], cx);
     }
 
@@ -496,7 +605,7 @@ impl LibraryView {
             self.account = None;
             self.selection = None;
         } else if !keep && let Some(selection) = &mut self.selection {
-            selection.clear();
+            *selection = Selection::default();
         }
         self.account_revision = revision;
         if !keep {
@@ -523,10 +632,14 @@ impl LibraryView {
                             && let Some(identity) = filter.local_identity(uid)
                         {
                             let page = local_page(&api, identity, &keyword, None);
-                            return Some((account, filter, page.map(|page| (page, false))));
+                            return Some((
+                                account,
+                                filter,
+                                page.map(|page| LoadedPage::single(page, false)),
+                            ));
                         }
                         account.map(|account| {
-                            let source = list.source(filter.category(), watch_later);
+                            let source = list.source(filter.category.as_ref(), watch_later);
                             let page = if cacheable {
                                 api.library_first_page(
                                     source,
@@ -539,6 +652,14 @@ impl LibraryView {
                                 api.library()
                                     .content_list(source, &keyword, None, &account.cookie)
                                     .map(|page| (page, false))
+                            };
+                            let page = if matches!(list, LibraryList::History) && filter.merge_local() {
+                                let local =
+                                    local_page(&api, Identity::Saved(account.uid), &keyword, None)
+                                        .map(|page| filter_local(page, filter.category.as_ref()));
+                                LoadedPage::combined(local, page)
+                            } else {
+                                page.map(|(page, stale)| LoadedPage::single(page, stale))
                             };
                             (Some(account), filter, page)
                         })
@@ -565,12 +686,18 @@ impl LibraryView {
                         view.history_filter = filter;
                         view.account = account;
                         if keep && current == previous && removed.is_empty() {
-                            if matches!(
-                                page,
-                                Err(RequestError::Network(_)
-                                    | RequestError::Retryable(_)
-                                    | RequestError::Cooldown { .. })
-                            ) {
+                            let lost_source = page
+                                .as_ref()
+                                .is_ok_and(|loaded| loaded.unavailable.is_some())
+                                && view.entries().is_some_and(|entries| entries.unavailable.is_none());
+                            if lost_source
+                                || matches!(
+                                    page,
+                                    Err(RequestError::Network(_)
+                                        | RequestError::Retryable(_)
+                                        | RequestError::Cooldown { .. })
+                                )
+                            {
                                 if let ContentsState::Ready { revalidation, .. } = &mut view.contents {
                                     *revalidation = Revalidation::Failed;
                                 }
@@ -591,14 +718,20 @@ impl LibraryView {
                                 return;
                             }
                         }
-                        ContentsState::from_result(page.map(|(mut page, stale)| {
-                            revalidate = stale;
-                            if let Some(categories) = page.categories.take() {
-                                view.history_categories = categories;
-                            }
-                            let removed = if current == previous { removed } else { Vec::new() };
-                            Contents::Entries(Entries::new(page, removed, view.preview.then_some(list)))
-                        }))
+                        ContentsState::from_result(page.map(
+                            |LoadedPage { mut page, stale, merged, unavailable }| {
+                                revalidate = stale;
+                                if let Some(categories) = page.categories.take() {
+                                    view.history_categories = categories;
+                                }
+                                let removed = if current == previous { removed } else { Vec::new() };
+                                let mut entries =
+                                    Entries::boxed(page, removed, view.preview.then_some(list));
+                                entries.merged = merged;
+                                entries.unavailable = unavailable;
+                                Contents::Entries(entries)
+                            },
+                        ))
                     }
                     result => {
                         view.account = None;
@@ -606,6 +739,9 @@ impl LibraryView {
                         ContentsState::from_result(result.map(|_| Contents::Guest))
                     }
                 };
+                if view.entries().is_none_or(|entries| entries.items.is_empty()) {
+                    view.selection = None;
+                }
                 if let Some(offset) = view.restore_offset.take()
                     && view.entries().is_some()
                 {
@@ -625,6 +761,12 @@ impl LibraryView {
             self.contents = ContentsState::Loading { _task: task };
         }
         cx.notify();
+    }
+
+    fn combined_history(&self) -> bool {
+        matches!(self.list, LibraryList::History)
+            && self.account.is_some()
+            && self.history_filter.source == HistorySource::All
     }
 
     fn local_history(&self) -> Option<Identity> {
@@ -654,7 +796,7 @@ impl LibraryView {
         {
             return;
         }
-        let local = self.local_history();
+        let mut local = self.local_history();
         let ContentsState::Ready { contents: Contents::Entries(entries), .. } = &mut self.contents
         else {
             return;
@@ -662,12 +804,17 @@ impl LibraryView {
         let Append::Ready(cursor) = &entries.next else {
             return;
         };
+        if entries.merged.is_some() && matches!(cursor, Cursor::Local(_)) {
+            let Some(account) = &self.account else { return };
+            local = Some(Identity::Saved(account.uid));
+        }
         let cursor = cursor.clone();
         let request_cursor = cursor.clone();
+        let loading_cursor = cursor.clone();
         let api = ui_core::services::application(cx);
         let list = self.list;
         let watch_later = self.watch_later;
-        let category = self.history_filter.category().cloned();
+        let category = self.history_filter.category.clone();
         let keyword = self.keyword.clone();
         let cookie = self.account.as_ref().map(|a| a.cookie.clone());
         let task = cx.spawn(async move |view, cx| {
@@ -678,7 +825,8 @@ impl LibraryView {
                         let Cursor::Local(before) = request_cursor else {
                             return Err(RequestError::Unavailable("本机分页位置无效".into()));
                         };
-                        return local_page(&api, identity, &keyword, Some(before));
+                        return local_page(&api, identity, &keyword, Some(before))
+                            .map(|page| filter_local(page, category.as_ref()));
                     }
                     let cookie =
                         cookie.ok_or_else(|| RequestError::SignIn("请重新登录此账号。".into()))?;
@@ -700,7 +848,13 @@ impl LibraryView {
                     return;
                 };
                 match result {
-                    Ok(page) => {
+                    Ok(mut page) => {
+                        if let Some(merged) = &mut entries.merged {
+                            page.next = page
+                                .next
+                                .filter(|next| next != &cursor && !entries.consumed.contains(next));
+                            page = merged.append(&cursor, page);
+                        }
                         entries.consumed.push(cursor);
                         entries.append(page);
                     }
@@ -709,7 +863,7 @@ impl LibraryView {
                 cx.notify();
             });
         });
-        entries.next = Append::Loading { _task: task };
+        entries.next = Append::Loading { cursor: loading_cursor, _task: task };
         cx.notify();
     }
 
@@ -722,6 +876,17 @@ impl LibraryView {
             self.append(cx);
         }
     }
+}
+
+fn filter_local(mut page: ListPage, category: Option<&HistoryCategory>) -> ListPage {
+    if let Some(category) = category {
+        page.items.retain(|item| match category.kind.as_str() {
+            "archive" => matches!(item.target, Some(LinkTarget::Video(_))),
+            "pgc" => matches!(item.target, Some(LinkTarget::Page(_))),
+            _ => false,
+        });
+    }
+    page
 }
 
 fn local_page(
@@ -808,7 +973,7 @@ mod tests {
                     }));
                 }
                 view.contents = ContentsState::Ready {
-                    contents: Contents::Entries(Entries::new(page, vec![], Some(list))),
+                    contents: Contents::Entries(Entries::boxed(page, vec![], Some(list))),
                     revalidation: Revalidation::Fresh,
                 };
                 view
@@ -849,10 +1014,81 @@ mod tests {
                     ..Default::default()
                 }));
                 let filter = HistoryFilter::initial(cx);
+                assert_eq!(
+                    filter.source,
+                    if enabled {
+                        HistorySource::All
+                    } else {
+                        HistorySource::Local
+                    }
+                );
                 assert_eq!(filter.local_identity(None), Some(Identity::Guest));
                 assert_eq!(filter.local_identity(Some(uid)), (!enabled).then_some(Identity::Saved(uid)));
             }
         });
+    }
+
+    #[test]
+    fn combined_history_retains_available_source_and_reports_partial_failure() {
+        let failure = || RequestError::Retryable("加载失败".into());
+        let local = LoadedPage::combined(Ok(page(1..=2, 0)), Err(failure())).unwrap();
+        assert_eq!(local.page.items.len(), 2);
+        assert_eq!(local.unavailable, Some("云端记录加载失败"));
+        let remote = LoadedPage::combined(Err(failure()), Ok((page(1..=1, 0), false))).unwrap();
+        assert_eq!(remote.page.items.len(), 1);
+        assert_eq!(remote.unavailable, Some("本机记录加载失败"));
+        assert!(LoadedPage::combined(Err(failure()), Err(failure())).is_err());
+    }
+
+    #[test]
+    fn all_sources_never_offers_clear_and_local_hides_cloud_categories() {
+        let mut app = library_app(Incognito::Off);
+        let mut library = None;
+        let (_, cx) = app.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut view =
+                    LibraryView::new(LibraryVisit::new(LibraryList::History), false, window, cx);
+                view.account = Some(LibraryAccount {
+                    uid: NonZeroU64::MIN,
+                    cookie: HeaderValue::from_static(""),
+                    csrf: None,
+                });
+                view.width = 1100.;
+                view.history_categories =
+                    vec![HistoryCategory { kind: "archive".into(), name: "视频".into() }];
+                view.history_filter.source = HistorySource::All;
+                view.contents = ContentsState::Ready {
+                    contents: Contents::Entries(Entries::boxed(page(1..=2, 0), vec![], None)),
+                    revalidation: Revalidation::Fresh,
+                };
+                view.set_selection_mode(true, cx);
+                view
+            });
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        for (source, label) in [
+            (HistorySource::All, None),
+            (HistorySource::Local, Some("清空本机记录")),
+            (HistorySource::Cloud, Some("清空云端记录")),
+        ] {
+            library.update(cx, |view, cx| {
+                view.history_filter.source = source;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update(|window, _| {
+                let clear = find(window, &[], &"clear-history".into());
+                assert_eq!(clear.as_ref().and_then(|button| button.label()), label);
+                assert_eq!(
+                    gpui_kit::base::test_support::snapshots(window)
+                        .iter()
+                        .any(|node| node.label() == Some("视频")),
+                    source != HistorySource::Local
+                );
+            });
+        }
     }
 
     #[test]
@@ -896,7 +1132,7 @@ mod tests {
                     item.target = Some(target.clone());
                     item.progress = progress;
                     view.contents = ContentsState::Ready {
-                        contents: Contents::Entries(Entries::new(
+                        contents: Contents::Entries(Entries::boxed(
                             page,
                             vec![],
                             view.preview.then_some(list),
@@ -927,6 +1163,62 @@ mod tests {
     }
 
     #[test]
+    fn watch_later_cards_start_a_queue_in_preview_grid_and_list() {
+        use std::{cell::RefCell, rc::Rc};
+
+        for layout in [None, Some(MediaLayout::Grid), Some(MediaLayout::List)] {
+            let mut app = library_app(Incognito::Off);
+            let opened = Rc::new(RefCell::new(None));
+            let (_, cx) = app.add_window_view(|window, cx| {
+                window.set_rem_size(ui_kit::ui::BASE_REM_SIZE);
+                let view = cx.new(|cx| {
+                    let list = LibraryList::WatchLater;
+                    let mut visit = LibraryVisit::new(list);
+                    visit.layout = layout.unwrap_or_default();
+                    let mut view = LibraryView::new(visit, layout.is_none(), window, cx);
+                    let mut page = page(1..=4, 0);
+                    page.items[2].queueable = false;
+                    view.contents = ContentsState::Ready {
+                        contents: Contents::Entries(Entries::boxed(
+                            page,
+                            vec![],
+                            view.preview.then_some(list),
+                        )),
+                        revalidation: Revalidation::Fresh,
+                    };
+                    view
+                });
+                let events = opened.clone();
+                cx.subscribe(&view, move |_, _, event, _| {
+                    if let LibraryEvent::Playlist(playback) = event {
+                        events.replace(Some(playback.clone()));
+                    }
+                })
+                .detach();
+                Root::new(view, window, cx)
+            });
+            cx.run_until_parked();
+            let card = cx.update(|window, _| {
+                let remove = gpui_kit::base::test_support::find_all(window, &[], &"card-remove".into());
+                remove[1].bounds().center() - gpui_kit::point(gpui_kit::px(72.), gpui_kit::px(0.))
+            });
+            cx.simulate_click(card, Default::default());
+            cx.run_until_parked();
+            let playback = opened.take().expect("watch later playlist");
+            cx.update(|window, _| {
+                assert_eq!(find(window, &[], &"play-all".into()).is_some(), layout.is_some());
+            });
+            assert_eq!(playback.link().start, None);
+            let open = playback.open();
+            assert!(open.play_now);
+            let list = open.playlist.unwrap();
+            assert_eq!(list.current().title, "2");
+            assert_eq!(list.entries()[list.previous_index().unwrap()].title, "1");
+            assert_eq!(list.entries()[list.next_index().unwrap()].title, "4");
+        }
+    }
+
+    #[test]
     fn library_cards_share_removal_without_activating_the_video() {
         use gpui_kit::component::WindowExt;
 
@@ -953,13 +1245,13 @@ mod tests {
                         }));
                     }
                     view.contents = ContentsState::Ready {
-                        contents: Contents::Entries(Entries::new(page, vec![], Some(list))),
+                        contents: Contents::Entries(Entries::boxed(page, vec![], Some(list))),
                         revalidation: Revalidation::Fresh,
                     };
                     view
                 });
                 cx.subscribe(&view, |_, _, event, _| {
-                    assert!(!matches!(event, LibraryEvent::Open { .. }));
+                    assert!(!matches!(event, LibraryEvent::Open { .. } | LibraryEvent::Playlist(..)));
                 })
                 .detach();
                 library = Some(view.clone());
@@ -1012,8 +1304,175 @@ mod tests {
     }
 
     #[test]
+    fn history_selection_does_not_include_later_pages_or_confuse_identical_presets() {
+        let completed = |id| {
+            let mut page = page(id..=id, 0);
+            page.items[0].key = Some(ListKey::History(app_core::list::HistoryKey {
+                business: "archive".into(),
+                kid: NonZeroU64::new(id).unwrap(),
+            }));
+            page.items[0].progress = Some(Progress::Completed);
+            page
+        };
+        let mut entries = Entries::boxed(completed(1), vec![], None);
+        let selection = Selection {
+            keys: entries.completed.clone(),
+            preset: Some(SelectionPreset::Completed),
+        };
+        assert_eq!(selection.active(&entries), Some(SelectionPreset::Completed));
+        entries.append(completed(2));
+        assert_eq!(selection.active(&entries), None);
+        assert_eq!(selection.keys.len(), 1);
+    }
+
+    #[test]
+    fn management_separates_list_cleanup_from_deleting_selected_items() {
+        use gpui_kit::{component::WindowExt, base::test_support::snapshots};
+        let segment = |window: &Window, label: &str| {
+            snapshots(window)
+                .into_iter()
+                .find(|node| node.label() == Some(label))
+                .unwrap()
+        };
+        for list in [LibraryList::History, LibraryList::WatchLater] {
+            let history = matches!(list, LibraryList::History);
+            let mut app = library_app(Incognito::Off);
+            let mut library = None;
+            let (_, cx) = app.add_window_view(|window, cx| {
+                window.set_rem_size(ui_kit::ui::BASE_REM_SIZE);
+                let view = cx.new(|cx| {
+                    let mut view = LibraryView::new(LibraryVisit::new(list), false, window, cx);
+                    let mut page = page(1..=3, 0);
+                    page.items[0].title =
+                        "从地球出发，一艘载人飞船如何抵达空间站？回顾整个航天发射和轨道对接过程".into();
+                    page.items[0].progress = Some(Progress::Completed);
+                    if history {
+                        for (index, item) in page.items.iter_mut().enumerate() {
+                            item.key = Some(ListKey::History(app_core::list::HistoryKey {
+                                business: "archive".into(),
+                                kid: NonZeroU64::new(index as u64 + 1).unwrap(),
+                            }));
+                        }
+                    } else {
+                        view.account = Some(LibraryAccount {
+                            uid: NonZeroU64::MIN,
+                            cookie: HeaderValue::from_static(""),
+                            csrf: None,
+                        });
+                    }
+                    view.contents = ContentsState::Ready {
+                        contents: Contents::Entries(Entries::boxed(page, vec![], None)),
+                        revalidation: Revalidation::Fresh,
+                    };
+                    view
+                });
+                library = Some(view.clone());
+                Root::new(view, window, cx)
+            });
+            let library = library.unwrap();
+            cx.run_until_parked();
+            let clear = if history { "clear-history" } else { "clear-later" };
+            let manage = cx.update(|window, _| {
+                assert!(find(window, &[], &clear.into()).is_none());
+                find(window, &[], &"library-selection-mode".into())
+                    .unwrap()
+                    .bounds()
+                    .center()
+            });
+            cx.simulate_click(manage, Default::default());
+            cx.run_until_parked();
+            let select = cx.update(|window, _| {
+                assert!(find(window, &[], &clear.into()).is_some());
+                assert!(find(window, &[], &"delete-selected-library".into()).is_none());
+                assert!(find(window, &[], &"library-selection-mode".into()).is_none());
+                if history {
+                    let completed = segment(window, "选择已加载的 1 条已看完记录");
+                    assert_eq!(completed.selected(), Some(false));
+                    completed.bounds().center()
+                } else {
+                    find(window, &[], &"select-loaded-library".into())
+                        .unwrap()
+                        .bounds()
+                        .center()
+                }
+            });
+            cx.simulate_click(select, Default::default());
+            cx.run_until_parked();
+            library.update(cx, |view, _| {
+                let selected = &view.selection.as_ref().unwrap().keys;
+                assert_eq!(selected.len(), if history { 1 } else { 3 });
+                assert!(selected.contains(view.entries().unwrap().items[0].key.as_ref().unwrap()));
+            });
+            let remove = cx.update(|window, cx| {
+                assert!(!window.has_active_dialog(cx));
+                assert!(find(window, &[], &clear.into()).is_none());
+                find(window, &[], &"delete-selected-library".into())
+                    .unwrap()
+                    .bounds()
+                    .center()
+            });
+            cx.simulate_click(remove, Default::default());
+            cx.run_until_parked();
+            cx.update(|window, cx| assert!(window.has_active_dialog(cx)));
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            library.update(cx, |view, cx| {
+                let entries = view.entries().unwrap();
+                assert_eq!(entries.items.len(), 3);
+                assert_eq!(view.selection.as_ref().unwrap().keys.len(), if history { 1 } else { 3 });
+                if history {
+                    let unfinished = entries.items[1].key.clone().unwrap();
+                    view.set_selected(&unfinished, true, cx);
+                }
+            });
+            cx.run_until_parked();
+            if history {
+                let all = cx.update(|window, _| {
+                    let all = segment(window, "全选已加载的 3 条记录");
+                    assert_eq!(all.selected(), Some(false));
+                    assert_eq!(segment(window, "选择已加载的 1 条已看完记录").selected(), Some(false));
+                    all.bounds().center()
+                });
+                for (position, expected, count) in [
+                    (all, Some(SelectionPreset::All), 3),
+                    (select, Some(SelectionPreset::Completed), 1),
+                    (select, None, 0),
+                ] {
+                    cx.simulate_click(position, Default::default());
+                    cx.run_until_parked();
+                    library.update(cx, |view, _| {
+                        let selection = view.selection.as_ref().unwrap();
+                        assert_eq!(selection.keys.len(), count);
+                        assert_eq!(selection.active(view.entries().unwrap()), expected);
+                    });
+                    cx.update(|window, _| {
+                        assert_eq!(
+                            segment(window, "全选已加载的 3 条记录").selected(),
+                            Some(expected == Some(SelectionPreset::All))
+                        );
+                        assert_eq!(
+                            segment(window, "选择已加载的 1 条已看完记录").selected(),
+                            Some(expected == Some(SelectionPreset::Completed))
+                        );
+                    });
+                }
+            }
+            library.update(cx, |view, cx| {
+                assert!(view.dismiss_management(cx));
+                assert!(view.selection.is_none());
+                assert!(!view.dismiss_management(cx));
+            });
+            cx.run_until_parked();
+            cx.update(|window, _| {
+                assert!(find(window, &[], &"library-selection-mode".into()).is_some());
+                assert!(find(window, &[], &"delete-selected-library".into()).is_none());
+            });
+        }
+    }
+
+    #[test]
     fn watch_later_preview_keeps_full_pages_and_skips_overlap_and_unavailable_items() {
-        let mut entries = Entries::new(page(1..=20, 2), vec![], Some(LibraryList::WatchLater));
+        let mut entries = Entries::boxed(page(1..=20, 2), vec![], Some(LibraryList::WatchLater));
         let mut more = page(20..=40, 0);
         more.items[1].target = None;
         entries.append(more);
@@ -1041,7 +1500,7 @@ mod tests {
             page
         };
         let mut entries =
-            Entries::new(history(1, Progress::Completed), vec![], Some(LibraryList::History));
+            Entries::boxed(history(1, Progress::Completed), vec![], Some(LibraryList::History));
         assert!(entries.prefetch());
         entries.append(history(2, Progress::Completed));
         assert!(entries.prefetch());

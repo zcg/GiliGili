@@ -204,13 +204,6 @@ pub fn sheet(
             )
         })
         .border_t_color(tokens::hairline)
-        .child(when(
-            move || {
-                ctx.get().controls().layout == ControlLayout::Phone
-                    && layout.get().presentation == SheetPresentation::BottomSheet
-            },
-            drag_handle,
-        ))
         .children((!hide_header).then_some(header))
         .child(view().flex_1().min_h_0().child(body));
 
@@ -225,23 +218,40 @@ pub fn sheet_surface(panel: View, layout: Memo<SheetLayout>, drawer_radius: f32)
         .on_press(|| {})
         .w(move || px(layout.get().width))
         .h(move || px(layout.get().height))
-        .rounded_t(move || px(if bottom() { tokens::radius::SHEET } else { 0. }))
-        .rounded_l(move || px(if bottom() { 0. } else { drawer_radius }))
+        .rounded_tl(move || {
+            px(if bottom() {
+                tokens::radius::SHEET
+            } else {
+                drawer_radius
+            })
+        })
+        .rounded_tr(move || px(if bottom() { tokens::radius::SHEET } else { 0. }))
+        .rounded_bl(move || px(if bottom() { 0. } else { drawer_radius }))
         .pt(move || px(layout.get().padding.top))
         .pb(move || px(layout.get().padding.bottom))
         .pr(move || px(layout.get().padding.right))
         .pl(move || px(layout.get().padding.left))
+        .child(when(bottom, move || {
+            drag_handle().relative().left(move || {
+                let pad = layout.get().padding;
+                px((pad.right - pad.left) * 0.5)
+            })
+        }))
 }
+
+pub const HANDLE_HEIGHT: f32 = tokens::space::XS + tokens::space::SM;
 
 pub fn drag_handle() -> View {
     view()
         .w_full()
+        .flex_none()
         .items_center()
         .pb(px(tokens::space::SM))
         .child(
             view()
+                .test_id("sheet-handle")
                 .w(px(36.))
-                .h(px(4.))
+                .h(px(tokens::space::XS))
                 .rounded_full()
                 .bg(move || tokens::INK.rgba().opacity(0.22)),
         )
@@ -411,6 +421,8 @@ pub fn styled_row(
             move || {
                 text(detail.clone())
                     .when(compact, |t| t.font_family("monospace"))
+                    .min_w_0()
+                    .max_w(relative(0.5))
                     .flex_shrink(1.)
                     .text_size(move || px(ctx.get().controls().typography.meta))
                     .text_color(tokens::MUTED)
@@ -530,5 +542,12 @@ pub fn back_row(title: SharedString, dismiss: impl Fn() + 'static) -> View {
         .border_color(tokens::hairline)
         .on_press(dismiss)
         .child(icon(BACK, 16., || tokens::INK.rgba()))
-        .child(text(title).text_size(px(13.)).text_color(tokens::INK))
+        .child(
+            text(title)
+                .flex_1()
+                .min_w_0()
+                .text_size(px(13.))
+                .text_color(tokens::INK)
+                .number_of_lines(1),
+        )
 }

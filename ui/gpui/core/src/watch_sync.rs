@@ -319,44 +319,26 @@ pub fn history_paused(uid: NonZeroU64, cx: &App) -> Option<Result<bool, &Request
     }
 }
 
-pub enum Status<'a> {
-    Incognito,
-    Off,
-    Checking,
-    SignIn,
-    Paused,
-    On,
-    ShadowFailed(&'a RequestError),
-    ReportFailed(&'a RequestError),
+pub fn report_error(cx: &App) -> Option<&RequestError> {
+    scope(cx)?;
+    global(cx).read(cx).report_error.as_ref()
 }
 
-pub fn status(cx: &App) -> Status<'_> {
-    let policy = Policy::read(cx);
-    if policy.incognito {
-        return Status::Incognito;
-    }
-    if !policy.enabled {
-        return Status::Off;
-    }
-    let sync = global(cx).read(cx);
-    match sync.shadow_for_account(cx).map(|cached| &cached.value) {
-        None => Status::Checking,
-        Some(ShadowValue::SignedOut | ShadowValue::SignInRequired(_)) => Status::SignIn,
-        Some(ShadowValue::Active { paused: true, .. }) => Status::Paused,
-        Some(ShadowValue::Active { paused: false, .. }) => {
-            sync.report_error.as_ref().map_or(Status::On, Status::ReportFailed)
-        }
-        Some(ShadowValue::Failed(error)) => Status::ShadowFailed(error),
-    }
+pub fn set_history_paused(
+    uid: NonZeroU64,
+    paused: bool,
+    cx: &mut App,
+) -> impl Future<Output = MutationResult> + use<> {
+    mutate_history(uid, true, move |api| api.set_watch_shadow(uid, paused), cx)
 }
 
-pub fn mutate_history(
+pub fn mutate_history<F: FnOnce(Application) -> MutationResult + Send + 'static>(
     uid: NonZeroU64,
     refresh_shadow: bool,
-    request: impl FnOnce(Application) -> MutationResult + Send + 'static,
+    request: F,
     cx: &mut App,
-) -> Result<async_channel::Receiver<MutationResult>, RequestError> {
-    global(cx).clone().update(cx, |sync, cx| {
+) -> impl Future<Output = MutationResult> + use<F> {
+    let response = global(cx).clone().update(cx, |sync, cx| {
         sync.policy_changed(cx);
         if sync.mutating() {
             return Err(RequestError::Unavailable("正在处理另一项观看记录操作。".into()));
@@ -372,8 +354,15 @@ pub fn mutate_history(
             reply,
         });
         sync.advance(cx);
+        cx.notify();
         Ok(response)
-    })
+    });
+    async move {
+        response?
+            .recv()
+            .await
+            .map_err(|_| RequestError::Unavailable("观看记录操作未完成。".into()))?
+    }
 }
 
 struct Queued {
@@ -690,7 +679,7 @@ impl WatchSync {
         true
     }
 
-    fn mutating(&self) -> bool {
+    pub fn mutating(&self) -> bool {
         self.mutation.is_some()
             || match &self.runner {
                 Runner::Running { phase: Phase::Mutation, .. } => true,

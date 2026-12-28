@@ -221,14 +221,20 @@ pub fn destinations<T: Copy + 'static>(
                             }
                             None => icon(glyph, 23., tint).into_element(),
                         };
-                        let pill = focus::nav_icon_pill(ctx, active, focused)
+                        let icon_slot = view()
+                            .w(px(36.))
+                            .h(px(24.))
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
                             .relative()
                             .child(visual)
                             .child(badge);
-                        view()
+                        let button = view()
+                            .relative()
                             .test_id(id)
                             .flex_1()
-                            .h(move || px(ctx.get().bottom_height - 4.))
+                            .h(move || px(ctx.get().bottom_height - 8.))
                             .flex_col()
                             .items_center()
                             .justify_center()
@@ -236,18 +242,43 @@ pub fn destinations<T: Copy + 'static>(
                             .role(AccessibilityRole::Button)
                             .label(label)
                             .accessibility_state(move || selection(active()))
-                            .active(|s| s.opacity(0.76))
-                            .on_press(move || {
-                                press(value);
-                            })
-                            .child(pill)
+                            .on_press(move || press(value))
+                            .child(when(active, || {
+                                view()
+                                    .absolute()
+                                    .top(px(-1.))
+                                    .left_0()
+                                    .right_0()
+                                    .items_center()
+                                    .pointer_events(PointerEvents::None)
+                                    .child(
+                                        view()
+                                            .test_id("bottom-nav-indicator")
+                                            .w(px(28.))
+                                            .h(px(2.))
+                                            .rounded(px(1.))
+                                            .bg(tokens::ACCENT),
+                                    )
+                            }))
+                            .child((glyph == icons::SEARCH).then(|| {
+                                view()
+                                    .absolute()
+                                    .left(px(-4.))
+                                    .top(px(12.))
+                                    .w(px(1.))
+                                    .h(px(22.))
+                                    .bg(tokens::hairline)
+                                    .pointer_events(PointerEvents::None)
+                            }))
+                            .child(icon_slot)
                             .child(
                                 text(label)
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(tint)
                                     .number_of_lines(1),
-                            )
+                            );
+                        focus_chrome(button, ctx, focused, active, tokens::radius::SM)
                     })),
             );
     }
@@ -284,6 +315,9 @@ pub fn destinations<T: Copy + 'static>(
     };
     let ideal = move || padding() + ctx.get().gap * gaps as f32;
     let button = computed(move || {
+        if policy.is_phone() {
+            return tokens::MIN_TOUCH_TARGET;
+        }
         ((measured.get() - 2. - ideal() * 0.25) / count.max(1.))
             .floor()
             .clamp(
@@ -364,6 +398,17 @@ pub fn destinations<T: Copy + 'static>(
             .element_ref(&focus::reveal_focused(ctx, focused))
             .h(move || px(button.get()))
             .w(move || px(item_width()))
+            .when(policy.is_tablet(), |row| {
+                row.hit_slop(move || {
+                    let gap = ctx.get().gap * spacing.get();
+                    let extra = px((tokens::MIN_TOUCH_TARGET - button.get()).clamp(0., gap) * 0.5);
+                    EdgeInsets {
+                        top: extra,
+                        bottom: extra,
+                        ..EdgeInsets::default()
+                    }
+                })
+            })
             .flex_row()
             .gap(px(tokens::space::SM))
             .flex_none()
@@ -414,6 +459,7 @@ pub fn destinations<T: Copy + 'static>(
             rail.mr(move || px(-preview.get()))
                 .z_index(move || if preview.get() > 0. { 1 } else { 0 })
         })
+        .when(policy.is_tablet(), |rail| rail.z_index(1))
         .when(!desktop, |rail| {
             rail.border_r_1().border_color(tokens::hairline)
         })
@@ -562,21 +608,14 @@ pub fn toolbar_action(
     press: impl Fn() + 'static,
 ) -> View {
     let policy = ctx.get_untracked().controls();
-    let size =
-        (policy.layout != ControlLayout::Phone).then_some(if policy.layout == ControlLayout::Tv {
-            40.
-        } else {
-            32.
-        });
+    let size = (policy.layout != ControlLayout::Phone).then_some(40.);
     let button = icon_button_base(ctx, glyph, label, size, focused, active, enabled, press);
     let focused = move || enabled() && focused();
     if policy.layout != ControlLayout::Phone {
         navigation_button(button, ctx, focused, active)
     } else {
-        focus_chrome(button, ctx, focused, active, tokens::radius::MD).size(move || {
-            let policy = ctx.get();
-            px(policy.controls().scale.button.min(height() - 6.))
-        })
+        focus_chrome(button, ctx, focused, active, tokens::radius::MD)
+            .size(move || px(ctx.get().controls().scale.button.min(height())))
     }
 }
 

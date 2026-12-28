@@ -24,12 +24,12 @@ pub fn following_strip(
     press: impl Fn(usize) + Copy + 'static,
 ) -> View {
     if !large {
-        return view().w_full().h(px(82.)).child(
+        return view().w_full().h(px(78.)).child(
             scroll()
                 .horizontal()
                 .scrollbar(false)
                 .w_full()
-                .h(px(82.))
+                .h(px(78.))
                 .test_id("following-strip")
                 .child(
                     view()
@@ -63,9 +63,9 @@ pub fn following_strip(
                                 .rounded_full()
                                 .border(px(2.))
                                 .border_color(if live {
+                                    tokens::status::DANGER.rgba()
+                                } else if active || update {
                                     tokens::ACCENT.rgba()
-                                } else if active {
-                                    tokens::INK.rgba().opacity(0.38)
                                 } else {
                                     tokens::transparent()
                                 })
@@ -78,7 +78,7 @@ pub fn following_strip(
                                     view()
                                         .absolute()
                                         .bottom(px(-3.))
-                                        .bg(tokens::ACCENT)
+                                        .bg(tokens::status::DANGER)
                                         .rounded(px(tokens::radius::SM))
                                         .px(px(4.))
                                         .child(
@@ -86,19 +86,11 @@ pub fn following_strip(
                                                 .text_size(px(10.))
                                                 .text_color(rgb(0xffffff)),
                                         )
-                                }))
-                                .children((!live && update).then(|| {
-                                    view()
-                                        .absolute()
-                                        .right(px(0.))
-                                        .top(px(0.))
-                                        .size(px(7.))
-                                        .rounded_full()
-                                        .bg(rgb(0xe65360))
                                 }));
                             let base = view()
-                                .w(px(66.))
-                                .h(px(78.))
+                                .flex_none()
+                                .w(px(62.))
+                                .h(px(74.))
                                 .items_center()
                                 .justify_center()
                                 .gap(px(5.))
@@ -121,12 +113,12 @@ pub fn following_strip(
                                     text(name)
                                         .text_size(px(12.))
                                         .text_color(if active {
-                                            tokens::INK
+                                            tokens::ACCENT
                                         } else {
                                             tokens::MUTED
                                         })
                                         .number_of_lines(1)
-                                        .max_w(px(62.)),
+                                        .max_w(px(58.)),
                                 );
                             focus_chrome(base, ctx, focused, || false, tokens::radius::SM)
                         })),
@@ -407,6 +399,64 @@ pub fn group_filter_bar(
                         .test_id("follow-groups-retry"),
                 )
         }));
+    let phone = ctx.get().controls().layout == tokens::ControlLayout::Phone;
+    let manage_button = show_manage_groups.then(move || {
+        pill_button(
+            ctx,
+            Some(EDIT),
+            "管理分组",
+            || false,
+            || false,
+            move || {
+                if !busy {
+                    on_manage_groups();
+                }
+            },
+        )
+        .test_id("relation-manage-groups")
+        .disabled(busy)
+    });
+    let batch_button = batch_enabled.then(move || {
+        pill_button(
+            ctx,
+            Some(LIST),
+            "批量管理",
+            || false,
+            || false,
+            move || {
+                if !busy {
+                    on_toggle_batch();
+                }
+            },
+        )
+        .test_id("relation-batch-toggle")
+        .disabled(busy)
+    });
+    if phone {
+        let has_actions = show_manage_groups || batch_enabled;
+        return view()
+            .test_id("relation-toolbar")
+            .w_full()
+            .flex_col()
+            .gap(px(6.))
+            .py(px(6.))
+            .child(
+                view()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(scroll().horizontal().scrollbar(false).w_full().child(items)),
+            )
+            .children(has_actions.then(|| {
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(manage_button)
+                    .children(batch_button)
+            }));
+    }
     view()
         .test_id("relation-toolbar")
         .w_full()
@@ -421,38 +471,8 @@ pub fn group_filter_bar(
                 .overflow_hidden()
                 .child(scroll().horizontal().scrollbar(false).w_full().child(items)),
         )
-        .children(show_manage_groups.then(move || {
-            pill_button(
-                ctx,
-                Some(EDIT),
-                "管理分组",
-                || false,
-                || false,
-                move || {
-                    if !busy {
-                        on_manage_groups();
-                    }
-                },
-            )
-            .test_id("relation-manage-groups")
-            .disabled(busy)
-        }))
-        .children(batch_enabled.then(move || {
-            pill_button(
-                ctx,
-                Some(LIST),
-                "批量管理",
-                || false,
-                || false,
-                move || {
-                    if !busy {
-                        on_toggle_batch();
-                    }
-                },
-            )
-            .test_id("relation-batch-toggle")
-            .disabled(busy)
-        }))
+        .children(manage_button)
+        .children(batch_button)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -499,6 +519,90 @@ pub fn batch_action_bar(
     on_done: impl Fn() + Copy + 'static,
 ) -> View {
     let has_selection = selected_count > 0;
+    let phone = ctx.get().controls().layout == tokens::ControlLayout::Phone;
+    let count_label = text(format!("已选 {selected_count} 位"))
+        .text_size(px(13.))
+        .text_color(tokens::INK)
+        .font_weight(FontWeight::MEDIUM)
+        .test_id("relation-batch-count");
+    let select_all_button = pill_button(
+        ctx,
+        None,
+        if all_selected {
+            "取消全选"
+        } else {
+            "全选已加载"
+        },
+        || false,
+        || false,
+        move || {
+            if !busy {
+                on_select_all();
+            }
+        },
+    )
+    .test_id("relation-select-all")
+    .disabled(busy);
+    let action_buttons = actions.into_iter().map(move |action| {
+        let enabled = has_selection && !busy;
+        button(
+            ctx,
+            None,
+            action.label(),
+            if action.is_danger() {
+                ButtonVariant::Destructive
+            } else {
+                ButtonVariant::Primary
+            },
+            || false,
+            || false,
+            move || enabled,
+            move || on_action(action),
+        )
+        .test_id(action.test_id())
+    });
+    let done_button = pill_button(
+        ctx,
+        None,
+        "完成",
+        || false,
+        || false,
+        move || {
+            if !busy {
+                on_done();
+            }
+        },
+    )
+    .test_id("relation-batch-done")
+    .disabled(busy);
+    if phone {
+        return view()
+            .test_id("relation-batch-bar")
+            .w_full()
+            .flex_col()
+            .gap(px(6.))
+            .py(px(6.))
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(count_label)
+                    .child(select_all_button)
+                    .child(view().flex_1())
+                    .child(done_button),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(action_buttons),
+            );
+    }
     view()
         .test_id("relation-batch-bar")
         .w_full()
@@ -506,68 +610,11 @@ pub fn batch_action_bar(
         .items_center()
         .gap(px(8.))
         .py(px(6.))
-        .child(
-            text(format!("已选 {selected_count} 位"))
-                .text_size(px(13.))
-                .text_color(tokens::INK)
-                .font_weight(FontWeight::MEDIUM)
-                .test_id("relation-batch-count"),
-        )
-        .child(
-            pill_button(
-                ctx,
-                None,
-                if all_selected {
-                    "取消全选"
-                } else {
-                    "全选已加载"
-                },
-                || false,
-                || false,
-                move || {
-                    if !busy {
-                        on_select_all();
-                    }
-                },
-            )
-            .test_id("relation-select-all")
-            .disabled(busy),
-        )
+        .child(count_label)
+        .child(select_all_button)
         .child(view().flex_1())
-        .children(actions.into_iter().map(move |action| {
-            let enabled = has_selection && !busy;
-            button(
-                ctx,
-                None,
-                action.label(),
-                if action.is_danger() {
-                    ButtonVariant::Destructive
-                } else {
-                    ButtonVariant::Primary
-                },
-                || false,
-                || false,
-                move || enabled,
-                move || on_action(action),
-            )
-            .test_id(action.test_id())
-        }))
-        .child(
-            pill_button(
-                ctx,
-                None,
-                "完成",
-                || false,
-                || false,
-                move || {
-                    if !busy {
-                        on_done();
-                    }
-                },
-            )
-            .test_id("relation-batch-done")
-            .disabled(busy),
-        )
+        .children(action_buttons)
+        .child(done_button)
 }
 
 pub fn batch_status_banner(
@@ -762,7 +809,121 @@ pub fn reorder_row(
     on_down: impl Fn() + 'static,
     on_bottom: impl Fn() + 'static,
 ) -> View {
-    let mut row = view()
+    let phone = ctx.get().controls().layout == tokens::ControlLayout::Phone;
+    let index_label = text(format!("{}", index + 1))
+        .w(px(28.))
+        .text_size(px(12.))
+        .text_color(tokens::MUTED);
+    let info = view()
+        .flex_1()
+        .min_w_0()
+        .gap(px(2.))
+        .child(
+            text(title)
+                .text_size(px(14.))
+                .text_color(tokens::INK)
+                .font_weight(FontWeight::MEDIUM)
+                .number_of_lines(1),
+        )
+        .children((!subtitle.is_empty()).then(|| {
+            text(subtitle)
+                .text_size(px(12.))
+                .text_color(tokens::MUTED)
+                .number_of_lines(1)
+        }));
+    if !movable {
+        return view()
+            .test_id(&format!("reorder-row-{index}"))
+            .w_full()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .px(px(12.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(tokens::hairline)
+            .child(index_label)
+            .child(info)
+            .child(
+                view()
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(tokens::radius::SM))
+                    .bg(tokens::CHROME)
+                    .child(text("固定").text_size(px(12.)).text_color(tokens::MUTED)),
+            );
+    }
+    let action = |id: String, label_text: &'static str, enabled: bool, press: Box<dyn Fn()>| {
+        button(
+            ctx,
+            None,
+            label_text,
+            ButtonVariant::Subtle,
+            || false,
+            || false,
+            move || enabled,
+            move || press(),
+        )
+        .test_id(&id)
+    };
+    let top_btn = action(
+        format!("reorder-top-{index}"),
+        "置顶",
+        can_up && !busy,
+        Box::new(on_top),
+    );
+    let up_btn = action(
+        format!("reorder-up-{index}"),
+        "上移",
+        can_up && !busy,
+        Box::new(on_up),
+    );
+    let down_btn = action(
+        format!("reorder-down-{index}"),
+        "下移",
+        can_down && !busy,
+        Box::new(on_down),
+    );
+    let bottom_btn = action(
+        format!("reorder-bottom-{index}"),
+        "置底",
+        can_down && !busy,
+        Box::new(on_bottom),
+    );
+    if phone {
+        return view()
+            .test_id(&format!("reorder-row-{index}"))
+            .w_full()
+            .flex_col()
+            .gap(px(6.))
+            .px(px(12.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(tokens::hairline)
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(index_label)
+                    .child(info),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(6.))
+                    .child(top_btn)
+                    .child(up_btn)
+                    .child(down_btn)
+                    .child(bottom_btn),
+            );
+    }
+    view()
         .test_id(&format!("reorder-row-{index}"))
         .w_full()
         .flex_row()
@@ -772,79 +933,10 @@ pub fn reorder_row(
         .py(px(8.))
         .border_b_1()
         .border_color(tokens::hairline)
-        .child(
-            text(format!("{}", index + 1))
-                .w(px(28.))
-                .text_size(px(12.))
-                .text_color(tokens::MUTED),
-        )
-        .child(
-            view()
-                .flex_1()
-                .min_w_0()
-                .gap(px(2.))
-                .child(
-                    text(title)
-                        .text_size(px(14.))
-                        .text_color(tokens::INK)
-                        .font_weight(FontWeight::MEDIUM)
-                        .number_of_lines(1),
-                )
-                .children((!subtitle.is_empty()).then(|| {
-                    text(subtitle)
-                        .text_size(px(12.))
-                        .text_color(tokens::MUTED)
-                        .number_of_lines(1)
-                })),
-        );
-    if !movable {
-        row = row.child(
-            view()
-                .px(px(8.))
-                .py(px(3.))
-                .rounded(px(tokens::radius::SM))
-                .bg(tokens::CHROME)
-                .child(text("固定").text_size(px(12.)).text_color(tokens::MUTED)),
-        );
-    } else {
-        let action = |id: String, label_text: &'static str, enabled: bool, press: Box<dyn Fn()>| {
-            button(
-                ctx,
-                None,
-                label_text,
-                ButtonVariant::Subtle,
-                || false,
-                || false,
-                move || enabled,
-                move || press(),
-            )
-            .test_id(&id)
-        };
-        row = row
-            .child(action(
-                format!("reorder-top-{index}"),
-                "置顶",
-                can_up && !busy,
-                Box::new(on_top),
-            ))
-            .child(action(
-                format!("reorder-up-{index}"),
-                "上移",
-                can_up && !busy,
-                Box::new(on_up),
-            ))
-            .child(action(
-                format!("reorder-down-{index}"),
-                "下移",
-                can_down && !busy,
-                Box::new(on_down),
-            ))
-            .child(action(
-                format!("reorder-bottom-{index}"),
-                "置底",
-                can_down && !busy,
-                Box::new(on_bottom),
-            ));
-    }
-    row
+        .child(index_label)
+        .child(info)
+        .child(top_btn)
+        .child(up_btn)
+        .child(down_btn)
+        .child(bottom_btn)
 }

@@ -20,6 +20,7 @@ pub use Tone::{
     SegmentThumb as SEGMENT_THUMB, SegmentThumbBorder as SEGMENT_THUMB_BORDER,
     SegmentTrough as SEGMENT_TROUGH, Selection as SELECTION, Surface as SURFACE,
 };
+pub const MIN_TOUCH_TARGET: f32 = 44.;
 pub const TITLE_WEIGHT: FontWeight = FontWeight(500);
 pub const RAISED: Tone = POPOVER;
 
@@ -157,7 +158,7 @@ impl ControlScale {
     };
 
     pub const ARMS_LENGTH: Self = Self {
-        button: 44.,
+        button: MIN_TOUCH_TARGET,
         icon: 21.,
         pill_height: 38.,
         tab_height: 42.,

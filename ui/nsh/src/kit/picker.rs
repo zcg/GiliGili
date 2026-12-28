@@ -13,7 +13,7 @@ use crate::{
     tokens::{self, ControlScale, TypeScale},
 };
 use nsh_core::prelude::*;
-use ui_nsh_widgets::sheet::{drag_handle, modal_backdrop, sheet_backdrop, sheet_surface};
+use ui_nsh_widgets::sheet::{modal_backdrop, sheet_backdrop, sheet_surface};
 
 mod filter;
 
@@ -290,7 +290,7 @@ pub(crate) fn choice_panel(
     }
     let layout = ListSheetMetrics {
         max_rows: 8,
-        header: 84.,
+        header: 48. + 2. * tokens::space::SM,
         min_height: 200.,
         extra_width: 0.,
         min_width: 260.,
@@ -311,7 +311,6 @@ pub(crate) fn choice_panel(
         .border_l_color(tokens::hairline)
         .border_t(move || px(if bottom() { 1. } else { 0. }))
         .border_t_color(tokens::hairline)
-        .child(when(bottom, drag_handle))
         .child(header)
         .child(view().flex_1().min_h_0().child(rows));
 

@@ -1,15 +1,15 @@
 use std::path::PathBuf;
 
 use gpui_kit::{
-    App, Context, Div, ElementId, Entity, Focusable, IntoElement, PathPromptOptions, SharedString,
-    Subscription, Window,
+    App, Context, Div, Entity, Focusable, IntoElement, PathPromptOptions, SharedString, Subscription,
+    Window,
     assets::IconName,
     base::{
         input::{InputEvent, InputState},
         slider::SliderState,
     },
     component::{
-        ActiveTheme, Disableable, Icon, Selectable, Sizable,
+        ActiveTheme, Disableable, Selectable, Sizable,
         button::{Button, ButtonVariants},
         input::Input,
         slider::Slider,
@@ -17,7 +17,7 @@ use gpui_kit::{
     },
     div,
     prelude::*,
-    rems, rgb, transparent_black,
+    rems, rgb,
 };
 
 use crate::{
@@ -210,41 +210,7 @@ pub(super) fn toggle_group() -> Div {
     action_flow().min_w_0().max_w_full().justify_end().gap_1()
 }
 
-pub(super) fn toggle_chip(
-    id: impl Into<ElementId>,
-    label: &'static str,
-    accessible_label: impl Into<SharedString>,
-    selected: bool,
-    palette: Palette,
-) -> Button {
-    secondary_button(id)
-        .when(selected, |button| button.px_2().child(Icon::new(IconName::Check).size_3()))
-        .when(!selected, |button| button.px_4())
-        .when(!label.is_empty(), |button| button.label(label))
-        .flex_none()
-        .accessibility_label(accessible_label)
-        .toggled(selected)
-        .selected(selected)
-        .when(selected, |button| {
-            button
-                .bg(palette.soft_fill(0.14))
-                .active(|style| style.bg(palette.soft_fill(0.24)))
-                .text_color(rgb(palette.panel_selection()))
-                .border_color(transparent_black())
-        })
-}
-
-pub(super) fn removable_chip(id: impl Into<ElementId>, label: &str, accessible_label: String) -> Button {
-    Button::new(id)
-        .secondary()
-        .outline()
-        .rounded_full()
-        .small()
-        .max_w_full()
-        .child(div().min_w_0().truncate().child(label.to_owned()))
-        .child(gpui_kit::component::Icon::new(IconName::X).size(rems(12. / 14.)))
-        .accessibility_label(accessible_label)
-}
+pub(super) use crate::ui::settings::{removable_chip, toggle_chip};
 
 pub(super) fn numeric_input(state: &Entity<InputState>, unit: &'static str, cx: &App) -> Input {
     inset_input(state, cx).suffix(hint(unit, cx).pr_2())

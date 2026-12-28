@@ -2,10 +2,7 @@ use std::{rc::Rc, time::Duration};
 
 use app_core::{links::LinkTarget, list::Progress};
 use gpui_kit::{AnyElement, Context, Entity, Subscription, Window, component::WindowExt, prelude::*};
-use ui_core::{
-    actions::OpenSettings, content_links::LinkPlayback, incognito::Incognito,
-    navigation::SettingsSection as Section, watch_sync,
-};
+use ui_core::{actions::OpenSettings, content_links::LinkPlayback, navigation::SettingsSection as Section};
 use ui_kit::ui::Palette;
 use ui_library::{
     favorites_view::{FavoritesEvent, FavoritesView, FavoritesVisit, Location},
@@ -99,22 +96,15 @@ impl MainView {
                     FavoritesEvent::RefreshFailed(message) => window.push_notification(*message, cx),
                     FavoritesEvent::Open(target) => view.open_link_target(target, window, cx),
                     FavoritesEvent::Video { link, card, play_now } => {
-                        view.open_detail(
-                            link.clone(),
-                            VideoOpen {
-                                card: Some(card.clone()),
-                                play_now: *play_now,
-                                ..Default::default()
-                            },
-                            window,
-                            cx,
+                        let mut open = entity.read(cx).playback_for(link, cx).map_or_else(
+                            || VideoOpen { play_now: *play_now, ..Default::default() },
+                            |playback| playback.open(),
                         );
+                        open.card = card.clone();
+                        view.open_detail(link.clone(), open, window, cx);
                     }
                     FavoritesEvent::Show(location) => view.open_favorites(location.clone(), window, cx),
-                    FavoritesEvent::Playlist(playback) => {
-                        window.push_notification("已载入播放列表", cx);
-                        view.open_list_playback(playback, window, cx);
-                    }
+                    FavoritesEvent::Playlist(playback) => view.open_list_playback(playback, window, cx),
                     FavoritesEvent::CloseFolder => view.travel(-1, window, cx),
                     FavoritesEvent::SignIn => {
                         view.open_settings(OpenSettings::Section(Section::Accounts), window, cx)
@@ -165,26 +155,10 @@ impl MainView {
                     };
                     view.open_page(Page::Mine(MineTab::Library(list)), window, cx);
                 }
-                LibraryEvent::WatchSync(enabled) => {
-                    if cx.global::<Incognito>().is_enabled() {
-                        return;
-                    }
-                    match watch_sync::set_enabled(*enabled, cx) {
-                        Ok(()) => window.push_notification(
-                            if *enabled {
-                                "已开启进度同步"
-                            } else {
-                                "已关闭进度同步"
-                            },
-                            cx,
-                        ),
-                        Err(error) => window.push_notification(error, cx),
-                    }
+                LibraryEvent::ManageAccounts => {
+                    view.open_settings(OpenSettings::Section(Section::Accounts), window, cx)
                 }
-                LibraryEvent::Playlist(playback) => {
-                    window.push_notification("已载入播放列表", cx);
-                    view.open_list_playback(playback, window, cx);
-                }
+                LibraryEvent::Playlist(playback) => view.open_list_playback(playback, window, cx),
                 LibraryEvent::Open { target, progress, play_now } => match target {
                     LinkTarget::Video(link) => {
                         view.open_detail(

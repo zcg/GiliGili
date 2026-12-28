@@ -31,7 +31,8 @@ use gpui_kit::{
 
 use ui_core::snapshot::{LoadMode, Read};
 use ui_core::accounts::AccountChanges;
-use ui_core::{playback::ListPlayback, preferences::Settings, services::CurrentSettings};
+use ui_core::playback::{EpisodePage, ListOrigin, ListPlayback};
+use ui_core::{preferences::Settings, services::CurrentSettings};
 use ui_kit::ui::{Palette, grid::CardGrid, page::PAGE_INSET as INSET};
 use ui_library::{
     favorites_view::{DetailOrigin, Location},
@@ -107,7 +108,7 @@ struct Content {
     kind: ContentKind,
     collection: Option<(CollectionId, String)>,
     keyword: String,
-    cursors: Vec<Option<Cursor>>,
+    previous: Vec<(Cursor, Vec<Episode>)>,
     data: Read<ContentPage>,
     playlist: PlaylistPreparation,
 }
@@ -119,7 +120,7 @@ impl Content {
             kind,
             collection,
             keyword: String::new(),
-            cursors: vec![None],
+            previous: Vec::new(),
             data: Read::Idle,
             playlist: PlaylistPreparation::Idle,
         }
@@ -129,11 +130,28 @@ impl Content {
         self.tab == SpaceTab::Uploads && self.collection.is_none()
     }
 
-    fn source(&self) -> ContentSource {
+    fn source(&self, profile: Option<&Profile>) -> ContentSource {
+        if self.kind == ContentKind::AllUploads
+            && let Some(profile) = profile
+            && let Some(entry) = profile.tabs.iter().find(|entry| entry.kind == SpaceTab::Uploads)
+        {
+            let mut kinds = entry
+                .sections
+                .iter()
+                .copied()
+                .filter(|kind| matches!(kind, ContentKind::Videos | ContentKind::Articles));
+            if let (Some(kind), None) = (kinds.next(), kinds.next()) {
+                return ContentSource::Section { kind, keyword: self.keyword.clone() };
+            }
+        }
         match self.collection {
             Some((id, _)) => ContentSource::Collection(id),
             None => ContentSource::Section { kind: self.kind, keyword: self.keyword.clone() },
         }
+    }
+
+    fn queues_videos(&self) -> bool {
+        self.kind == ContentKind::AllUploads || self.playlist_scope().is_some()
     }
 
     fn playlist_scope(&self) -> Option<&'static str> {
@@ -152,12 +170,42 @@ impl Content {
         }
     }
 
+    fn queue(&self, page: &ContentPage, profile: Option<&Profile>) -> (Vec<Episode>, SpacePages) {
+        let mut pages = SpacePages {
+            source: self.source(profile),
+            next: page.next.clone(),
+            offsets: self
+                .previous
+                .iter()
+                .filter_map(|(cursor, _)| cursor.offset.clone())
+                .collect(),
+            number: self.previous.last().map_or(1, |(cursor, _)| cursor.page),
+            seen: HashSet::new(),
+        };
+        let entries = self
+            .previous
+            .iter()
+            .flat_map(|(_, entries)| entries.iter().cloned())
+            .chain(video_entries(&page.items))
+            .filter(|episode| pages.seen.insert((episode.link.id.clone(), episode.link.part)))
+            .collect();
+        (entries, pages)
+    }
+
+    fn origin(&self) -> ListOrigin {
+        if self.collection.is_some() {
+            ListOrigin::Collection
+        } else {
+            ListOrigin::Uploads
+        }
+    }
+
     fn playlist_page(&self) -> Option<&ContentPage> {
         let Read::Ready(page) = &self.data else {
             return None;
         };
         (!matches!(self.playlist, PlaylistPreparation::Loading { .. })
-            && (self.cursors.len() > 1
+            && (!self.previous.is_empty()
                 || page.next.is_some()
                 || page.items.iter().any(|item| video_link(item).is_some())))
         .then_some(page)
@@ -181,6 +229,38 @@ impl ContentSource {
             Self::Section { kind, keyword } => client.content(uid, *kind, keyword, cursor),
             Self::Collection(id) => client.collection(uid, *id, cursor),
         }
+    }
+}
+
+#[derive(Clone)]
+struct SpacePages {
+    source: ContentSource,
+    next: Option<Cursor>,
+    number: u64,
+    offsets: HashSet<String>,
+    seen: HashSet<(VideoId, Option<std::num::NonZeroU32>)>,
+}
+
+impl SpacePages {
+    fn load(&mut self, client: &SpaceClient, uid: NonZeroU64) -> Result<EpisodePage, RequestError> {
+        let Some(cursor) = self.next.take() else {
+            return Ok(EpisodePage { entries: Vec::new(), has_more: false });
+        };
+        if cursor.page <= self.number
+            || cursor
+                .offset
+                .as_ref()
+                .is_some_and(|offset| offset.is_empty() || !self.offsets.insert(offset.clone()))
+        {
+            return Err(RequestError::InvalidResponse("分页位置重复或无效。".into()));
+        }
+        let response = self.source.fetch(client, uid, Some(&cursor))?;
+        self.number = cursor.page;
+        self.next = response.next;
+        let entries = video_entries(&response.items)
+            .filter(|episode| self.seen.insert((episode.link.id.clone(), episode.link.part)))
+            .collect();
+        Ok(EpisodePage { entries, has_more: self.next.is_some() })
     }
 }
 
@@ -1100,7 +1180,7 @@ impl SpaceView {
             return;
         }
         self.input.read(cx).value().trim().clone_into(&mut content.keyword);
-        content.cursors.truncate(1);
+        content.previous.clear();
         self.load_content(cx);
     }
 
@@ -1113,9 +1193,14 @@ impl SpaceView {
                 return;
             };
             let Some(next) = &page.next else { return };
-            content.cursors.push(Some(next.clone()));
-        } else if content.cursors.len() > 1 {
-            content.cursors.pop();
+            let entries = if content.queues_videos() {
+                video_entries(&page.items).collect()
+            } else {
+                Vec::new()
+            };
+            content.previous.push((next.clone(), entries));
+        } else if !content.previous.is_empty() {
+            content.previous.pop();
         } else {
             return;
         }
@@ -1130,21 +1215,8 @@ impl SpaceView {
         let uid = self.link.uid;
         let viewer = self.viewer;
         let api = ui_core::services::application(cx);
-        let mut source = content.source();
-        if content.kind == ContentKind::AllUploads
-            && let Some(profile) = self.profile.ready()
-            && let Some(entry) = profile.tabs.iter().find(|entry| entry.kind == SpaceTab::Uploads)
-        {
-            let mut kinds = entry
-                .sections
-                .iter()
-                .copied()
-                .filter(|kind| matches!(kind, ContentKind::Videos | ContentKind::Articles));
-            if let (Some(kind), None) = (kinds.next(), kinds.next()) {
-                source = ContentSource::Section { kind, keyword: content.keyword.clone() };
-            }
-        }
-        let cursor = content.cursors.last().cloned().flatten();
+        let source = content.source(self.profile.ready());
+        let cursor = content.previous.last().map(|(cursor, _)| cursor.clone());
         content.playlist = PlaylistPreparation::Idle;
         let task = cx.spawn(async move |view, cx| {
             let response = cx
@@ -1191,6 +1263,55 @@ impl SpaceView {
         self.emotes = Read::Loading { _task: task };
     }
 
+    fn video_queue(&self, kind: ContentKind, link: &VideoLink) -> Option<ListPlayback> {
+        let preview;
+        let (content, page) = match &self.panel {
+            Panel::Content(content) if content.kind == kind => {
+                let Read::Ready(page) = &content.data else {
+                    return None;
+                };
+                (content.as_ref(), page)
+            }
+            Panel::Home => {
+                let (_, page) = self.profile.ready()?.previews.iter().find(|(key, _)| *key == kind)?;
+                preview = Content::new(SpaceTab::Home, kind, None);
+                (&preview, page)
+            }
+            _ => return None,
+        };
+        if !content.queues_videos() {
+            return None;
+        }
+        let (entries, mut pages) = content.queue(page, self.profile.ready());
+        let playback = ListPlayback::from_video(content.origin(), entries, link)?;
+        if pages.next.is_none() {
+            return Some(playback);
+        }
+        let viewer = self.viewer;
+        let uid = self.link.uid;
+        let mut client = None;
+        Some(playback.with_pages(move |api| {
+            let client = match &client {
+                Some(client) => client,
+                None => client.insert(current_client(api.clone(), viewer)?),
+            };
+            pages.load(client, uid)
+        }))
+    }
+
+    fn open_content_item(&self, kind: ContentKind, target: &LinkTarget, cx: &mut Context<Self>) {
+        if self.account_revision != AccountChanges::revision(cx, Purpose::Main) {
+            return;
+        }
+        if let LinkTarget::Video(link) = target
+            && let Some(playback) = self.video_queue(kind, link)
+        {
+            cx.emit(SpaceEvent::Playlist(playback));
+        } else {
+            cx.emit(SpaceEvent::Content(target.clone()));
+        }
+    }
+
     fn prepare_playlist(&mut self, action: ListAction, _: &mut Window, cx: &mut Context<Self>) {
         let Panel::Content(content) = &mut self.panel else {
             return;
@@ -1203,51 +1324,33 @@ impl SpaceView {
         let Some(page) = content.playlist_page() else {
             return;
         };
-        let first = (content.cursors.len() == 1)
-            .then(|| (video_entries(&page.items).collect::<Vec<_>>(), page.next.clone()));
-        let source = content.source();
+        let (mut entries, mut pages) = content.queue(page, self.profile.ready());
+        let origin = content.origin();
         let uid = self.link.uid;
         let viewer = self.viewer;
         let api = ui_core::services::application(cx);
         let scope = ui_core::playback::ResumeScope::read(cx);
         let continuing = action == ListAction::Continue
-            && matches!(source, ContentSource::Collection(_))
+            && origin == ListOrigin::Collection
             && !cx.global::<ui_core::incognito::Incognito>().is_enabled();
         let sync = ui_core::watch_sync::scope(cx).is_some();
         let task = cx.spawn(async move |view, cx| {
             let executor = cx.background_executor();
             let result = async {
-                let reader = api.clone();
-                let client = executor.spawn(async move { current_client(reader, viewer) }).await?;
-                let fetch = |cursor: Option<Cursor>| {
-                    let client = client.clone();
-                    let source = source.clone();
-                    executor.spawn_read(Priority::Interactive, async move {
-                        source.fetch(&client, uid, cursor.as_ref())
-                    })
-                };
-                let (mut entries, mut next) = match first {
-                    Some(first) => first,
-                    None => {
-                        let first = fetch(None).await?;
-                        (video_entries(&first.items).collect(), first.next)
+                if pages.next.is_some() {
+                    let reader = api.clone();
+                    let client = executor.spawn(async move { current_client(reader, viewer) }).await?;
+                    while pages.next.is_some() {
+                        let client = client.clone();
+                        let (next, page) = executor
+                            .spawn_read(Priority::Interactive, async move {
+                                let page = pages.load(&client, uid);
+                                (pages, page)
+                            })
+                            .await;
+                        pages = next;
+                        entries.extend(page?.entries);
                     }
-                };
-                let mut page = 1;
-                let mut offsets = HashSet::new();
-                while let Some(cursor) = next {
-                    if cursor.page <= page
-                        || cursor
-                            .offset
-                            .as_ref()
-                            .is_some_and(|offset| offset.is_empty() || !offsets.insert(offset.clone()))
-                    {
-                        return Err(RequestError::InvalidResponse("分页位置重复或无效。".into()));
-                    }
-                    page = cursor.page;
-                    let response = fetch(Some(cursor)).await?;
-                    entries.extend(video_entries(&response.items));
-                    next = response.next;
                 }
                 if continuing {
                     entries.reverse();
@@ -1271,8 +1374,8 @@ impl SpaceView {
                     match result {
                         Ok((entries, target)) if scope == ui_core::playback::ResumeScope::read(cx) => {
                             let playlist = match target {
-                                Some(target) => ListPlayback::continuing(entries, target),
-                                None => ListPlayback::new(entries, action, cx),
+                                Some(target) => ListPlayback::continuing(origin, entries, target),
+                                None => ListPlayback::new(origin, entries, action, cx),
                             };
                             if let Some(playlist) = playlist {
                                 cx.emit(SpaceEvent::Playlist(playlist));
@@ -1510,6 +1613,29 @@ mod tests {
         assert_eq!(playlist[0].title, video.title);
         assert_eq!(playlist[0].duration, Some(std::time::Duration::from_secs(61)));
         assert_eq!(playlist[1].title, "3");
+    }
+
+    #[test]
+    fn upload_queue_starts_on_the_selected_page_and_keeps_previous_videos_once() {
+        let mut content = Content::new(SpaceTab::Uploads, ContentKind::AllUploads, None);
+        let first = [reaction_item(1), reaction_item(2)];
+        content
+            .previous
+            .push((Cursor::next(1, None), video_entries(&first).collect()));
+        let page =
+            ContentPage::numbered(vec![reaction_item(2), reaction_item(3), reaction_item(4)], 2, true);
+        let (entries, pages) = content.queue(&page, None);
+        assert_eq!(pages.number, 2);
+        assert_eq!(pages.next, page.next);
+        let link = video_link(&page.items[1]).unwrap();
+        let playback = ListPlayback::from_video(content.origin(), entries, link).unwrap();
+        let open = playback.open();
+        assert_eq!(open.list_origin, Some(ListOrigin::Uploads));
+        let list = open.playlist.unwrap();
+        assert_eq!(list.entries().len(), 4);
+        assert_eq!(list.current().title, "3");
+        assert_eq!(list.entries()[list.previous_index().unwrap()].title, "2");
+        assert_eq!(list.entries()[list.next_index().unwrap()].title, "4");
     }
 
     #[test]

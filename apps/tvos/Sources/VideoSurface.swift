@@ -388,10 +388,12 @@ final class GiliGiliVideoSurface: UIView {
             for asset in session.assets { asset.cancelLoading() }
             session.relay?.stop()
         }
-        #if os(tvOS)
+        #if os(tvOS) || os(iOS)
         Task { @MainActor in
             PlaybackIdleTimer.shared.prune()
+            #if os(tvOS)
             SystemPlaybackCoordinator.shared.prune()
+            #endif
         }
         #endif
     }
@@ -2242,10 +2244,16 @@ final class GiliGiliVideoSurface: UIView {
     }
 
     private func updateHostState(forceSystemMedia: Bool = false) {
-        #if os(tvOS)
         let attached = window != nil
         let visible = foreground && attached && !isHidden
-        let activelyPlaying: Bool
+        #if os(tvOS) || os(iOS)
+        PlaybackIdleTimer.shared.setAwake(
+            self,
+            active: visible && isCurrentlyPlaying && source?.audioOnly != true
+        )
+        #endif
+        #if os(tvOS)
+        let activelyPlaying = isCurrentlyPlaying
         let buffering: Bool
         let ended: Bool
         let failed: Bool
@@ -2255,7 +2263,6 @@ final class GiliGiliVideoSurface: UIView {
         switch state {
         case .active(.mpv(let session)):
             ended = session.runState.isEnded
-            activelyPlaying = !ended && session.mpv.playing
             buffering = !ended && (session.mpv.phase == .buffering || session.mpv.seeking)
             failed = false
             hasSession = true
@@ -2263,7 +2270,6 @@ final class GiliGiliVideoSurface: UIView {
             activeRate = session.mpv.speed
         case .active(.avPlayer(let session)):
             ended = session.runState.isEnded
-            activelyPlaying = !ended && session.player.timeControlStatus == .playing
             buffering = !ended && session.player.timeControlStatus == .waitingToPlayAtSpecifiedRate
             failed = false
             hasSession = true
@@ -2273,7 +2279,6 @@ final class GiliGiliVideoSurface: UIView {
             activeRate = activelyPlaying ? session.player.rate : speed
         case .preparing:
             ended = false
-            activelyPlaying = false
             buffering = true
             failed = false
             hasSession = true
@@ -2281,7 +2286,6 @@ final class GiliGiliVideoSurface: UIView {
             activeRate = speed
         case .idle:
             ended = false
-            activelyPlaying = false
             buffering = false
             failed = false
             hasSession = pausedLive && source?.live == true
@@ -2289,7 +2293,6 @@ final class GiliGiliVideoSurface: UIView {
             activeRate = speed
         case .retryBackoff:
             ended = false
-            activelyPlaying = false
             buffering = true
             failed = false
             hasSession = false
@@ -2297,7 +2300,6 @@ final class GiliGiliVideoSurface: UIView {
             activeRate = speed
         case .failed:
             ended = false
-            activelyPlaying = false
             buffering = false
             failed = true
             hasSession = false
@@ -2305,14 +2307,12 @@ final class GiliGiliVideoSurface: UIView {
             activeRate = speed
         case .disposed:
             ended = false
-            activelyPlaying = false
             buffering = false
             failed = false
             hasSession = false
             seekable = false
             activeRate = speed
         }
-        PlaybackIdleTimer.shared.setAwake(self, active: visible && activelyPlaying)
         guard !isDisposed, let source, foreground, attached else {
             SystemPlaybackCoordinator.shared.deactivate(owner: self)
             return

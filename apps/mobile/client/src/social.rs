@@ -759,6 +759,7 @@ fn directory_card(link: Link, title: &str, owner: &str, cover: Option<String>) -
         published: None,
         owner_id: None,
         danmaku: None,
+        viewed_at: None,
         history_key: None,
         progress: None,
         badge: None,
@@ -881,6 +882,7 @@ pub fn load(
         }))
     });
     Ok(Loaded {
+        history: None,
         bios: Default::default(),
         favorite_ids: Default::default(),
         watch_later_aids: Default::default(),

@@ -5,7 +5,7 @@ pub use rail::MediaRail;
 pub use tile::{TileState, VideoTile};
 
 use super::{
-    controls::cover_scrim,
+    controls::{cover_scrim, with_card_menu},
     focus::{focus_card_chrome, focus_chrome, focus_ring_only, reveal_focused, shows_focus},
     style::*,
 };
@@ -40,17 +40,28 @@ pub struct Video {
     pub fallback: Option<(&'static str, String)>,
 }
 
+fn fraction(progress: Option<WatchProgress>, duration: Option<Duration>) -> f32 {
+    match progress {
+        Some(WatchProgress::Completed) => 1.,
+        Some(WatchProgress::Elapsed(position)) => duration
+            .filter(|d| !d.is_zero())
+            .map_or(0., |d| (position.as_secs_f32() / d.as_secs_f32()).min(1.)),
+        None => 0.,
+    }
+}
+
+pub(crate) fn finished(progress: Option<WatchProgress>, duration: Option<Duration>) -> bool {
+    fraction(progress, duration) >= 0.9
+}
+
 impl Video {
     pub fn fraction(&self) -> f32 {
-        match self.progress {
-            Some(WatchProgress::Completed) => 1.,
-            Some(WatchProgress::Elapsed(position)) => self
-                .duration
-                .filter(|d| !d.is_zero())
-                .map_or(0., |d| (position.as_secs_f32() / d.as_secs_f32()).min(1.)),
-            None => 0.,
-        }
+        fraction(self.progress, self.duration)
     }
+    pub fn finished(&self) -> bool {
+        finished(self.progress, self.duration)
+    }
+
     fn watched(&self, rail: bool) -> Option<String> {
         match self.progress {
             Some(WatchProgress::Completed) => Some("已看完".into()),
@@ -67,12 +78,7 @@ impl Video {
             .duration
             .filter(|d| !d.is_zero())
             .map(|d| clock(d.as_secs()));
-        if phone_grid {
-            self.watched(false).or(duration)
-        } else {
-            duration
-        }
-        .or_else(|| {
+        duration.or_else(|| {
             self.badge
                 .as_ref()
                 .filter(|s| !phone_grid || s.as_str() != "直播中")
@@ -125,6 +131,28 @@ impl VideoCover {
             ctx,
             data: computed(move || Rc::new(read())),
         }
+    }
+
+    fn history_progress(self, size: impl Fn() -> f32 + 'static) -> impl IntoElement {
+        text(move || {
+            self.data.with(|v| {
+                if v.finished() {
+                    "已看完".to_owned()
+                } else {
+                    v.watched(true).unwrap_or_else(|| "刚刚开始".to_owned())
+                }
+            })
+        })
+        .flex_none()
+        .number_of_lines(1)
+        .text_size(move || px(size()))
+        .text_color(move || {
+            if self.data.with(|v| v.finished()) {
+                tokens::status::SUCCESS.rgba()
+            } else {
+                tokens::MUTED.rgba()
+            }
+        })
     }
 
     pub fn playlist_entry(self, selected: impl Fn() -> bool + Copy + 'static) -> View {
@@ -184,11 +212,18 @@ impl VideoCover {
     ) -> View {
         let Self { ctx, data } = self;
         let large = ctx.get_untracked().family() == UiFamily::LargeScreen;
+        let history_grid = format == Format::Grid && !ctx.get_untracked().is_tv();
         let grid = format == Format::Grid;
         let compact = format == Format::Compact;
         let badge = computed(move || {
             data.with(|v| {
-                if grid && large && v.history {
+                if history_grid && v.history {
+                    None
+                } else if !ctx.get().is_tv() && v.history && format == Format::Row {
+                    v.duration
+                        .filter(|d| !d.is_zero())
+                        .map(|d| clock(d.as_secs()))
+                } else if grid && large && v.history {
                     ui_model::format::history_duration(v.duration, v.progress)
                         .or_else(|| v.watched(false))
                 } else if format == Format::Playlist || (grid && large && v.duration.is_none()) {
@@ -198,13 +233,7 @@ impl VideoCover {
                 }
             })
         });
-        let radius = if large {
-            design::COVER_RADIUS
-        } else if grid || format == Format::Rail {
-            tokens::radius::MD
-        } else {
-            tokens::radius::SM
-        };
+        let radius = TileMetrics::cover_radius(large);
         let art = VideoCard::image(
             move || data.with(|v| v.cover.clone()),
             move || {
@@ -249,22 +278,32 @@ impl VideoCover {
         VideoCard::cover(art, radius)
             .bg(tokens::RAISED)
             .aspect_ratio(move || {
-                if portrait() {
-                    0.75_f32
-                } else if compact {
+                let portrait = portrait();
+                if compact && !portrait {
                     1.6
                 } else {
-                    16. / 9.
+                    TileMetrics::aspect_ratio(portrait)
                 }
             })
-            .child(VideoCard::progress(
-                move || data.with(|v| v.fraction()),
-                if grid && !large { 3. } else { 2. },
-            ))
+            .child(
+                VideoCard::progress(move || data.with(|v| v.fraction()), 2.).bg(move || {
+                    if !large && data.with(|video| video.finished()) {
+                        tokens::status::SUCCESS.rgba()
+                    } else {
+                        tokens::ACCENT.rgba()
+                    }
+                }),
+            )
+            .child(history_grid.then(move || {
+                dynamic(move || {
+                    let video = data.get();
+                    video.history.then(|| history_badges(&video))
+                })
+            }))
             .child(when(
                 move || badge.with(Option::is_some),
                 move || {
-                    if grid && large {
+                    if grid {
                         return VideoCard::duration(
                             move || badge.get().unwrap_or_default(),
                             move || size() / 11.,
@@ -277,17 +316,14 @@ impl VideoCover {
                         .absolute()
                         .inset_0()
                         .pointer_events(PointerEvents::None)
-                        .child(
-                            (compact || grid && !large)
-                                .then(|| cover_scrim(if compact { 30. } else { 34. })),
-                        )
+                        .child(compact.then(|| cover_scrim(30.)))
                         .child(
                             view()
                                 .absolute()
-                                .right(px(if grid { 6. } else { 4. }))
-                                .bottom(px(if grid { 6. } else { 4. }))
+                                .right(px(4.))
+                                .bottom(px(4.))
                                 .when(!compact, |v| {
-                                    v.px(px(if grid && !large { 6. } else { 4. }))
+                                    v.px(px(4.))
                                         .py(px(2.))
                                         .rounded(px(if large {
                                             design::COVER_RADIUS
@@ -309,11 +345,58 @@ impl VideoCover {
     }
 }
 
+fn history_badges(video: &Video) -> View {
+    let badge = |label: String| {
+        view()
+            .min_w_0()
+            .px(px(4.))
+            .rounded(px(tokens::radius::XS))
+            .bg(rgb(tokens::player::COVER_BADGE).opacity(tokens::player::COVER_BADGE_ALPHA))
+            .child(
+                text(label)
+                    .number_of_lines(1)
+                    .line_height(px(15.))
+                    .text_size(px(11.))
+                    .text_color(rgb(tokens::player::INK)),
+            )
+    };
+    let duration = ui_model::format::history_duration(video.duration, video.progress)
+        .or_else(|| video.watched(true).filter(|_| !video.finished()));
+    view()
+        .absolute()
+        .inset_0()
+        .pointer_events(PointerEvents::None)
+        .child(
+            video
+                .finished()
+                .then(|| badge("已看完".into()).absolute().left(px(5.)).top(px(5.))),
+        )
+        .child(
+            view()
+                .absolute()
+                .left(px(5.))
+                .right(px(5.))
+                .bottom(px(5.))
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .child(
+                    video
+                        .badge
+                        .clone()
+                        .map(|label| badge(label).flex_shrink(1.)),
+                )
+                .child(view().flex_1())
+                .child(duration.map(|label| badge(label).flex_none())),
+        )
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct TileMetrics {
     pub width: f32,
     pub portrait: bool,
     pub title: f32,
+    inner_width: f32,
     pub metadata: f32,
     pub scale: f32,
     pub estimated: f32,
@@ -321,6 +404,48 @@ pub struct TileMetrics {
 
 impl TileMetrics {
     pub const INSET: f32 = 5.;
+    fn aspect_ratio(portrait: bool) -> f32 {
+        if portrait { 0.75 } else { 16. / 9. }
+    }
+
+    fn cover_radius(large: bool) -> f32 {
+        if large {
+            design::COVER_RADIUS
+        } else {
+            tokens::radius::SM
+        }
+    }
+
+    pub(crate) fn skeleton(self, large: bool) -> View {
+        let bar = |width: f32, height: f32| {
+            view()
+                .w(relative(width))
+                .h(px(height))
+                .rounded(px(tokens::radius::XS))
+                .bg(tokens::hairline)
+        };
+        view()
+            .flex_1()
+            .min_w_0()
+            .p(px(Self::inset(large)))
+            .h(px(self.estimated))
+            .child(
+                VideoCard::cover(view(), Self::cover_radius(large))
+                    .aspect_ratio(Self::aspect_ratio(self.portrait))
+                    .w_full()
+                    .flex_none()
+                    .bg(tokens::hairline),
+            )
+            .child(
+                view()
+                    .flex_1()
+                    .justify_evenly()
+                    .child(bar(0.9, self.title * 0.8))
+                    .child(bar(0.65, self.title * 0.8))
+                    .child(bar(0.42, self.metadata * 0.8)),
+            )
+    }
+
     fn menu_width(self) -> f32 {
         if self.width / self.scale >= 208. {
             28. * self.scale
@@ -330,8 +455,15 @@ impl TileMetrics {
     }
     pub fn fits_title(self, title: &str) -> bool {
         !title.contains('\n')
-            && measure_text(&format!("600 {}px sans-serif", self.title), title).0
-                <= self.width - 2. * Self::INSET - 2.
+            && measure_text(
+                &format!(
+                    "{} {}px sans-serif",
+                    design::CARD_WEIGHT,
+                    self.title * font_scale()
+                ),
+                title,
+            )
+            .0 <= self.inner_width - 2.
     }
     pub fn title_line(self) -> f32 {
         self.title * design::TITLE_LINE / design::CARD_TITLE
@@ -340,11 +472,21 @@ impl TileMetrics {
         design::ROW_GAP * self.scale - 2. * Self::INSET
     }
 
+    fn inset(large: bool) -> f32 {
+        if large {
+            Self::INSET
+        } else {
+            tokens::focus::POINTER_BORDER
+        }
+    }
+
     pub fn new(ctx: UiContext, width: f32, portrait: bool) -> Self {
-        let ratio = if portrait { 4. / 3. } else { 9. / 16. };
-        let (title, metadata, estimated, scale) = if ctx.family() == UiFamily::LargeScreen {
+        let ratio = Self::aspect_ratio(portrait).recip();
+        let large = ctx.family() == UiFamily::LargeScreen;
+        let inset = Self::inset(large);
+        let inner = (width - 2. * inset).max(1.);
+        let (title, metadata, estimated, scale) = if large {
             let distance = if ctx.is_tv() { 1.2 } else { 1. };
-            let inner = (width - 2. * Self::INSET).max(1.);
             let (metric_scale, title_scale) = design::feed_scales(inner, distance);
             let title = design::CARD_TITLE * title_scale;
             let metadata = match inner / metric_scale {
@@ -359,17 +501,28 @@ impl TileMetrics {
             (title, metadata, estimated, metric_scale)
         } else {
             let scale = TypeScale::for_distance(ctx.distance);
-            (
-                scale.card_title,
-                scale.meta,
-                (width - 10.).max(1.) * ratio + scale.card_title * 2.85 + scale.meta * 2. + 18.,
-                1.,
-            )
+            let title = if width >= 300. {
+                scale.section
+            } else {
+                scale.card_title
+            };
+            let metadata = if width < 175. {
+                scale.badge
+            } else {
+                scale.meta
+            };
+            let estimated = inner * ratio
+                + 2. * title * design::TITLE_LINE / design::CARD_TITLE
+                + 2. * metadata
+                + 2. * inset
+                + design::TITLE_GAP;
+            (title, metadata, estimated, 1.)
         };
         Self {
             width,
             portrait,
             title,
+            inner_width: inner,
             metadata,
             estimated,
             scale,
@@ -392,14 +545,16 @@ impl VideoRow {
     ) -> View {
         let ctx = self.cover.ctx;
         let data = self.cover.data;
-        let scale = if ctx.get_untracked().is_tv() { 1.2 } else { 1. };
+        let policy = ctx.get_untracked();
+        let scale = if policy.is_tv() { 1.2 } else { 1. };
+        let show_menu = policy.card_shows_overflow_button();
         let row = ui_nsh_widgets::RelatedStyle {
             scale,
             ink: tokens::INK,
             meta: tokens::META,
             gap: 12.,
             inset: 4.,
-            menu: 30.,
+            menu: if show_menu || policy.is_tv() { 30. } else { 0. },
             owner_size: 12.,
         }
         .row(
@@ -413,7 +568,7 @@ impl VideoRow {
         .label(move || data.get().summary())
         .accessibility_state(move || selection(shows_focus(ctx.get(), focused())))
         .on_press(press)
-        .on_long_press(options);
+        .map(move |row| with_card_menu(row, options));
         view()
             .w_full()
             .child(focus_chrome(
@@ -424,7 +579,7 @@ impl VideoRow {
                 tokens::radius::SM,
             ))
             .child(when(
-                move || !ctx.get().is_tv() || focused(),
+                move || show_menu || (policy.is_tv() && focused()),
                 move || {
                     more_button("更多操作", options)
                         .bind_test_id(move || format!("detail-related-menu-{}", index()))
@@ -445,23 +600,25 @@ impl VideoRow {
         press: impl Fn() + 'static,
         options: impl Fn() + Copy + 'static,
     ) -> View {
-        view()
-            .w_full()
-            .child(
-                self.render(true, focused, || false, press)
-                    .bind_test_id(move || format!("related-{}", index()))
-                    .on_long_press(options),
-            )
-            .child(
-                more_button("更多操作", options)
-                    .bottom(px(2.))
-                    .right(px(2.))
-                    .size(px(38.))
-                    .items_center()
-                    .justify_center()
-                    .bind_test_id(move || format!("related-more-{}", index()))
-                    .child(icon(MORE_VERT, 17., || tokens::MUTED.rgba())),
-            )
+        let row = self
+            .render(true, focused, || false, press)
+            .bind_test_id(move || format!("related-{}", index()));
+        view().w_full().child(with_card_menu(row, options)).child(
+            self.cover
+                .ctx
+                .get_untracked()
+                .card_shows_overflow_button()
+                .then(|| {
+                    more_button("更多操作", options)
+                        .bottom(px(2.))
+                        .right(px(2.))
+                        .size(px(38.))
+                        .items_center()
+                        .justify_center()
+                        .bind_test_id(move || format!("related-more-{}", index()))
+                        .child(icon(MORE_VERT, 17., || tokens::MUTED.rgba()))
+                }),
+        )
     }
 
     pub fn render(
@@ -507,9 +664,14 @@ impl VideoRow {
         })
         .number_of_lines(1)
         .text_color(tokens::MUTED);
+        let trailing = if compact && ctx.get_untracked().card_shows_overflow_button() {
+            24.
+        } else {
+            0.
+        };
         if compact {
             title = title.text_size(px(14.)).line_height(px(19.));
-            owner = owner.text_size(px(12.)).mr(px(24.));
+            owner = owner.text_size(px(12.)).mr(px(trailing));
         } else {
             title = title
                 .text_size(move || px(scale().card_title))
@@ -524,12 +686,35 @@ impl VideoRow {
         .render(
             cover,
             title,
-            Some(owner),
+            Some(
+                view()
+                    .gap(px(3.))
+                    .child(when(
+                        move || !ctx.get().is_tv() && data.with(|v| v.history && v.badge.is_some()),
+                        move || {
+                            text(move || data.get().badge.clone().unwrap_or_default())
+                                .text_size(move || px(scale().meta))
+                                .text_color(tokens::MUTED)
+                                .number_of_lines(1)
+                        },
+                    ))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(owner.flex_1().min_w_0())
+                            .child(when(
+                                move || !ctx.get().is_tv() && data.with(|v| v.history),
+                                move || self.cover.history_progress(move || scale().meta),
+                            )),
+                    ),
+            ),
             stats.map(|t| {
                 t.number_of_lines(1)
                     .text_size(px(12.))
                     .text_color(tokens::MUTED)
-                    .mr(px(24.))
+                    .mr(px(trailing))
             }),
         )
         .px(px(if compact { 12. } else { 6. }))
@@ -560,4 +745,28 @@ fn more_button(name: &'static str, press: impl Fn() + 'static) -> View {
         .hover(|s| s.bg(tokens::HOVER))
         .active(|s| s.bg(tokens::PRESSED))
         .on_press(press)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_keeps_duration_visible_when_the_progress_changes() {
+        let mut video = Video {
+            duration: Some(Duration::from_secs(100)),
+            ..Default::default()
+        };
+        let duration = video.badge(true);
+        assert!(duration.is_some());
+        for (seconds, finished) in [(0, false), (89, false), (90, true), (100, true)] {
+            video.progress = Some(WatchProgress::Elapsed(Duration::from_secs(seconds)));
+            assert_eq!(video.finished(), finished);
+            assert_eq!(video.badge(true), duration);
+        }
+        video.duration = None;
+        assert!(!video.finished());
+        video.progress = Some(WatchProgress::Completed);
+        assert!(video.finished());
+    }
 }

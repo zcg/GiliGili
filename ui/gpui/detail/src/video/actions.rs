@@ -9,7 +9,7 @@ use app_core::{
     accounts::Purpose,
     favorites::SubscriptionId,
     list::WatchLaterChange,
-    space::relations::{RelationEdit, RelationshipChange},
+    space::relations::RelationshipChange,
     video::{CoinAmount, Relation, VideoAccount, VideoStats, VideoTarget, Vote, VoteAction},
 };
 use gpui_kit::{
@@ -23,7 +23,10 @@ use gpui_kit::{
 };
 use ui_core::accounts::VideoIdentity;
 
-use ui_core::snapshot::Load;
+use ui_core::{
+    card_follow::FollowIntent,
+    snapshot::{Load, Read},
+};
 use ui_core::accounts::AccountChanges;
 
 use super::{ActionSite, ActiveLoad, DetailView, Panel, PanelOrigin};
@@ -45,36 +48,10 @@ enum Viewer {
 pub(super) struct ActionState {
     viewer: Viewer,
     account_revision: u64,
-    owner_follow: OwnerFollow,
+    owner_follow: Read<bool>,
+    owner_write: Option<Task<()>>,
     change_request: Option<PendingChange>,
     reactions: ReactionState,
-}
-
-#[derive(Default)]
-struct OwnerFollow {
-    following: bool,
-    request: OwnerFollowRequest,
-}
-
-impl OwnerFollow {
-    fn account_changed(&mut self) {
-        self.following = false;
-        if matches!(self.request, OwnerFollowRequest::Reading { .. }) {
-            self.request = OwnerFollowRequest::Idle;
-        }
-    }
-}
-
-#[derive(Default)]
-enum OwnerFollowRequest {
-    #[default]
-    Idle,
-    Reading {
-        _task: Task<()>,
-    },
-    Writing {
-        _task: Task<()>,
-    },
 }
 
 struct PendingChange {
@@ -94,7 +71,7 @@ impl ActionState {
     }
 
     fn owner_follow_pending(&self) -> bool {
-        matches!(self.owner_follow.request, OwnerFollowRequest::Writing { .. })
+        self.owner_write.is_some() || matches!(self.owner_follow, Read::Loading { .. })
     }
 }
 
@@ -313,7 +290,7 @@ impl DetailView {
         if self.tools.actions.account_revision != revision {
             self.tools.actions.account_revision = revision;
             self.tools.actions.viewer = Viewer::Guest;
-            self.tools.actions.owner_follow.account_changed();
+            self.tools.actions.owner_follow = Read::Idle;
             self.tools.actions.reactions = ReactionState::default();
             if let Some(change) = &mut self.tools.actions.change_request {
                 change.reaction = None;
@@ -713,7 +690,7 @@ impl DetailView {
         };
         if self.playback_kind() != crate::PlaybackKind::Vod
             || owner == mid
-            || !matches!(self.tools.actions.owner_follow.request, OwnerFollowRequest::Idle)
+            || self.owner_follow_pending()
         {
             return;
         }
@@ -723,25 +700,19 @@ impl DetailView {
             let following = cx
                 .background_executor()
                 .spawn_read(Priority::Background, async move {
-                    let client = api.space_client().ok()?;
-                    if client.uid() != Some(mid) {
-                        return None;
-                    }
-                    client.relationship(mid, owner).ok().map(|relation| relation.follows())
+                    let client = api.space_client()?;
+                    client.relationship(mid, owner).map(|relation| relation.follows())
                 })
                 .await;
             let _ = view.update(cx, |view, cx| {
-                let follow = &mut view.tools.actions.owner_follow;
-                follow.request = OwnerFollowRequest::Idle;
-                if account_revision == AccountChanges::revision(cx, Purpose::Main)
-                    && let Some(following) = following
-                {
-                    follow.following = following;
+                if account_revision == AccountChanges::revision(cx, Purpose::Main) {
+                    view.tools.actions.owner_follow = following.into();
+                    cx.notify();
                 }
-                cx.notify();
             });
         });
-        self.tools.actions.owner_follow.request = OwnerFollowRequest::Reading { _task: task };
+        self.tools.actions.owner_follow = Read::Loading { _task: task };
+        cx.notify();
     }
 
     pub(super) fn can_follow_owner(&self, owner: NonZeroU64) -> bool {
@@ -749,8 +720,8 @@ impl DetailView {
             && !matches!(self.tools.actions.viewer, Viewer::Signed { mid, .. } if mid == owner)
     }
 
-    pub(super) fn owner_following(&self) -> bool {
-        self.tools.actions.owner_follow.following
+    pub(super) fn owner_following(&self) -> &Read<bool> {
+        &self.tools.actions.owner_follow
     }
 
     pub(super) fn owner_follow_pending(&self) -> bool {
@@ -764,44 +735,39 @@ impl DetailView {
         if !self.can_follow_owner(owner) || self.owner_follow_pending() {
             return;
         }
-        let uid = match VideoIdentity::required(&self.api) {
-            Ok(identity) => identity.mid(),
-            Err(error) => {
-                return window.push_notification(
-                    Notification::error(error.to_string()).delivery(NotificationDelivery::InApp),
-                    cx,
-                );
+        let account_revision = AccountChanges::revision(cx, Purpose::Main);
+        if account_revision != self.tools.actions.account_revision {
+            self.refresh_video_relation(cx);
+            return;
+        }
+        let uid = match &self.tools.actions.viewer {
+            Viewer::Signed { mid, .. } => *mid,
+            Viewer::Guest | Viewer::Failed(_) => {
+                if let Err(error) = VideoIdentity::required(&self.api) {
+                    window.push_notification(
+                        Notification::error(error.to_string()).delivery(NotificationDelivery::InApp),
+                        cx,
+                    );
+                } else {
+                    self.refresh_video_relation(cx);
+                }
+                return;
             }
         };
+        let Read::Ready(following) = self.tools.actions.owner_follow else {
+            self.load_owner_following(uid, cx);
+            return;
+        };
+        let intent = FollowIntent::toggle(following);
         let api = self.api.clone();
-        let account_revision = AccountChanges::revision(cx, Purpose::Main);
         let task = cx.spawn_in(window, async move |view, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    let client = api.space_client()?;
-                    if client.uid() != Some(uid) {
-                        return Err(RequestError::Unavailable("主账号已切换，请重试。".into()));
-                    }
-                    if uid == owner {
-                        return Err(RequestError::Unavailable("无法关注自己。".into()));
-                    }
-                    let relationship = client.relationship(uid, owner)?;
-                    if relationship.blocked() {
-                        return Err(RequestError::Unavailable("请先在用户主页解除拉黑。".into()));
-                    }
-                    let change = if relationship.follows() {
-                        RelationshipChange::Unfollow
-                    } else {
-                        RelationshipChange::Follow
-                    };
-                    client.edit_relations(uid, RelationEdit::Relationship(owner, change))?;
-                    Ok(change)
-                })
+                .spawn(async move { intent.apply_user(&api, uid, owner) })
                 .await;
             let _ = view.update_in(cx, |view, window, cx| {
                 let actions = &mut view.tools.actions;
-                actions.owner_follow.request = OwnerFollowRequest::Idle;
+                actions.owner_write = None;
                 let current_revision = AccountChanges::revision(cx, Purpose::Main);
                 if account_revision == current_revision {
                     match result {
@@ -813,7 +779,7 @@ impl DetailView {
                                 cx,
                             );
                             let following = change == RelationshipChange::Follow;
-                            actions.owner_follow.following = following;
+                            actions.owner_follow = Read::Ready(following);
                             if view.is_player_fullscreen(window) {
                                 let message = if following {
                                     "已关注。"
@@ -836,7 +802,7 @@ impl DetailView {
                 cx.notify();
             });
         });
-        self.tools.actions.owner_follow.request = OwnerFollowRequest::Writing { _task: task };
+        self.tools.actions.owner_write = Some(task);
         cx.notify();
     }
 
@@ -885,6 +851,15 @@ fn adjusted_count(value: Option<u64>, from: u8, to: u8) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reading_the_author_relationship_prevents_a_premature_toggle() {
+        let actions = ActionState {
+            owner_follow: Read::Loading { _task: Task::ready(()) },
+            ..ActionState::default()
+        };
+        assert!(actions.owner_follow_pending());
+    }
 
     #[test]
     fn an_in_flight_like_keeps_the_author_follow_available() {

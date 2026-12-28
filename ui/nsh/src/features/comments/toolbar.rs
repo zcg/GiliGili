@@ -95,13 +95,13 @@ impl Discussion {
             self.shell.ui_ctx,
             move || self.selected().into(),
             move || self.sent.with(|s| !s.is_empty()),
-            move || {
-                if !show_count || self.mine.get() {
+            show_count.then_some(move || {
+                if self.mine.get() {
                     String::new()
                 } else {
                     self.total.get().map(number).unwrap_or_default()
                 }
-            },
+            }),
             move || focus().map(Into::into),
             move || self.phone.busy.get(),
             move |tool| {

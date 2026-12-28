@@ -2,7 +2,7 @@ mod detail;
 mod sidebar;
 
 use app_core::{
-    favorites::{FavoriteEntry, FavoriteEntryTarget, Folder, SubscriptionId},
+    favorites::{FavoriteEntry, FavoriteEntryTarget, Folder, MANUAL_SORT_LIMIT, SubscriptionId},
     pgc::FollowStatus,
 };
 use gpui_kit::{
@@ -36,7 +36,7 @@ use ui_kit::{
         grid::CardGrid,
         page::{
             LibraryToolbar, MediaLayout, PageLayout, RowActions, RowSelection, VideoRow, empty_state,
-            icon_button, library_body_width, list_playback_button, more_button, segmented_filter,
+            icon_button, library_body_width, list_playback_button, segmented_filter,
         },
     },
 };
@@ -106,29 +106,15 @@ impl FavoritesView {
             })
     }
 
-    fn favorite_menu(&self, cx: &Context<Self>) -> impl IntoElement {
-        let sortable = self.folders.iter().filter(|folder| !folder.default_folder).count() >= 2;
-        let view = cx.weak_entity();
-        more_button("favorite-actions")
-            .h(CONTROL_HEIGHT)
-            .disabled(self.busy() || self.panel.is_some())
-            .dropdown_menu_with_anchor(gpui_kit::Anchor::TopCenter, move |menu, _, _| {
-                let sort_view = view.clone();
-                menu.item(PopupMenuItem::new("收藏夹排序").disabled(!sortable).on_click(
-                    move |_, _, cx| {
-                        let _ = sort_view.update(cx, |view, cx| {
-                            view.panel = Some(Panel::FolderOrder(OrderList::new(view.folders.clone())));
-                            view.scroll.set_offset(Default::default());
-                            cx.notify();
-                        });
-                    },
-                ))
-            })
-    }
-
     fn resource_order(&self, cx: &Context<Self>) -> impl IntoElement {
         let view = cx.weak_entity();
         let selected = self.order;
+        let manual = self
+            .owned_folder()
+            .filter(|info| {
+                self.batch_selection.is_none() && (2..=MANUAL_SORT_LIMIT).contains(&info.media_count)
+            })
+            .map(|info| info.id);
         let all_on_season = self.searching_all() && self.folder_id().is_none();
         let reverse = self.reversed();
         let searchable = self.folder_id().is_some() || self.searching_all();
@@ -168,7 +154,7 @@ impl FavoritesView {
                     }
                     menu = menu.separator();
                 }
-                directions.into_iter().fold(menu, |menu, (direction, label)| {
+                let menu = directions.into_iter().fold(menu, |menu, (direction, label)| {
                     let view = view.clone();
                     menu.item(PopupMenuItem::new(label).checked(reverse == direction).on_click(
                         move |_, _, cx| {
@@ -180,7 +166,23 @@ impl FavoritesView {
                             });
                         },
                     ))
-                })
+                });
+                if let Some(folder) = manual {
+                    let view = view.clone();
+                    menu.separator().item(
+                        PopupMenuItem::new("手动排序").icon(IconName::ArrowUpDown).on_click(
+                            move |_, window, cx| {
+                                let _ = view.update(cx, |view, cx| {
+                                    if view.owned_folder().is_some_and(|info| info.id == folder) {
+                                        view.start_resource_order(folder, window, cx)
+                                    }
+                                });
+                            },
+                        ),
+                    )
+                } else {
+                    menu
+                }
             })
     }
 

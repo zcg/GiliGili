@@ -26,6 +26,9 @@ fn rail_previews_collapses_and_restores_across_split_screen() -> Result<(), Stri
         DragOptions::default(),
     )?;
     let home = ui.screen().layout("id:rail-home")?.unwrap().bounds;
+    let divider = ui.screen().layout("id:sidebar-divider")?.unwrap().bounds;
+    assert_eq!(divider.center().x.0, rail(&ui)?);
+    assert!(divider.origin.x >= home.right());
     assert_eq!(home.size.width.0, rail(&ui)? - 16.);
     assert_eq!(home.size.height.0, 38.);
     ui.drop_held()?;

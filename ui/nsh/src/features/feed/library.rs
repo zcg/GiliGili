@@ -16,7 +16,35 @@ use mobile_client::library::{self, Collection, HistoryFilter, Query, Sort};
 pub(super) use watch_later::{CleanupMode, WatchLaterBatch};
 
 const LABELS: [&str; 4] = ["本机历史", "稍后再看", "收藏夹", "云端历史"];
-const SHORT: [&str; 4] = ["本机", "稍后", "收藏", "云端"];
+const PHONE_LABELS: [&str; 3] = ["观看记录", "稍后再看", "收藏夹"];
+const SHORT: [&str; 3] = ["记录", "稍后", "收藏"];
+
+pub(super) fn selection_overlay(
+    b: Browser,
+    prefix: &'static str,
+    index: impl Fn() -> usize + Copy + 'static,
+    enabled: impl Fn() -> bool + Copy + 'static,
+    checked: impl Fn() -> bool + Copy + 'static,
+    press: impl Fn() + 'static,
+) -> View {
+    ui_nsh_widgets::library_list::selection_overlay(
+        move || format!("{prefix}-select-{}", index()),
+        move || {
+            b.revision.get();
+            b.rows.with(|r| {
+                r.items
+                    .get(index())
+                    .map_or_else(String::new, |c| format!("选择 {}", c.title))
+            })
+        },
+        enabled,
+        checked,
+        move || {
+            b.shell.note_touch_input();
+            press();
+        },
+    )
+}
 
 impl Browser {
     pub(super) fn observe_platform_blocks(self) {
@@ -132,6 +160,7 @@ impl Browser {
     }
 
     pub(in crate::features) fn watch_later_changed(self) {
+        self.social.invalidate_later();
         self.invalidate_creators(watch_later);
     }
 
@@ -158,6 +187,7 @@ impl Browser {
     }
 
     fn remove_watch_later_where(self, remove: impl Fn(&Card) -> bool) {
+        self.social.invalidate_later();
         self.invalidate_creators(watch_later);
         self.mine_state.remove_later(&remove);
         if !self.route.with_untracked(watch_later) {
@@ -384,6 +414,10 @@ pub(super) fn history(route: &Browse) -> bool {
     )
 }
 
+pub(super) fn uses_rows(ctx: UiContext, route: &Browse) -> bool {
+    (!ctx.is_tv() && history(route)) || (ctx.is_phone() && watch_later(route))
+}
+
 pub(super) fn keyword(route: &Browse) -> Option<&str> {
     match route {
         Browse::History(q) => Some(q),
@@ -436,6 +470,7 @@ pub(super) fn section(index: usize) -> Browse {
         ),
         3 => Browse::Library(
             Query::History {
+                merged: false,
                 category: HistoryFilter::All,
                 keyword: String::new(),
             },
@@ -443,6 +478,78 @@ pub(super) fn section(index: usize) -> Browse {
         ),
         _ => Browse::History(String::new()),
     }
+}
+
+pub(super) fn history_heading(route: &Browse) -> String {
+    match keyword(route) {
+        Some(term) if !term.is_empty() => format!("观看记录  ·  {term}"),
+        _ => "观看记录".to_owned(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistorySource {
+    All,
+    Local,
+    Cloud,
+}
+
+impl HistorySource {
+    fn current(route: &Browse) -> Self {
+        match route {
+            Browse::Library(Query::History { merged: true, .. }, _) => Self::All,
+            Browse::Library(Query::History { merged: false, .. }, _) => Self::Cloud,
+            _ => Self::Local,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Local => "本机",
+            Self::Cloud => "云端",
+        }
+    }
+
+    fn route(self, current: &Browse) -> Browse {
+        let keyword = keyword(current).unwrap_or_default().to_owned();
+        if self == Self::Local {
+            return Browse::History(keyword);
+        }
+        let category = match current {
+            Browse::Library(Query::History { category, .. }, _) => *category,
+            _ => HistoryFilter::All,
+        };
+        Browse::Library(
+            Query::History {
+                merged: self == Self::All,
+                category,
+                keyword,
+            },
+            String::new(),
+        )
+    }
+}
+
+fn history_categories(b: Browser, selected: HistoryFilter) -> Vec<HistoryFilter> {
+    b.revision.get();
+    let mut categories = b
+        .cloud_history
+        .categories
+        .with(|saved| {
+            let (uid, options) = saved.as_ref()?;
+            (b.history.identity.get() == Some(app_core::accounts::Identity::Saved(*uid)))
+                .then(|| options.clone())
+        })
+        .or_else(|| {
+            b.rows
+                .with(|rows| rows.history.as_ref().map(|page| page.categories.clone()))
+        })
+        .unwrap_or_else(|| vec![HistoryFilter::All]);
+    if !categories.contains(&selected) {
+        categories.push(selected);
+    }
+    categories
 }
 
 pub(super) fn heading(route: &Browse, secure: bool) -> String {
@@ -511,6 +618,10 @@ pub(super) fn sections(secure: bool) -> usize {
     if secure { LABELS.len() } else { 1 }
 }
 
+pub(super) fn phone_sections(secure: bool) -> usize {
+    if secure { PHONE_LABELS.len() } else { 1 }
+}
+
 pub(super) fn controls(route: &Browse, secure: bool) -> Option<(usize, usize)> {
     let current = match route {
         Browse::History(_) => 0,
@@ -524,11 +635,18 @@ pub(super) fn focus_range(b: Browser, route: &Browse) -> Option<(usize, usize)> 
     if favorites::active(b.shell.policy_untracked(), route) {
         return b.favorites.range(b, route);
     }
-    let (current, end) = controls(route, b.shell.secure_storage)?;
+    let (current, _) = controls(route, b.shell.secure_storage)?;
     let queue = b.count.get_untracked() > 0 && !b.history.editing.get_untracked();
-    if b.shell.family == UiFamily::LargeScreen {
-        return Some(large_screen::range(b, route, queue));
+    if b.shell.family == UiFamily::LargeScreen || history(route) {
+        if !b.shell.tv
+            && history(route)
+            && (b.history.editing.get_untracked() || b.cloud_history.selecting.get_untracked())
+        {
+            return None;
+        }
+        return large_screen::range(b, route, queue);
     }
+    let end = phone_sections(b.shell.secure_storage) + usize::from(configurable(route));
     Some((current, end - usize::from(!queue)))
 }
 
@@ -538,17 +656,20 @@ pub(super) fn select(b: Browser, index: usize) {
     {
         return b.favorites.activate(b, index);
     }
-    if b.shell.family == UiFamily::LargeScreen {
+    if b.shell.family == UiFamily::LargeScreen || b.route.with_untracked(history) {
         return large_screen::activate(b, index);
     }
     let route = b.route.get_untracked();
-    let Some((current, last)) = controls(&route, b.shell.secure_storage) else {
+    let Some((current, _)) = controls(&route, b.shell.secure_storage) else {
         return;
     };
-    if index == last && b.count.get_untracked() > 0 && !b.history.editing.get_untracked() {
+    let count = phone_sections(b.shell.secure_storage);
+    let last = count + usize::from(configurable(&route));
+    if index == 0 {
+        b.history_page();
+    } else if index == last && b.count.get_untracked() > 0 && !b.history.editing.get_untracked() {
         b.offer_queue(None);
-    } else if index >= sections(b.shell.secure_storage) || index == current && configurable(&route)
-    {
+    } else if index >= count || index == current && configurable(&route) {
         b.sheet.set(Some(Sheet::Library(Mode::Auto)));
     } else {
         b.go(section(index));
@@ -556,9 +677,19 @@ pub(super) fn select(b: Browser, index: usize) {
 }
 
 pub(super) fn bar(b: Browser) -> View {
+    view().flex_none().child(
+        when(
+            move || b.route.with(history),
+            move || b.cloud_history.phone_strip(b),
+        )
+        .otherwise(move || sections_bar(b)),
+    )
+}
+
+fn sections_bar(b: Browser) -> View {
     let ctx = b.shell.ui_ctx;
     let secure = b.shell.secure_storage;
-    let count = sections(secure);
+    let count = phone_sections(secure);
     let compact = move || b.geometry.get().compact;
     let active = move || b.route.with(|r| controls(r, secure).map_or(0, |f| f.0));
     let press = move |i| {
@@ -580,7 +711,7 @@ pub(super) fn bar(b: Browser) -> View {
         .gap(move || px(if compact() { 2. } else { 6. }))
         .child(ui_nsh_widgets::library_list::sections(
             ctx,
-            &LABELS[..count],
+            &PHONE_LABELS[..count],
             &SHORT,
             move || compact() && secure,
             active,
@@ -602,7 +733,7 @@ pub(super) fn bar(b: Browser) -> View {
             },
         ))
         .child(dynamic(move || {
-            let last = b.route.with(|r| controls(r, secure).map_or(count, |f| f.1));
+            let last = count + usize::from(b.route.with(configurable));
             (b.count.get() > 0 && !b.history.editing.get()).then(|| playlist::button(b, last))
         }))
 }
@@ -610,6 +741,8 @@ pub(super) fn bar(b: Browser) -> View {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Auto,
+    HistorySource,
+    HistoryCategory,
     Folders,
     Subscriptions,
 }
@@ -617,6 +750,7 @@ pub(super) enum Mode {
 #[derive(Clone)]
 enum Action {
     Go(Query, String),
+    HistorySource(HistorySource),
     ChooseFolder,
     ChooseSubscriptions,
     NewFolder,
@@ -625,7 +759,6 @@ enum Action {
     WatchLaterSelect,
     WatchLaterCleanup(CleanupMode),
     CloudHistoryTogglePause,
-    CloudHistorySelect,
     CloudHistoryClearAll,
     LoadMoreSubscriptions,
     Disabled,
@@ -676,6 +809,29 @@ pub(super) fn page(b: Browser, mode: Mode) -> View {
     match mode {
         Mode::Subscriptions => p.subscriptions(),
         Mode::Folders => p.folders(),
+        Mode::HistorySource => {
+            let current = b.route.with_untracked(HistorySource::current);
+            let options = [
+                HistorySource::All,
+                HistorySource::Local,
+                HistorySource::Cloud,
+            ];
+            p.show(
+                "记录来源",
+                options
+                    .into_iter()
+                    .map(|source| {
+                        (
+                            Choice::new(source.label(), "", source == current),
+                            Action::HistorySource(source),
+                        )
+                    })
+                    .collect(),
+                options.iter().position(|source| *source == current),
+            );
+        }
+        Mode::HistoryCategory => p.root(),
+        Mode::Auto if b.route.with_untracked(history) => p.root(),
         Mode::Auto => {
             if b.shell.family == UiFamily::LargeScreen
                 && let Browse::Library(Query::Collection(c), name) = b.route.get_untracked()
@@ -799,19 +955,30 @@ impl SheetState {
                 }
                 self.show("稍后再看", rows, Some(0));
             }
-            Query::History { category, keyword } => {
+            Query::History {
+                merged,
+                category,
+                keyword,
+            } => {
                 let mut rows = Vec::new();
-                for filter in HistoryFilter::ALL {
-                    rows.push((
-                        Choice::new(filter.label(), "", filter == category),
-                        Action::Go(
-                            Query::History {
-                                category: filter,
-                                keyword: keyword.clone(),
-                            },
-                            String::new(),
-                        ),
-                    ));
+                if self.mode == Mode::HistoryCategory {
+                    let categories = history_categories(self.b, category);
+                    let focus = categories.iter().position(|filter| *filter == category);
+                    for filter in categories {
+                        rows.push((
+                            Choice::new(filter.label(), "", filter == category),
+                            Action::Go(
+                                Query::History {
+                                    merged,
+                                    category: filter,
+                                    keyword: keyword.clone(),
+                                },
+                                String::new(),
+                            ),
+                        ));
+                    }
+                    self.show("记录分类", rows, focus);
+                    return;
                 }
                 if self.b.shell.secure_storage {
                     let paused = self.b.cloud_history.paused.get_untracked().unwrap_or(false);
@@ -822,27 +989,19 @@ impl SheetState {
                             } else {
                                 "暂停平台观看记录"
                             },
-                            if paused {
-                                "当前已暂停记录"
-                            } else {
-                                "当前正在记录"
-                            },
+                            "",
                             false,
                         ),
                         Action::CloudHistoryTogglePause,
                     ));
-                    if self.b.count.get_untracked() > 0 {
+                    if self.b.cloud_history.can_manage(self.b) && !merged {
                         rows.push((
-                            Choice::new("批量选择删除", "多选删除云端观看记录", false),
-                            Action::CloudHistorySelect,
+                            Choice::new("清空全部云端历史", "清空账号在平台的观看记录", false),
+                            Action::CloudHistoryClearAll,
                         ));
                     }
-                    rows.push((
-                        Choice::new("清空全部云端历史", "清空账号在平台的观看记录", false),
-                        Action::CloudHistoryClearAll,
-                    ));
                 }
-                self.show("云端历史", rows, Some(0));
+                self.show("观看记录", rows, Some(0));
             }
             Query::Favorites {
                 folder: key,
@@ -1227,9 +1386,20 @@ impl SheetState {
 
     fn choose(self, index: usize) {
         match self.rows.with(|v| v.get(index).cloned()) {
+            Some(Action::HistorySource(source)) => {
+                self.b.sheet.set(None);
+                let current = self.b.route.get_untracked();
+                if HistorySource::current(&current) != source {
+                    self.b.go(source.route(&current));
+                }
+            }
             Some(Action::Go(q, name)) => {
                 self.b.sheet.set(None);
-                self.b.go(Browse::Library(q, name));
+                let next = Browse::Library(q, name);
+                if self.mode == Mode::HistoryCategory && self.b.route.get_untracked() == next {
+                    return;
+                }
+                self.b.go(next);
                 if self.b.shell.policy_untracked().is_tv() {
                     self.b.focus.set(Focus::Card(0));
                 }
@@ -1257,10 +1427,6 @@ impl SheetState {
             Some(Action::CloudHistoryTogglePause) => {
                 self.b.sheet.set(None);
                 self.b.cloud_history.toggle_paused(self.b);
-            }
-            Some(Action::CloudHistorySelect) => {
-                self.b.sheet.set(None);
-                self.b.cloud_history.enter(self.b);
             }
             Some(Action::CloudHistoryClearAll) => {
                 self.b.sheet.set(Some(Sheet::CloudHistoryConfirm(true)));
@@ -1301,6 +1467,7 @@ mod tests {
             heading(
                 &Browse::Library(
                     Query::History {
+                        merged: false,
                         category: HistoryFilter::Live,
                         keyword: String::new()
                     },
@@ -1342,6 +1509,7 @@ mod tests {
                     document: None,
                     post: None,
                     published: None,
+                    viewed_at: None,
                     history_key: None,
                     duration: None,
                     progress: None,
@@ -1610,6 +1778,35 @@ mod tests {
     }
 
     #[test]
+    fn history_source_changes_preserve_keyword_and_reset_local_category() {
+        let cloud = Browse::Library(
+            Query::History {
+                merged: false,
+                category: HistoryFilter::Pgc,
+                keyword: "电影".into(),
+            },
+            String::new(),
+        );
+        let merged = HistorySource::All.route(&cloud);
+        assert!(matches!(
+            merged,
+            Browse::Library(
+                Query::History {
+                    merged: true,
+                    category: HistoryFilter::Pgc,
+                    ..
+                },
+                _
+            )
+        ));
+        assert!(HistorySource::Cloud.route(&merged) == cloud);
+        let local = HistorySource::Local.route(&merged);
+        assert!(local == Browse::History("电影".into()));
+        assert_eq!(history_heading(&local), "观看记录  ·  电影");
+        assert!(HistorySource::Cloud.route(&local) == with_keyword(section(3), "电影"));
+    }
+
+    #[test]
     fn library_heading_matches_scope_and_secure_storage() {
         assert_eq!(heading(&Browse::History(String::new()), true), "媒体库");
         assert_eq!(
@@ -1635,6 +1832,7 @@ mod tests {
             heading(
                 &Browse::Library(
                     Query::History {
+                        merged: false,
                         category: HistoryFilter::All,
                         keyword: String::new(),
                     },
@@ -1678,18 +1876,25 @@ mod tests {
                         title: format!("内容库视频 {n}"),
                         owner: "作者".into(),
                         owner_id: None,
-                        duration: None,
+                        duration: (n == 2).then(|| std::time::Duration::from_secs(600)),
                         cover: None,
                         views: None,
                         document: None,
                         post: None,
                         published: None,
+                        viewed_at: Some(
+                            (chrono::Local::now() - chrono::Days::new(n - 1)).timestamp(),
+                        ),
                         history_key: Some(app_core::list::HistoryKey {
                             business: "archive".into(),
                             kid: aid,
                         }),
                         danmaku: None,
-                        progress: None,
+                        progress: Some(if n == 1 {
+                            app_core::list::Progress::Completed
+                        } else {
+                            app_core::list::Progress::Elapsed(std::time::Duration::from_secs(65))
+                        }),
                         badge: None,
                     }
                 })
@@ -1708,7 +1913,23 @@ mod tests {
             );
             on_host_event("giligili.testRoute", move |value| {
                 if value.as_str() == Some("cloud_history") {
+                    b.history
+                        .identity
+                        .replace(Some(app_core::accounts::Identity::Saved(NonZeroU64::MIN)));
+                    b.cloud_history.categories.replace(Some((
+                        NonZeroU64::MIN,
+                        vec![
+                            HistoryFilter::All,
+                            HistoryFilter::Pgc,
+                            HistoryFilter::Cheese,
+                        ],
+                    )));
                     b.route.set(section(3));
+                } else if value.as_str() == Some("local_history") {
+                    b.history
+                        .identity
+                        .replace(Some(app_core::accounts::Identity::Guest));
+                    b.route.set(section(0));
                 } else {
                     b.route.set(section(1));
                 }
@@ -1720,6 +1941,7 @@ mod tests {
                 } else {
                     b.phone_workspace()
                 })
+                .child(b.history.dialog(b))
                 .child(dynamic(move || match b.sheet.get()? {
                     Sheet::Library(mode) => Some(untracked(|| page(b, mode))),
                     Sheet::WatchLaterBatch => {
@@ -1787,7 +2009,11 @@ mod tests {
 
             ui.wait_for("id:watch-later-select-all")?;
             ui.press("id:watch-later-select-all")?;
-            ui.wait_for("text:管理所选 (3)")?;
+            ui.wait_for(if is_tablet {
+                "text:管理所选 (3)"
+            } else {
+                "text:已选 3 · 管理"
+            })?;
             ui.press("id:watch-later-batch-actions")?;
             ui.wait_for("text:批量删除")?;
             assert!(ui.shows("复制到收藏夹") && ui.shows("移动到收藏夹"));
@@ -1795,27 +2021,67 @@ mod tests {
             ui.press("id:watch-later-done")?;
 
             ui.send_host_event("giligili.testRoute", json!("cloud_history"))?;
-            ui.wait_for("id:cloud-history-cat-1")?;
+            ui.wait_for("id:history-source")?;
+            assert!(ui.screen().id("id:library-section-0").is_err());
+            assert!(ui.screen().id("id:play-list").is_err());
+            ui.press("id:history-source")?;
+            ui.wait_for("text:记录来源")?;
+            assert!(ui.shows("全部") && ui.shows("本机") && ui.shows("云端"));
+            ui.back()?;
+            ui.wait_for_gone("text:记录来源", std::time::Duration::from_secs(2))?;
             ui.wait_for("id:cloud-history-paused-badge")?;
             assert!(ui.shows("平台记录已暂停"));
 
             if is_tablet {
+                ui.wait_for("id:cloud-history-cat-1")?;
+                assert!(ui.shows("番剧") && ui.shows("课堂"));
                 ui.wait_for("id:cloud-history-toggle-pause")?;
-                ui.press("id:cloud-history-manage")?;
             } else {
+                ui.press("id:history-category")?;
+                ui.wait_for("text:记录分类")?;
+                assert!(ui.shows("番剧") && ui.shows("课堂"));
+                ui.back()?;
+                ui.wait_for_gone("text:记录分类", std::time::Duration::from_secs(2))?;
                 ui.press("id:library-filters")?;
                 ui.wait_for("text:恢复平台观看记录")?;
                 assert!(ui.shows("清空全部云端历史"));
-                ui.press("text:批量选择删除")?;
+                ui.back()?;
+                ui.wait_for_gone("text:恢复平台观看记录", std::time::Duration::from_secs(2))?;
             }
 
+            ui.press("id:cloud-history-manage")?;
             ui.wait_for("id:cloud-history-select-all")?;
+            ui.press("id:cloud-history-select-completed")?;
+            ui.wait_for("text:已选 1 · 删除")?;
             ui.press("id:cloud-history-select-all")?;
-            ui.wait_for("text:删除所选 (3)")?;
+            ui.wait_for("text:已选 3 · 删除")?;
             ui.press("id:cloud-history-delete-selected")?;
             ui.wait_for("text:删除所选 3 条云端观看记录？")?;
             ui.send_host_event("giligili.key", json!("back"))?;
             ui.press("id:cloud-history-done")?;
+            ui.send_host_event("giligili.testRoute", json!("local_history"))?;
+            ui.wait_for("text:仅本机保存")?;
+            assert!(ui.screen().id("id:history-source").is_err());
+            assert!(ui.screen().id("id:history-category").is_err());
+            ui.wait_for("text:今天")?;
+            ui.wait_for("text:昨天")?;
+            ui.wait_for("text:已看完")?;
+            ui.wait_for("text:01:05/10:00")?;
+            assert!(ui.screen().id("id:history-select-0").is_err());
+            ui.press("id:history-layout")?;
+            ui.wait_for("text:更早")?;
+            ui.wait_for("text:已看 01:05")?;
+            ui.press("id:history-edit")?;
+            ui.press("id:history-select-completed")?;
+            ui.wait_for("text:已选 1")?;
+            ui.press("id:history-select-all")?;
+            ui.wait_for("text:已选 3")?;
+            ui.press("id:history-delete-selected")?;
+            ui.wait_for("text:移除所选观看记录？")?;
+            ui.press("id:history-cancel")?;
+            ui.wait_for("text:已选 3")?;
+            ui.press("id:history-done")?;
+            assert!(ui.screen().id("id:history-select-1").is_err());
         }
         Ok(())
     }

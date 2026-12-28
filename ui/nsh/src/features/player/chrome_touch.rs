@@ -173,30 +173,6 @@ impl Player {
                         ))
                 },
             ))
-            .child(dynamic(move || {
-                let PlaybackAccess::Partial { available, total } = self.access.get() else {
-                    return None;
-                };
-                visible().then(|| {
-                    view()
-                        .test_id("partial-source")
-                        .absolute()
-                        .pointer_events(PointerEvents::None)
-                        .top(move || px(if self.is_fullscreen() { 64. } else { 52. }))
-                        .left(px(tokens::space::MD))
-                        .bg(tokens::player::floating_btn_bg())
-                        .border_1()
-                        .border_color(tokens::hairline)
-                        .rounded(px(tokens::radius::XS))
-                        .px(px(tokens::space::SM))
-                        .py(px(tokens::space::XS))
-                        .child(label(
-                            ui_model::format::partial_source(available, total),
-                            13.,
-                            tokens::player::INK,
-                        ))
-                })
-            }))
             .child(self.resume_button())
             .child(dynamic(move || self.hold.indicator()))
             .child(dynamic(move || self.levels.indicator()))
@@ -233,6 +209,18 @@ impl Player {
             self.activate(t);
         };
         let is_full = move || self.is_fullscreen();
+        let inset = move |left| {
+            let insets = ctx.get().playback_hud_insets();
+            px(if !is_full() {
+                tokens::space::SM
+            } else if left {
+                insets.left
+            } else {
+                insets.right
+            })
+        };
+        let left = move || inset(true);
+        let right = move || inset(false);
 
         view()
             .absolute()
@@ -259,20 +247,8 @@ impl Player {
             }))
             .child(
                 hud_bar_container(ctx, false)
-                    .pl(move || {
-                        px(if is_full() {
-                            ctx.get().playback_hud_insets().left
-                        } else {
-                            tokens::space::SM
-                        })
-                    })
-                    .pr(move || {
-                        px(if is_full() {
-                            ctx.get().playback_hud_insets().right
-                        } else {
-                            tokens::space::SM
-                        })
-                    })
+                    .pl(left)
+                    .pr(right)
                     // Fullscreen: Exit Fullscreen + Title
                     .child(when(is_full, move || {
                         view()
@@ -439,5 +415,33 @@ impl Player {
                         },
                     )),
             )
+            .child(dynamic(move || {
+                let PlaybackAccess::Partial { available, total } = self.access.get() else {
+                    return None;
+                };
+                Some(
+                    view()
+                        .pointer_events(PointerEvents::None)
+                        .items_start()
+                        .pl(left)
+                        .pr(right)
+                        .child(
+                            view()
+                                .test_id("partial-source")
+                                .max_w_full()
+                                .bg(tokens::player::floating_btn_bg())
+                                .border_1()
+                                .border_color(tokens::hairline)
+                                .rounded(px(tokens::radius::XS))
+                                .px(px(tokens::space::SM))
+                                .py(px(tokens::space::XS))
+                                .child(label(
+                                    ui_model::format::partial_source(available, total),
+                                    13.,
+                                    tokens::player::INK,
+                                )),
+                        ),
+                )
+            }))
     }
 }

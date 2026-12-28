@@ -1093,16 +1093,16 @@ impl Panel {
     }
 
     fn note_editor_choice_for_video(
-        tablet: bool,
+        supported: bool,
         is_upload: bool,
         video: &app_core::VideoDetail,
     ) -> Option<(Choice, String)> {
-        notes::editor_url_for_video(tablet, is_upload, video)
+        notes::editor_url_for_video(supported, is_upload, video)
             .map(|url| (Choice::new("新建/编辑笔记", "在浏览器打开", false), url))
     }
 
-    fn note_editor_choice(tablet: bool, detail: &Detail) -> Option<(Choice, String)> {
-        Self::note_editor_choice_for_video(tablet, detail.is_upload(), &detail.video)
+    fn note_editor_choice(supported: bool, detail: &Detail) -> Option<(Choice, String)> {
+        Self::note_editor_choice_for_video(supported, detail.is_upload(), &detail.video)
     }
 
     fn video_menu(self, d: Details) {
@@ -1121,7 +1121,7 @@ impl Panel {
             items.push((Choice::new("查看笔记", "", false), Action::Notes));
         }
         if let Some((choice, url)) =
-            Self::note_editor_choice(d.shell.policy_untracked().is_tablet(), &d.data.get())
+            Self::note_editor_choice(!d.shell.policy_untracked().is_tv(), &d.data.get())
         {
             items.push((choice, Action::Web(url)));
         }
@@ -2177,7 +2177,7 @@ mod tests {
     }
 
     #[test]
-    fn detail_note_editor_menu_choice_only_appears_on_tablet_uploads() {
+    fn detail_note_editor_menu_choice_only_appears_on_supported_uploads() {
         let video = app_core::VideoDetail {
             bvid: app_core::links::Bvid::parse("BV17x411w7KC").unwrap(),
             aid: std::num::NonZeroU64::new(42),

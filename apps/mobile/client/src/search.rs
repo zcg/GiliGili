@@ -217,6 +217,7 @@ fn card(item: SearchItem) -> Option<Card> {
         published,
         owner_id: item.uid,
         danmaku: None,
+        viewed_at: None,
         history_key: None,
         progress: None,
     })

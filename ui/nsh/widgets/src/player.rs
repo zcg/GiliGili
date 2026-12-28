@@ -58,7 +58,7 @@ fn hud_target(
     active: impl Fn() -> bool + Copy + 'static,
     on_press: impl Fn() + 'static,
 ) -> View {
-    let size = move || px(ctx.get().controls().scale.button.max(44.));
+    let size = move || px(tokens::MIN_TOUCH_TARGET.max(ctx.get().controls().scale.button));
     focus_ring_only(
         view()
             .min_w(size)
@@ -92,7 +92,7 @@ pub fn floating_icon_button(
     active: impl Fn() -> bool + Copy + 'static,
     on_press: impl Fn() + 'static,
 ) -> View {
-    let size = move || px(ctx.get().controls().scale.button.max(44.));
+    let size = move || px(tokens::MIN_TOUCH_TARGET.max(ctx.get().controls().scale.button));
     view()
         .size(size)
         .flex_none()
@@ -102,7 +102,13 @@ pub fn floating_icon_button(
         .bg(floating_btn_bg())
         .hover(|s| s.bg(rgb(0x292e34).opacity(0.86)))
         .active(|s| s.bg(rgb(PRESSED)))
-        .border_1()
+        .border(move || {
+            px(if shows_focus(ctx.get(), focused()) {
+                focus_border_width(ctx.get())
+            } else {
+                1.
+            })
+        })
         .border_color(move || {
             if shows_focus(ctx.get(), focused()) {
                 tokens::FOCUS_RING.rgba()
@@ -286,7 +292,9 @@ pub fn status_overlay(
         view()
             .role(AccessibilityRole::Button)
             .label(caption)
-            .h(move || px(ctx.get().controls().scale.pill_height))
+            .test_id("player-status-action")
+            .h(move || px(tokens::MIN_TOUCH_TARGET.max(ctx.get().controls().scale.pill_height)))
+            .flex_none()
             .px(px(tokens::space::XL))
             .rounded(px(tokens::radius::SM))
             .bg(move || tokens::PLAYER_ACCENT.rgba().opacity(0.13))
@@ -300,7 +308,7 @@ pub fn status_overlay(
             .border_color(tokens::FOCUS_RING)
             .items_center()
             .justify_center()
-            .hover(|s| s.bg(tokens::RAISED))
+            .hover(|s| s.bg(rgb(HOVER)))
             .active(|s| s.opacity(0.75))
             .on_press(move || callback())
             .child(
@@ -524,6 +532,13 @@ pub fn tools_body(
     on_select: impl Fn(usize) + Copy + 'static,
 ) -> impl IntoElement {
     let compact = ctx.get_untracked().controls().layout != DeviceLayout::Tv;
+    let row_height = move || {
+        px(if anchored {
+            tokens::MIN_TOUCH_TARGET
+        } else {
+            ctx.get().controls().sheet_row_height
+        })
+    };
     let show_quick = move || {
         touch()
             && presentation() == SheetPresentation::BottomSheet
@@ -549,7 +564,7 @@ pub fn tools_body(
                         .flex_col()
                         .items_center()
                         .justify_center()
-                        .gap(px(4.))
+                        .gap(px(tokens::space::XS))
                         .py(px(tokens::space::MD))
                         .px(px(tokens::space::XS))
                         .rounded(px(tokens::radius::LG))
@@ -559,12 +574,18 @@ pub fn tools_body(
                             tokens::RAISED.rgba()
                         })
                         .opacity(if enabled { 1. } else { 0.45 })
-                        .hover(|s| s.bg(tokens::HOVER))
-                        .active(|s| s.opacity(0.75))
+                        .disabled(!enabled)
                         .role(AccessibilityRole::Button)
                         .label(label_text.clone())
-                        .accessibility_state(move || selection(active))
-                        .when(enabled, move |v| v.on_press(move || on_quick_action(index)))
+                        .accessibility_state(move || AccessibilityState {
+                            disabled: !enabled,
+                            ..selection(active)
+                        })
+                        .when(enabled, move |v| {
+                            v.hover(|s| s.bg(tokens::HOVER))
+                                .active(|s| s.opacity(0.75))
+                                .on_press(move || on_quick_action(index))
+                        })
                         .child(dynamic(move || {
                             let icon_size = ctx.get().controls().scale.icon * 0.9;
                             icon(tile.icon, icon_size, move || {
@@ -573,6 +594,7 @@ pub fn tools_body(
                         }))
                         .children(value_text.map(|value| {
                             text(value)
+                                .max_w_full()
                                 .text_size(move || px(ctx.get().controls().typography.badge))
                                 .text_color(if active { tokens::ACCENT } else { tokens::INK })
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -580,6 +602,7 @@ pub fn tools_body(
                         }))
                         .child(
                             text(label_text)
+                                .max_w_full()
                                 .text_size(move || px(ctx.get().controls().typography.badge))
                                 .text_color(if active {
                                     tokens::ACCENT
@@ -693,7 +716,10 @@ pub fn tools_body(
                                     .flex_col()
                                     .child(
                                         row.when(compact, |v| {
-                                            v.h(px(36.)).min_h(|| px(36.)).px(px(6.)).gap(px(6.))
+                                            v.h(row_height)
+                                                .min_h(row_height)
+                                                .px(px(tokens::space::SM))
+                                                .gap(px(tokens::space::SM))
                                         })
                                         .element_ref(&target),
                                     )

@@ -15,7 +15,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    LocalHistory, MainView,
+    MainView,
     ui::{ConfirmAction, confirm},
 };
 
@@ -83,27 +83,6 @@ impl MainView {
         }
         window.push_notification("账号已切换，请重新打开卡片菜单。", cx);
         false
-    }
-
-    pub(super) fn hide_creator(
-        &mut self,
-        uid: NonZeroU64,
-        name: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let result = cx
-            .global::<LocalHistory>()
-            .store()
-            .and_then(|store| store.block_author(uid, name).map_err(|error| error.to_string()));
-        match result {
-            Ok(()) => {
-                self.refresh_local_blocks(cx);
-                window.push_notification(format!("已在本地屏蔽 {name}"), cx);
-            }
-            Err(error) => window.push_notification(error, cx),
-        }
-        cx.notify();
     }
 
     pub(super) fn confirm_creator_block(

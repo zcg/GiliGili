@@ -193,7 +193,12 @@ impl Chrome {
             ),
             Experience::Phone => (
                 PHONE_TABS.to_vec(),
-                vec![Primary::Home, Primary::Social, Primary::Mine],
+                vec![
+                    Primary::Home,
+                    Primary::Social,
+                    Primary::Mine,
+                    Primary::Search,
+                ],
             ),
         };
         let desktop = experience != Experience::Phone;
@@ -248,7 +253,7 @@ impl Chrome {
     }
 
     pub(super) fn focus(&self, ctx: crate::policy::UiContext, item: Primary) -> Focus {
-        if item == Primary::Search {
+        if item == Primary::Search && !self.primary.contains(&item) {
             return Focus::Tool(SEARCH_TOOL);
         }
         let item = primary(ctx, item);
@@ -523,7 +528,7 @@ impl Browser {
                 self.go(route)
             }
             Primary::Search => self.search.set(true),
-            Primary::History => self.go(Browse::History(String::new())),
+            Primary::History => self.history_page(),
             Primary::Live if self.shell.family == UiFamily::LargeScreen => {
                 if !matches!(self.route.get_untracked(), Browse::Live(..)) {
                     let tablet = self.shell.policy_untracked().is_tablet();
@@ -566,7 +571,7 @@ impl Browser {
 
     pub(super) fn browse_rail(self) -> impl IntoElement {
         self.workspace_rail(RailOwner::Browse, move || {
-            self.search.get() || self.page_open() || self.detail.is_open()
+            (self.shell.tv && self.search.get()) || self.page_open() || self.detail.is_open()
         })
     }
 
@@ -691,12 +696,19 @@ impl Browser {
             .iter()
             .copied()
             .map(|value| {
-                let (glyph, id) =
-                    if value == Primary::Mine && self.shell.family == UiFamily::LargeScreen {
-                        (PROFILE, "rail-account")
-                    } else {
-                        rail_icon(value)
-                    };
+                let (glyph, id) = if value == Primary::Search
+                    && self.shell.family == UiFamily::Phone
+                    && self.route.with(|r| {
+                        Tab::of(r).is_some()
+                            || social::phone_index(r).is_some()
+                            || matches!(r, Browse::Mine)
+                    }) {
+                    (SEARCH, "search-open")
+                } else if value == Primary::Mine && self.shell.family == UiFamily::LargeScreen {
+                    (PROFILE, "rail-account")
+                } else {
+                    rail_icon(value)
+                };
                 let label = if horizontal || self.shell.family == UiFamily::LargeScreen {
                     short_label(value)
                 } else {
@@ -914,7 +926,7 @@ mod tests {
     }
 
     #[test]
-    fn handheld_navigation_keeps_three_entries_and_respects_configured_home() {
+    fn handheld_navigation_keeps_search_after_mine_and_respects_configured_home() {
         let mut prefs = Navigation {
             home_start: Home::Popular,
             ..Default::default()
@@ -945,7 +957,15 @@ mod tests {
             nav.primary_tab(Tab::Feed(Home::Ranking)),
             Tab::Feed(Home::Popular)
         );
-        assert_eq!(nav.primary, [Primary::Home, Primary::Social, Primary::Mine]);
+        assert_eq!(
+            nav.primary,
+            [
+                Primary::Home,
+                Primary::Social,
+                Primary::Mine,
+                Primary::Search
+            ]
+        );
         for policy in [
             ctx(DeviceKind::Handheld, 412., 915., Some(412.)),
             ctx(DeviceKind::Handheld, 915., 412., Some(412.)),
@@ -956,7 +976,10 @@ mod tests {
                 Focus::Rail(Primary::Mine)
             );
             assert_eq!(nav.focus(policy, Primary::Live), Focus::Rail(Primary::Home));
-            assert_eq!(nav.focus(policy, Primary::Search), Focus::Tool(SEARCH_TOOL));
+            assert_eq!(
+                nav.focus(policy, Primary::Search),
+                Focus::Rail(Primary::Search)
+            );
             assert_eq!(
                 nav.adjacent(Focus::Rail(Primary::Social), true),
                 Focus::Rail(Primary::Mine)

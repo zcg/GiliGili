@@ -18,7 +18,8 @@ impl Identity {
         let white = rgb(crate::player::INK);
         let badge = |s: String, color| {
             view()
-                .rounded(px(4.))
+                .flex_none()
+                .rounded(px(tokens::radius::XS))
                 .bg(rgb(0).opacity(0.46))
                 .px(px(4.))
                 .child(
@@ -50,8 +51,8 @@ impl Identity {
                                 text(self.name.clone())
                                     .min_w_0()
                                     .flex_shrink(1.)
-                                    .text_size(px(17.))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(px(18.))
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .number_of_lines(1)
                                     .text_color(white)
                                     .test_id("creator-name"),
@@ -69,7 +70,7 @@ impl Identity {
 fn backdrop(url: Option<String>, deep_scrim: bool) -> View {
     view()
         .w_full()
-        .rounded(px(tokens::radius::MD))
+        .rounded(px(tokens::radius::SM))
         .overflow_hidden()
         .bg(rgb(0x242631))
         .min_h(px(150.))
@@ -103,7 +104,7 @@ fn profile(narrow: bool, identity: View, actions: Option<View>) -> View {
     let has_actions = actions.is_some();
     view()
         .w_full()
-        .px(px(16.))
+        .px(px(if narrow { 12. } else { 16. }))
         .pb(px(12.))
         .when(has_actions, |v| v.gap(px(if narrow { 4. } else { 8. })))
         .when(!narrow, |v| v.flex_row().items_center())

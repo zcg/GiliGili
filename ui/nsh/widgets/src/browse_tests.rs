@@ -180,3 +180,71 @@ fn profile_distinguishes_missing_counts_from_zero() {
         "0 粉丝   ·   15 获赞   ·   签名"
     );
 }
+
+#[component]
+fn GridLoading() -> impl IntoElement {
+    let index = std::cell::Cell::new(0);
+    let grid = browse::Grid {
+        columns: 2,
+        estimated_height: 160.,
+        margin: 10.,
+        gap: 10.,
+        row_gap: 14.,
+    };
+    let count = signal(0);
+    let loading = grid.skeleton(430., || {
+        let i = index.get();
+        index.set(i + 1);
+        view()
+            .flex_1()
+            .h(px(grid.estimated_height))
+            .test_id(&format!("tile-{i}"))
+    });
+    view().size_full().child(
+        browse::grid(
+            element_ref(),
+            move || grid,
+            move || count.get(),
+            |i| i,
+            move |at| {
+                view()
+                    .w_full()
+                    .h(px(grid.estimated_height))
+                    .bind_test_id(move || format!("card-{}", at.index()))
+            },
+        )
+        .content_padding_y(px(12.))
+        .header(
+            view()
+                .h(px(32.))
+                .test_id("header")
+                .on_press(move || count.set(6)),
+        )
+        .empty(loading),
+    )
+}
+
+#[test]
+fn loading_cards_follow_grid_insets_gaps_and_partial_visible_rows() -> Result<(), &'static str> {
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(360.), px(430.)));
+    core.mount_root(&Root::of::<GridLoading>());
+    let batch = core.commit().ok_or("no frame")?;
+    let tile = |id| core.measure(node(&batch, id)?);
+    let first = tile("tile-0").ok_or("missing first tile")?;
+    let second = tile("tile-1").ok_or("missing second tile")?;
+    let last = tile("tile-4").ok_or("missing final row")?;
+    assert_eq!(first.frame.size, Size::new(px(165.), px(160.)));
+    assert_eq!(first.page, point(px(10.), px(58.)));
+    assert_eq!(second.page, point(px(185.), px(58.)));
+    assert_eq!(last.page.y, px(406.));
+    assert!(tile("tile-6").is_none());
+    let loaded = crate::test_support::press(&mut core, &batch, "header")?;
+    for (id, placeholder) in [("card-0", first), ("card-1", second), ("card-4", last)] {
+        let card = core
+            .measure(node(&loaded, id).ok_or("missing card")?)
+            .ok_or("unplaced card")?;
+        assert_eq!(card.page, placeholder.page);
+        assert_eq!(card.frame.size, placeholder.frame.size);
+    }
+    Ok(())
+}

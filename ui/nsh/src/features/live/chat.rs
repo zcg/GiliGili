@@ -3,6 +3,7 @@ use std::{sync::Arc, time::SystemTime};
 use mobile_client::live_chat::{self, Highlight, Row, Status as Connection};
 
 use super::*;
+use crate::kit::controls::{ButtonVariant, button, sized_icon_button};
 use crate::kit::focus::{focus_border_width, shows_focus};
 use crate::kit::sheet::{SheetConfig, adaptive_sheet};
 use crate::policy::UiContext;
@@ -981,22 +982,6 @@ impl Chat {
                 }
             }
         };
-        let medal_label = move || {
-            self.interactions.medals.with(|state| {
-                state
-                    .wearing()
-                    .map(|m| format!("{} Lv.{}", m.name, m.level))
-                    .unwrap_or_else(|| "勋章".to_owned())
-            })
-        };
-        let shield_label = move || {
-            let count = self.interactions.shields.with(|s| s.count());
-            if count > 0 {
-                format!("屏蔽 · {count}")
-            } else {
-                "屏蔽".to_owned()
-            }
-        };
         view()
             .test_id("live-interaction-bar")
             .w_full()
@@ -1007,53 +992,62 @@ impl Chat {
             .px(px(tokens::space::SM))
             .pb(px(tokens::space::XS))
             .child(
-                crate::kit::controls::pill_button(
+                button(
                     ctx,
                     Some(THUMB),
                     like_label,
+                    ButtonVariant::Subtle,
                     || false,
                     move || self.interactions.like_confirmed.get().is_some(),
+                    || true,
                     move || {
                         r.shell.note_touch_input();
-                        self.interactions.tap_like(r);
+                        r.run_more_action(MoreAction::Like);
                     },
                 )
+                .h(|| px(36.))
+                .px(|| px(4.))
+                .gap(px(4.))
+                .flex_1()
+                .min_w_0()
                 .test_id("live-like"),
             )
             .child(
-                crate::kit::controls::pill_button(
+                sized_icon_button(
                     ctx,
-                    Some(STAR),
-                    medal_label,
+                    STAR,
+                    "粉丝勋章",
+                    36.,
                     || false,
                     move || self.interactions.medals.with(|s| s.wearing().is_some()),
                     move || {
                         r.shell.note_touch_input();
-                        self.interactions.open_medals(r);
+                        r.run_more_action(MoreAction::Medals);
                     },
                 )
                 .test_id("live-medals-open"),
             )
             .child(
-                crate::kit::controls::pill_button(
+                sized_icon_button(
                     ctx,
-                    Some(SHIELD),
-                    shield_label,
+                    SHIELD,
+                    "屏蔽直播消息",
+                    36.,
                     || false,
                     move || !self.interactions.shields.with(|s| s.is_empty()),
                     move || {
                         r.shell.note_touch_input();
-                        self.interactions.shield_focus.set(0);
-                        r.set_overlay(LiveOverlay::Shields);
+                        r.run_more_action(MoreAction::Shields);
                     },
                 )
                 .test_id("live-shields-open"),
             )
             .children((!r.shell.tv && r.shell.secure_storage).then(|| {
-                crate::kit::controls::pill_button(
+                sized_icon_button(
                     ctx,
-                    Some(SHARE),
+                    SHARE,
                     "私信分享",
+                    36.,
                     || false,
                     || false,
                     move || {
@@ -1063,12 +1057,38 @@ impl Chat {
                 )
                 .test_id("live-share-dm")
             }))
+            .child(
+                button(
+                    ctx,
+                    Some(SOUND),
+                    move || {
+                        if r.audio_only.get() {
+                            "恢复画面"
+                        } else {
+                            "仅听"
+                        }
+                    },
+                    ButtonVariant::Subtle,
+                    || false,
+                    move || r.audio_only.get(),
+                    || true,
+                    move || {
+                        r.shell.note_touch_input();
+                        r.run_more_action(MoreAction::AudioOnly);
+                    },
+                )
+                .h(|| px(36.))
+                .px(|| px(4.))
+                .gap(px(4.))
+                .test_id("live-listen"),
+            )
     }
 }
 
 fn message(row: &Row) -> widgets::Message {
     widgets::Message {
         key: row.key,
+        sender: row.sender,
         author: row.author.clone(),
         medal: row.medal.clone(),
         parts: row

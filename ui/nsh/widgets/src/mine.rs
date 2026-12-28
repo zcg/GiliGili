@@ -103,174 +103,126 @@ pub fn header(
     button: impl Fn(Entry, View, &'static str) -> View + Copy + 'static,
 ) -> impl IntoElement {
     let signed_in = move || user.with(|profile| profile.id.is_some());
-    dynamic(move || {
-        let guest = secure && !signed_in();
-        let bar = view()
-            .w_full()
-            .h(px(if guest { 50. } else { 68. }))
-            .flex_row()
-            .items_center()
-            .px(px(8.))
-            .child(if secure && !guest {
-                button(
-                    Account,
-                    view()
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(64.))
-                        .flex_row()
-                        .items_center()
-                        .px(px(4.))
-                        .gap(px(8.))
-                        .child(dynamic(move || {
-                            UserCard::avatar(user.get().avatar, 42.).into_element()
-                        }))
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(3.))
-                                .child(
-                                    label(
-                                        move || {
-                                            user.with(|profile| {
-                                                if profile.name.is_empty() {
-                                                    "账号".into()
-                                                } else {
-                                                    profile.name.clone()
-                                                }
-                                            })
-                                        },
-                                        16.,
-                                        tokens::INK,
-                                    )
-                                    .font_weight(FontWeight::MEDIUM),
+    view()
+        .w_full()
+        .flex_none()
+        .bg(tokens::CHROME)
+        .border_b_1()
+        .border_color(tokens::hairline)
+        .h(px(61.))
+        .flex_row()
+        .items_center()
+        .px(px(8.))
+        .child(if secure {
+            button(
+                Account,
+                view()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(60.))
+                    .flex_row()
+                    .items_center()
+                    .px(px(4.))
+                    .gap(px(8.))
+                    .child(dynamic(move || {
+                        UserCard::avatar(user.get().avatar, 38.).into_element()
+                    }))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                label(
+                                    move || {
+                                        user.with(|profile| match profile.name.as_str() {
+                                            "登录" if profile.id.is_none() => {
+                                                "登录哔哩哔哩".to_owned()
+                                            }
+                                            "" => "账号".to_owned(),
+                                            name => name.to_owned(),
+                                        })
+                                    },
+                                    14.,
+                                    PRIMARY,
                                 )
-                                .child(when(signed_in, move || {
-                                    label(
-                                        move || {
-                                            user.with(|profile| {
-                                                profile.level.map_or_else(
-                                                    || "切换账号".to_owned(),
-                                                    |level| format!("LV{level}  ·  切换账号"),
-                                                )
-                                            })
-                                        },
-                                        11.,
-                                        MUTED,
-                                    )
-                                })),
-                        ),
-                    "登录或管理账号",
-                )
-            } else {
-                view().flex_1()
-            })
-            .child(when(signed_in, move || {
-                button(
-                    Space,
-                    view()
-                        .min_w(px(44.))
-                        .h(px(44.))
-                        .items_center()
-                        .justify_center()
-                        .child(label("空间", 13., MUTED)),
-                    "个人空间",
-                )
-            }))
-            .child(secure.then(|| {
-                button(
-                    Favorites,
-                    view()
-                        .size(px(44.))
-                        .items_center()
-                        .justify_center()
-                        .child(icon(SAVE, 20., || PRIMARY.rgba())),
-                    "收藏夹",
-                )
-            }))
-            .child(button(
-                Messages,
+                                .font_weight(FontWeight::MEDIUM),
+                            )
+                            .child(label(
+                                move || {
+                                    user.with(|profile| {
+                                        if profile.id.is_none() {
+                                            "同步进度与收藏".to_owned()
+                                        } else {
+                                            profile.level.map_or_else(
+                                                || "切换账号".to_owned(),
+                                                |level| format!("LV{level}  ·  切换账号"),
+                                            )
+                                        }
+                                    })
+                                },
+                                11.,
+                                MUTED,
+                            )),
+                    ),
+                "登录或管理账号",
+            )
+        } else {
+            view().flex_1()
+        })
+        .child(when(signed_in, move || {
+            button(
+                Space,
+                view()
+                    .min_w(px(44.))
+                    .h(px(44.))
+                    .items_center()
+                    .justify_center()
+                    .child(label("空间", 13., MUTED)),
+                "个人空间",
+            )
+        }))
+        .child(secure.then(|| {
+            button(
+                Favorites,
                 view()
                     .size(px(44.))
                     .items_center()
                     .justify_center()
-                    .child(icon(BELL, 20., || PRIMARY.rgba()))
-                    .child(when(
-                        move || unread.get() > 0,
-                        || {
-                            view()
-                                .absolute()
-                                .top(px(9.))
-                                .right(px(9.))
-                                .size(px(6.))
-                                .rounded(px(3.))
-                                .bg(tokens::ACCENT)
-                        },
-                    )),
-                "消息",
-            ))
-            .child(button(
-                Settings,
-                view()
-                    .size(px(44.))
-                    .items_center()
-                    .justify_center()
-                    .child(icon(SETTINGS, 20., || PRIMARY.rgba())),
-                "设置",
-            ));
-        let mut root = view().w_full().child(bar);
-        if guest {
-            root = root.child(
-                view().px(px(14.)).pb(px(12.)).child(
-                    view()
-                        .bg(tokens::SURFACE)
-                        .rounded(px(9.))
-                        .border_1()
-                        .border_color(tokens::hairline)
-                        .child(button(
-                            Account,
-                            view()
-                                .w_full()
-                                .min_h(px(76.))
-                                .p(px(12.))
-                                .flex_row()
-                                .items_center()
-                                .gap(px(9.))
-                                .child(UserCard::avatar(None, 38.))
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap(px(4.))
-                                        .child(
-                                            label("登录哔哩哔哩", 16., PRIMARY)
-                                                .font_weight(FontWeight::MEDIUM),
-                                        )
-                                        .child(
-                                            text("同步观看进度、稍后再看与收藏")
-                                                .text_size(px(12.))
-                                                .text_color(MUTED)
-                                                .number_of_lines(2),
-                                        ),
-                                )
-                                .child(
-                                    view()
-                                        .px(px(14.))
-                                        .h(px(32.))
-                                        .justify_center()
-                                        .rounded(px(6.))
-                                        .bg(ACCENT)
-                                        .child(label("登录", 14., tokens::ON_ACCENT)),
-                                ),
-                            "登录哔哩哔哩",
-                        )),
-                ),
-            );
-        }
-        root
-    })
-    .into_element()
+                    .child(icon(SAVE, 20., || PRIMARY.rgba())),
+                "收藏夹",
+            )
+        }))
+        .child(button(
+            Messages,
+            view()
+                .size(px(44.))
+                .items_center()
+                .justify_center()
+                .child(icon(BELL, 20., || PRIMARY.rgba()))
+                .child(when(
+                    move || unread.get() > 0,
+                    || {
+                        view()
+                            .absolute()
+                            .top(px(9.))
+                            .right(px(9.))
+                            .size(px(6.))
+                            .rounded(px(3.))
+                            .bg(tokens::ACCENT)
+                    },
+                )),
+            "消息",
+        ))
+        .child(button(
+            Settings,
+            view()
+                .size(px(44.))
+                .items_center()
+                .justify_center()
+                .child(icon(SETTINGS, 20., || PRIMARY.rgba())),
+            "设置",
+        ))
 }
 
 pub fn account_strip(

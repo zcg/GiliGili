@@ -13,6 +13,81 @@ pub(super) enum Item {
 }
 
 impl Player {
+    pub(in crate::features) fn can_browse_audio(self) -> bool {
+        !self.shell.tv
+            && (self.offline == Some(Kind::Audio)
+                || self.shell.online_audio && self.choices().is_some_and(Choices::audio_only))
+    }
+
+    pub(in crate::features) fn audio_key(self, key: &str) {
+        if matches!(key, "play" | "toggle")
+            && self.session.with_untracked(SessionState::error) == Some(PlaybackError::NeedsVideo)
+        {
+            return;
+        }
+        self.key(key);
+    }
+
+    pub(in crate::features) fn audio_controls(self) -> impl IntoElement {
+        let state = computed(move || {
+            self.session.with(|state| match state.error() {
+                Some(PlaybackError::NeedsVideo) => None,
+                Some(_) => Some((REFRESH, "重试音频", "play")),
+                None if matches!(
+                    state,
+                    SessionState::CheckingResume { .. } | SessionState::Idle
+                ) =>
+                {
+                    None
+                }
+                None if state.is_playing() || state.is_requested() => {
+                    Some((PAUSE, "暂停", "pause"))
+                }
+                None => Some((PLAY, "继续播放", "play")),
+            })
+        });
+        dynamic(move || {
+            let (icon, label, key) = state.get()?;
+            Some(
+                kit::controls::icon_button(
+                    self.shell.ui_ctx,
+                    icon,
+                    label,
+                    || false,
+                    || false,
+                    move || self.audio_key(key),
+                )
+                .test_id("audio-strip-toggle"),
+            )
+        })
+    }
+
+    pub(in crate::features) fn audio_time(self) -> String {
+        self.session.with(|state| match state.error() {
+            Some(PlaybackError::NeedsVideo) => "本集没有独立音轨".into(),
+            Some(_) => "音频加载失败".into(),
+            None if state.duration_ms() == 0 => "正在加载音频…".into(),
+            None => format!(
+                "{} / {}",
+                clock(state.position_ms() / 1000),
+                clock(state.duration_ms() / 1000)
+            ),
+        })
+    }
+
+    pub(in crate::features) fn audio_poster(self, width: u16) -> Option<ImageSrc> {
+        let detail = self.detail.get();
+        if let Some(download) = detail.local() {
+            download
+                .cover
+                .as_ref()
+                .map(|cover| ImageSrc::from(cover.uri().to_owned()))
+        } else {
+            mobile_client::catalog::thumbnail(detail.video.cover.as_deref(), width)
+                .map(ImageSrc::from)
+        }
+    }
+
     pub(super) fn can_listen(self) -> bool {
         self.shell.online_audio && self.with_catalog(|c| c.is_some_and(Playback::can_listen))
     }
@@ -168,15 +243,7 @@ impl Player {
         let tv = self.shell.tv;
         let detail = self.detail.get();
         let local = detail.local();
-        let poster = if let Some(download) = local {
-            download
-                .cover
-                .as_ref()
-                .map(|cover| ImageSrc::from(cover.uri().to_owned()))
-        } else {
-            mobile_client::catalog::thumbnail(detail.video.cover.as_deref(), 640)
-                .map(ImageSrc::from)
-        };
+        let poster = self.audio_poster(640);
         let title = if local.is_some() {
             "离线音频"
         } else {

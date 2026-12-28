@@ -8,7 +8,7 @@ use app_core::{
     Application, RequestError,
     accounts::Purpose,
     favorites::Folder,
-    links::{CommentAnchor, LinkTarget, SpaceLink, VideoId, VideoLink},
+    links::{CommentAnchor, LinkTarget, VideoId, VideoLink},
     video::{VideoAccount, VideoTarget},
 };
 use gpui_kit::{
@@ -33,7 +33,7 @@ use ui_core::{
     network::{Priority, ReadExecutor, ReadTask},
 };
 
-use crate::ui::{self, feedback::Feedback, page::RowActions};
+use crate::ui::{self, feedback::Feedback, icons::menu_icon, page::RowActions};
 
 use super::{CoverActivation, VideoCover};
 
@@ -214,7 +214,8 @@ impl CardMenu {
             Some(LinkTarget::Page(url) | LinkTarget::Short(url)) => Some(url.to_string()),
             _ => None,
         };
-        let content = link.is_some() || video.is_some();
+        let is_video = video.is_some();
+        let content = link.is_some() || is_video;
         if !content && remove.is_none() {
             return None;
         }
@@ -227,7 +228,11 @@ impl CardMenu {
                     if content {
                         menu = menu.separator();
                     }
-                    menu = menu.item(remove.item());
+                    menu = menu.item(
+                        remove
+                            .item()
+                            .when(is_video, |item| item.icon(menu_icon(IconName::Trash))),
+                    );
                 }
                 menu
             })
@@ -329,6 +334,26 @@ impl RenderOnce for BoundCard {
     }
 }
 
+pub struct VideoFilterMenu(
+    pub fn(VideoFilter, PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu,
+);
+
+impl gpui_kit::Global for VideoFilterMenu {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CardContext {
+    Single,
+    Search,
+    Feed,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct VideoFilter {
+    pub id: VideoId,
+    pub title: String,
+    pub creator: Option<VideoCreator>,
+}
+
 #[derive(Clone)]
 pub struct VideoCardMenu {
     link: VideoLink,
@@ -337,6 +362,8 @@ pub struct VideoCardMenu {
     open_window: Option<Rc<PlayCard>>,
     aid: Option<NonZeroU64>,
     in_watch_later: bool,
+    context: CardContext,
+    title: String,
     favorite: Rc<RefCell<Option<WeakEntity<Feedback>>>>,
     creator: Option<VideoCreator>,
     cover: Option<VideoCover>,
@@ -357,6 +384,8 @@ impl VideoCardMenu {
             open_window: None,
             aid: None,
             in_watch_later: false,
+            context: CardContext::Single,
+            title: title.to_owned(),
             favorite: Rc::default(),
             creator,
             cover,
@@ -429,7 +458,25 @@ impl VideoCardMenu {
 
     fn quick_look_item(&self, menu: PopupMenu, cx: &mut App) -> PopupMenu {
         match self.quick_look_cover(cx) {
-            Some(cover) => menu.menu("视频速览与封面", Box::new(CoverActivation::Open(cover))),
+            Some(cover) if self.context != CardContext::Single => menu.item(
+                PopupMenuItem::element(|_, _| {
+                    div()
+                        .flex()
+                        .flex_1()
+                        .justify_between()
+                        .gap_4()
+                        .child("速览")
+                        .child(div().text_xs().opacity(0.65).child("Space"))
+                })
+                .icon(menu_icon(IconName::Eye))
+                .accessibility_label("速览")
+                .action(Box::new(CoverActivation::Open(cover))),
+            ),
+            Some(cover) => menu.menu_with_icon(
+                "速览",
+                menu_icon(IconName::Eye),
+                Box::new(CoverActivation::Open(cover)),
+            ),
             None => menu,
         }
     }
@@ -463,6 +510,16 @@ impl VideoCardMenu {
 
     pub fn later(&self, cx: &App) -> LaterAction {
         LaterAction::new(&self.link.id, self.aid, cx)
+    }
+
+    pub fn in_feed(mut self) -> Self {
+        self.context = CardContext::Feed;
+        self
+    }
+
+    pub fn in_search(mut self) -> Self {
+        self.context = CardContext::Search;
+        self
     }
 
     pub fn in_watch_later(mut self) -> Self {
@@ -535,34 +592,63 @@ impl VideoCardMenu {
     }
 
     fn items(&self, menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>) -> PopupMenu {
+        let menu = menu.item(self.window_opener().item().icon(menu_icon(IconName::ExternalLink)));
         let menu = if let Some(play) = &self.play {
             let play = play.clone();
-            menu.item(PopupMenuItem::new("播放").on_click(move |event, window, cx| {
-                play(event, window, cx);
-            }))
+            let (label, icon) = if self.context != CardContext::Single
+                && self.anchor.is_none()
+                && cx.global::<ui_core::services::LocalHistory>().advances_playlist()
+            {
+                ("顺序播放", IconName::ListVideo)
+            } else {
+                ("播放", IconName::CirclePlay)
+            };
+            menu.item(PopupMenuItem::new(label).icon(menu_icon(icon)).on_click(
+                move |event, window, cx| {
+                    play(event, window, cx);
+                },
+            ))
         } else {
-            menu.menu("播放", Box::new(VideoCardAction::Play(self.link.clone(), self.anchor)))
+            menu.menu_with_icon(
+                "播放",
+                menu_icon(IconName::CirclePlay),
+                Box::new(VideoCardAction::Play(self.link.clone(), self.anchor)),
+            )
         };
-        let mut menu = self
-            .quick_look_item(menu.item(self.window_opener().item()), cx)
-            .separator();
+        let mut menu = self.quick_look_item(menu, cx).separator();
         if !self.in_watch_later {
             menu = menu.item(self.later(cx).item());
         }
-        menu = menu.submenu("收藏", window, cx, self.folder_menu()).separator();
-        if let Some(creator) = &self.creator {
-            menu = menu.menu(
-                "打开 UP 主主页",
-                Box::new(ui_core::actions::OpenSpace(SpaceLink::home(creator.id))),
-            );
+        menu = menu
+            .submenu_with_icon(
+                Some(menu_icon(IconName::Bookmark)),
+                "收藏",
+                window,
+                cx,
+                self.folder_menu(),
+            )
+            .separator();
+        menu = menu.item(
+            ui::feedback::copy_text_item("复制链接", self.link.to_url().to_string())
+                .icon(menu_icon(IconName::Link)),
+        );
+        if self.context == CardContext::Feed {
+            return menu;
         }
-        menu = menu.item(ui::feedback::copy_text_item("复制链接", self.link.to_url().to_string()));
-        if let Some(bvid) = self.link.id.bvid() {
-            menu = menu.item(ui::feedback::copy_text_item("复制 BV 号", bvid.to_string()));
-        }
-        menu.separator().menu(
-            "本地屏蔽 UP 主",
-            Box::new(VideoCardAction::Block(self.link.id.clone(), self.creator.clone())),
+        let Some(&VideoFilterMenu(build)) = cx.try_global::<VideoFilterMenu>() else {
+            return menu;
+        };
+        let video = VideoFilter {
+            id: self.link.id.clone(),
+            title: self.title.clone(),
+            creator: self.creator.clone(),
+        };
+        menu.separator().submenu_with_icon(
+            Some(menu_icon(IconName::Funnel)),
+            "屏蔽与过滤",
+            window,
+            cx,
+            move |menu, window, cx| build(video.clone(), menu, window, cx),
         )
     }
 }
@@ -657,7 +743,6 @@ pub enum VideoCardAction {
     Play(VideoLink, Option<CommentAnchor>),
     Login,
     Write(VideoCardWrite, u64, Option<WeakEntity<Feedback>>),
-    Block(VideoId, Option<VideoCreator>),
 }
 
 impl VideoCardAction {
@@ -771,6 +856,7 @@ impl LaterAction {
 
     fn item(&self) -> PopupMenuItem {
         PopupMenuItem::new(self.label())
+            .icon(menu_icon(IconName::Clock))
             .disabled(self.pending)
             .action(Box::new(self.action.clone()))
     }
@@ -1152,6 +1238,90 @@ fn more_and_context_menu_run_the_same_command_without_opening_the_card() {
     cx.simulate_keystrokes("down enter");
     cx.run_until_parked();
     card.update(cx, |card, _| assert_eq!((card.actions, card.opens), (2, 0)));
+}
+
+#[test]
+fn managed_video_opens_the_filter_from_both_menus_and_keeps_removal_separate() {
+    use gpui_kit::{MouseButton, Render, TestAppContext, TestDispatcher, component::Root, point};
+
+    struct Panel(FocusHandle);
+
+    impl gpui_kit::Focusable for Panel {
+        fn focus_handle(&self, _: &App) -> FocusHandle {
+            self.0.clone()
+        }
+    }
+
+    impl Render for Panel {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let focused = self.0.is_focused(window);
+            div().track_focus(&self.0).size(px(80.)).debug_selector(move || {
+                if focused {
+                    "focused-filter".into()
+                } else {
+                    "filter-panel".into()
+                }
+            })
+        }
+    }
+
+    struct Card(FocusHandle);
+
+    impl Render for Card {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let link = VideoLink {
+                id: VideoId::Av(NonZeroU64::MIN),
+                part: None,
+                start: None,
+            };
+            let video = VideoCardMenu::new(link, "海岸旅行笔记", None, None);
+            let remove = CardRemoval::new("删除此条观看记录", false, |_, _, _| {
+                panic!("unexpected removal")
+            });
+            let menu = CardMenu::managed(Some(video), None, Some(remove)).unwrap();
+            div()
+                .track_focus(&self.0)
+                .child(menu.attach(div().id("entry").size(px(160.))))
+        }
+    }
+
+    let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+    app.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(VideoFilterMenu(|video, menu, _, _| {
+            assert_eq!(video.title, "海岸旅行笔记");
+            assert_eq!(video.id, VideoId::Av(NonZeroU64::MIN));
+            menu.panel(|_, cx| cx.new(|cx| Panel(cx.focus_handle())))
+        }));
+        cx.set_global(ui::Palette::LIGHT);
+        cx.set_global(ui_core::incognito::Incognito::Temporary);
+    });
+    let card = app.update(|cx| cx.new(|cx| Card(cx.focus_handle())));
+    let (_, cx) = app.add_window_view(|window, cx| {
+        card.read(cx).0.clone().focus(window, cx);
+        Root::new(card.clone(), window, cx)
+    });
+    cx.run_until_parked();
+    for more in [false, true] {
+        if more {
+            cx.simulate_click(point(px(150.), px(150.)), Default::default());
+        } else {
+            let at = point(px(50.), px(50.));
+            cx.simulate_mouse_down(at, MouseButton::Right, Default::default());
+            cx.simulate_mouse_up(at, MouseButton::Right, Default::default());
+        }
+        cx.run_until_parked();
+        cx.simulate_keystrokes("up up");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("filter-panel").is_some());
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("focused-filter").is_some());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("filter-panel").is_none());
+        assert!(cx.debug_bounds("focused-filter").is_none());
+    }
 }
 
 #[test]

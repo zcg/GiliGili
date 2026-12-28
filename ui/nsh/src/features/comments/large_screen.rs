@@ -99,35 +99,25 @@ impl Discussion {
         if let Some(ip) = &row.ip_location {
             card.meta.push_str(&format!(" · {ip}"));
         }
-        let title = if self.shell.tv {
-            None
-        } else if self.my_reply(row.id).is_some() {
-            Some("定位我的回复".to_owned())
-        } else if pinned && self.anchor.get().is_some_and(|a| a.id != row.id) {
-            Some("定位指定回复".to_owned())
-        } else if row.reply_count > 0 {
-            Some(format!("{} 条回复", number(row.reply_count)))
-        } else if self.folded(&row) {
-            Some("查看全文".to_owned())
-        } else {
-            None
-        };
         if login.is_some() {
-            card = card
-                .action(CardAction::Like, number(row.likes), row.vote == Vote::Like)
-                .action(CardAction::Dislike, "", row.vote == Vote::Dislike)
-                .action(CardAction::Reply, "回复", false)
-                .action(CardAction::More, "", false);
+            card = Self::actions(card, &row, true);
         } else {
             card.meta.push_str(&format!(" · {} 赞", number(row.likes)));
-        }
-        if let Some(title) = title {
-            card = card.action(CardAction::Thread, title, false);
+            if !self.shell.tv && self.has_thread(&row) {
+                let caption = if row.reply_count > 0 {
+                    number(row.reply_count)
+                } else {
+                    String::new()
+                };
+                card = card.action(CardAction::Thread, caption, false);
+            } else if !self.shell.tv && self.folded(&row) {
+                card = card.action(CardAction::Open, "查看全文", false);
+            }
         }
         let interaction = |kind| match kind {
             CardAction::Like => Some(Interaction::Like),
             CardAction::Dislike => Some(Interaction::Dislike),
-            CardAction::Reply => Some(Interaction::Reply),
+            CardAction::Reply | CardAction::Thread => Some(Interaction::Reply),
             _ => None,
         };
         let menu_row = row.clone();
@@ -144,6 +134,8 @@ impl Discussion {
                         sharing.with(|s| (s.focus)(index));
                     }
                     self.comment_menu(&menu_row, None, move || press(index), login);
+                } else if kind == CardAction::Thread {
+                    press(index)
                 } else if let Some((kind, login)) = interaction(kind).zip(login) {
                     self.interact(index, kind, login)
                 } else {
@@ -177,6 +169,7 @@ impl Discussion {
                 None,
                 login,
             ),
+            Interaction::Reply if row.reply_count > 0 => self.open(index),
             Interaction::Reply => {
                 self.reply(None, row.id, row.author.name.clone(), login);
                 self.phone.panel.get().scroll_to_offset(px(0.), false);
@@ -322,7 +315,7 @@ mod tests {
         for id in [
             "id:comment-like-0",
             "id:comment-dislike-0",
-            "id:comment-reply-0",
+            "id:comment-thread-0",
             "id:comment-more-0",
         ] {
             let layout = ui.screen().layout(id)?.ok_or(id)?;

@@ -513,6 +513,7 @@ mod tests {
             published: None,
             owner_id: None,
             danmaku: None,
+            viewed_at: None,
             history_key: None,
             badge: None,
             cover: None,

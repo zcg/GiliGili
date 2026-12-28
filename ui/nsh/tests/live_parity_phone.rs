@@ -26,6 +26,14 @@ fn phone_live_exposes_interaction_bar_and_audio_only_toggle() -> Result<(), &'st
     expect(&mut ui, "id:live-like")?;
     expect(&mut ui, "id:live-medals-open")?;
     expect(&mut ui, "id:live-shields-open")?;
+    ui.press("id:live-listen").map_err(|_| "listen")?;
+    expect(&mut ui, "id:live-audio-only")?;
+    expect(&mut ui, "id:live-input")?;
+    ui.press("id:live-listen").map_err(|_| "watch")?;
+    ui.wait_until("video restored", Duration::from_secs(3), |s| {
+        s.id("id:live-audio-only").is_err()
+    })
+    .map_err(|_| "quick listen did not close")?;
 
     ui.press("id:live-more").map_err(|_| "more")?;
     expect(&mut ui, "id:live-more-audio-only")?;

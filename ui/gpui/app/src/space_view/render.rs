@@ -1076,7 +1076,7 @@ impl SpaceView {
             }
             Read::Ready(page) => self.items(tab, kind, &page.items, window, cx),
         };
-        let number = content.cursors.len();
+        let number = content.previous.len() + 1;
         let next = matches!(&content.data, Read::Ready(page) if page.next.is_some());
         let playlist_notice = match &content.playlist {
             PlaylistPreparation::Idle => None,
@@ -1153,6 +1153,14 @@ impl SpaceView {
             self.layout.grid
         };
         let width = grid.width;
+        let queued = match &self.panel {
+            Panel::Content(content) => content.queues_videos(),
+            Panel::Home => matches!(
+                kind,
+                ContentKind::Videos | ContentKind::ChargingVideos | ContentKind::AllUploads
+            ),
+            _ => false,
+        };
         let recent = self.mode == Mode::Mine
             && matches!(kind, ContentKind::RecentCoins | ContentKind::RecentLikes);
         let cover_height = px((width * 9. / 16.).min(200. * self.layout.scale));
@@ -1190,7 +1198,18 @@ impl SpaceView {
                     };
                     let video = match &target {
                         ItemTarget::Link(link) => {
-                            VideoCardMenu::from_link(link, &title, item.image.as_deref(), creator)
+                            let menu =
+                                VideoCardMenu::from_link(link, &title, item.image.as_deref(), creator);
+                            if queued && matches!(link, LinkTarget::Video(_)) {
+                                let target = link.clone();
+                                menu.map(|video| {
+                                    video.on_play(cx.listener(move |view, _, _, cx| {
+                                        view.open_content_item(kind, &target, cx)
+                                    }))
+                                })
+                            } else {
+                                menu
+                            }
                         }
                         _ => None,
                     };
@@ -1236,7 +1255,7 @@ impl SpaceView {
                                         if !ui_kit::gallery::WindowOpener::click_target(
                                             target, event, window, cx,
                                         ) {
-                                            cx.emit(SpaceEvent::Content(target.clone()))
+                                            view.open_content_item(kind, target, cx)
                                         }
                                     }
                                     ItemTarget::Collection(id) => {

@@ -23,5 +23,8 @@ fn tv_exposes_decode_setting_without_super_resolution() -> Result<(), String> {
             .hardware_decode,
         HardwareDecode::Off
     );
+    ui.press("id:settings-cat-3")?;
+    ui.wait_for("id:settings-subtitles")?;
+    assert!(ui.screen().id("id:settings-drag-captions").is_err());
     Ok(())
 }

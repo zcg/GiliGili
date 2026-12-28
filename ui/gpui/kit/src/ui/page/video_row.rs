@@ -40,6 +40,11 @@ impl RowSelection {
         Self { checkbox, checked, on_row_click }
     }
 
+    pub fn indeterminate(mut self, partial: bool) -> Self {
+        self.checkbox = self.checkbox.indeterminate(partial);
+        self
+    }
+
     pub fn checkbox_only(checkbox: Checkbox, checked: bool) -> Self {
         Self { checkbox, checked, on_row_click: None }
     }
@@ -52,7 +57,6 @@ pub struct VideoRow {
     palette: Palette,
     metadata: String,
     compact: bool,
-    natural_title: bool,
     selection: Option<RowSelection>,
     actions: Option<RowActions>,
     menu: Option<CardMenu>,
@@ -72,7 +76,6 @@ impl VideoRow {
             palette,
             metadata: String::new(),
             compact: false,
-            natural_title: false,
             selection: None,
             actions: None,
             menu: None,
@@ -86,6 +89,7 @@ impl VideoRow {
     }
 
     pub fn content(&self, title: &str, subtitle: &str, cover: Option<Div>) -> Stateful<Div> {
+        let grid = self.layout == MediaLayout::Grid;
         let content = div().id("video-row-content").flex().flex_1().min_w_0();
         let content = match self.layout {
             MediaLayout::List => content.items_center().gap_3(),
@@ -114,7 +118,7 @@ impl VideoRow {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .when(self.natural_title, |text| text.gap(crate::ui::rem(5.)))
+                    .when(grid, |text| text.justify_between())
                     .child(
                         div()
                             .text_sm()
@@ -124,11 +128,7 @@ impl VideoRow {
                                 |title| title.text_color(rgb(self.palette.panel_ink())),
                             )
                             .when(self.layout == MediaLayout::Grid, |title| {
-                                title
-                                    .line_height(crate::ui::rem(super::GRID_TITLE_LINE))
-                                    .when(!self.natural_title, |title| {
-                                        title.h(crate::ui::rem(2. * super::GRID_TITLE_LINE))
-                                    })
+                                title.line_height(crate::ui::rem(super::GRID_TITLE_LINE))
                             })
                             .line_clamp(2)
                             .group_hover(ROW, move |title| title.text_color(accent))
@@ -137,12 +137,15 @@ impl VideoRow {
                     .when_some(self.menu.as_ref(), |text, menu| {
                         text.relative().child(menu.more().absolute().bottom_0().right_0())
                     })
-                    .when(self.menu.is_some() && subtitle.is_empty(), |text| {
+                    .when(!grid && self.menu.is_some() && subtitle.is_empty(), |text| {
                         text.pr(crate::ui::rem(22.))
                     })
-                    .when(!subtitle.is_empty(), |text| {
+                    .when(grid || !subtitle.is_empty(), |text| {
                         text.child(
                             Self::caption(self.palette, self.layout)
+                                .when(grid, |caption| {
+                                    caption.h(crate::ui::rem(18.)).line_height(crate::ui::rem(18.))
+                                })
                                 .when(self.menu.is_some(), |caption| caption.pr(crate::ui::rem(22.)))
                                 .text_xs()
                                 .truncate()
@@ -154,11 +157,6 @@ impl VideoRow {
 
     pub fn menu(mut self, menu: Option<CardMenu>) -> Self {
         self.menu = menu;
-        self
-    }
-
-    pub fn natural_title(mut self) -> Self {
-        self.natural_title = true;
         self
     }
 
@@ -199,7 +197,7 @@ impl VideoRow {
                     .absolute()
                     .block_mouse_except_scroll()
                     .top_2()
-                    .left_2()
+                    .right_2()
                     .size(CONTROL_HEIGHT)
                     .flex()
                     .items_center()
@@ -216,7 +214,7 @@ impl VideoRow {
                 .font_features(tabular_numbers())
                 .child(self.metadata)
         });
-        let colors = if grid && !selected {
+        let colors = if grid && !selected && self.palette.has_wallpaper() {
             Some(self.palette.card_colors())
         } else {
             None
@@ -233,6 +231,7 @@ impl VideoRow {
             .flex()
             .min_w_0()
             .p_2()
+            .when(grid, |row| row.p_1().flex_1())
             .border_1()
             .border_color(transparent_black())
             .when_some(colors, |row, (fill, _)| {
@@ -307,6 +306,117 @@ mod tests {
     }
 
     #[test]
+    fn compact_grid_only_uses_a_second_title_line_in_rows_that_need_it() {
+        use gpui_kit::{Context, Render, TestAppContext, TestDispatcher};
+
+        struct Grid;
+
+        impl Render for Grid {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let grid = crate::ui::grid::CardGrid::fit(420., 12., 2);
+                let card = |id: &'static str, title: &str| {
+                    let row = VideoRow::new(
+                        id,
+                        MediaLayout::Grid,
+                        MediaRow::new(grid.width, 1.),
+                        Palette::DARK,
+                    )
+                    .compact(true);
+                    let content = row.content(title, "未观看 · 512 MiB", Some(div().size_full()));
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .child(row.render(content).debug_selector(move || id.into()))
+                };
+                div()
+                    .w(px(420.))
+                    .child(grid.container().child(card("single", "舱外漫步")))
+                    .child(grid.container().child(card("short", "太空中的一天")).child(card(
+                        "long",
+                        "从地球出发，一艘载人飞船如何抵达空间站？回顾整个航天发射和轨道对接过程",
+                    )))
+            }
+        }
+
+        let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+        app.update(gpui_kit::init);
+        let (_, cx) = app.add_window_view(|window, _| {
+            window.set_rem_size(crate::ui::BASE_REM_SIZE);
+            Grid
+        });
+        cx.run_until_parked();
+        let single = cx.debug_bounds("single").unwrap();
+        let short = cx.debug_bounds("short").unwrap();
+        let long = cx.debug_bounds("long").unwrap();
+        assert_eq!(short.bottom(), long.bottom());
+        assert!((px(18.)..=px(20.)).contains(&(long.size.height - single.size.height)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn virtual_video_rows_remeasure_on_resize_and_align_their_footers() {
+        use crate::ui::grid::{CardGrid, VideoGrid, VideoRows};
+        use gpui_kit::{Context, Render, TestAppContext, TestDispatcher};
+
+        struct Grid {
+            width: f32,
+            rows: VideoRows,
+        }
+        const TITLES: [&str; 4] = ["短片", "月球", "飞行", "载人飞船发射后如何与太空中的空间站对接"];
+        const IDS: [&str; 4] = ["first", "second", "third", "last"];
+        impl Render for Grid {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let grid = VideoGrid::new(
+                    CardGrid::fit(self.width, 12., 2),
+                    MediaLayout::Grid,
+                    Palette::DARK,
+                    window,
+                );
+                div().w(px(self.width)).child(self.rows.items(
+                    grid,
+                    TITLES.len(),
+                    |index| TITLES[index].into(),
+                    window,
+                    cx,
+                    move |_, index, _| {
+                        let row = grid.row(IDS[index]);
+                        let content = row.content(TITLES[index], "作者", Some(div().size_full()));
+                        Some(
+                            row.render(content)
+                                .debug_selector(move || IDS[index].into())
+                                .into_any_element(),
+                        )
+                    },
+                ))
+            }
+        }
+        let mut app = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            std::sync::Arc::new(gpui_platform_macos::AppleTextSystem::new()),
+        );
+        app.update(gpui_kit::init);
+        let (grid, cx) = app.add_window_view(|window, _| {
+            window.set_rem_size(crate::ui::BASE_REM_SIZE);
+            Grid { width: 320., rows: Default::default() }
+        });
+        for (width, extra) in [(320., 19.), (780., 0.), (320., 19.)] {
+            grid.update(cx, |view, cx| {
+                view.width = width;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let first = cx.debug_bounds("first").unwrap();
+            let third = cx.debug_bounds("third").unwrap();
+            let last = cx.debug_bounds("last").unwrap();
+            assert_eq!(third.bottom(), last.bottom());
+            assert_eq!(third.top() - first.bottom(), px(12.));
+            assert_eq!(third.size.height - first.size.height, px(extra));
+        }
+    }
+
+    #[test]
     fn batch_checkbox_keeps_the_card_action_surface_when_selected() {
         use gpui_kit::{Context, Render, TestAppContext, TestDispatcher, point};
 
@@ -343,12 +453,14 @@ mod tests {
                 window.draw(cx).clear(cx);
                 let edge = CONTROL_HEIGHT.to_pixels(window.rem_size());
                 let size = gpui_kit::size(edge, edge).scale(window.scale_factor());
+                let checkbox_center = point(px(278.), px(22.)).scale(window.scale_factor());
                 assert!(window.painted_quads().iter().any(|quad| {
                     quad.bounds.size == size
+                        && quad.bounds.contains(&checkbox_center)
                         && quad.background == Palette::DARK.card_action_fill().into()
                 }));
             });
-            cx.simulate_click(point(px(22.), px(22.)), Default::default());
+            cx.simulate_click(point(px(278.), px(22.)), Default::default());
         }
     }
 

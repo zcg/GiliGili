@@ -71,7 +71,7 @@ fn tablet_connection_settings_validate_manual_input_and_clear_only_after_confirm
     key(&mut ui, "ok")?;
     ui.wait_for("text:已清空搜索记录")?;
     ui.press("id:settings-local-history")?;
-    ui.wait_for("id:library-section-0")?;
+    ui.wait_for("id:history-find")?;
     assert!(ui.screen().id("id:settings").is_err());
     ui.press("id:rail-settings")?;
     ui.wait_for("id:settings-cat-4")?;

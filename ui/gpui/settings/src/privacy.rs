@@ -16,6 +16,7 @@ use ui_kit::ui::settings::{hint, section, status_row, settings_switch};
 use crate::{SettingsView, SettingsDetail};
 impl gpui_kit::EventEmitter<crate::SettingsEvent> for CloudPrivacy {}
 
+pub(super) const RECORDING: &str = "暂停 B 站观看记录";
 pub(super) const WATCH_SYNC: &str = "同步观看记录到 B 站";
 
 impl SettingsView {
@@ -30,6 +31,64 @@ impl SettingsView {
         let rows = std::iter::once(self.cloud_privacy.clone().into_any_element())
             .chain(name.map(|_| self.message_settings.clone().into_any_element()));
         section(crate::Card::Cloud.heading(), aside, rows, cx)
+    }
+
+    pub(super) fn history_uid(&self, cx: &Context<Self>) -> Option<NonZeroU64> {
+        match self.account_view.read(cx).snapshot().ok()?.selected(Purpose::History) {
+            Identity::Guest => None,
+            Identity::Saved(uid) => Some(uid),
+        }
+    }
+
+    pub(super) fn recording_control(&self, cx: &Context<Self>) -> Div {
+        use gpui_kit::component::{
+            Disableable, Sizable,
+            button::{Button, ButtonVariants},
+        };
+        let Ok(accounts) = self.account_view.read(cx).snapshot() else {
+            return div().child(hint("无法读取观看记录账号", cx));
+        };
+        let Some(uid) = self.history_uid(cx) else {
+            return div().child(hint("未登录观看记录账号", cx));
+        };
+        let controls = div().flex().items_center().gap_3().child(
+            hint(accounts.label(Identity::Saved(uid)), cx)
+                .max_w(rems(10.))
+                .truncate(),
+        );
+        match watch_sync::history_paused(uid, cx) {
+            None => controls.child(hint("查询中…", cx)),
+            Some(Err(error)) => controls.child(
+                Button::new("retry-recording")
+                    .small()
+                    .ghost()
+                    .label("查询失败，重试")
+                    .tooltip(error.to_string())
+                    .on_click(|_, _, cx| watch_sync::refresh(true, cx)),
+            ),
+            Some(Ok(paused)) => controls.child(
+                settings_switch("pause-cloud-recording", RECORDING, paused, cx)
+                    .disabled(watch_sync::global(cx).read(cx).mutating())
+                    .on_change(cx.listener(move |view, &paused, _, cx| {
+                        if view.history_uid(cx) != Some(uid) {
+                            return;
+                        }
+                        let request = watch_sync::set_history_paused(uid, paused, cx);
+                        cx.spawn(async move |view, cx| {
+                            if let Err(error) = request.await {
+                                let _ = view.update(cx, |view, cx| {
+                                    if view.history_uid(cx) == Some(uid) {
+                                        view.settings_error =
+                                            Some(format!("无法更改 B 站观看记录状态。{error}"));
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        })
+                        .detach();
+                    })),
+            ),
+        }
     }
 
     pub(super) fn watch_sync_control(&self, cx: &Context<Self>) -> Div {

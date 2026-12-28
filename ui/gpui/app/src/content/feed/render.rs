@@ -28,6 +28,7 @@ use crate::{
     shortcuts::GridCommand,
     ui::{
         self, Palette,
+        icons::menu_icon,
         reveal::CoverStyle,
         browse::{BrowseSections, StripPlacement, sub_tab, sub_tab_bar},
     },
@@ -698,6 +699,7 @@ impl MainView {
             card.cover.as_deref(),
             VideoCreator::known(card.owner_id, &card.owner),
         )
+        .in_feed()
         .metrics(card.duration.map(Duration::from_secs), card.views, card.danmaku)
         .on_window(cx.listener(move |view, _, window, cx| {
             view.open_feed_video(feed, &new_window, CardOpen::NewWindow, window, cx);
@@ -720,36 +722,24 @@ impl MainView {
             let pending = view
                 .upgrade()
                 .is_none_or(|view| view.read(cx).home_feeds.actions.pending());
-            let action = |label, command: MenuAction| {
-                let disabled =
-                    pending && matches!(command, MenuAction::Feedback(..) | MenuAction::Block(..));
-                let view = view.clone();
-                PopupMenuItem::new(label)
-                    .disabled(disabled)
-                    .on_click(move |_, window, cx| {
-                        let command = command.clone();
-                        let _ = view.update(cx, |view, cx| {
-                            if view.card_accounts_current(accounts, window, cx) {
-                                command.run(view, window, cx);
-                            }
-                        });
-                    })
-            };
-            if let Some(reason) = &card.reason {
-                menu = menu.label(reason.clone()).separator();
-            }
             if let CardTarget::Season(url) | CardTarget::Dynamic(url) = &card.target {
-                menu = menu.item(ui::feedback::copy_text_item("复制链接", url.to_string()));
+                menu = menu.item(
+                    ui::feedback::copy_text_item("复制链接", url.to_string())
+                        .icon(menu_icon(IconName::Link)),
+                );
             }
+            menu = menu.separator();
             if let Feed::Recommended(source) = feed {
+                let dislike = menu_icon(IconName::ThumbsDown);
                 if source == Source::App {
                     if pending && card.app_feedback.is_some() {
-                        menu = menu.item(PopupMenuItem::new("不感兴趣").disabled(true));
+                        menu = menu.item(PopupMenuItem::new("不感兴趣").icon(dislike).disabled(true));
                     } else if let Some(feedback) = &card.app_feedback {
                         let view = view.clone();
                         let feedback = feedback.clone();
                         let target = card.target.clone();
-                        menu = menu.submenu(
+                        menu = menu.submenu_with_icon(
+                            Some(dislike),
                             "不感兴趣",
                             window,
                             cx,
@@ -780,56 +770,38 @@ impl MainView {
                         );
                     }
                 } else if let Some(aid) = card.aid {
-                    menu = menu.item(action(
-                        "点踩 · 不感兴趣",
-                        MenuAction::Feedback(source, card.target.clone(), Feedback::Dislike(aid)),
-                    ));
+                    let view = view.clone();
+                    let target = card.target.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("不感兴趣").icon(dislike).disabled(pending).on_click(
+                            move |_, window, cx| {
+                                let _ = view.update(cx, |view, cx| {
+                                    if view.card_accounts_current(accounts, window, cx) {
+                                        view.submit_feedback(
+                                            source,
+                                            target.clone(),
+                                            Feedback::Dislike(aid),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                });
+                            },
+                        ),
+                    );
                 }
             }
-            if !card.categories.is_empty() {
-                let view = view.clone();
-                let card = card.clone();
-                menu = menu.submenu("按分区关键词屏蔽", window, cx, move |mut menu, _, cx| {
-                    let filters = &cx.global::<ui_core::services::CurrentSettings>().0.feed.filters;
-                    if matches!(feed, Feed::Recommended(_)) && card.followed && filters.exempt_followed {
-                        menu = menu.label("已关注 UP 主仍会显示");
-                    }
-                    for name in &card.categories {
-                        let blocked = crate::preferences::contains_keyword(&filters.categories, name);
-                        let view = view.clone();
-                        let name = name.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(name.clone())
-                                .checked(blocked)
-                                .disabled(blocked)
-                                .on_click(move |_, window, cx| {
-                                    let _ = view.update(cx, |view, cx| {
-                                        view.edit_settings(window, cx, |settings| {
-                                            crate::preferences::append_keywords(
-                                                &mut settings.feed.filters.categories,
-                                                &name,
-                                            );
-                                        });
-                                        if let Some(error) = view.settings_panel.error(cx) {
-                                            view.notify_feed_failure(error.to_owned(), cx);
-                                        }
-                                    });
-                                }),
-                        );
-                    }
-                    menu
-                });
-            }
-            if let Some(uid) = card.owner_id {
-                if !matches!(card.target, CardTarget::Video(_)) {
-                    menu = menu
-                        .separator()
-                        .item(action("打开 UP 主主页", MenuAction::Creator(uid)))
-                        .item(action("本地屏蔽 UP 主", MenuAction::Hide(uid, card.owner.clone())));
-                }
-                menu = menu.item(action("拉黑 UP 主", MenuAction::Block(uid, card.owner.clone())));
-            }
-            menu
+            let view = view.clone();
+            let card = card.clone();
+            menu.submenu_with_icon(
+                Some(menu_icon(IconName::Funnel)),
+                "屏蔽与过滤",
+                window,
+                cx,
+                move |menu, _, cx| {
+                    Self::feed_filter_menu(view.clone(), accounts, feed, card.clone(), menu, cx)
+                },
+            )
         }
     }
 }
@@ -840,26 +812,5 @@ fn card_link(target: &CardTarget) -> LinkTarget {
             LinkTarget::Video(VideoLink { id: id.clone(), part: None, start: None })
         }
         CardTarget::Season(url) | CardTarget::Dynamic(url) => LinkTarget::Page(url.clone()),
-    }
-}
-
-#[derive(Clone)]
-enum MenuAction {
-    Feedback(Source, CardTarget, Feedback),
-    Creator(std::num::NonZeroU64),
-    Hide(std::num::NonZeroU64, String),
-    Block(std::num::NonZeroU64, String),
-}
-
-impl MenuAction {
-    fn run(self, view: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
-        match self {
-            Self::Feedback(source, target, feedback) => {
-                view.submit_feedback(source, target, feedback, window, cx)
-            }
-            Self::Creator(uid) => view.open_space(SpaceLink::home(uid), window, cx),
-            Self::Hide(uid, name) => view.hide_creator(uid, &name, window, cx),
-            Self::Block(uid, name) => view.confirm_creator_block(uid, &name, window, cx),
-        }
     }
 }

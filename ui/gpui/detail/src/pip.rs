@@ -290,6 +290,7 @@ impl PipSource for DetailView {
                     PipTimeline::new(
                         active.progress.position(active.status.position),
                         active.status.duration,
+                        self.settings.seek_seconds,
                     )
                 }),
             ),

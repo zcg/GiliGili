@@ -555,8 +555,26 @@ impl DynamicsView {
             let video = link.as_ref().and_then(|target| {
                 VideoCardMenu::from_link(target, &media.label, media.cover.as_deref(), creator)
             });
+            let queued = match &link {
+                Some(LinkTarget::Video(link))
+                    if matches!(media.kind, MediaKind::Video { .. })
+                        && self.video_listing().is_some() =>
+                {
+                    Some(link.clone())
+                }
+                _ => None,
+            };
             let (video, later) = match video {
                 Some(video) if matches!(media.kind, MediaKind::Video { .. }) => {
+                    let video = if let Some(link) = queued.clone() {
+                        video.on_play(cx.listener(move |view, _, _, cx| {
+                            if !view.play_video(&link, cx) {
+                                cx.emit(DynamicsEvent::Link(link.to_url()));
+                            }
+                        }))
+                    } else {
+                        video
+                    };
                     let (video, later) = video.with_watch_later(None, cx);
                     (Some(video), Some(later.overlay(self.scale)))
                 }
@@ -620,7 +638,7 @@ impl DynamicsView {
                 .when_some(target, |card, target| {
                     card.cursor_pointer()
                         .hover(move |card| card.border_color(rgb(palette.muted).opacity(0.55)))
-                        .on_click(cx.listener(move |_, event, window, cx| {
+                        .on_click(cx.listener(move |view, event, window, cx| {
                             cx.stop_propagation();
                             if opener
                                 .as_ref()
@@ -628,7 +646,9 @@ impl DynamicsView {
                             {
                                 return;
                             }
-                            cx.emit(DynamicsEvent::Link(target.clone()));
+                            if !queued.as_ref().is_some_and(|link| view.play_video(link, cx)) {
+                                cx.emit(DynamicsEvent::Link(target.clone()));
+                            }
                         }))
                 });
             let cover = media.cover.as_ref().map(|url| {

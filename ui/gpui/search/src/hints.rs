@@ -40,6 +40,24 @@ impl<T> BrowseHint<T> {
     }
 }
 
+impl BrowseHint<Vec<String>> {
+    pub(super) fn words(&self) -> &[String] {
+        match self {
+            Self::Ready(words)
+            | Self::Loading { snapshot: Some(words), .. }
+            | Self::Failed(Some(words)) => words,
+            _ => &[],
+        }
+    }
+
+    pub(super) fn discovery_words(&self, hot: Option<&Self>) -> Option<Vec<&String>> {
+        let words = self.words();
+        let ranked = hot.map(Self::words).unwrap_or_default();
+        let remaining: Vec<_> = words.iter().filter(|word| !ranked.contains(word)).collect();
+        (words.is_empty() || !remaining.is_empty()).then_some(remaining)
+    }
+}
+
 pub(super) struct BrowseHints {
     account: SearchAccount,
     pub(super) hot: Option<BrowseHint<Vec<String>>>,
@@ -242,5 +260,45 @@ impl BrowseHints {
             });
         });
         *slot(self) = Some(BrowseHint::Loading { snapshot: previous, _request: request });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BrowseHint;
+
+    #[test]
+    fn discovery_excludes_only_visible_hot_words_in_source_order() {
+        let discovery = BrowseHint::Ready(vec!["海".into(), "山".into(), "风".into()]);
+        let hot = BrowseHint::Ready(vec!["山".into()]);
+        assert_eq!(discovery.discovery_words(Some(&hot)).unwrap(), ["海", "风"]);
+        assert!(discovery.discovery_words(Some(&discovery)).is_none());
+        assert_eq!(discovery.discovery_words(None).unwrap(), ["海", "山", "风"]);
+    }
+
+    #[test]
+    fn discovery_keeps_status_and_uses_retained_hot_snapshots() {
+        let discovery = BrowseHint::Ready(vec!["海".into()]);
+        for status in [
+            BrowseHint::Failed(None),
+            BrowseHint::Loading {
+                snapshot: None,
+                _request: gpui_kit::Task::ready(()),
+            },
+            BrowseHint::Ready(vec![]),
+        ] {
+            assert_eq!(discovery.discovery_words(Some(&status)).unwrap(), ["海"]);
+            assert!(status.discovery_words(Some(&discovery)).unwrap().is_empty());
+        }
+        for retained in [
+            BrowseHint::Failed(Some(vec!["海".into()])),
+            BrowseHint::Loading {
+                snapshot: Some(vec!["海".into()]),
+                _request: gpui_kit::Task::ready(()),
+            },
+        ] {
+            assert!(discovery.discovery_words(Some(&retained)).is_none());
+            assert!(retained.discovery_words(Some(&discovery)).is_none());
+        }
     }
 }

@@ -258,12 +258,18 @@ fn tablet_rail_ends_above_the_system_bar_and_pins_utility_buttons() -> Result<()
     let mut cfg = EngineConfig::new(windowed_root::<TabletNavigation>());
     cfg.environment.os = Os::Android;
     cfg.environment.safe_area.bottom = px(56.);
+    cfg.environment.safe_area.left = px(36.);
     cfg.viewport = Size {
         width: px(1280.),
         height: px(800.),
     };
     let mut ui = Headless::start(cfg).map_err(|e| e.to_string())?;
     ui.first_render()?;
+    let prev = ui.screen().layout("id:prev")?.unwrap().bounds;
+    let search = ui.screen().layout("id:search-open")?.unwrap().bounds;
+    assert_eq!(prev.size, search.size);
+    assert_eq!(prev.center().y, search.center().y);
+    assert!(prev.origin.x.0 >= 36. && prev.size.width.0 >= 40.);
     assert!(ui.shows("9+"));
     assert_eq!(
         ui.screen().accessibility(Some("id:one"))?.unwrap().name,
@@ -442,6 +448,9 @@ fn PhoneSettingsHeaderFixture() -> impl IntoElement {
 fn phone_landscape_toolbar_keeps_title_next_to_back_button() -> Result<(), String> {
     let mut cfg = EngineConfig::new(windowed_root::<PhoneSettingsHeaderFixture>());
     cfg.environment.os = Os::Android;
+    cfg.environment.safe_area.left = px(36.);
+    cfg.environment.safe_area.top = px(24.);
+    cfg.environment.safe_area.right = px(16.);
     cfg.viewport = Size {
         width: px(915.),
         height: px(412.),
@@ -450,6 +459,10 @@ fn phone_landscape_toolbar_keeps_title_next_to_back_button() -> Result<(), Strin
     ui.first_render()?;
     let back = ui.screen().layout("id:back")?.ok_or("back")?.bounds;
     let title = ui.screen().layout("id:title")?.ok_or("title")?.bounds;
+    let search = ui.screen().layout("id:search-open")?.unwrap().bounds;
+    assert!(search.origin.y.0 >= 24. && search.right().0 <= 915. - 16.);
+    assert!(back.origin.x.0 >= 36.);
+    assert_eq!(search.center().y, back.center().y);
     let gap = title.origin.x.0 - back.right().0;
     assert!((0. ..=12.).contains(&gap), "unexpected header gap: {gap}");
     Ok(())

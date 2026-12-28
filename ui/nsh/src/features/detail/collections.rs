@@ -48,7 +48,11 @@ impl Details {
                 {
                     link.start.get_or_insert(time);
                 }
-                self.follow(Target::Online(link), index);
+                if self.nav.audio.get_untracked().is_some() {
+                    self.player.select_episode(Target::Online(link));
+                } else {
+                    self.follow(Target::Online(link), index);
+                }
             }
         }
     }

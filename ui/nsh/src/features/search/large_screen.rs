@@ -7,10 +7,6 @@ use crate::kit::{
 use ui_nsh_widgets::search::{self, Group};
 
 impl Search {
-    pub(super) fn is_large(self) -> bool {
-        self.shell.family == UiFamily::LargeScreen && self.is_global()
-    }
-
     pub(super) fn loading_directory(self, tab: Tab) -> bool {
         self.words.states[usize::from(tab == Tab::Discovery)].get_untracked()
             == DirectoryState::Loading
@@ -72,26 +68,20 @@ impl Search {
         }
         self.tabs.with(|tabs| {
             let voice = self.can_voice_search();
-            if self.shell.policy().is_tablet() && self.history.with_untracked(Vec::is_empty) {
-                let visible = tabs.strip_prefix(&[Tab::History]).unwrap_or(tabs);
-                let current = if tab == Tab::History {
-                    visible.first().copied()
-                } else {
-                    Some(tab)
-                };
-                return step(focus, key, current, n, visible, voice);
-            }
             step(focus, key, Some(tab), n, tabs, voice)
         })
     }
 
     fn two_columns(self) -> bool {
         let p = self.shell.policy();
-        p.content_width() >= 840.
+        if p.is_tv() {
+            p.content_width() >= 840.
+        } else {
+            p.content_width() >= 360.
+        }
     }
 
     pub(super) fn large_search(self, rail: PageRail) -> View {
-        self.refresh_directory();
         let ctx = self.shell.ui_ctx;
         let bar = chrome::toolbar_at(
             ctx,
@@ -178,43 +168,7 @@ impl Search {
                         .test_id("search-voice")
                     })),
             ),
-            chrome::actions().child(ctx.get_untracked().is_tablet().then(|| {
-                chrome::actions()
-                    .child(when(
-                        move || self.visible(Tab::Hot) || self.visible(Tab::Discovery),
-                        move || {
-                            chrome::toolbar_button(
-                                ctx,
-                                REFRESH,
-                                "刷新",
-                                || false,
-                                || false,
-                                move || {
-                                    self.shell.note_touch_input();
-                                    self.refresh_directory();
-                                },
-                            )
-                            .test_id("search-refresh")
-                        },
-                    ))
-                    .child(dynamic(move || {
-                        let mode = self.shell.preferences.with(|p| p.history_mode);
-                        let hidden = mode != mobile_client::preferences::HistoryMode::Remember;
-                        chrome::toolbar_button(
-                            ctx,
-                            if hidden { HIDDEN } else { EYE },
-                            "本机观看和搜索记录",
-                            || false,
-                            move || hidden,
-                            move || {
-                                self.shell.note_touch_input();
-                                dismiss_keyboard();
-                                self.recording_open.set(true);
-                            },
-                        )
-                        .test_id("search-recording")
-                    }))
-            })),
+            chrome::actions(),
         );
         let contents = scroll()
             .flex_1()
@@ -258,19 +212,7 @@ impl Search {
                                 move || self.words.tab.get() == Tab::Suggestions,
                                 move || self.group(Tab::Suggestions),
                             ))
-                            .child(dynamic(move || {
-                                if self.shell.policy().is_tablet()
-                                    && self.rows(Tab::History).with(Vec::is_empty)
-                                {
-                                    return self.visible(Tab::Suggestions).then(|| {
-                                        view()
-                                            .flex_row()
-                                            .justify_end()
-                                            .child(self.switch(Tab::Suggestions, "联想"))
-                                    });
-                                }
-                                Some(self.group(Tab::History))
-                            }))
+                            .child(self.group(Tab::History))
                             .child(dynamic(move || {
                                 match (self.visible(Tab::Hot), self.visible(Tab::Discovery)) {
                                     (false, false) => return view(),
@@ -300,36 +242,18 @@ impl Search {
                             })),
                     ),
             );
-        view()
-            .absolute()
-            .inset_0()
-            .bg(tokens::BG)
-            .child(bar)
-            .child(
-                rail.body(
-                    ctx,
-                    view()
-                        .flex_1()
-                        .min_h_0()
-                        .pr(move || px(ctx.get().overscan_padding().right))
-                        .pb(move || {
-                            px(ctx.get().overscan_padding().bottom.max(keyboard_height().0))
-                        })
-                        .child(contents),
-                    || false,
-                ),
-            )
-            .child(when(self.recording_open, move || {
-                settings::recording(self.shell, move || {
-                    self.recording_open.set(false);
-                    if self.shell.preferences.with_untracked(|p| p.remember()) {
-                        self.read_history();
-                    } else {
-                        self.read.cancel();
-                        self.history.set(vec![]);
-                    }
-                })
-            }))
+        view().absolute().inset_0().bg(tokens::BG).child(bar).child(
+            rail.body(
+                ctx,
+                view()
+                    .flex_1()
+                    .min_h_0()
+                    .pr(move || px(ctx.get().overscan_padding().right))
+                    .pb(move || px(ctx.get().overscan_padding().bottom.max(keyboard_height().0)))
+                    .child(contents),
+                || false,
+            ),
+        )
     }
 
     fn switch(self, tab: Tab, title: &'static str) -> View {
@@ -365,10 +289,11 @@ impl Search {
         focus_chrome(btn, ctx, focused, || false, tokens::radius::SM)
     }
 
-    fn group(self, tab: Tab) -> View {
+    pub(super) fn group(self, tab: Tab) -> View {
         let ctx = self.shell.ui_ctx;
         let rows = self.rows(tab);
         let title = match tab {
+            Tab::History if !self.shell.tv => "最近搜索",
             Tab::History => "搜索历史",
             Tab::Discovery => "搜索发现",
             Tab::Hot => "热搜",
@@ -376,17 +301,39 @@ impl Search {
         };
         view()
             .w_full()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(tokens::BORDER)
-            .bg(tokens::SURFACE)
-            .p(px(10.))
+            .when(self.shell.tv, |v| {
+                v.rounded(px(6.))
+                    .border_1()
+                    .border_color(tokens::BORDER)
+                    .bg(tokens::SURFACE)
+                    .p(px(10.))
+            })
+            .when(!self.shell.tv, |v| {
+                v.pb(px(10.))
+                    .border_b(px(1. / pixel_ratio().max(1.)))
+                    .border_color(tokens::BORDER)
+            })
             .gap(px(5.))
             .child(
                 view()
                     .flex_row()
                     .items_center()
-                    .child(if tab == Tab::Suggestions {
+                    .child(if !self.shell.tv && tab != Tab::Suggestions {
+                        let glyph = match tab {
+                            Tab::History => HISTORY,
+                            Tab::Hot => FLAME,
+                            _ => SEARCH,
+                        };
+                        view()
+                            .test_id(tab.id())
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .h(px(32.))
+                            .child(icon(glyph, 16., || tokens::MUTED.rgba()))
+                            .child(label(title, 14., tokens::INK).font_weight(FontWeight::SEMIBOLD))
+                            .into_element()
+                    } else if tab == Tab::Suggestions {
                         label(title, 14., tokens::INK).into_element()
                     } else {
                         self.switch(tab, title).into_element()
@@ -413,9 +360,31 @@ impl Search {
                             .flex_row()
                             .items_center()
                             .children(
-                                self.visible(Tab::Suggestions)
+                                (self.shell.tv && self.visible(Tab::Suggestions))
                                     .then(|| self.switch(Tab::Suggestions, "联想")),
                             )
+                            .child(when(
+                                move || {
+                                    !self.shell.tv && rows.with(Vec::len) > super::panel::RECENT
+                                },
+                                move || {
+                                    crate::kit::controls::pill_button(
+                                        ctx,
+                                        None,
+                                        move || {
+                                            if self.expanded.get() {
+                                                "收起"
+                                            } else {
+                                                "展开"
+                                            }
+                                        },
+                                        move || self.active(Item::Expand),
+                                        || false,
+                                        move || self.activate(Item::Expand),
+                                    )
+                                    .test_id("search-expand")
+                                },
+                            ))
                             .child(when(
                                 move || !rows.with(Vec::is_empty),
                                 move || {
@@ -425,10 +394,7 @@ impl Search {
                                         "清空搜索记录",
                                         move || self.active(Item::Clear),
                                         || false,
-                                        move || {
-                                            self.words.tab.set(Tab::History);
-                                            self.activate(Item::Clear)
-                                        },
+                                        move || self.activate(Item::Clear),
                                     )
                                     .test_id("clear-searches")
                                 },
@@ -436,7 +402,10 @@ impl Search {
                     })),
             )
             .child(dynamic(move || {
-                let words = rows.get();
+                let mut words = rows.get();
+                if tab == Tab::History && !self.shell.tv && !self.expanded.get() {
+                    words.truncate(super::panel::RECENT);
+                }
                 if tab == Tab::History && words.is_empty() {
                     return None;
                 }
@@ -494,7 +463,11 @@ impl Search {
         });
         word.into_view(
             ctx,
-            move || (ctx.get().content_width() - ctx.get().rail_width() - 64.).clamp(102., 290.),
+            move || {
+                let p = ctx.get();
+                let rail = if p.is_tv() { p.rail_width() } else { 0. };
+                (p.content_width() - rail - 64.).clamp(102., 290.)
+            },
             (tab == Tab::History).then(|| {
                 crate::kit::controls::sized_icon_button(
                     ctx,
@@ -503,7 +476,7 @@ impl Search {
                     if ctx.get_untracked().is_tv() {
                         34.
                     } else {
-                        28.
+                        32.
                     },
                     move || active() && self.active(Item::Delete(i)),
                     || false,
@@ -512,6 +485,7 @@ impl Search {
                         self.remove(Some(i))
                     },
                 )
+                .test_id(&format!("search-remove-{i}"))
             }),
         )
     }

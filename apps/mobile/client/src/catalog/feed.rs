@@ -268,6 +268,7 @@ mod tests {
             views: None,
             document: None,
             post: None,
+            viewed_at: None,
             history_key: None,
             progress: None,
             badge: None,

@@ -657,6 +657,24 @@ impl Directory {
                                 .flex_row()
                                 .items_center()
                                 .child(row.min_w_0().flex_1())
+                                .child(when(
+                                    move || self.can_sort_folders(),
+                                    move || {
+                                        crate::kit::controls::sized_icon_button(
+                                            ctx,
+                                            MOVE_UP,
+                                            "排序收藏夹",
+                                            36.,
+                                            || false,
+                                            || false,
+                                            move || {
+                                                b.shell.note_touch_input();
+                                                b.sheet.set(Some(Sheet::FavoriteFolderOrder));
+                                            },
+                                        )
+                                        .test_id("sort-folders")
+                                    },
+                                ))
                                 .child(
                                     crate::kit::controls::sized_icon_button(
                                         ctx,
@@ -714,6 +732,17 @@ enum Control {
 }
 
 impl Directory {
+    fn can_sort_resources(self, b: Browser, id: NonZeroU64) -> bool {
+        !b.load.with(FeedLoad::is_refreshing)
+            && (b.count.get() >= 2
+                || self.data.with(|d| {
+                    d.folders
+                        .iter()
+                        .find(|f| f.id == id)
+                        .is_some_and(|f| f.media_count >= 2)
+                }))
+    }
+
     fn phone_controls(self, b: Browser, route: &Browse) -> Vec<Control> {
         if self.selecting.get() {
             return vec![Control::All, Control::Batch, Control::Done];
@@ -733,10 +762,16 @@ impl Directory {
                     controls.push(Control::Play);
                 }
                 self.revision.get();
-                if let SubscriptionId::Folder(id) = c.id
-                    && c.search_all.is_none()
-                    && self.data.with(|d| d.folders.iter().any(|f| f.id == id))
-                {
+                let owned_folder = match c.id {
+                    SubscriptionId::Folder(id)
+                        if c.search_all.is_none()
+                            && self.data.with(|d| d.folders.iter().any(|f| f.id == id)) =>
+                    {
+                        Some(id)
+                    }
+                    _ => None,
+                };
+                if let Some(id) = owned_folder {
                     controls.push(Control::Edit(id));
                 }
                 b.revision.get();
@@ -746,6 +781,11 @@ impl Directory {
                     && b.rows.with(|r| !r.favorite_ids.is_empty())
                 {
                     controls.push(Control::Manage);
+                }
+                if let Some(id) = owned_folder
+                    && self.can_sort_resources(b, id)
+                {
+                    controls.push(Control::Reorder(id));
                 }
                 controls.push(Control::Layout);
             }
@@ -812,14 +852,7 @@ impl Directory {
                     && c.search_all.is_none()
                     && self.data.with(|d| d.folders.iter().any(|f| f.id == id))
                 {
-                    let sortable = b.count.get() >= 2
-                        || self.data.with(|d| {
-                            d.folders
-                                .iter()
-                                .find(|f| f.id == id)
-                                .is_some_and(|f| f.media_count >= 2)
-                        });
-                    if !b.load.with(FeedLoad::is_refreshing) && sortable {
+                    if self.can_sort_resources(b, id) {
                         controls.push(Control::Reorder(id));
                     }
                     controls.push(Control::Edit(id));
@@ -1197,7 +1230,7 @@ impl Directory {
                     .bg(tokens::CHROME)
                     .pl(move || px(b.left_inset()))
                     .child(
-                        bar.view(
+                        bar.with_actions(
                             || 8.,
                             dynamic(move || {
                                 let route = b.route.get();
@@ -1227,10 +1260,11 @@ impl Directory {
                                     }
                                     _ => (String::new(), false, false),
                                 };
-                                let has_tabs =
-                                    controls.iter().any(|c| matches!(c, Control::Category(..)));
                                 let mut line = bar.line().gap(px(4.));
                                 for (index, action) in controls.into_iter().enumerate() {
+                                    if matches!(action, Control::Layout) {
+                                        continue;
+                                    }
                                     let focused = move || b.focused(Focus::Filter(index));
                                     let press = move || {
                                         b.shell.note_touch_input();
@@ -1388,9 +1422,9 @@ impl Directory {
                                         )),
                                         Control::Batch => line.child(
                                             pill(
-                                                format!(
-                                                    "管理所选 ({})",
-                                                    self.selected.with(|s| s.len())
+                                                ui_nsh_widgets::library_list::batch_caption(
+                                                    self.selected.with(HashSet::len),
+                                                    "管理",
                                                 ),
                                                 false,
                                                 "favorite-batch",
@@ -1409,24 +1443,6 @@ impl Directory {
                                         Control::Done => {
                                             line.child(pill("完成".into(), false, "favorite-done"))
                                         }
-                                        Control::Layout => {
-                                            let list = self.list_mode.get();
-                                            let toggle = crate::kit::controls::sized_icon_button(
-                                                ctx,
-                                                if list { MEDIA_IMAGE } else { LIST },
-                                                if list { "网格视图" } else { "列表视图" },
-                                                34.,
-                                                focused,
-                                                || false,
-                                                press,
-                                            )
-                                            .test_id("favorites-layout");
-                                            if has_tabs {
-                                                line.child(view().flex_1()).child(toggle)
-                                            } else {
-                                                line.child(toggle)
-                                            }
-                                        }
                                         Control::Category(value, label) => {
                                             let active = *query == Query::Category(value);
                                             line.child(crate::kit::controls::FilterStrip::chip(
@@ -1441,11 +1457,36 @@ impl Directory {
                                                 press,
                                             ))
                                         }
-                                        Control::Directory | Control::Search => line,
+                                        Control::Directory | Control::Search | Control::Layout => {
+                                            line
+                                        }
                                     }
                                 }
                                 Some(line)
                             }),
+                            Some(view().child(dynamic(move || {
+                                let route = b.route.get();
+                                let controls = self.phone_controls(b, &route);
+                                let index =
+                                    controls.iter().position(|c| matches!(c, Control::Layout))?;
+                                let list = self.list_mode.get();
+                                let focused = move || b.focused(Focus::Filter(index));
+                                Some(
+                                    crate::kit::controls::sized_icon_button(
+                                        ctx,
+                                        if list { MEDIA_IMAGE } else { LIST },
+                                        if list { "网格视图" } else { "列表视图" },
+                                        34.,
+                                        focused,
+                                        || false,
+                                        move || {
+                                            b.shell.note_touch_input();
+                                            self.activate(b, index);
+                                        },
+                                    )
+                                    .test_id("favorites-layout"),
+                                )
+                            }))),
                         )
                         .test_id("favorites-toolbar"),
                     )
@@ -1553,6 +1594,7 @@ mod tests {
                             document: None,
                             post: None,
                             published: None,
+                            viewed_at: None,
                             history_key: None,
                             danmaku: None,
                             progress: None,
@@ -1581,8 +1623,12 @@ mod tests {
             });
             view()
                 .size_full()
-                .child(b.large_workspace())
+                .child(match shell.family {
+                    UiFamily::Phone => b.phone_workspace(),
+                    UiFamily::LargeScreen => b.large_workspace(),
+                })
                 .child(dynamic(move || match b.sheet.get()? {
+                    Sheet::FavoriteDirectory => Some(untracked(|| b.favorites.sheet(b))),
                     Sheet::FavoriteFolder(id) => Some(untracked(|| b.favorites.editor(b, id))),
                     Sheet::Library(mode) => Some(untracked(|| super::super::page(b, mode))),
                     Sheet::FavoriteFolderActions(id) => {
@@ -1802,6 +1848,7 @@ mod tests {
                                 document: None,
                                 post: None,
                                 published: None,
+                                viewed_at: None,
                                 history_key: None,
                                 danmaku: None,
                                 progress: None,
@@ -1834,6 +1881,7 @@ mod tests {
                                     document: None,
                                     post: None,
                                     published: None,
+                                    viewed_at: None,
                                     history_key: None,
                                     danmaku: None,
                                     progress: None,
@@ -1954,7 +2002,7 @@ mod tests {
         ui.press("id:favorite-manage")?;
         ui.wait_for("id:favorite-select-0")?;
         ui.press("id:favorite-select-0")?;
-        ui.wait_for("text:管理所选 (1)")?;
+        ui.wait_for("text:已选 1 · 管理")?;
         ui.press("id:favorite-done")?;
 
         ui.press("id:favorites-toggle")?;
@@ -2190,6 +2238,7 @@ mod tests {
                                 document: None,
                                 post: None,
                                 published: None,
+                                viewed_at: None,
                                 history_key: None,
                                 danmaku: None,
                                 progress: None,
@@ -2495,6 +2544,94 @@ mod tests {
         ui.press("id:favorites-entry-5")?;
         ui.wait_for("id:favorite-subscribe")?;
         assert!(ui.shows("已订阅"));
+        Ok(())
+    }
+
+    #[test]
+    fn phone_manual_folder_and_resource_reorder_sheets() -> Result<(), String> {
+        let private = tempfile::tempdir().unwrap();
+        let root = windowed_root::<FavoritesPage>()
+            .app_id("io.github.giligili.favorites.phone.reorder")
+            .capabilities_json(
+                r#"{"host":["giligili.environment","giligili.getEnvironment","giligili.key","giligili.codecs"]}"#,
+            );
+        let mut cfg = EngineConfig::new(root);
+        cfg.environment.os = Os::Android;
+        cfg.viewport = Size {
+            width: px(390.),
+            height: px(760.),
+        };
+        cfg.support_dir = Some(private.path().join("runtime"));
+        cfg.data_dir = Some(private.path().join("state"));
+        cfg.host
+            .send(
+                "giligili.environment",
+                json!({"tv":false,"smallest_width_dp":390,"secure_storage":false,
+                    "files":crate::fixture_storage().join("files"),
+                    "cache":crate::fixture_storage().join("cache")}),
+            )
+            .unwrap();
+        cfg.host
+            .handle("giligili.codecs", |call| call.resolve(json!(["video/avc"])));
+        let mut ui = Headless::start(cfg).unwrap();
+        ui.first_render()?;
+
+        ui.wait_for("id:favorites-toggle")?;
+        ui.press("id:favorites-toggle")?;
+        ui.wait_for("id:favorites-directory")?;
+        ui.wait_for("id:sort-folders")?;
+        let sort_btn = ui
+            .screen()
+            .layout("id:sort-folders")?
+            .ok_or("sort-folders")?;
+        assert!(!sort_btn.hidden && !sort_btn.clipped);
+
+        ui.press("id:sort-folders")?;
+        ui.wait_for("id:favorite-folder-order")?;
+        assert!(ui.shows("固定"));
+        for id in [
+            "id:reorder-top-1",
+            "id:reorder-up-1",
+            "id:reorder-down-1",
+            "id:reorder-bottom-1",
+        ] {
+            let cell = ui.screen().layout(id)?.ok_or(id)?;
+            assert!(!cell.hidden && !cell.clipped, "{id}");
+        }
+        assert!(
+            ui.screen()
+                .accessibility_state("id:favorite-reorder-save")?
+                .disabled
+        );
+        ui.press("id:reorder-down-1")?;
+        assert!(
+            !ui.screen()
+                .accessibility_state("id:favorite-reorder-save")?
+                .disabled
+        );
+        ui.press("id:favorite-reorder-cancel")?;
+        assert!(ui.screen().id("id:favorite-folder-order").is_err());
+
+        ui.wait_for("id:favorite-reorder")?;
+        ui.press("id:favorite-reorder")?;
+        ui.wait_for("id:favorite-resource-order")?;
+        for id in [
+            "id:reorder-top-0",
+            "id:reorder-up-0",
+            "id:reorder-down-0",
+            "id:reorder-bottom-0",
+        ] {
+            let cell = ui.screen().layout(id)?.ok_or(id)?;
+            assert!(!cell.hidden && !cell.clipped, "{id}");
+        }
+        ui.press("id:reorder-down-0")?;
+        assert!(
+            !ui.screen()
+                .accessibility_state("id:favorite-reorder-save")?
+                .disabled
+        );
+        ui.press("id:favorite-reorder-cancel")?;
+        assert!(ui.screen().id("id:favorite-resource-order").is_err());
         Ok(())
     }
 }

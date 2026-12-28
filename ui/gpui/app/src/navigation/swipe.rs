@@ -317,6 +317,7 @@ impl MainView {
 
     fn history_swipe_available(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         window.is_window_active()
+            && self.active_prompt().is_none()
             && !window.is_fullscreen()
             && self.gallery.is_none()
             && self.lightbox.is_none()

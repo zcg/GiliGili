@@ -13,6 +13,10 @@ workspace = true
 name = "gili_android"
 crate-type = ["cdylib"]
 
+[features]
+screenshots = ["ui-nsh/screenshots"]
+screenshots-signed-in = ["screenshots"]
+
 [target.'cfg(target_os = "android")'.dependencies]
 ui-nsh.workspace = true
 mobile-client.workspace = true

@@ -459,7 +459,7 @@ impl Header {
         let bar = if on_scrim {
             ui_nsh_widgets::space::scrim_actions()
         } else {
-            view().flex_row().items_center().gap(px(6.))
+            view().flex_row().flex_wrap().items_center().gap(px(6.))
         };
         Some(
             bar.test_id("creator-banner-actions")
@@ -526,7 +526,9 @@ impl Header {
                         );
                         let narrow = is_narrow();
                         let height = if policy.content_height() < 460. {
-                            if narrow { 118. } else { 86. }
+                            86.
+                        } else if policy.content_width() < 360. {
+                            126.
                         } else {
                             150.
                         };
@@ -981,7 +983,8 @@ pub(in crate::features::feed) fn subfilter_bar(
                 view()
                     .flex_row()
                     .items_center()
-                    .py(move || px(if ctx.get().is_phone() { 5. } else { 4. }))
+                    .min_h(px(tokens::MIN_TOUCH_TARGET))
+                    .py(px(tokens::space::XS))
                     .child(
                         crate::kit::controls::SegmentedControl::new()
                             .role(AccessibilityRole::Tab)

@@ -17,7 +17,10 @@ fn mine_fits_a_narrow_window_and_uses_touch_navigation() -> Result<(), String> {
     expect(&mut ui, "id:mine-account")?;
     let account = ui.screen().layout("id:mine-account")?.ok_or("account")?;
     assert!(account.bounds.size.height.0 >= 60.);
-    expect(&mut ui, "id:mine-cloud")?;
+    expect(&mut ui, "text:观看记录")?;
+    assert!(ui.screen().id("id:mine-cloud").is_err());
+    expect(&mut ui, "text:登录后查看稍后再看")?;
+    expect(&mut ui, "text:暂无未看完的视频")?;
     let mut last = 0.;
     for id in ["id:mine-history", "id:mine-later", "id:mine-downloads"] {
         let layout = ui.screen().layout(id)?.ok_or(id)?;
@@ -39,9 +42,11 @@ fn mine_fits_a_narrow_window_and_uses_touch_navigation() -> Result<(), String> {
     for action in ["down", "right", "ok"] {
         key(&mut ui, action)?;
     }
-    assert!(ui.screen().id("id:library-section-0").is_err());
+    assert!(ui.screen().id("id:history-heading").is_err());
     ui.press("id:mine-history")?;
-    expect(&mut ui, "id:library-section-0")?;
+    expect(&mut ui, "id:history-heading")?;
+    expect(&mut ui, "id:history-account")?;
+    assert!(ui.screen().id("id:library-section-0").is_err());
     ui.back()?;
     expect(&mut ui, "id:mine-history")?;
     ui.press("id:mine-later")?;

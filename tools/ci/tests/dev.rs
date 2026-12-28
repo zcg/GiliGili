@@ -151,6 +151,17 @@ fn avd_window_and_audio_are_opt_in() -> Result<()> {
 }
 
 #[test]
+fn readonly_avd_uses_existing_profile_on_a_separate_port() -> Result<()> {
+    let dev = Dev::new()?;
+    let launch = output(&mut dev.command(&["avd", "tablet", "readonly"]))?;
+    let options: Vec<_> = launch.lines().collect();
+    assert_eq!(&options[..3], ["@GiliGiliTablet", "-port", "5590"]);
+    assert!(options.contains(&"-read-only"));
+    assert!(!dev.command(&["avd", "phone", "readonly"]).output()?.status.success());
+    Ok(())
+}
+
+#[test]
 fn orient_matches_natural_display_aspect() -> Result<()> {
     let dev = Dev::new()?;
     dev.tool(

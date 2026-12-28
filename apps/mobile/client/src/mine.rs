@@ -1,15 +1,62 @@
-use std::num::NonZeroU64;
+use std::{num::NonZeroU64, time::Duration};
 
 use crate::{
-    catalog::{Card, Target, image_source},
+    Client,
+    catalog::{self, Browse, Card, Target, image_source},
     creator,
 };
 use app_core::{
     Application, RequestError,
     accounts::{Identity, Purpose},
+    list::Progress,
     snapshots::{SnapshotLoad, account_profile},
     space::content::{ContentKind, ContentPage},
 };
+
+pub struct HistoryPreview {
+    pub items: Vec<Card>,
+    pub warning: Option<&'static str>,
+}
+
+fn unfinished(progress: Option<Progress>, duration: Option<Duration>) -> bool {
+    matches!(progress, Some(Progress::Elapsed(elapsed))
+        if !elapsed.is_zero() && duration.is_none_or(|total| total.is_zero() || elapsed < total))
+}
+
+pub async fn history_preview(
+    client: &Client,
+    route: Browse,
+    unfinished_only: bool,
+) -> Result<HistoryPreview, RequestError> {
+    const MAX_EMPTY_PAGES: usize = 3;
+    let mut cursor = None;
+    let mut previous = None;
+    let mut preview = HistoryPreview {
+        items: Vec::new(),
+        warning: None,
+    };
+    for _ in 0..MAX_EMPTY_PAGES {
+        let loaded = catalog::load_history(client, route.clone(), cursor, previous).await?;
+        previous = loaded.history;
+        preview.warning = preview
+            .warning
+            .or_else(|| previous.as_ref().and_then(|page| page.warning));
+        preview.items = loaded.page.items;
+        if unfinished_only {
+            preview
+                .items
+                .retain(|card| unfinished(card.progress, card.duration));
+        }
+        cursor = loaded.page.next;
+        if !unfinished_only || !preview.items.is_empty() || cursor.is_none() {
+            return Ok(preview);
+        }
+    }
+    preview
+        .warning
+        .get_or_insert("最近的记录中没有未看完的视频");
+    Ok(preview)
+}
 
 #[derive(Clone)]
 pub struct Summary {
@@ -161,6 +208,19 @@ mod tests {
         links::{LinkTarget, VideoId, VideoLink},
         space::content::{ContentItem, ItemTarget},
     };
+
+    #[test]
+    fn history_preview_keeps_only_started_and_unfinished_items() {
+        let total = Some(Duration::from_secs(90));
+        assert!(!unfinished(None, total));
+        assert!(!unfinished(Some(Progress::Completed), total));
+        for seconds in [0, 1, 89, 90, 100] {
+            let at = Some(Progress::Elapsed(Duration::from_secs(seconds)));
+            assert_eq!(unfinished(at, total), (1..90).contains(&seconds));
+            assert_eq!(unfinished(at, None), seconds > 0);
+            assert_eq!(unfinished(at, Some(Duration::ZERO)), seconds > 0);
+        }
+    }
 
     fn video(id: u64) -> ContentItem {
         let target = NonZeroU64::new(id).map_or(ItemTarget::None, |id| {

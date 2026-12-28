@@ -13,7 +13,7 @@ use export::{Save, SaveStatus};
 pub use lightbox::{Lightbox, OpenLightbox};
 pub use video_card::{
     CardMenu, CardOpen, CardOverlay, CardRemoval, LaterAction, VideoCardAction, VideoCardMenu,
-    VideoCardWrite, VideoCreator, WindowOpener, WriteResult,
+    VideoCardWrite, VideoCreator, VideoFilter, VideoFilterMenu, WindowOpener, WriteResult,
 };
 pub use video_tile::VideoTile;
 pub use season_card::SeasonAction;

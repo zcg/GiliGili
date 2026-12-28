@@ -1,11 +1,53 @@
 mod common;
 use common::*;
-use nsh_core::{
-    Command,
-    prelude::{Size, point, px},
-};
-use nsh_testing::DragOptions;
+use nsh_core::{Command, platform::Os, prelude::*};
+use nsh_engine::EngineConfig;
+use nsh_testing::{DragOptions, Headless, windowed_root};
 use serde_json::json;
+use ui_nsh::policy::{DeviceKind, reactive_context};
+
+#[component]
+fn RetryFixture() -> impl IntoElement {
+    let ctx = reactive_context(DeviceKind::Handheld, signal(false), Some(320.));
+    let retrying = signal(false);
+    view()
+        .w_full()
+        .h(px(180.))
+        .child(when(retrying, || text("正在重试")).otherwise(move || {
+            ui_nsh_widgets::player::status_overlay(
+                ctx,
+                "音频输出设备暂不可用，请检查输出设备后重试。",
+                Some("重试"),
+                Some(std::rc::Rc::new(move || retrying.set(true))),
+            )
+        }))
+}
+
+fn press_retry(ui: &mut Headless) -> Result<(), String> {
+    let retry = ui
+        .screen()
+        .layout("id:player-status-action")?
+        .ok_or("retry")?;
+    assert!(!retry.hidden && !retry.clipped);
+    assert!(retry.bounds.size.height.0 >= 44. && retry.bounds.size.width.0 >= 44.);
+    ui.press("id:player-status-action")?;
+    Ok(())
+}
+
+#[test]
+fn retry_is_reachable_on_a_narrow_inline_player() -> Result<(), String> {
+    let mut config = EngineConfig::new(windowed_root::<RetryFixture>());
+    config.environment.os = Os::Android;
+    config.viewport = Size {
+        width: px(320.),
+        height: px(690.),
+    };
+    let mut ui = Headless::start(config).map_err(|e| e.to_string())?;
+    ui.first_render()?;
+    press_retry(&mut ui)?;
+    ui.wait_for("text:正在重试")?;
+    Ok(())
+}
 
 #[test]
 #[ignore = "uses public video metadata"]
@@ -78,5 +120,23 @@ fn portrait_timeline_spans_above_one_row_of_touch_targets() -> Result<(), String
         ui.wait_for("id:player-options")?;
         ui.back()?;
     }
+    let bar = |ui: &Headless| -> Result<_, String> {
+        let panel = ui.screen().layout("id:player-bottom-bar")?.ok_or("panel")?;
+        Ok(panel.bounds)
+    };
+    let before = bar(&ui)?;
+    ui.native_event(
+        "id:native-player",
+        "status",
+        json!({
+            "id":id, "phase":"error", "errorCategory":"audio_output",
+            "foreground":true, "positionMs":5000
+        }),
+    )?;
+    ui.wait_for("id:player-status-action")?;
+    assert!(ui.screen().id("id:player-progress").is_err());
+    assert_eq!(bar(&ui)?, before);
+    press_retry(&mut ui)?;
+    ui.wait_for("id:player-progress")?;
     Ok(())
 }

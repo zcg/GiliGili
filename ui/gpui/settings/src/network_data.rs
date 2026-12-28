@@ -7,7 +7,6 @@ use crate::{
     ui::settings::{RowLayout, SECTION_GAP, SettingRow, hint, section},
 };
 
-const HTTP2: &str = "启用 HTTP/2";
 const PATH: &str = "离线缓存目录";
 const USAGE: &str = "缓存占用";
 const LIMIT: &str = "HTTP 缓存上限";
@@ -36,7 +35,7 @@ impl NetworkPage {
 
     pub(super) fn title(self) -> &'static str {
         match self {
-            Self::Proxy => "代理与重试",
+            Self::Proxy => "代理、协议与重试",
             Self::Cache => "缓存管理",
             Self::LocalBackup => "本地备份与恢复",
             Self::WebDav => "WebDAV 备份与恢复",
@@ -46,9 +45,7 @@ impl NetworkPage {
 
     fn matches(self, query: &str) -> bool {
         let labels: &[&str] = match self {
-            Self::Proxy => {
-                return MaintenanceSettings::proxy_matches(query) || "http 代理".contains(query);
-            }
+            Self::Proxy => return MaintenanceSettings::network_matches(query),
             Self::Cache => &[
                 USAGE,
                 LIMIT,
@@ -122,14 +119,12 @@ fn proxy_summary(mode: &ProxyMode) -> &'static str {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Item {
-    Http2,
     Detail(NetworkPage),
     OfflinePath,
 }
 
 impl Item {
-    const ALL: [Self; 7] = [
-        Self::Http2,
+    const ALL: [Self; 6] = [
         Self::Detail(NetworkPage::Proxy),
         Self::Detail(NetworkPage::Cache),
         Self::OfflinePath,
@@ -140,7 +135,6 @@ impl Item {
 
     fn location(self) -> (Card, &'static str) {
         match self {
-            Self::Http2 => (Card::Network, HTTP2),
             Self::Detail(page) => (page.card(), page.title()),
             Self::OfflinePath => (Card::Storage, PATH),
         }
@@ -151,7 +145,6 @@ impl Item {
             return false;
         }
         match self {
-            Self::Http2 => contains(&["传输协议", "http2"], query),
             Self::Detail(page) => {
                 page.matches(query)
                     || SettingsDetail::NetworkData(page)
@@ -192,16 +185,6 @@ impl SettingsView {
                     return None;
                 }
                 let row = match item {
-                    Item::Http2 => {
-                        let toggle = self.settings_toggle(
-                            "network-http2",
-                            title,
-                            self.settings.network.http2,
-                            |settings| &mut settings.network.http2,
-                            cx,
-                        );
-                        SettingRow::new(title, toggle).render(cx)
-                    }
                     Item::Detail(page) => {
                         let summary = hint(page.summary(self, cx), cx).truncate();
                         div().child(SettingsDetail::NetworkData(page).entry(summary, cx))
@@ -294,9 +277,8 @@ mod tests {
     fn network_and_data_has_three_groups_and_each_detail_returns_to_system() {
         let items = Item::ALL.map(Item::location);
         assert_eq!(
-            items.map(|(card, _)| card.heading()),
+            items.map(|(card, _)| card.heading()).as_slice(),
             [
-                "网络连接",
                 "网络连接",
                 "缓存与存储",
                 "缓存与存储",
@@ -323,7 +305,11 @@ mod tests {
     #[test]
     fn searching_inside_a_detail_returns_the_matching_entry() {
         for (query, expected) in [
-            ("传输协议", Item::Http2),
+            ("传输协议", Item::Detail(NetworkPage::Proxy)),
+            ("HTTP/2", Item::Detail(NetworkPage::Proxy)),
+            ("http2", Item::Detail(NetworkPage::Proxy)),
+            ("代理与重试", Item::Detail(NetworkPage::Proxy)),
+            ("重试基础间隔", Item::Detail(NetworkPage::Proxy)),
             ("重试间隔", Item::Detail(NetworkPage::Proxy)),
             ("HTTP 缓存上限", Item::Detail(NetworkPage::Cache)),
             ("缓存路径", Item::OfflinePath),

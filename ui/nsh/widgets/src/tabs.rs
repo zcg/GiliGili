@@ -3,7 +3,7 @@
 
 use crate::{
     controls::selection,
-    focus::{focus_border_width, navigation_button, shows_focus},
+    focus::{focus_border_width, navigation_button},
     tokens::{self, ControlContext, ControlLayout, ControlStyle},
 };
 use nsh_core::{TouchEvent, prelude::*};
@@ -138,6 +138,13 @@ impl ScrollableTabs {
         on_select: impl Fn(usize) + Copy + 'static,
     ) -> View {
         let selected = move || selected().into();
+        let focused = move || {
+            if ctx.get().controls().focus_visible {
+                focused()
+            } else {
+                None
+            }
+        };
         let target = move || focused().or_else(selected).unwrap_or_default();
         effect(move || {
             self.scroll_to(
@@ -271,7 +278,7 @@ impl ScrollableTabs {
         let policy = ctx.get_untracked();
         let layout = policy.controls().layout;
         let is_selected = move || selected() == Some(index);
-        let is_focused = move || shows_focus(ctx.get(), focused() == Some(index));
+        let is_focused = move || focused() == Some(index);
         let label_text = item.label.clone();
         let badge_text = item.badge.clone();
 
@@ -287,6 +294,9 @@ impl ScrollableTabs {
             .items_center()
             .justify_center()
             .h(move || px(ctx.get().tabs().height))
+            .hit_slop(move || {
+                crate::controls::touch_insets(ctx.get(), ctx.get().tabs().height, Some(0.))
+            })
             .px(px(match layout {
                 ControlLayout::Desktop => 10.,
                 ControlLayout::Tv => 8.,

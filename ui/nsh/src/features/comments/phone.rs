@@ -113,14 +113,7 @@ impl Discussion {
             prose::pictures(row)
         };
         let open: CommentAction = (
-            if root.is_none()
-                && (row.reply_count > 0
-                    || self.my_reply(row.id).is_some()
-                    || self
-                        .anchor
-                        .get()
-                        .is_some_and(|a| a.root == Some(row.id) && a.id != row.id))
-            {
+            if root.is_none() && self.has_thread(row) {
                 "查看回复"
             } else {
                 "查看全文"
@@ -195,48 +188,8 @@ impl Discussion {
         let mut card = self.item(row, id, child, pinned, text);
         card.meta = posted;
         card.quote = panel.and_then(|p| p.quote(row));
-        let my_reply = root.is_none() && self.my_reply(id).is_some();
-        let preview = root.is_none()
-            && (my_reply
-                || row.reply_count > 0
-                || (pinned && self.anchor.get().is_some_and(|a| a.id != id)));
-        if preview {
-            let title = if my_reply {
-                "定位我的回复".into()
-            } else if row.reply_count == 0 {
-                "定位指定回复".into()
-            } else if row.previews.is_empty() {
-                format!("查看 {} 条回复", number(row.reply_count))
-            } else {
-                format!("共 {} 条回复", number(row.reply_count))
-            };
-            card = card.replies(
-                title,
-                row.previews
-                    .iter()
-                    .take(2)
-                    .map(|r| {
-                        self.links
-                            .reply_preview(&r.author, &r.message, &r.emotes, 13.)
-                            .line_height(px(18.5))
-                    })
-                    .collect(),
-            );
-        }
         if writable {
-            card = card
-                .action(
-                    CardAction::Like,
-                    if row.likes > 0 {
-                        number(row.likes)
-                    } else {
-                        String::new()
-                    },
-                    vote == Vote::Like,
-                )
-                .action(CardAction::Dislike, "", vote == Vote::Dislike)
-                .action(CardAction::Reply, "", false)
-                .action(CardAction::More, "", false);
+            card = Self::actions(card, row, root.is_none());
         } else {
             card.meta.push_str(&format!(" · {} 赞", number(row.likes)));
         }
@@ -292,7 +245,12 @@ impl Discussion {
                 _ => press(),
             },
         )
-        .border_b_1()
-        .border_color(tokens::hairline)
+        .child(
+            crate::kit::controls::divider()
+                .absolute()
+                .bottom_0()
+                .h(move || px(1. / pixel_ratio().max(1.)))
+                .pointer_events(PointerEvents::None),
+        )
     }
 }

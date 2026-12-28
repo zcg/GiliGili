@@ -131,10 +131,54 @@ pub enum FrameOutput<'a> {
     Preserve(&'a Window),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ListOrigin {
+    WatchLater,
+    Favorites,
+    Subscription,
+    Uploads,
+    Collection,
+    Weekly,
+    Dynamics,
+}
+
+impl ListOrigin {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WatchLater => crate::navigation::Library::WatchLater.label(),
+            Self::Favorites => "收藏夹",
+            Self::Subscription => "订阅合集",
+            Self::Uploads => "视频投稿",
+            Self::Collection => "空间合集",
+            Self::Weekly => "每周必看",
+            Self::Dynamics => "动态视频",
+        }
+    }
+}
+
+pub struct EpisodePage {
+    pub entries: Vec<Episode>,
+    pub has_more: bool,
+}
+
+type PageReader =
+    Box<dyn FnMut(&app_core::Application) -> Result<EpisodePage, app_core::RequestError> + Send>;
+
+#[derive(Clone)]
+pub struct PlaylistPages(std::sync::Arc<dyn Fn() -> PageReader + Send + Sync>);
+
+impl PlaylistPages {
+    pub fn reader(&self) -> PageReader {
+        (self.0)()
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct VideoOpen {
     pub card: Option<VideoCard>,
     pub playlist: Option<Playlist<Episode>>,
+    pub list_origin: Option<ListOrigin>,
+    pub pages: Option<PlaylistPages>,
     pub anchor: Option<CommentAnchor>,
     pub play_now: bool,
     pub audio_only: bool,
@@ -142,6 +186,8 @@ pub struct VideoOpen {
 
 #[derive(Clone)]
 pub struct ListPlayback {
+    origin: ListOrigin,
+    pages: Option<PlaylistPages>,
     pub audio_only: bool,
     playlist: Playlist<Episode>,
     from_beginning: bool,
@@ -149,8 +195,27 @@ pub struct ListPlayback {
 }
 
 impl ListPlayback {
-    pub fn playlist(&self) -> &Playlist<Episode> {
-        &self.playlist
+    pub fn open(&self) -> VideoOpen {
+        VideoOpen {
+            playlist: Some(self.playlist.clone()),
+            list_origin: Some(self.origin),
+            pages: self.pages.clone(),
+            audio_only: self.audio_only,
+            play_now: true,
+            ..Default::default()
+        }
+    }
+
+    pub fn with_pages(
+        mut self,
+        read: impl FnMut(&app_core::Application) -> Result<EpisodePage, app_core::RequestError>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.pages = Some(PlaylistPages(std::sync::Arc::new(move || Box::new(read.clone()))));
+        self
     }
 
     pub fn link(&self) -> app_core::links::VideoLink {
@@ -159,18 +224,50 @@ impl ListPlayback {
             .map_or_else(|| entry.playback_link(self.from_beginning), |target| target.link(entry))
     }
 
-    pub fn continuing(entries: Vec<Episode>, target: app_core::list::Continuation) -> Option<Self> {
+    pub fn from_video(
+        origin: ListOrigin,
+        mut entries: Vec<Episode>,
+        link: &app_core::links::VideoLink,
+    ) -> Option<Self> {
+        let index = entries
+            .iter()
+            .position(|entry| entry.link.id == link.id && entry.link.part == link.part)?;
+        entries[index].link = link.clone();
+        Self::selected(origin, entries, index)
+    }
+
+    fn selected(origin: ListOrigin, entries: Vec<Episode>, index: usize) -> Option<Self> {
         Some(Self {
+            origin,
+            pages: None,
             audio_only: false,
-            playlist: Playlist::new(entries, target.index(), media_core::playlist::Order::Forward)?,
+            playlist: Playlist::new(entries, index, media_core::playlist::Order::Forward)?,
             from_beginning: false,
-            continuation: Some(target),
+            continuation: None,
         })
     }
 
-    pub fn new(entries: Vec<Episode>, action: ListAction, cx: &gpui_kit::App) -> Option<Self> {
+    pub fn continuing(
+        origin: ListOrigin,
+        entries: Vec<Episode>,
+        target: app_core::list::Continuation,
+    ) -> Option<Self> {
+        Some(Self {
+            continuation: Some(target),
+            ..Self::selected(origin, entries, target.index())?
+        })
+    }
+
+    pub fn new(
+        origin: ListOrigin,
+        entries: Vec<Episode>,
+        action: ListAction,
+        cx: &gpui_kit::App,
+    ) -> Option<Self> {
         let start = action.start(&entries, LocalHistory::recent_playback(cx))?;
         Some(Self {
+            origin,
+            pages: None,
             audio_only: action == ListAction::Audio,
             playlist: Playlist::new(entries, start.index, start.order)?,
             from_beginning: start.from_beginning,
@@ -183,6 +280,27 @@ impl ListPlayback {
 mod tests {
     use super::{Departure, Presentation};
     use crate::navigation::{Destination, HomeTab, Page};
+
+    #[test]
+    fn opening_a_list_video_keeps_the_clicked_part_and_timestamp() {
+        use super::{ListOrigin, ListPlayback};
+        use app_core::{Episode, links::VideoLink};
+        let entries = [1, 2, 3].map(|part| Episode {
+            link: VideoLink::parse(&format!("https://www.bilibili.com/video/BV1xx411c7mD?p={part}"))
+                .unwrap(),
+            title: part.to_string(),
+            cover: None,
+            cid: None,
+            duration: None,
+        });
+        let target = VideoLink::parse("https://www.bilibili.com/video/BV1xx411c7mD?p=2&t=18").unwrap();
+        let playback =
+            ListPlayback::from_video(ListOrigin::Dynamics, entries.to_vec(), &target).unwrap();
+        assert_eq!(playback.link(), target);
+        let open = playback.open();
+        assert_eq!(open.list_origin, Some(ListOrigin::Dynamics));
+        assert_eq!(open.playlist.unwrap().current_index(), 1);
+    }
 
     #[test]
     fn only_an_enabled_departure_to_home_opens_the_mini_player() {

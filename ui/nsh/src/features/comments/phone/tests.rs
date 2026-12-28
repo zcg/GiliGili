@@ -214,15 +214,14 @@ fn tablet_shares_raw_long_comments_only_when_available() -> Result<(), String> {
 fn phone_comments_keep_guest_actions_local_and_reset_draft_on_account_change() -> Result<(), String>
 {
     let (_dir, mut ui) = comments_ui(320, false)?;
-    assert_eq!(ui.screen().count("label:[赞]")?, 2);
+    assert_eq!(ui.screen().count("label:[赞]")?, 1);
     for text in [
         "热门",
         "最新",
         "评论 · 1.2万",
         "UP",
         "通栏评论正文\u{fffc}",
-        "用户：一条预览\u{fffc}",
-        "共 9 条回复",
+        "9",
     ] {
         assert!(ui.shows(text), "{text}");
     }
@@ -248,7 +247,16 @@ fn phone_comments_keep_guest_actions_local_and_reset_draft_on_account_change() -
     assert_eq!(refresh.size.height.0, sort.size.height.0 + 4.);
     let like = ui.screen().layout("id:comment-like-1")?.unwrap().bounds;
     let thread = ui.screen().layout("id:comment-thread-1")?.unwrap().bounds;
-    assert!(like.origin.y.0 + like.size.height.0 <= thread.origin.y.0);
+    assert_eq!(like.origin.y, thread.origin.y);
+    assert!(like.origin.x.0 + like.size.width.0 <= thread.origin.x.0);
+    assert!(ui.screen().id("id:comment-reply-1").is_err());
+    assert!(ui.screen().id("label:查看 9 条回复").is_ok());
+    assert!(!ui.shows("共 9 条回复"));
+    let field = ui.screen().layout("id:comment-input")?.unwrap().bounds;
+    let send = ui.screen().layout("id:comment-send")?.unwrap().bounds;
+    assert!(field.origin.x.0 + field.size.width.0 <= send.origin.x.0);
+    assert!((field.origin.y.0 - send.origin.y.0).abs() < 3.);
+    assert!(ui.screen().accessibility_state("id:comment-send")?.disabled);
     ui.press("id:comment-thread-1")?;
     assert!(ui.shows("打开回复"));
     ui.press("id:comment-like-1")?;
@@ -262,7 +270,7 @@ fn phone_comments_keep_guest_actions_local_and_reset_draft_on_account_change() -
     assert!(ui.shows("1.2万"));
     assert!(!ui.shows("最新评论 · 1.2万"));
     assert!(ui.shows("评论 · 1.2万"));
-    assert!(ui.shows("查看 9 条回复"));
+    assert!(ui.screen().id("label:查看 9 条回复").is_ok());
     ui.press("id:comment-expand-1")?;
     assert!(ui.shows("收起"));
     ui.press("id:comment-expand-1")?;
@@ -274,7 +282,7 @@ fn phone_comments_keep_guest_actions_local_and_reset_draft_on_account_change() -
     assert!(!mine.hidden && !mine.clipped);
     ui.press("id:switch-account")?;
     assert!(ui.screen().id("id:comment-mine").is_err());
-    assert!(ui.screen().id("id:comment-send").is_err());
+    assert!(ui.screen().accessibility_state("id:comment-send")?.disabled);
     Ok(())
 }
 
@@ -389,6 +397,8 @@ fn RichCommentInteractionsFixture() -> impl IntoElement {
         other.author.id = Some(NonZeroU64::new(20).unwrap());
         other.author.name = "路人评论者".into();
         other.message = "路人评论内容".into();
+        other.reply_count = 0;
+        other.previews.clear();
 
         shell.load(
             Task::new(),
@@ -514,6 +524,11 @@ fn composer_tools_and_comment_management_actions_work_end_to_end() -> Result<(),
     ui.first_render()?;
     ui.wait_for_within("id:comment-more-101", Duration::from_secs(5))?;
 
+    assert!(ui.screen().id("id:comment-thread-102").is_err());
+    assert!(ui.screen().id("label:回复 路人评论者").is_ok());
+    ui.press("id:comment-reply-102")?;
+    ui.wait_for("text:回复 @路人评论者")?;
+    ui.press("label:取消回复")?;
     ui.send_host_event("giligili.seedEmotes", json!(true))?;
     ui.send_host_event("giligili.seedAttachment", json!(true))?;
     ui.wait_for("id:comment-attachment-0")?;

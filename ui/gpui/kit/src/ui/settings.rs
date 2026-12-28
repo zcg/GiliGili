@@ -4,7 +4,7 @@ use gpui_kit::{
     assets::IconName,
     base::{Tab, Tabs, input::InputState},
     component::{
-        ActiveTheme, Icon, IndexPath, Sizable, ThemeMode,
+        ActiveTheme, Icon, IndexPath, Selectable, Sizable, ThemeMode,
         button::{Button, ButtonVariants},
         input::Input,
         searchable_list::{SearchableListItem, SearchableVec},
@@ -14,7 +14,7 @@ use gpui_kit::{
     },
     div,
     prelude::*,
-    px, rems, transparent_black, white,
+    px, rems, rgb, transparent_black, white,
 };
 
 use ui_core::{actions::OpenSettings, navigation::SettingsSection};
@@ -70,6 +70,43 @@ pub fn input_surface(cx: &App) -> Hsla {
     } else {
         control_surface(cx)
     }
+}
+
+pub fn toggle_chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    accessible_label: impl Into<SharedString>,
+    selected: bool,
+    palette: Palette,
+) -> Button {
+    let label = label.into();
+    super::secondary_button(id)
+        .when(selected, |button| button.px_2().child(Icon::new(IconName::Check).size_3()))
+        .when(!selected, |button| button.px_4())
+        .when(!label.is_empty(), |button| button.label(label))
+        .flex_none()
+        .accessibility_label(accessible_label)
+        .toggled(selected)
+        .selected(selected)
+        .when(selected, |button| {
+            button
+                .bg(palette.soft_fill(0.14))
+                .active(|style| style.bg(palette.soft_fill(0.24)))
+                .text_color(rgb(palette.panel_selection()))
+                .border_color(transparent_black())
+        })
+}
+
+pub fn removable_chip(id: impl Into<ElementId>, label: &str, accessible_label: String) -> Button {
+    Button::new(id)
+        .secondary()
+        .outline()
+        .rounded_full()
+        .small()
+        .max_w_full()
+        .child(div().min_w_0().truncate().child(label.to_owned()))
+        .child(gpui_kit::component::Icon::new(IconName::X).size(rems(12. / 14.)))
+        .accessibility_label(accessible_label)
 }
 
 pub fn inset_input(state: &Entity<InputState>, cx: &App) -> Input {

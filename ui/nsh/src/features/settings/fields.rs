@@ -396,12 +396,14 @@ impl Setting {
             }
             Self::Comment(control) => comment_setting(control).1,
             Self::Hold => match input {
-                InputMode::Touch => "长按画面加速，松开恢复。",
-                InputMode::PointerKeyboard => "按住画面或右方向键加速，松开恢复。",
+                InputMode::PointerKeyboard if keyboard_navigation => {
+                    "按住画面或右方向键加速，松开恢复。"
+                }
+                InputMode::Touch | InputMode::PointerKeyboard => "长按画面加速，松开恢复。",
                 InputMode::DpadRemote => "按住遥控器右方向键加速，松开恢复。",
                 InputMode::SiriRemote => "按住遥控器右侧加速，松开恢复。",
             },
-            Self::Rates if keyboard_navigation => {
+            Self::Rates if keyboard_navigation && input == InputMode::PointerKeyboard => {
                 "播放器和快捷键共用。移除当前默认倍速后恢复为 1×。"
             }
             Self::Rates => "移除当前默认倍速后恢复为 1×。",

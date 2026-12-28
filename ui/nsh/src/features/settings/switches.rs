@@ -40,17 +40,11 @@ impl Editor {
                 Comment(Control::Top),
                 Comment(Control::Bottom),
                 Comment(Control::Colored),
-            ]
-            | [
-                Comment(Control::Scroll),
-                Comment(Control::Top),
-                Comment(Control::Bottom),
-                Comment(Control::Colored),
                 Comment(Control::Advanced),
             ] => ("屏蔽弹幕类型", items),
             _ => return None,
         };
-        let width = (self.rail.content_width(ctx) - 2. * tokens::space::XXL).min(SETTINGS_WIDTH);
+        let width = self.row_usable_width();
         let names = fields.iter().copied().map(Setting::short_label);
         (fields.len() >= 2 && (width < 560. || checks_fit(ctx, names, width * 0.62)))
             .then_some((title, fields))
@@ -64,6 +58,7 @@ impl Editor {
     ) -> View {
         let ctx = self.shell.ui_ctx;
         let (unavailable, help) = self.setting_help(items[0], input);
+        let stacked = self.row_usable_width() < 560.;
         let buttons = items.iter().copied().map(|item| {
             let focus = move || self.focused(FocusArea::Item(item));
             let checked = move || self.checked(item);
@@ -80,7 +75,7 @@ impl Editor {
                     self.activate(item);
                 },
             )
-            .when(self.stacked() && items.len() >= 4, |v| v.w(relative(0.48)))
+            .when(stacked && items.len() >= 4, |v| v.w(relative(0.48)))
             .label(item.title())
             .test_id(item.id())
             .element_ref(&target)
@@ -96,10 +91,11 @@ impl Editor {
             .flex_row()
             .items_center()
             .gap(px(tokens::space::XS))
-            .when(self.stacked(), |v| v.w_full().flex_wrap())
+            .when(stacked, |v| v.w_full().flex_wrap())
             .children(buttons);
-        control_row(ctx, None, title, help, row, || false, self.stacked())
-            .px(move || px(if ctx.get().is_phone() { 12. } else { 16. }))
+        control_row(ctx, None, title, help, row, || false, stacked)
+            .px(move || px(settings::row_padding(ctx.get())))
+            .min_h(px(48.))
             .py(px(5.))
     }
 

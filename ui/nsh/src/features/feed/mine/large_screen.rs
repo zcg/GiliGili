@@ -228,17 +228,11 @@ impl Browser {
     }
 
     pub(super) fn media_lines(self) -> Vec<Vec<Entry>> {
-        let signed = self.mine_state.user.with_untracked(|u| u.id.is_some());
         let mut lines = vec![sections(self.shell.secure_storage).to_vec()];
         if self.shell.secure_storage {
             lines.push(vec![Account]);
         }
-        self.append_media_lines(
-            &mut lines,
-            self.shell.secure_storage && (signed || !self.shell.policy_untracked().is_tv()),
-            signed,
-            true,
-        );
+        self.append_media_lines(&mut lines);
         lines
     }
 }

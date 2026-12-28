@@ -567,7 +567,10 @@ impl DetailView {
         }
     }
 
-    fn sync_timeline_hover_layers(&self, hovered: bool, cx: &mut App) {
+    fn sync_timeline_hover_layers(&self, hovered: bool, cx: &mut Context<Self>) {
+        if self.resume_notice.is_some() {
+            cx.notify();
+        }
         self.controls.update(cx, |controls, cx| {
             controls.progress.set_hovered(hovered, cx);
         });

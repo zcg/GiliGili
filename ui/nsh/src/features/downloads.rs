@@ -221,9 +221,24 @@ pub(super) fn page(
             && ctx.get().safe_width() >= 540.
             && !manager.filtered()
     };
-    view()
-        .size_full()
-        .bg(tokens::BG)
+    let root = view().size_full();
+    #[cfg(feature = "screenshots")]
+    let root = if shell.screenshot_route.get().as_deref() == Some("downloads") {
+        super::feed::screenshots::report(root, move || {
+            if manager.work.get_untracked().is_loading() {
+                "loading"
+            } else if manager.error.with_untracked(Option::is_some) {
+                "error"
+            } else if empty.get_untracked() {
+                "empty"
+            } else {
+                "ready"
+            }
+        })
+    } else {
+        root
+    };
+    root.bg(tokens::BG)
         .accessibility_elements_hidden(covered)
         .style_when(covered, |s| s.invisible())
         .child(

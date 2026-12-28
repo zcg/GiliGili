@@ -78,6 +78,25 @@ fn live_window(cx: &mut TestAppContext) -> (Entity<LiveView>, &mut gpui_kit::Vis
 }
 
 #[test]
+fn sidebar_draft_only_notifies_the_room_when_send_availability_changes() {
+    use std::{cell::Cell, rc::Rc};
+
+    let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+    let (live, cx) = live_window(&mut app);
+    let updates = Rc::new(Cell::new(0));
+    let input = cx.update(|_, cx| {
+        let count = updates.clone();
+        cx.observe(&live, move |_, _| count.set(count.get() + 1)).detach();
+        live.read(cx).chat.composer.clone()
+    });
+    for (text, expected) in [("　", 0), ("你", 1), ("你好", 1), ("", 2), ("再次输入", 3)] {
+        cx.update(|window, cx| input.update(cx, |state, cx| state.set_value(text, window, cx)));
+        cx.run_until_parked();
+        assert_eq!(updates.get(), expected, "{text:?}");
+    }
+}
+
+#[test]
 fn unavailable_playback_key_stops_before_text_input_but_unbound_key_passes() {
     let mut app = TestAppContext::build(TestDispatcher::new(0), None);
     let (live, cx) = live_window(&mut app);
@@ -159,6 +178,28 @@ fn cached_live_chat_tracks_new_messages_and_clear() {
         });
     });
     cx.run_until_parked();
+    #[cfg(debug_assertions)]
+    {
+        use gpui_kit::{ScrollDelta, ScrollEvent, point};
+
+        let position = cx.update(|_, cx| live.read(cx).chat.timeline.state.viewport_bounds().center());
+        let scroll = |delta| ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+            ..Default::default()
+        };
+        assert!(cx.debug_bounds("live-chat-bottom").is_none());
+        cx.simulate_event(scroll(180.));
+        let jump = cx.debug_bounds("live-chat-bottom").unwrap();
+        cx.simulate_click(jump.center(), Default::default());
+        assert!(cx.debug_bounds("live-chat-bottom").is_none());
+        cx.simulate_event(scroll(180.));
+        assert!(cx.debug_bounds("live-chat-bottom").is_some());
+        cx.simulate_event(scroll(-10000.));
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("live-chat-bottom").is_none());
+    }
     cx.update(|_, cx| {
         live.update(cx, |view, cx| {
             let list = &view.chat.timeline.state;

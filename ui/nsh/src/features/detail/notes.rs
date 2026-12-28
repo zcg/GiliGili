@@ -12,17 +12,17 @@ enum Fetch {
 }
 
 pub(super) fn editor_url_for_video(
-    tablet: bool,
+    supported: bool,
     is_upload: bool,
     video: &app_core::VideoDetail,
 ) -> Option<String> {
-    (tablet && is_upload)
+    (supported && is_upload)
         .then(|| video.note_editor_url().map(String::from))
         .flatten()
 }
 
-pub(super) fn note_editor_url(tablet: bool, detail: &Detail) -> Option<String> {
-    editor_url_for_video(tablet, detail.is_upload(), &detail.video)
+pub(super) fn note_editor_url(supported: bool, detail: &Detail) -> Option<String> {
+    editor_url_for_video(supported, detail.is_upload(), &detail.video)
 }
 
 pub(super) struct Saved {
@@ -205,7 +205,7 @@ impl Details {
         };
         let ctx = self.shell.ui_ctx;
         let editor_bar = dynamic(move || {
-            let url = note_editor_url(ctx.get().is_tablet(), &self.data.get())?;
+            let url = note_editor_url(!ctx.get().is_tv(), &self.data.get())?;
             Some(
                 view()
                     .flex_none()
@@ -388,7 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn note_editor_url_is_only_exposed_on_tablet_uploads_with_aid() {
+    fn note_editor_url_is_only_exposed_on_supported_uploads_with_aid() {
         let upload = sample_video(Some(170001), false);
         assert_eq!(
             editor_url_for_video(true, true, &upload).as_deref(),
@@ -414,7 +414,7 @@ mod tests {
             let ctx = shell.ui_ctx;
             let video = stored(sample_video(Some(170001), false));
             view().size_full().child(dynamic(move || {
-                let url = editor_url_for_video(ctx.get().is_tablet(), true, &video.get())?;
+                let url = editor_url_for_video(!ctx.get().is_tv(), true, &video.get())?;
                 Some(
                     view()
                         .flex_row()
@@ -441,7 +441,8 @@ mod tests {
     }
 
     #[test]
-    fn tablet_notes_panel_exposes_note_editor_button_and_hides_on_phone() -> Result<(), String> {
+    fn notes_panel_exposes_note_editor_button_on_tablet_and_phone_and_hides_on_tv()
+    -> Result<(), String> {
         let private = tempfile::tempdir().unwrap();
         let root = windowed_root::<NoteEditorBarPage>()
             .app_id("io.github.giligili.notes.editor")
@@ -499,7 +500,38 @@ mod tests {
             .handle("giligili.codecs", |call| call.resolve(json!(["video/avc"])));
         let mut phone_ui = Headless::start(phone_cfg).unwrap();
         phone_ui.first_render()?;
-        assert!(phone_ui.screen().id("id:open-note-editor").is_err());
+        phone_ui.wait_for("id:open-note-editor")?;
+        assert!(phone_ui.shows("新建/编辑笔记"));
+
+        let private_tv = tempfile::tempdir().unwrap();
+        let tv_root = windowed_root::<NoteEditorBarPage>()
+            .app_id("io.github.giligili.notes.editor.tv")
+            .capabilities_json(
+                r#"{"host":["giligili.environment","giligili.getEnvironment","giligili.key","giligili.codecs"]}"#,
+            );
+        let mut tv_cfg = EngineConfig::new(tv_root);
+        tv_cfg.environment.os = Os::Android;
+        tv_cfg.viewport = Size {
+            width: px(960.),
+            height: px(540.),
+        };
+        tv_cfg.support_dir = Some(private_tv.path().join("runtime"));
+        tv_cfg.data_dir = Some(private_tv.path().join("state"));
+        tv_cfg
+            .host
+            .send(
+                "giligili.environment",
+                json!({"tv":true,"smallest_width_dp":540,"secure_storage":false,
+                    "files":crate::fixture_storage().join("files"),
+                    "cache":crate::fixture_storage().join("cache")}),
+            )
+            .unwrap();
+        tv_cfg
+            .host
+            .handle("giligili.codecs", |call| call.resolve(json!(["video/avc"])));
+        let mut tv_ui = Headless::start(tv_cfg).unwrap();
+        tv_ui.first_render()?;
+        assert!(tv_ui.screen().id("id:open-note-editor").is_err());
         Ok(())
     }
 }

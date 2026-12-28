@@ -1,6 +1,6 @@
 use crate::{
     controls::{ButtonVariant, button},
-    icons::{CLOCK, LIST, PROFILE, REFRESH, icon},
+    icons::{CLOCK, LIST, LOCK, PROFILE, REFRESH, icon},
     tokens::{self, ControlContext},
 };
 use nsh_core::prelude::*;
@@ -9,6 +9,7 @@ use nsh_core::prelude::*;
 pub enum Notice {
     Loading,
     Empty,
+    Restricted,
     Error,
     SignIn,
 }
@@ -40,6 +41,7 @@ impl Notice {
         let (glyph, color) = match self {
             Self::Loading => (CLOCK, tokens::MUTED),
             Self::Empty => (LIST, tokens::MUTED),
+            Self::Restricted => (LOCK, tokens::MUTED),
             Self::Error => (REFRESH, tokens::status::DANGER),
             Self::SignIn => (PROFILE, tokens::ACCENT),
         };
@@ -57,7 +59,7 @@ impl Notice {
     pub fn action_variant(self) -> ButtonVariant {
         match self {
             Self::SignIn => ButtonVariant::Primary,
-            Self::Loading | Self::Empty | Self::Error => ButtonVariant::Outlined,
+            Self::Loading | Self::Empty | Self::Restricted | Self::Error => ButtonVariant::Outlined,
         }
     }
 
@@ -97,6 +99,9 @@ pub(crate) fn notice_panel<I: IntoElement>(
         .child(when(move || roomy.get(), icon))
         .child(
             text(title)
+                .text_center()
+                .w_full()
+                .max_w(px(tokens::space::SETTINGS_MAX_WIDTH))
                 .text_size(move || px(sizes()[0]))
                 .number_of_lines(3)
                 .font_weight(FontWeight::MEDIUM)
@@ -104,6 +109,8 @@ pub(crate) fn notice_panel<I: IntoElement>(
         )
         .child(detail.map(|message| {
             text(message)
+                .text_center()
+                .w_full()
                 .text_size(move || px(sizes()[1]))
                 .max_w(px(400.))
                 .text_color(tokens::MUTED)

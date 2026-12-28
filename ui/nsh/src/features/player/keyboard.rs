@@ -11,7 +11,7 @@ impl Player {
         blocked: impl FnOnce() -> bool,
         page: impl FnOnce(Shortcut) -> bool,
     ) {
-        if !self.shell.supports_keyboard_navigation() {
+        if !self.shell.supports_shortcuts() {
             return;
         }
         let action = mobile_client::preferences::keyboard::resolve(key);

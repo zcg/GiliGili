@@ -2,8 +2,8 @@ mod popover;
 use nsh_core::prelude::*;
 pub(crate) use popover::step_slider;
 pub use popover::{Popover, percent_slider};
+use ui_nsh_widgets::sheet::{HANDLE_HEIGHT, SheetLayout, modal_backdrop, sheet};
 pub use ui_nsh_widgets::sheet::{SheetConfig, SheetPresentation, option_row, sheet_key, sheet_row};
-use ui_nsh_widgets::sheet::{SheetLayout, modal_backdrop, sheet};
 pub(crate) use ui_nsh_widgets::sheet::{back_row, styled_row};
 
 use crate::{
@@ -40,6 +40,7 @@ impl ListSheetMetrics {
             let pad = policy.overscan_padding();
             let height = policy.sheet_row_height() * count().clamp(1, self.max_rows) as f32
                 + self.header
+                + bottom_sheet_chrome(true)
                 + pad.bottom;
             let max_height =
                 (policy.viewport.height.0 * policy.sheet_max_height_ratio()).max(self.min_height);
@@ -63,7 +64,7 @@ fn sheet_layout(
         SheetPresentation::BottomSheet => SheetLayout {
             presentation,
             width: policy.viewport.width.0,
-            height: bottom_height,
+            height: bottom_height.min((policy.viewport.height.0 - pad.top).max(0.)),
             padding: Edges {
                 top: tokens::space::SM,
                 right: safe.right,
@@ -81,7 +82,7 @@ fn sheet_layout(
                 };
             SheetLayout {
                 presentation,
-                width: drawer_width,
+                width: drawer_width.min((policy.viewport.width.0 - pad.left).max(0.)),
                 height: policy.viewport.height.0,
                 padding: Edges {
                     top,
@@ -113,7 +114,7 @@ pub fn adaptive_sheet(
 }
 
 pub fn bottom_sheet_chrome(hide_header: bool) -> f32 {
-    tokens::space::SM + 12. + if hide_header { 0. } else { 53. }
+    tokens::space::SM + HANDLE_HEIGHT + if hide_header { 0. } else { 53. }
 }
 
 pub fn adaptive_sheet_with_height(

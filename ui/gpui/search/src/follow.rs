@@ -22,7 +22,7 @@ use gpui_kit::{
 
 use ui_core::accounts::{AccountChanges, VideoIdentity};
 use ui_core::card_follow::{CardFollows, FollowTarget, FollowState};
-use ui_kit::ui::page::soft_accent_colors;
+use ui_kit::ui::{page::soft_accent_colors, rem};
 
 use super::{LiveFollowing, SearchAccount, SearchView};
 
@@ -39,13 +39,21 @@ pub(super) struct UserFollowing {
 }
 
 impl UserFollowing {
-    fn pending(&self, items: &[SearchItem]) -> Vec<NonZeroU64> {
-        items
+    fn pending(&mut self, items: &[SearchItem]) -> Option<Vec<NonZeroU64>> {
+        if matches!(self.request, Read::Loading { .. } | Read::Failed(_)) {
+            return None;
+        }
+        let targets: Vec<_> = items
             .iter()
             .skip(self.checked)
             .filter(|item| matches!(item.kind, SearchKind::User(_)))
             .filter_map(|item| item.uid)
-            .collect()
+            .collect();
+        if targets.is_empty() {
+            self.checked = items.len();
+            return None;
+        }
+        Some(targets)
     }
 
     fn accept(&mut self, end: usize, targets: Vec<NonZeroU64>, followed: BTreeSet<NonZeroU64>) {
@@ -83,15 +91,10 @@ impl SearchView {
             *users = UserFollowing { revision, ..Default::default() };
             cx.notify();
         }
-        if matches!(users.request, Read::Loading { .. }) {
+        let Some(targets) = users.pending(&results.ready.items) else {
             return;
-        }
+        };
         let end = results.ready.items.len();
-        let targets = users.pending(&results.ready.items);
-        if targets.is_empty() {
-            users.checked = end;
-            return;
-        }
         let api = ui_core::services::application(cx);
         let task = cx.spawn(async move |view, cx| {
             let result = cx
@@ -126,6 +129,15 @@ impl SearchView {
         });
         users.request = Read::Loading { _task: task };
         cx.notify();
+    }
+
+    fn retry_user_following(&mut self, cx: &mut Context<Self>) {
+        if let Some(results) = &mut self.results
+            && matches!(results.ready.users.request, Read::Failed(_))
+        {
+            results.ready.users.request = Read::Idle;
+            self.load_user_following(cx);
+        }
     }
 
     pub(super) fn load_live_following(&mut self, cx: &mut Context<Self>) {
@@ -205,21 +217,21 @@ impl SearchView {
         } else {
             users.and_then(|users| users.states.get(&uid).copied())
         };
+        let control = div().w(rem(76.));
+        let button = Button::new("follow-search-result").small().w_full().h(rem(26.));
         let Some(followed) = user_followed(state, initial) else {
-            let button = Button::new("follow-search-result")
-                .small()
-                .ghost()
-                .h(ui_kit::ui::rem(26.));
-            return div().child(if let Some(Read::Failed(error)) = users.map(|users| &users.request) {
+            let button = button.ghost();
+            let button = if let Some(Read::Failed(error)) = users.map(|users| &users.request) {
                 button
                     .label("重试")
                     .tooltip(error.to_string())
-                    .on_click(cx.listener(|view, _, _, cx| view.load_user_following(cx)))
+                    .on_click(cx.listener(|view, _, _, cx| view.retry_user_following(cx)))
             } else {
                 button.label("查询中").disabled(true)
-            });
+            };
+            return control.child(button);
         };
-        let saving = matches!(state, Some(FollowState::Saving));
+        let saving = matches!(state, Some(FollowState::Saving(_)));
         let colors = if !saving && !followed {
             const FOLLOW_PRESSED_OPACITY: f32 = 0.28;
             soft_accent_colors(self.palette, cx)
@@ -232,10 +244,12 @@ impl SearchView {
                 .active(self.palette.pressed_fill().into())
         };
 
-        let button = Button::new("follow-search-result")
-            .small()
+        let error = match state {
+            Some(FollowState::Failed { error, .. }) => Some(error.to_string()),
+            _ => None,
+        };
+        let button = button
             .custom(colors)
-            .h(ui_kit::ui::rem(26.))
             .px_2p5()
             .rounded(px(6.))
             .disabled(saving)
@@ -248,33 +262,25 @@ impl SearchView {
                     .tooltip(format!("取消{label}"))
                     .accessibility_label(format!("已{label}，点击取消{label}"))
             })
+            .when_some(error.clone(), |button, error| button.tooltip(error))
             .on_click(move |_, _, cx| {
                 if revision == AccountChanges::revision(cx, Purpose::Main) {
                     CardFollows::toggle(target, None, followed, cx).detach();
                 }
             });
-        div()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .items_start()
-            .child(button)
-            .when_some(
-                match state {
-                    Some(FollowState::Failed { error, .. }) => Some(error.to_string()),
-                    _ => None,
-                },
-                |control, error| {
-                    control.child(
-                        div()
-                            .text_xs()
-                            .max_w_40()
-                            .text_color(rgb(self.palette.danger.ink))
-                            .child(error),
-                    )
-                },
-            )
+        control.flex().flex_col().gap_1().items_start().child(button).when_some(
+            error,
+            |control, error| {
+                control.child(
+                    div()
+                        .text_xs()
+                        .max_w_full()
+                        .truncate()
+                        .text_color(rgb(self.palette.danger.ink))
+                        .child(error),
+                )
+            },
+        )
     }
 }
 
@@ -299,16 +305,20 @@ mod tests {
         let second = NonZeroU64::MAX;
         let mut users = UserFollowing::default();
         let mut items = vec![user(first)];
-        let pending = users.pending(&items);
+        let pending = users.pending(&items).unwrap();
         assert_eq!(pending, [first]);
         items.push(user(second));
         users.accept(1, pending, BTreeSet::from([first]));
-        assert_eq!(users.pending(&items), [second]);
+        users.request = Read::Failed(app_core::RequestError::PermissionDenied);
+        assert!(users.pending(&items).is_none());
         assert_eq!(users.states.get(&second), None);
-        users.accept(2, users.pending(&items), BTreeSet::new());
+        users.request = Read::Idle;
+        let pending = users.pending(&items).unwrap();
+        assert_eq!(pending, [second]);
+        users.accept(2, pending, BTreeSet::new());
         assert_eq!(users.states.get(&first), Some(&true));
         assert_eq!(users.states.get(&second), Some(&false));
-        assert!(users.pending(&items).is_empty());
+        assert!(users.pending(&items).is_none());
     }
 
     #[test]

@@ -122,6 +122,10 @@ impl Session {
         }
     }
 
+    pub(crate) fn has_search_results(&self) -> bool {
+        self.search.is_some()
+    }
+
     pub(crate) fn page(&self) -> Page {
         self.page
     }
@@ -257,17 +261,38 @@ mod tests {
 
         let uid = NonZeroU64::MIN;
         accounts[Purpose::Recommendations.index()] = Identity::Saved(uid);
-        let head = snapshots::home_feed(Some(Source::Web));
+        settings.navigation.home_start = Some(HomeTab::Popular);
+        let head = snapshots::home_feed(None);
         head.for_reader(None)
             .write(&store, &CardPage { cards: vec![], next: Some(2) });
         head.for_reader(Some(uid))
             .write(&store, &CardPage { cards: vec![], next: Some(3) });
         let restored = Session::read(&store, &settings, accounts, Source::Web).unwrap();
-        assert_eq!(restored.page(), Page::Home(HomeTab::Recommend));
+        assert_eq!(restored.page(), Page::Home(HomeTab::Popular));
         assert_eq!(restored.offset, 0.);
         assert_eq!(restored.home.unwrap().2.next, Some(3));
         settings.persistent_incognito = true;
         assert!(Session::read(&store, &settings, accounts, Source::Web).is_none());
+    }
+
+    #[test]
+    fn only_an_explicit_session_restores_recommendations_on_startup() {
+        let store = Snapshots::default();
+        let mut settings = Settings::default();
+        let accounts = [Identity::Guest; Purpose::ALL.len()];
+        let mut session = Session::new(Page::Home(HomeTab::Recommend));
+        session.offset = -240.;
+        session.home = Some((Source::Web, RankCategory::All, CardPage { cards: vec![], next: Some(8) }));
+        snapshot(&accounts).write(&store, &Stored { accounts, session });
+        snapshots::home_feed(Some(Source::Web))
+            .write(&store, &CardPage { cards: vec![], next: Some(2) });
+
+        let startup = Session::read(&store, &settings, accounts, Source::Web).unwrap();
+        assert!(startup.home.is_none());
+        settings.navigation.resume_session = true;
+        let restored = Session::read(&store, &settings, accounts, Source::Web).unwrap();
+        assert_eq!(restored.offset, -240.);
+        assert_eq!(restored.home.unwrap().2.next, Some(8));
     }
 
     #[test]

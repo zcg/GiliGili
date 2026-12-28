@@ -14,6 +14,10 @@ fn tablet_keeps_the_media_library_when_narrow_and_restores_it_from_history() -> 
             height: px(h),
         })?;
         expect(&mut ui, "id:mine-account")?;
+        expect(&mut ui, "text:观看记录")?;
+        assert!(ui.screen().id("id:mine-cloud").is_err());
+        assert!(ui.screen().id("id:mine-play-later").is_err());
+        assert!(ui.screen().id("id:mine-later").is_ok());
         let rect = |key: &str| ui.screen().layout(key).ok().flatten().unwrap().bounds;
         let user = rect("id:mine-account");
         let history = rect("id:mine-history");
@@ -23,7 +27,9 @@ fn tablet_keeps_the_media_library_when_narrow_and_restores_it_from_history() -> 
         assert!(ui.screen().id("id:mine-settings").is_err());
     }
     ui.press("id:mine-history")?;
-    expect(&mut ui, "id:library-section-0")?;
+    expect(&mut ui, "id:history-heading")?;
+    expect(&mut ui, "id:history-account")?;
+    assert!(ui.screen().id("id:library-section-0").is_err());
     ui.press("id:history-account")?;
     expect(&mut ui, "id:login-qr")?;
     key(&mut ui, "back")?;

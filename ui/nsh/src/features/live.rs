@@ -1358,7 +1358,7 @@ impl Room {
             status: LiveStatus::initial(id, play),
         });
         let audio_only = self.audio_only.get_untracked() && !shell.tv;
-        let hardware_decode = if audio_only || shell.policy_untracked().is_phone() {
+        let hardware_decode = if audio_only {
             media_core::playback::HardwareDecode::Auto
         } else {
             shell.preferences.with_untracked(|p| p.hardware_decode)

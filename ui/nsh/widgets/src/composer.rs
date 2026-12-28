@@ -3,6 +3,7 @@ use nsh_core::element::{ImageSrc, input};
 use nsh_core::{ResizeMode, SubmitBehavior, prelude::*};
 use std::rc::Rc;
 
+const SEND_ICON: &str = include_str!("../../../../assets/icons/iconoir/send-diagonal.svg");
 const EMOJI: &str = include_str!("../../../../assets/icons/iconoir/emoji-satisfied.svg");
 const AT_SIGN: &str = include_str!("../../../../assets/icons/iconoir/at-sign.svg");
 
@@ -104,6 +105,7 @@ impl Composer {
         let draft = self.draft;
         let prefix = if self.reply { "reply" } else { "comment" };
         let tools = self.tools;
+        let inline = tools.is_some();
         let attachments_sig = tools.as_ref().map(|t| t.attachments);
         let uploading_sig = tools.as_ref().map(|t| t.uploading);
         let emotes_open_sig = tools.as_ref().map(|t| t.emotes_open);
@@ -121,6 +123,50 @@ impl Composer {
             draft
                 .text
                 .with(|s| can_send_with_media(s, attachment_count(), is_busy()))
+        };
+        let send_button = move || {
+            let button = view()
+                .test_id(if self.reply {
+                    "reply-send"
+                } else {
+                    "comment-send"
+                })
+                .role(AccessibilityRole::Button)
+                .label("发送")
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded(px(radius::SM))
+                .disabled(move || !ready())
+                .on_press(move || {
+                    if ready() {
+                        dispatch(Event::Submit(draft.text.get_untracked()))
+                    }
+                });
+            if inline {
+                button
+                    .size(px(40.))
+                    .tooltip(crate::controls::icon_hint("发送"))
+                    .hover(|s| s.bg(HOVER))
+                    .child(icon(SEND_ICON, 20., move || {
+                        if ready() {
+                            ACCENT.rgba()
+                        } else {
+                            MUTED.rgba().opacity(0.55)
+                        }
+                    }))
+            } else {
+                button
+                    .h(px(34.))
+                    .min_w(px(58.))
+                    .px(px(6.))
+                    .bg(move || if ready() { ACCENT } else { HOVER }.rgba())
+                    .child(
+                        text(move || if busy() { "发送中…" } else { "发送" })
+                            .text_size(px(14.))
+                            .text_color(move || if ready() { ON_ACCENT } else { MUTED }.rgba()),
+                    )
+            }
         };
         let field = input()
             .element_ref(&draft.input)
@@ -298,7 +344,16 @@ impl Composer {
                 },
             ))
             .child(preview_strip)
-            .child(field)
+            .child(if inline {
+                view()
+                    .flex_row()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(view().flex_1().min_w_0().child(field))
+                    .child(send_button())
+            } else {
+                view().child(field)
+            })
             .child(when(show_controls, move || {
                 let on_emotes = on_emotes.clone();
                 let on_pick_images = on_pick_images.clone();
@@ -354,36 +409,7 @@ impl Composer {
                         .number_of_lines(1)
                         .flex_shrink(1.),
                     )
-                    .child(
-                        view()
-                            .test_id(if self.reply {
-                                "reply-send"
-                            } else {
-                                "comment-send"
-                            })
-                            .role(AccessibilityRole::Button)
-                            .label("发送")
-                            .h(px(34.))
-                            .min_w(px(58.))
-                            .px(px(6.))
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(7.))
-                            .disabled(move || !ready())
-                            .bg(move || if ready() { ACCENT } else { HOVER }.rgba())
-                            .on_press(move || {
-                                if ready() {
-                                    dispatch(Event::Submit(draft.text.get_untracked()))
-                                }
-                            })
-                            .child(
-                                text(move || if busy() { "发送中…" } else { "发送" })
-                                    .text_size(px(14.))
-                                    .text_color(move || {
-                                        if ready() { ON_ACCENT } else { MUTED }.rgba()
-                                    }),
-                            ),
-                    )
+                    .child((!inline).then(send_button))
             }))
             .child(panel)
     }

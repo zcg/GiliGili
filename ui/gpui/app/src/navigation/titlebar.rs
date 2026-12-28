@@ -244,6 +244,17 @@ impl MainView {
                 || self.history.current().has_overlay(cx),
             can_forward: self.history.route_at_offset(1).is_some(),
         };
+        if let Some(bar) = &self.search_bar {
+            let prompt = bar.prompt.clone();
+            spec.center = TitleBarCenter::SearchInput(Box::new(move |scale, palette, window, cx| {
+                prompt.read(cx).toolbar_input(&prompt, scale, palette, window)
+            }));
+            if self.active_prompt().is_some() {
+                spec.can_back = true;
+                spec.can_forward = false;
+            }
+            return spec;
+        }
         spec.center =
             match self.history.current() {
                 Route::List(page, state) => {
@@ -293,11 +304,6 @@ impl MainView {
                                 )),
                             )
                         })
-                    } else if let crate::PageContent::Search { view, .. } = &state.content {
-                        let search = view.clone();
-                        TitleBarCenter::SearchInput(Box::new(move |scale, _, window, cx| {
-                            search.read(cx).toolbar_input(&search, scale, window)
-                        }))
                     } else {
                         TitleBarCenter::Plain
                     }
@@ -451,7 +457,9 @@ impl MainView {
                     .on_click(cx.listener(|view, _, window, cx| view.open_search(window, cx)))
             }
             TitleBarAction::Refresh => {
-                let label = if refresh.can_refresh {
+                let label = if refresh.can_refresh && self.offline().is_some() {
+                    "重新检查缓存文件"
+                } else if refresh.can_refresh {
                     "刷新当前页面"
                 } else {
                     "当前页面无需刷新"
@@ -516,7 +524,7 @@ impl MainView {
         palette: Palette,
         window: &Window,
         cx: &Context<Self>,
-    ) -> (Stateful<Div>, PlaybackTitlePlacement) {
+    ) -> (Stateful<Div>, PlaybackTitlePlacement, Option<f32>) {
         self.title_bar_spec(palette, window, cx)
             .render(sidebar, titlebar, self, palette, window, cx)
     }
@@ -668,7 +676,7 @@ impl TitleBarSpec {
         palette: Palette,
         window: &Window,
         cx: &Context<MainView>,
-    ) -> (Stateful<Div>, PlaybackTitlePlacement) {
+    ) -> (Stateful<Div>, PlaybackTitlePlacement, Option<f32>) {
         let Self { mut center, actions, can_back, can_forward, .. } = self;
         let settings = &main.settings;
         let requested_scale = settings.scale();
@@ -719,6 +727,7 @@ impl TitleBarSpec {
         let gap = TOOLBAR_GAP * scale;
         let (center_left, center_right) = toolbar_center_bounds(width, left, right, scale);
         let mut title_placement = PlaybackTitlePlacement::Page;
+        let mut search_width = None;
         let center = match center {
             TitleBarCenter::ComposerTitle(title) => {
                 main.composer_title_span(window, cx).map(|(start, width)| {
@@ -785,6 +794,7 @@ impl TitleBarSpec {
                 let search = search(scale, palette, window, cx);
                 let available = 2. * (window_center - center_left).min(center_right - window_center);
                 let input_width = available.clamp(0., SEARCH_MAX_WIDTH * scale);
+                search_width = Some(input_width);
                 Some(
                     div()
                         .absolute()
@@ -794,7 +804,24 @@ impl TitleBarSpec {
                         .h_full()
                         .flex()
                         .items_center()
-                        .child(div().w_full().when(titlebar, |input| input.occlude()).child(search)),
+                        .child(
+                            div()
+                                .w_full()
+                                .when(titlebar, |input| input.occlude())
+                                .when(
+                                    main.search_bar.is_some() && main.active_prompt().is_none(),
+                                    |input| {
+                                        input.capture_any_mouse_down(cx.listener(
+                                            |main, event: &gpui_kit::MouseDownEvent, window, cx| {
+                                                if event.button == gpui_kit::MouseButton::Left {
+                                                    main.open_search(window, cx);
+                                                }
+                                            },
+                                        ))
+                                    },
+                                )
+                                .child(search),
+                        ),
                 )
             }
             TitleBarCenter::Tabs(tabs) | TitleBarCenter::Settings { tabs, .. } if !tabs.is_empty() => {
@@ -936,7 +963,7 @@ impl TitleBarSpec {
                     }))
                     .children(actions.into_iter().map(|action| action.render(scale))),
             );
-        (toolbar, title_placement)
+        (toolbar, title_placement, search_width)
     }
 }
 

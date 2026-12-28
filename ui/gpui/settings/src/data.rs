@@ -18,7 +18,7 @@ use gpui_kit::{
 
 use ui_core::{accounts::AccountChanges, services::DataWork};
 use crate::{
-    CurrentSettings, InterfaceFonts, SettingsView, local_data,
+    CurrentSettings, InterfaceFonts, LocalHistory, SettingsView, local_data,
     preferences::{Settings, WebDavSettings},
     network_data::NetworkPage,
     ui::{
@@ -704,6 +704,7 @@ impl SettingsView {
                         (error, false, false)
                     }
                 };
+                cx.global::<LocalHistory>().refresh_end_behavior();
                 cx.set_global(DataRestored {
                     settings: settings_changed,
                     accounts: accounts_changed,

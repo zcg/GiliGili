@@ -9,7 +9,7 @@ use std::num::NonZeroU64;
 
 use serde::Deserialize;
 
-use super::{RequestError, SpaceClient};
+use super::{Envelope, RequestError, SITE, SpaceClient};
 use crate::bilibili::{
     dynamics::FEATURES as DYNAMIC_FEATURES,
     favorites::{FavoriteOrder, FavoritePage, FavoriteResource, FavoriteScope, PAGE_SIZE},
@@ -301,25 +301,9 @@ impl SpaceClient {
             query.push(("qn", "32"));
         }
 
-        let data: NativeList<VideoEntry> = self.get_app(endpoint, &query)?;
-        match kind {
-            ContentKind::Videos => {
-                let next_offset = data
-                    .next_cursor
-                    .or_else(|| data.item.as_ref()?.last()?.video_id().map(|id| id.to_string()))
-                    .filter(|next| !next.is_empty() && next != offset);
-                let next = if data.has_next == Some(true) {
-                    next_offset.map(|offset| Cursor::next(page, Some(offset)))
-                } else {
-                    None
-                };
-                let items = data.item.unwrap_or_default().into_iter().map(video).collect();
-                Ok(ContentPage { items, next })
-            }
-            ContentKind::Bangumi => Ok(data.numbered(page, AV_PAGE_SIZE, season)),
-            ContentKind::Comics => Ok(data.numbered(page, AV_PAGE_SIZE, entries::comic)),
-            _ => Ok(data.numbered(page, AV_PAGE_SIZE, video)),
-        }
+        let response: Envelope<NativeList<VideoEntry>> =
+            self.get_response(endpoint, SITE, &query, true)?;
+        response.into_archive(kind, page, offset)
     }
 
     pub(super) fn dynamics(
@@ -438,6 +422,59 @@ struct NativeList<T> {
     count: Option<u64>,
     has_next: Option<bool>,
     next_cursor: Option<String>,
+}
+
+impl Envelope<NativeList<VideoEntry>> {
+    fn into_archive(
+        self,
+        kind: ContentKind,
+        page: u64,
+        offset: &str,
+    ) -> Result<ContentPage, RequestError> {
+        let data = if kind == ContentKind::ChargingVideos {
+            let Some(data) = self.checked()? else {
+                return Ok(ContentPage::done(Vec::new()));
+            };
+            data
+        } else {
+            self.into_data()?
+        };
+        match kind {
+            ContentKind::Videos => {
+                let next_offset = data
+                    .next_cursor
+                    .or_else(|| data.item.as_ref()?.last()?.video_id().map(|id| id.to_string()))
+                    .filter(|next| !next.is_empty() && next != offset);
+                let next = if data.has_next == Some(true) {
+                    next_offset.map(|offset| Cursor::next(page, Some(offset)))
+                } else {
+                    None
+                };
+                let items = data.item.unwrap_or_default().into_iter().map(video).collect();
+                Ok(ContentPage { items, next })
+            }
+            ContentKind::Bangumi => Ok(data.numbered(page, AV_PAGE_SIZE, season)),
+            ContentKind::Comics => Ok(data.numbered(page, AV_PAGE_SIZE, entries::comic)),
+            _ => Ok(data.numbered(page, AV_PAGE_SIZE, video)),
+        }
+    }
+}
+
+#[test]
+fn only_empty_charging_archives_accept_a_successful_null_payload() {
+    let archive = |code, kind| {
+        Envelope::<NativeList<VideoEntry>> { code, message: None, data: None }.into_archive(kind, 1, "")
+    };
+    let empty = archive(0, ContentKind::ChargingVideos).unwrap();
+    assert!(empty.items.is_empty() && empty.next.is_none());
+    assert!(matches!(
+        archive(-403, ContentKind::ChargingVideos),
+        Err(RequestError::PermissionDenied)
+    ));
+    assert!(matches!(
+        archive(0, ContentKind::Videos),
+        Err(RequestError::InvalidResponse(_))
+    ));
 }
 
 impl<T> NativeList<T> {

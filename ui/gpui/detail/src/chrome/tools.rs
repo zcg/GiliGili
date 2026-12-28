@@ -10,7 +10,7 @@ use gpui_kit::{
     px, rgb,
 };
 use media_core::{
-    playback::{Mode, SEEK_SECONDS, Status},
+    playback::{Mode, Status},
     playlist::EndBehavior,
 };
 
@@ -608,25 +608,6 @@ impl DetailView {
             .flex_col()
             .child(
                 group()
-                    .when(status.is_some(), |group| {
-                        let buttons = [
-                            ("rewind", "快退", "skip-prev", Shortcut::SeekBackward, -SEEK_SECONDS),
-                            ("forward", "快进", "skip-next", Shortcut::SeekForward, SEEK_SECONDS),
-                        ]
-                        .map(|(id, direction, icon, shortcut, delta)| {
-                            let label = format!("{direction} {} 秒", delta.abs());
-                            let button = ui::button(id, &label, false).on_click(cx.listener(
-                                move |view, _, window, cx| {
-                                    view.close_control_panel();
-                                    view.seek(delta, cx);
-                                    view.show_controls(window, cx);
-                                    cx.notify();
-                                },
-                            ));
-                            row(button, icon, Some(shortcut))
-                        });
-                        group.children(buttons)
-                    })
                     .when(status.is_some_and(seek::can_seek), |group| group.child(self.seek_row(cx)))
                     .children(status.and_then(|status| self.chapter_button(status, cx)))
                     .children(

@@ -28,7 +28,9 @@ fn KitFixture() -> impl IntoElement {
     let chosen_quick = signal(String::new());
     let quick_actions = signal(vec![
         QuickActionTile::new("qa-speed", tokens::icons::REPEAT, "倍速").with_value("1.25×"),
-        QuickActionTile::new("qa-quality", tokens::icons::FRAME, "清晰度").with_value("1080P"),
+        QuickActionTile::new("qa-quality", tokens::icons::FRAME, "清晰度")
+            .with_value("1080P")
+            .enabled(false),
         QuickActionTile::new("qa-audio", tokens::icons::MORE_HORIZ, "仅音频").active(true),
         QuickActionTile::new("qa-timer", tokens::icons::MORE_VERT, "定时暂停").with_value("30分"),
     ]);
@@ -86,7 +88,7 @@ fn KitFixture() -> impl IntoElement {
                 .collect()
             },
             move || selected.get(),
-            move || ctx.get().shows_focus_ring().then(|| selected.get()),
+            || Some(0),
             move |idx| {
                 keyboard.set(false);
                 selected.set(idx);
@@ -228,6 +230,16 @@ fn scrollable_tabs_and_more_tools_sheet_work_across_resize_and_keys() -> Result<
     assert!(ui.shows("仅音频"));
     assert!(ui.shows("定时暂停"));
     assert!(ui.shows("单集循环"));
+    assert!(ui.screen().accessibility_state("id:qa-quality")?.disabled);
+    assert!(ui.screen().accessibility_state("id:qa-audio")?.selected);
+    let row_height = |id: &str| -> Result<f32, String> {
+        let row = ui.screen().layout(id)?.ok_or("tool row")?;
+        Ok(row.bounds.size.height.0)
+    };
+    let toggle = row_height("id:tool-repeat")?;
+    assert!(toggle >= tokens::MIN_TOUCH_TARGET);
+    assert_eq!(toggle, row_height("id:tool-picture")?);
+    assert_eq!(toggle, row_height("id:tool-lock")?);
     assert_eq!(
         ui.screen().accessibility_state("id:tool-repeat")?.checked,
         Some(nsh_core::Checked::True)
@@ -265,6 +277,7 @@ fn scrollable_tabs_and_more_tools_sheet_work_across_resize_and_keys() -> Result<
     ui.send_host_event("giligili.key", json!("down"))?;
     let lock = ui.screen().layout("id:tool-lock")?.ok_or("lock")?;
     assert!(!lock.clipped && lock.bounds.origin.y.0 + lock.bounds.size.height.0 <= 226.);
+    assert!(lock.bounds.size.height.0 >= tokens::MIN_TOUCH_TARGET);
 
     // Back key dismisses the adaptive sheet cleanly.
     ui.send_host_event("giligili.key", json!("back"))?;
@@ -287,6 +300,22 @@ fn scrollable_tabs_and_more_tools_sheet_work_across_resize_and_keys() -> Result<
     // Pressing a tab selects it cleanly.
     ui.press("id:tab-must")?;
     assert!(ui.screen().accessibility_state("id:tab-must")?.selected);
+    assert!(!ui.screen().accessibility_state("id:tab-rec")?.selected);
+    ui.set_viewport(Size {
+        width: px(240.),
+        height: px(600.),
+    })?;
+    ui.wait_until(
+        "selected tab visible after resize",
+        std::time::Duration::from_secs(2),
+        |screen| {
+            screen
+                .layout("id:tab-must")
+                .ok()
+                .flatten()
+                .is_some_and(|tab| !tab.clipped && !tab.hidden)
+        },
+    )?;
     Ok(())
 }
 
@@ -322,6 +351,7 @@ fn DesignSystemControlsFixture() -> impl IntoElement {
         .p(px(12.))
         .child(
             SegmentedControl::new()
+                .role(AccessibilityRole::Tab)
                 .equal_width(true)
                 .full_width(true)
                 .view(

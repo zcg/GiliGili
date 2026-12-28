@@ -87,6 +87,7 @@ impl Sidebar {
             Self::Detail => "detail-divider",
             Self::Fullscreen => "fullscreen-divider",
         };
+        const HANDLE_WIDTH: f32 = 16.;
         let handle = view()
             .absolute()
             .test_id(id)
@@ -99,7 +100,7 @@ impl Sidebar {
             .w(move || {
                 let (min, max) = self.limits(ctx.get());
                 px(if max > min || (self == Self::Navigation && max == min) {
-                    16.
+                    HANDLE_WIDTH
                 } else {
                     0.
                 })
@@ -141,13 +142,13 @@ impl Sidebar {
             }
         });
         match self {
-            Self::Navigation => handle.right_0().top_0().bottom_0(),
+            Self::Navigation => handle.right(px(-HANDLE_WIDTH * 0.5)).top_0().bottom_0(),
             Self::Detail => handle
-                .left(move || px((ctx.get().detail_gap() - 16.) / 2.))
+                .left(move || px((ctx.get().detail_gap() - HANDLE_WIDTH) * 0.5))
                 .top_0()
                 .bottom_0(),
             Self::Fullscreen => handle
-                .right(move || px(ctx.get().playback_panel_insets().right - 8.))
+                .right(move || px(ctx.get().playback_panel_insets().right - HANDLE_WIDTH * 0.5))
                 .top_0()
                 .bottom_0(),
         }

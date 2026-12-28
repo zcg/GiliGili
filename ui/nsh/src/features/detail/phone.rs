@@ -46,29 +46,73 @@ pub(super) enum Item {
 impl Details {
     pub(super) fn phone_tabs(self) -> View {
         let ctx = self.shell.ui_ctx;
+        let items = TABS
+            .into_iter()
+            .enumerate()
+            .map(|(i, tab)| {
+                kit::SegmentedItem::new(tab.label()).with_test_id(format!("detail-tab-{i}"))
+            })
+            .collect();
         view()
             .flex_row()
+            .flex_wrap()
             .items_center()
-            .h(px(44.))
+            .min_h(px(48.))
             .flex_none()
-            .px(px(8.))
-            .children(TABS.into_iter().enumerate().map(move |(i, tab)| {
-                let title = tab.label();
-                let selected = move || (self.tab.get() == Tab::Comments) == (tab == Tab::Comments);
-                let focused = move || self.focus.get() == Focus::Tab(i);
-                let base = widgets::sidebar_tab(title.to_owned(), selected, 15.)
-                    .test_id(&format!("detail-tab-{i}"))
-                    .h_full()
-                    .px(px(12.))
+            .px(px(12.))
+            .py(px(6.))
+            .gap(px(6.))
+            .bg(tokens::CHROME)
+            .border_b(move || px(1. / pixel_ratio().max(1.)))
+            .border_color(tokens::BORDER)
+            .child(
+                kit::SegmentedControl::new()
                     .role(AccessibilityRole::Tab)
-                    .label(title)
-                    .accessibility_state(move || selection(selected()))
-                    .on_press(move || {
-                        self.shell.note_touch_input();
-                        self.select_tab(i);
-                    });
-                focus_chrome(base, ctx, focused, || false, tokens::radius::SM)
-            }))
+                    .view(
+                        ctx,
+                        items,
+                        move || usize::from(self.tab.get() == Tab::Comments),
+                        move |i| self.focus.get() == Focus::Tab(i),
+                        || true,
+                        move |i| {
+                            self.shell.note_touch_input();
+                            self.select_tab(i);
+                        },
+                    ),
+            )
+            .child(view().flex_1().min_w_0())
+            .child(when(
+                move || self.tab.get() == Tab::Comments,
+                move || {
+                    self.discussion.toolbar_without_count(
+                        move || match self.focus.get() {
+                            Focus::CommentTool(tool) => Some(tool),
+                            _ => None,
+                        },
+                        move |tool| self.comment_tool(tool, false),
+                    )
+                },
+            ))
+            .child(when(
+                move || self.player.chapter_count() > 0,
+                move || {
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(3.))
+                        .h(px(36.))
+                        .role(AccessibilityRole::Button)
+                        .label("章节")
+                        .test_id("detail-chapters-shortcut")
+                        .on_press(move || {
+                            self.shell.note_touch_input();
+                            self.switch(Tab::Chapters);
+                            self.focus.set(Focus::Tab(0));
+                        })
+                        .child(label("章节", 13., tokens::MUTED))
+                        .child(icon(CHEVRON_DOWN, 14., || tokens::MUTED.rgba()))
+                },
+            ))
     }
 
     fn sections(self) -> Vec<Tab> {
@@ -635,44 +679,18 @@ impl Details {
                             .children(has_owner.then(|| {
                                 dynamic(move || {
                                     panel.following().map(|following| {
-                                        let title = if following { "已关注" } else { "关注" };
-                                        let base = view()
-                                            .test_id("detail-follow")
-                                            .h(px(44.))
-                                            .justify_center()
-                                            .role(AccessibilityRole::Button)
-                                            .label(title)
-                                            .accessibility_state(move || selection(following))
-                                            .on_press(move || {
+                                        let base = ui_nsh_widgets::UserCard::follow_button(
+                                            ctx,
+                                            move || following,
+                                            || false,
+                                            || true,
+                                            move || {
                                                 self.shell.note_touch_input();
                                                 panel.tap(self, Button::Follow)
-                                            })
-                                            .child(
-                                                view()
-                                                    .h(px(30.))
-                                                    .px(px(12.))
-                                                    .rounded(px(tokens::radius::SM))
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(4.))
-                                                    .bg(if following {
-                                                        tokens::RAISED.rgba()
-                                                    } else {
-                                                        tokens::active_fill_rgba()
-                                                    })
-                                                    .children((!following).then(|| {
-                                                        icon(PLUS, 15., || tokens::ACCENT.rgba())
-                                                    }))
-                                                    .child(label(
-                                                        title,
-                                                        13.,
-                                                        if following {
-                                                            tokens::MUTED
-                                                        } else {
-                                                            tokens::ACCENT
-                                                        },
-                                                    )),
-                                            );
+                                            },
+                                        )
+                                        .test_id("detail-follow")
+                                        .accessibility_state(move || selection(following));
                                         focus_ring_only(
                                             base,
                                             ctx,
@@ -702,11 +720,30 @@ impl Details {
                             ))
                             .child((!has_creator_row && data.is_upload()).then(more_button)),
                     )
-                    .child(statistics_with_online(
-                        line,
-                        Some(self.online_viewers),
-                        v.warning.clone(),
-                    ))
+                    .child(
+                        statistics_with_online(line, Some(self.online_viewers), v.warning.clone())
+                            .child(dynamic(move || {
+                                let data = self.data.get();
+                                let seconds = if let Some(series) = data.series() {
+                                    series.episode(series.active_index())?.duration_ms / 1000
+                                } else {
+                                    data.video
+                                        .part(Some(self.player.part.get()))
+                                        .ok()?
+                                        .duration?
+                                        .as_secs()
+                                };
+                                (seconds > 0).then(|| {
+                                    view()
+                                        .test_id("detail-duration")
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(3.))
+                                        .child(icon(CLOCK, 13., || tokens::MUTED.rgba()))
+                                        .child(label(clock(seconds), 12., tokens::MUTED))
+                                })
+                            })),
+                    )
                     .child(if sidebar { description.take() } else { None })
                     .child(
                         view()
@@ -864,7 +901,7 @@ impl Details {
             base,
             self.shell.ui_ctx,
             move || self.phone_focused(Item::Button(button)),
-            || false,
+            move || panel.active(button),
             tokens::radius::SM,
         )
     }

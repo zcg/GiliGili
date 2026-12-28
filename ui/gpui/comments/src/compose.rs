@@ -13,7 +13,7 @@ use app_core::{
 use gpui_kit::{
     AppContext, Context, Entity, EntityId, FocusHandle, Focusable, PathPromptOptions, Subscription,
     ScrollHandle, Task, Window,
-    base::input::{InlineToken, InputContent, InputEvent, InputState, TextareaState},
+    base::input::{InlineToken, InputContent, InputState, TextareaState},
     component::WindowExt,
 };
 
@@ -289,6 +289,10 @@ struct Submission {
     pictures: Vec<PictureSource>,
 }
 
+pub(super) fn can_submit_comment(input: &TextareaState, pictures: &[PictureSource]) -> bool {
+    !input.is_composing() && (!pictures.is_empty() || input.text().chars().any(|c| !c.is_whitespace()))
+}
+
 impl Composer {
     fn new(editor: Editor, window: &mut Window, cx: &mut Context<CommentsView>) -> Self {
         let input = cx.new(|cx| {
@@ -301,6 +305,7 @@ impl Composer {
         });
         let focus = cx.focus_handle();
         let input_focus = input.focus_handle(cx);
+        let mut previous = (false, false, false);
         let events = [
             cx.on_blur(&input_focus, window, move |view, _, _| {
                 let composer = &mut view.composers[editor];
@@ -322,8 +327,15 @@ impl Composer {
                 }
                 cx.notify();
             }),
-            cx.subscribe(&input, |_, _, event, cx| {
-                if matches!(event, InputEvent::Change) {
+            cx.observe(&input, move |view, input, cx| {
+                let input = input.read(cx);
+                let state = (
+                    input.is_composing(),
+                    can_submit_comment(input, &[]),
+                    view.composers[editor].math_on(cx),
+                );
+                if state != previous {
+                    previous = state;
                     cx.notify();
                 }
             }),
@@ -747,6 +759,7 @@ impl CommentsView {
             || self.thread_request.is_some()
             || self.work.is_some()
             || self.composers[editor].picture_import.is_some()
+            || self.composers[editor].input.read(cx).is_composing()
         {
             return;
         }
@@ -755,13 +768,13 @@ impl CommentsView {
             cx.notify();
             return;
         }
-        let draft = self.composers[editor].input.read(cx).content();
-        let message = draft.text().trim();
-        if message.is_empty() && self.composers[editor].pictures.is_empty() {
+        let composer = &self.composers[editor];
+        if !can_submit_comment(composer.input.read(cx), &composer.pictures) {
             self.composers[editor].notice = Some("请输入评论或添加图片。".into());
             cx.notify();
             return;
         }
+        let draft = self.composers[editor].input.read(cx).content();
         let Some(comment) = destination.comment(self.composers.target.as_ref(), &draft) else {
             return;
         };
@@ -1108,6 +1121,29 @@ mod tests {
             .write_to(&mut bytes, image::ImageFormat::Png)
             .unwrap();
         Image::from_bytes(ImageFormat::Png, bytes.into_inner())
+    }
+
+    #[test]
+    fn comments_accept_pictures_without_text_but_wait_for_ime_commit() {
+        use gpui_kit::{EntityInputHandler, TestAppContext, TestDispatcher};
+
+        let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+        app.update(gpui_kit::init);
+        let cx = app.add_empty_window();
+        let pictures = [PictureInput::Image(screenshot()).prepare().unwrap()];
+        cx.update(|window, cx| {
+            let input = cx.new(|cx| TextareaState::new(window, cx));
+            input.update(cx, |state, cx| {
+                assert!(!can_submit_comment(state, &[]));
+                state.set_value(" \n　", window, cx);
+                assert!(!can_submit_comment(state, &[]));
+                assert!(can_submit_comment(state, &pictures));
+                state.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+                assert!(!can_submit_comment(state, &pictures));
+                state.replace_text_in_range(None, "你", window, cx);
+                assert!(can_submit_comment(state, &[]));
+            });
+        });
     }
 
     #[test]

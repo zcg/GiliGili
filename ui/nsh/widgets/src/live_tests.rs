@@ -39,8 +39,15 @@ fn follow_press_updates_anchor() -> Result<(), &'static str> {
     core.mount_root(&Root::of::<Fixture>());
     let batch = core.commit().ok_or("initial render")?;
     let id = node(&batch, "＋ 关注").ok_or("follow")?;
+    let before = core.measure(id).ok_or("follow bounds")?;
     core.component_event(id, EventKind::Press, &EventPayload::None);
-    assert!(has_text(&core.commit().ok_or("update")?, "已关注"));
+    let update = core.commit().ok_or("update")?;
+    assert!(has_text(&update, "已关注"));
+    let after = core
+        .measure(node(&update, "已关注").ok_or("following")?)
+        .ok_or("following bounds")?;
+    assert_eq!(before.frame.size, after.frame.size);
+    assert_eq!(before.page.x, after.page.x);
     Ok(())
 }
 
@@ -48,6 +55,7 @@ fn follow_press_updates_anchor() -> Result<(), &'static str> {
 fn feed_preserves_badges_and_emotes_while_paused() {
     let row = Message {
         key: 1,
+        sender: None,
         author: "小明".into(),
         medal: Some("星 3".into()),
         parts: vec![Run::Emote {
@@ -64,14 +72,41 @@ fn feed_preserves_badges_and_emotes_while_paused() {
     })];
     tail.scroll(&old, 80.);
     tail.scroll(&new, 60.);
-    let rows = tail.visible(|| new.clone());
+    let rows = tail.visible(|| new.clone(), Clone::clone);
     assert_eq!(rows[0].medal.as_deref(), Some("星 3"));
     assert_eq!(rows[0].parts[0].label(), "[花]");
     tail.latest();
-    assert_eq!(tail.visible(|| new.clone())[0].key, 2);
+    assert_eq!(tail.visible(|| new.clone(), Clone::clone)[0].key, 2);
     tail.scroll(&new, 20.);
     tail.scroll(&new, 1.);
     assert!(!tail.paused());
+}
+
+#[test]
+fn only_consecutive_identical_messages_from_the_same_sender_are_grouped() {
+    let row = |key, sender, body: &str| {
+        std::sync::Arc::new(Message {
+            key,
+            sender: std::num::NonZeroU64::new(sender),
+            author: "同名".into(),
+            parts: vec![Run::Plain(body.into())],
+            ..Default::default()
+        })
+    };
+    let rows = [
+        row(1, 7, "好"),
+        row(2, 7, "好"),
+        row(3, 8, "好"),
+        row(4, 7, "好"),
+        row(5, 7, "棒"),
+        row(6, 0, "好"),
+        row(7, 0, "好"),
+    ];
+    let groups: Vec<_> = grouped(&rows)
+        .into_iter()
+        .map(|(row, count)| (row.key, count))
+        .collect();
+    assert_eq!(groups, [(2, 2), (3, 1), (4, 1), (5, 1), (6, 1), (7, 1)]);
 }
 
 #[test]
@@ -124,6 +159,7 @@ fn ChatFixture() -> impl IntoElement {
     let state = signal(Chat {
         rows: vec![std::sync::Arc::new(Message {
             key: 7,
+            sender: None,
             author: "阿七".into(),
             medal: Some("星 7".into()),
             parts: vec![
@@ -261,9 +297,12 @@ fn scroll_away_freezes_rows_until_latest_is_pressed() -> Result<(), &'static str
     let paused = core.commit().ok_or("paused")?;
     let jump = node(&paused, "live-latest").ok_or("live-latest")?;
     core.host_event("incoming", &nsh_core::JsonValue::Null);
-    assert!(core.commit().is_none_or(|b| !has_text(&b, "新消息")));
+    assert!(
+        core.commit()
+            .is_none_or(|b| !has_text(&b, "新观众  新消息"))
+    );
     core.component_event(jump, EventKind::Press, &EventPayload::None);
-    assert!(has_text(&core.commit().ok_or("resumed")?, "新消息"));
+    assert!(has_text(&core.commit().ok_or("resumed")?, "新观众  新消息"));
     Ok(())
 }
 
@@ -284,6 +323,11 @@ fn short_chat_rests_above_the_composer() -> Result<(), &'static str> {
     let input = core
         .measure(node(&batch, "live-input").ok_or("live-input")?)
         .ok_or("composer")?;
+    for id in ["live-send", "live-emotes"] {
+        let button = core.measure(node(&batch, id).ok_or(id)?).ok_or(id)?;
+        assert_eq!(input.page.y, button.page.y);
+        assert_eq!(input.frame.size.height, button.frame.size.height);
+    }
     let gap = (input.page.y - message.page.y - message.frame.size.height).0;
     assert!((0.0..40.).contains(&gap), "gap {gap}");
     node(&batch, "在线").ok_or("在线")?;

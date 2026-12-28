@@ -11,6 +11,7 @@ mod data;
 mod desktop;
 mod details;
 mod diagnostics;
+pub use content::Filter;
 pub use details::{SettingsBreadcrumb, SettingsDetail};
 mod dynamics;
 mod feed;
@@ -232,6 +233,9 @@ impl SettingsView {
                 card.visible_in(selected)
             }
         };
+        if matches(Card::Privacy, privacy::RECORDING) && self.history_uid(cx).is_some() {
+            ui_core::watch_sync::refresh(false, cx);
+        }
         let render_row = |card: Card, title: &'static str, row: SettingRow| {
             matches(card, title).then(|| (card, row.render(cx).id(title)))
         };
@@ -275,8 +279,18 @@ impl SettingsView {
                     row(
                         Card::Privacy,
                         privacy::WATCH_SYNC,
-                        "",
+                        "将本机播放进度上报至观看记录账号。",
                         self.watch_sync_control(cx).into_any_element(),
+                    )
+                })
+                .flatten(),
+            matches(Card::Privacy, privacy::RECORDING)
+                .then(|| {
+                    row(
+                        Card::Privacy,
+                        privacy::RECORDING,
+                        "暂停后，该账号在各设备上的新观看记录都将停止保存到 B 站。",
+                        self.recording_control(cx).into_any_element(),
                     )
                 })
                 .flatten(),

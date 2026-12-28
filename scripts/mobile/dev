@@ -46,9 +46,10 @@ configure_proxy() {
     fi
 }
 
-if [[ ${1:-} != setup && -x "$RUST_BIN/cargo" ]]; then
-    configure_proxy
-fi
+case "${1:-} ${2:-}" in
+    'setup '*|'run adb'|'screenshot '*|'orient '*|'wait '*) ;;
+    *) if [[ -x "$RUST_BIN/cargo" ]]; then configure_proxy; fi;;
+esac
 
 fail() {
     printf '%s\n' "$*" >&2
@@ -266,6 +267,8 @@ host_test() {
     cargo test --manifest-path apps/mobile/mpv/Cargo.toml --locked --lib
     mobile_cargo test --locked -p ui-nsh-widgets --lib
     mobile_cargo test --workspace --locked --no-fail-fast
+    mobile_cargo test --locked -p ui-nsh --features screenshots --test screenshots
+    python3 -m unittest scripts/mobile/test_screenshots.py
     cargo test --manifest-path tools/ci/Cargo.toml --locked
 }
 
@@ -303,14 +306,21 @@ build_mpv() {
 build_apk() {
     local variant=$1 arch=$2 abi triple output apk
     local -a flags=() app_flags=() abis
+    local -x GILIGILI_SCREENSHOTS=0
     if [[ ${GILIGILI_TABLET_PREVIEW:-0} == 1 ]]; then
         [[ $variant == release && $arch == x86_64 ]] || fail 'Tablet preview requires an x86_64 release build'
         app_flags+=(--features ui-nsh/emulator-preview)
     fi
     case "$variant" in
         debug) ;;
+        screenshots|screenshots-signed-in)
+            [[ $arch == x86_64 ]] || fail 'Screenshots require an x86_64 emulator build'
+            GILIGILI_SCREENSHOTS=$variant
+            app_flags+=(--features "$variant")
+            variant=debug
+            ;;
         release) flags+=(--release); export CARGO_PROFILE_RELEASE_OPT_LEVEL=s;;
-        *) fail 'Variant must be debug or release';;
+        *) fail 'Variant must be debug, release or screenshots';;
     esac
     case "$arch" in
         arm64-v8a|x86_64) abis=("$arch");;
@@ -340,9 +350,13 @@ build_apk() {
         apksigner verify --verbose "$apk"
     fi
     zipalign -c -P 16 4 "$apk"
-    output=$(apk_path "$variant" "$arch")
+    if [[ $GILIGILI_SCREENSHOTS != 0 ]]; then
+        output="$MOBILE/build/$GILIGILI_SCREENSHOTS.apk"
+    else
+        output=$(apk_path "$variant" "$arch")
+    fi
     publish_apk "$apk" "$output"
-    if [[ -n $task_dir ]]; then
+    if [[ -n $task_dir && $GILIGILI_SCREENSHOTS == 0 ]]; then
         output="$task_dir/${output##*/}"
         publish_apk "$apk" "$output"
     fi
@@ -410,6 +424,11 @@ avd() {
         phone) name=GiliGiliPhone; profile=pixel_8; port=5584;;
         *) fail 'Choose tablet, tv or phone';;
     esac
+    if [[ ${2:-} == readonly ]]; then
+        [[ -e "$ANDROID_AVD_HOME/$name.ini" ]] || fail "Missing $name"
+        options+=(-read-only)
+        port=5590
+    fi
     sdk_install emulator
     sdk_install "system-images/android-36/$tag/x86_64"
     if [[ ! -e "$ANDROID_AVD_HOME/$name.ini" ]]; then
@@ -499,7 +518,7 @@ case "${1:-help}" in
         ;;
     build) reserve_slot mobile; build_apk "${2:-debug}" "${3:-x86_64}";;
     instrument) shift; instrument "$@";;
-    avd) avd "${2:-tablet}";;
+    avd) avd "${2:-tablet}" "${3:-}";;
     wait) wait_boot "${2:-}" "${3:-120}";;
     orient) orient "${2:-}" "${3:-}";;
     screenshot) screenshot "${2:-}" "${3:-}";;
@@ -526,8 +545,9 @@ case "${1:-help}" in
         exec "$@"
         ;;
     *)
-        printf '%s\n' 'scripts/mobile/dev host-setup | host-test | setup | perfetto | test | build [debug|release] [x86_64|arm64-v8a|universal]' \
+        printf '%s\n' 'scripts/mobile/dev host-setup | host-test | setup | perfetto | test | build [debug|release|screenshots] [x86_64|arm64-v8a|universal]' \
             'scripts/mobile/dev avd [tablet|tv|phone] | wait SERIAL [TIMEOUT] | orient SERIAL landscape|portrait|auto | screenshot SERIAL PATH' \
+            'scripts/mobile/screenshots [--list] [--signed-in] [--device phone|tablet|all] [GROUP|ID ...]' \
             'scripts/mobile/dev install SERIAL [APK] | instrument SERIAL... | run COMMAND [ARGS...]' \
             'scripts/mobile/dev cargo CARGO_ARGS...'
         ;;

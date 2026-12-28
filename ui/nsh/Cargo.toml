@@ -11,9 +11,11 @@ workspace = true
 
 [features]
 emulator-preview = []
+screenshots = []
 
 [dependencies]
 app-core.workspace = true
+chrono.workspace = true
 mobile-client.workspace = true
 log.workspace = true
 media-core.workspace = true

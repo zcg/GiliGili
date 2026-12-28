@@ -16,7 +16,7 @@ pub fn search_trigger(
     if ctx.get_untracked().family() == UiFamily::Phone {
         let button = view()
             .test_id("search-open")
-            .size(px(48.))
+            .size(move || px(ctx.get().top_bar_height().min(48.)))
             .flex_none()
             .items_center()
             .justify_center()

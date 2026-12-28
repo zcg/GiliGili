@@ -154,6 +154,26 @@ impl Following {
 
     pub(super) fn strip(self, b: Browser, large: bool) -> impl IntoElement {
         let ctx = b.shell.ui_ctx;
+        if !large {
+            effect(move || {
+                let Browse::Social(Query {
+                    stream: Stream::Following(uid),
+                    ..
+                }) = b.route.get()
+                else {
+                    return;
+                };
+                if !b.load.with(|load| matches!(load, FeedLoad::Idle)) || b.count.get() == 0 {
+                    return;
+                }
+                if let Some(mut authors) = self.authors.get()
+                    && let Some(index) = authors.iter().position(|a| a.id == uid && a.has_update)
+                {
+                    Rc::make_mut(&mut authors)[index].has_update = false;
+                    self.authors.set(Some(authors));
+                }
+            });
+        }
         dynamic(move || {
             let authors = self.authors.get()?;
             if (!large && (authors.is_empty() || !b.route.with(super::social::timeline)))

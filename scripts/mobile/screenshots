@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+import argparse
+import datetime
+import fcntl
+import html
+import json
+import os
+import re
+import secrets
+import signal
+import struct
+import subprocess
+import sys
+import time
+from contextlib import ExitStack, contextmanager, nullcontext
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+DEV = ROOT / "scripts/mobile/dev"
+APK = ROOT / "outputs/mobile/build/screenshots.apk"
+ARCHIVE = ROOT / "outputs/mobile/screenshots"
+PACKAGE = "io.github.giligili.screenshots"
+SIGNED_PACKAGE = "io.github.giligili"
+SIGNED_SERIAL = "emulator-5590"
+SIGNED_APK = APK.with_name("screenshots-signed-in.apk")
+DEVICES = {
+    "phone": ("emulator-5584", "portrait"),
+    "tablet": ("emulator-5588", "landscape"),
+}
+SUCCESS = {"ready", "empty"}
+ERRORS = (RuntimeError, OSError, subprocess.SubprocessError)
+
+
+def select(pages, device, targets, listing, signed_in=False):
+    plan = {}
+    requested = {target.lower() for target in targets}
+    missing = requested.copy()
+    for code, (group, title, route, *only) in pages.items():
+        if not re.fullmatch("[a-z0-9-]+", route):
+            raise ValueError(f"无效路由 {code}")
+        if ("signed-in" in only and not signed_in) or ("guest" in only and signed_in):
+            continue
+        if set(only) - {*DEVICES, "guest", "signed-in"}:
+            raise ValueError(f"无效的截图范围 {code}")
+        allowed = DEVICES.keys() & set(only) or DEVICES
+        devices = [d for d in DEVICES if device in ("all", d) and d in allowed]
+        if not devices:
+            continue
+        if listing:
+            row = f"{code}  {group}  {title}  {','.join(devices)}"
+            if all(q in row.lower() for q in requested):
+                print(row)
+            continue
+        match = requested.intersection((group, code.lower()))
+        missing -= match
+        if match or not requested:
+            for d in devices:
+                plan.setdefault(d, []).append({"id": code, "group": group, "title": title, "route": route})
+    if missing and not listing:
+        raise ValueError(
+            f"当前设备无法采集 {', '.join(sorted(missing))}，用 --list 或 --signed-in --list 查看可用编号"
+        )
+    return plan
+
+
+def adb(*args, timeout=15):
+    return subprocess.check_output([DEV, "run", "adb", *args], text=True, timeout=timeout).strip()
+
+
+@contextmanager
+def emulator(device, run, signed_in=False):
+    serial, orientation = DEVICES[device]
+    if signed_in:
+        serial = SIGNED_SERIAL
+    with ExitStack() as cleanup:
+        connected = adb("devices").splitlines()
+        running = any(line.startswith(serial + "\t") for line in connected)
+        if signed_in and running:
+            raise RuntimeError(f"{serial} 已占用，登录态截图需要独立只读实例")
+        if not running:
+            command = [DEV, "avd", device]
+            if signed_in:
+                if any(line.startswith(DEVICES[device][0] + "\t") for line in connected):
+                    raise RuntimeError(f"请先关闭 {device} 模拟器，或用 --account-device 选择其他已登录设备")
+                command.append("readonly")
+            log = run / f"{device}.log"
+            with log.open("w") as stream:
+                process = subprocess.Popen(
+                    command,
+                    stdout=stream,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            cleanup.callback(stop, process)
+            deadline = time.monotonic() + 180
+            while not any(line.startswith(serial + "\t") for line in adb("devices").splitlines()):
+                if process.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError(f"模拟器启动失败，见 {log}")
+                time.sleep(1)
+        subprocess.run([DEV, "wait", serial], check=True, timeout=130)
+        name = adb("-s", serial, "shell", "getprop", "ro.boot.qemu.avd_name")
+        if not name:
+            name = adb("-s", serial, "emu", "avd", "name").split("\n")[0]
+        if name != "GiliGili" + device.title():
+            raise RuntimeError(f"{serial} 模拟器不匹配 ({name})")
+        if signed_in:
+            if process.poll() is not None or not adb("-s", serial, "shell", "pm", "path", SIGNED_PACKAGE):
+                raise RuntimeError(f"请先在 {device} 模拟器的 GiliGili 中登录主账号")
+            adb("-s", serial, "shell", "am", "wait-for-broadcast-idle", timeout=60)
+            adb("-s", serial, "install", "-r", SIGNED_APK, timeout=120)
+            try:
+                status = launch(serial, device, "check-account", SIGNED_PACKAGE)
+            except TimeoutError:
+                status = launch(serial, device, "check-account", SIGNED_PACKAGE)
+            if status != "ready":
+                raise RuntimeError("主账号不可用")
+            yield serial
+            return
+        adb("-s", serial, "install", "-r", APK, timeout=120)
+        for key in ("accelerometer_rotation", "user_rotation"):
+            value = adb("-s", serial, "shell", "settings", "get", "system", key)
+            action = ["delete", "system", key] if value == "null" else ["put", "system", key, value]
+            cleanup.callback(adb, "-s", serial, "shell", "settings", *action)
+        cleanup.callback(adb, "-s", serial, "shell", "am", "force-stop", PACKAGE)
+        subprocess.run([DEV, "orient", serial, orientation], check=True, timeout=15)
+        time.sleep(1)
+        yield serial
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def configure_display(serial, source, device):
+    adb("-s", serial, "shell", "am", "force-stop", SIGNED_PACKAGE)
+    short, long, density = (1080, 2400, 420) if device == "phone" else (1600, 2560, 320)
+    width, height = (short, long) if source == "phone" else (long, short)
+    adb("-s", serial, "shell", "wm", "size", f"{width}x{height}")
+    adb("-s", serial, "shell", "wm", "density", str(density))
+    subprocess.run([DEV, "orient", serial, DEVICES[device][1]], check=True, timeout=15)
+    deadline = time.monotonic() + 10
+    direction = "-port-" if device == "phone" else "-land-"
+    while direction not in adb("-s", serial, "shell", "am", "get-config").partition("\n")[0]:
+        if time.monotonic() > deadline:
+            raise RuntimeError("切换截图方向超时")
+        time.sleep(0.3)
+
+
+def wait_ready(serial, token, device, package=PACKAGE):
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        logs = adb("-s", serial, "logcat", "-d", "-v", "raw", "-s", "GiliScreenshot:I")
+        for line in logs.splitlines():
+            fields = line.split()
+            if len(fields) == 3 and fields[0] == token:
+                if fields[1] != device:
+                    raise RuntimeError(f"应用报告 {fields[1]}，期望 {device}")
+                if fields[2] == "account-required":
+                    raise RuntimeError("未登录，请在来源模拟器中登录主账号并关闭模拟器")
+                if fields[2] == "account-error":
+                    raise RuntimeError("主账号校验失败，请检查登录状态和网络")
+                return fields[2]
+        if not adb("-s", serial, "shell", "pidof", package, "||", "true"):
+            raise RuntimeError("截图应用已退出")
+        time.sleep(0.5)
+    raise TimeoutError("等待页面就绪超时")
+
+
+def launch(serial, device, route, package):
+    token = secrets.token_hex(16)
+    started = adb(
+        "-s",
+        serial,
+        "shell",
+        "am",
+        "start",
+        "-S",
+        "-W",
+        "--activity-clear-task",
+        "-n",
+        package + "/com.longbridge.nsh.MainActivity",
+        "--es",
+        "screenshot_route",
+        route,
+        "--es",
+        "screenshot_token",
+        token,
+        timeout=30,
+    )
+    if "Status: ok" not in started:
+        raise RuntimeError("截图应用启动失败")
+    return wait_ready(serial, token, device, package)
+
+
+def capture(run, device, serial, page):
+    package = SIGNED_PACKAGE if page["signed_in"] else PACKAGE
+    status = launch(serial, device, page["route"], package)
+    time.sleep(1.5)
+    windows = adb("-s", serial, "shell", "dumpsys", "window", "displays")
+    if not any(
+        "mCurrentFocus=" in line and package + "/com.longbridge.nsh.MainActivity" in line
+        for line in windows.splitlines()
+    ):
+        raise RuntimeError("截图应用未在前台")
+    path = run / "pages" / device / (page["title"] + ".png")
+    subprocess.run([DEV, "screenshot", serial, path], check=True, timeout=20)
+    with path.open("rb") as png:
+        header = png.read(24)
+        if len(header) != 24 or not header.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise RuntimeError("截图格式错误")
+        width, height = struct.unpack(">II", header[16:])
+        png.seek(-12, os.SEEK_END)
+        if png.read() != b"\0\0\0\0IEND\xaeB`\x82":
+            raise RuntimeError("截图不完整")
+    if (width < height) != (device == "phone"):
+        raise RuntimeError(f"截图方向错误 {width}×{height}")
+    page.update(status=status, file=str(path.relative_to(run)), width=width, height=height)
+
+
+def report(run, batch):
+    data = json.dumps(batch, ensure_ascii=False, indent=2)
+    (run / "manifest.json").write_text(data)
+    groups = {}
+    states = {
+        "ready": "已就绪",
+        "empty": "空页面",
+        "loading": "加载超时",
+        "error": "页面异常",
+        "failed": "采集失败",
+    }
+    for page in batch["pages"]:
+        title = html.escape(f"{page['id']} · {page['title']}")
+        device = "手机" if page["device"] == "phone" else "平板"
+        status = page["status"]
+        note = html.escape(page.get("reason", ""))
+        caption = f"{device} · {states.get(status, '未知状态')} {note}"
+        if status not in SUCCESS:
+            caption = f"<strong>{caption}</strong>"
+        link = html.escape(page.get("file", ""))
+        image = (
+            f'<a href="{link}"><img loading="lazy" src="{link}" alt="{device} {title}"></a>' if link else ""
+        )
+        groups.setdefault(title, []).append(f"<figure><figcaption>{caption}</figcaption>{image}</figure>")
+    sections = "".join(
+        f"<section><h2>{title}</h2>{''.join(cards)}</section>" for title, cards in groups.items()
+    )
+    total = len(batch["pages"])
+    passed = sum(p["status"] in SUCCESS for p in batch["pages"])
+    (run / "index.html").write_text(
+        f'<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Android · {run.name}</title>'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        "<style>body{font:14px system-ui;background:#fafafa;color:#24272c;max-width:1280px;margin:24px auto;padding:0 16px}"
+        "main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(360px,100%),1fr));gap:24px}"
+        "section{border-top:1px solid #ddd}section:has(figure+figure){grid-column:1/-1;display:grid;"
+        "grid-template-columns:1fr 3.55fr;column-gap:16px}h2{grid-column:1/-1;font-size:16px;margin:16px 0 0}"
+        "figure{margin:0;min-width:0}img{display:block;width:100%;max-height:75vh;object-fit:contain}"
+        "figcaption{margin:8px 0;color:#59616b;overflow-wrap:anywhere}strong{color:#b43426}"
+        "@media(max-width:650px){section:has(figure+figure){display:block}}</style>"
+        f'<h1>Android 页面截图</h1><p>{run.name} · 成功 {passed}/{total} · <a href="manifest.json">查看清单</a></p>'
+        f"<main>{sections}</main></html>"
+    )
+
+
+def collect(plan, skip_build, account_device=None):
+    signed_in = account_device is not None
+    apk = SIGNED_APK if signed_in else APK
+    if not skip_build:
+        subprocess.run([DEV, "build", apk.stem, "x86_64"], check=True)
+    if not apk.is_file():
+        raise RuntimeError(f"找不到 {apk}")
+    stamp = datetime.datetime.now().astimezone()
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    run = ARCHIVE / f"{stamp:%Y%m%d-%H%M%S}-{revision[:8]}"
+    if signed_in:
+        run = run.with_name(run.name + "-signed-in")
+    run.mkdir(mode=0o700)
+    print(run, flush=True)
+    pages = []
+    for device, targets in plan.items():
+        for page in targets:
+            page.update(device=device, status="failed", signed_in=signed_in)
+            pages.append(page)
+    batch = {
+        "id": run.name,
+        "at": stamp.isoformat(),
+        "commit": revision,
+        "pages": pages,
+        "signed_in": signed_in,
+        "account_device": account_device,
+    }
+    try:
+        with emulator(account_device, run, True) if signed_in else nullcontext() as shared:
+            for device, targets in plan.items():
+                try:
+                    with nullcontext(shared) if signed_in else emulator(device, run) as serial:
+                        if signed_in:
+                            configure_display(serial, account_device, device)
+                        for page in targets:
+                            try:
+                                capture(run, device, serial, page)
+                            except ERRORS as error:
+                                page["reason"] = str(error)
+                            print(
+                                device,
+                                page["id"],
+                                page["title"],
+                                page["status"],
+                                page.get("reason", ""),
+                                flush=True,
+                            )
+                except ERRORS as error:
+                    print(device, error, file=sys.stderr)
+                    batch.setdefault("errors", {})[device] = str(error)
+                    for page in targets:
+                        if page["status"] == "failed":
+                            page.setdefault("reason", str(error))
+    except ERRORS as error:
+        print(error, file=sys.stderr)
+        batch.setdefault("errors", {})["account"] = str(error)
+        for page in pages:
+            if page["status"] == "failed":
+                page.setdefault("reason", str(error))
+    finally:
+        report(run, batch)
+    print(run / "index.html")
+    return int("errors" in batch or any(page["status"] not in SUCCESS for page in pages))
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="在 GiliGili 安卓模拟器上批量采集页面，默认手机竖屏和平板横屏"
+    )
+    parser.add_argument("targets", nargs="*", metavar="编号/分组", help="如 P041、browse，默认全部")
+    parser.add_argument("--list", action="store_true", help="按关键词或编号查询")
+    parser.add_argument("--device", choices=["all", *DEVICES], default="all")
+    parser.add_argument(
+        "--signed-in", action="store_true", help="复用已登录的安卓主账号，默认从手机模拟器读取"
+    )
+    parser.add_argument("--account-device", choices=list(DEVICES), help="登录态来源，需先关闭该模拟器")
+    parser.add_argument("--skip-build", action="store_true", help="复用已构建的截图 APK")
+    args = parser.parse_args()
+    if args.account_device and not args.signed_in:
+        parser.error("--account-device 需要 --signed-in")
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        pages = json.loads(Path(__file__).with_name("screenshot-ids.json").read_text())["pages"]
+        plan = select(pages, args.device, args.targets, args.list, args.signed_in)
+        if args.list:
+            return 0
+        ARCHIVE.mkdir(parents=True, exist_ok=True)
+        with (ARCHIVE / ".lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return collect(
+                plan, args.skip_build, (args.account_device or "phone") if args.signed_in else None
+            )
+    except (ValueError, *ERRORS) as error:
+        parser.error(str(error))
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

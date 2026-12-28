@@ -3,6 +3,7 @@ use nsh_core::{element::ImageSrc, prelude::*};
 pub const PAUSE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>"#;
 pub const SOCIAL: &str = include_str!("../../../../assets/icons/custom/social.svg");
 pub const ASPECT: &str = include_str!("../../../../assets/icons/custom/aspect.svg");
+pub const RESTART: &str = include_str!("../../../../assets/icons/custom/restart.svg");
 pub const ROTATE: &str = include_str!("../../../../assets/icons/custom/rotate-screen.svg");
 pub const PICTURE: &str = include_str!("../../../../assets/icons/custom/picture-in-picture.svg");
 

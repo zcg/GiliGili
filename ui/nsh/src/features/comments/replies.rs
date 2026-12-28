@@ -627,8 +627,8 @@ impl Panel {
             Some(Focus::Row(id)),
             quote.then_some(Focus::Action(id, Action::Context)),
             writable.then_some(Focus::Action(id, Action::Like)),
-            writable.then_some(Focus::Action(id, Action::Dislike)),
             writable.then_some(Focus::Action(id, Action::Reply)),
+            writable.then_some(Focus::Action(id, Action::Dislike)),
             branch.then_some(Focus::Action(id, Action::Branch)),
         ]
         .into_iter()

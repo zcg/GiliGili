@@ -134,3 +134,70 @@ pub fn history_confirmation(
                 ),
         )
 }
+
+pub fn batch_caption(count: usize, action: &str) -> String {
+    if count == 0 {
+        action.to_owned()
+    } else {
+        format!("已选 {count} · {action}")
+    }
+}
+
+pub fn selection_overlay(
+    id: impl Fn() -> String + 'static,
+    label: impl Fn() -> String + 'static,
+    enabled: impl Fn() -> bool + Copy + 'static,
+    checked: impl Fn() -> bool + Copy + 'static,
+    press: impl Fn() + 'static,
+) -> View {
+    view()
+        .absolute()
+        .inset_0()
+        .bind_test_id(id)
+        .role(AccessibilityRole::Button)
+        .label(label)
+        .disabled(move || !enabled())
+        .accessibility_state(move || AccessibilityState {
+            disabled: !enabled(),
+            ..crate::controls::selection(checked())
+        })
+        .on_press(press)
+        .rounded(px(tokens::radius::SM))
+        .bg(move || {
+            if checked() {
+                tokens::ACCENT.rgba().opacity(0.11)
+            } else {
+                tokens::transparent()
+            }
+        })
+        .border_2()
+        .border_color(move || {
+            if checked() {
+                tokens::ACCENT.rgba()
+            } else {
+                tokens::transparent()
+            }
+        })
+        .child(when(enabled, move || {
+            view()
+                .absolute()
+                .right(px(8.))
+                .top(px(8.))
+                .size(px(23.))
+                .border_1()
+                .border_color(tokens::ON_ACCENT)
+                .rounded_full()
+                .bg(move || {
+                    if checked() {
+                        tokens::ACCENT.rgba()
+                    } else {
+                        rgb(tokens::player::SCRIM).opacity(0.56)
+                    }
+                })
+                .items_center()
+                .justify_center()
+                .child(when(checked, move || {
+                    crate::icons::icon(crate::icons::DONE, 17., || tokens::ON_ACCENT.rgba())
+                }))
+        }))
+}

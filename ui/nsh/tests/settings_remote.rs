@@ -53,18 +53,14 @@ fn remote_moves_between_the_toolbar_groups_and_an_anchored_choice() -> Result<()
                     .is_some_and(|item| !item.clipped && !item.hidden)
         },
     )?;
-    for step in ["left", "right", "right", "down", "right", "down", "ok"] {
+    for step in ["left", "right", "right", "down"] {
         key(&mut ui, step)?;
     }
-    ui.wait_for("id:keys-help")?;
-    key(&mut ui, "back")?;
+    assert!(ui.screen().id("id:settings-keys").is_err());
+    assert!(ui.screen().id("id:settings-shortcuts").is_err());
+    ui.send_host_event("giligili.shortcut", serde_json::json!("?"))?;
     assert!(ui.screen().id("id:keys-help").is_err());
-    assert!(
-        ui.screen()
-            .accessibility_state("id:settings-shortcuts")?
-            .selected
-    );
-    for step in ["up", "right", "down"] {
+    for step in ["right", "down"] {
         key(&mut ui, step)?;
     }
     ui.wait_for("id:settings-backup")?;

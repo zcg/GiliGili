@@ -25,8 +25,9 @@ use super::{
 
 const MIB: u64 = 1024 * 1024;
 const PROXY: &str = "代理地址与端口";
+const HTTP2: &str = "启用 HTTP/2";
 const RETRIES: &str = "重试次数";
-const RETRY_DELAY: &str = "重试间隔";
+const RETRY_DELAY: &str = "重试基础间隔";
 pub(super) const CLEAR_WATCHED: &str = "清除本地已看区间";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,19 +73,25 @@ pub(crate) struct MaintenanceSettings {
 }
 
 impl MaintenanceSettings {
-    pub(super) fn proxy_matches(query: &str) -> bool {
+    pub(super) fn network_matches(query: &str) -> bool {
         [
             PROXY,
+            "代理与重试",
+            "http 代理",
             "代理模式",
             "直连",
             "跟随系统",
             "手动代理",
             "socks5",
+            HTTP2,
+            "http2",
+            "传输协议",
             RETRIES,
             RETRY_DELAY,
+            "重试间隔",
         ]
         .iter()
-        .any(|label| label.contains(query))
+        .any(|label| label.to_lowercase().contains(query))
     }
 
     pub(crate) fn new(settings: &Settings, window: &mut Window, cx: &mut Context<SettingsView>) -> Self {
@@ -167,6 +174,14 @@ impl SettingsView {
                     .render(cx),
             );
         }
+        let http2 = self.settings_toggle(
+            "network-http2",
+            HTTP2,
+            network.http2,
+            |settings| &mut settings.network.http2,
+            cx,
+        );
+        rows.push(SettingRow::new(HTTP2, http2).render(cx));
         let retries = step_control(
             "network-retries",
             RETRIES,
@@ -206,6 +221,7 @@ impl SettingsView {
         );
         rows.push(
             SettingRow::new(RETRY_DELAY, retry_delay)
+                .help("后续重试的等待时间会逐步增加，服务器也可能要求等待更久")
                 .status(
                     opts.delay_error
                         .as_ref()
@@ -347,7 +363,9 @@ impl SettingsView {
             .parse::<u64>()
             .ok()
             .filter(|delay| *delay <= NetworkPrefs::MAX_RETRY_DELAY_MS)
-            .ok_or_else(|| format!("重试间隔应在 0 至 {} 毫秒之间。", NetworkPrefs::MAX_RETRY_DELAY_MS))
+            .ok_or_else(|| {
+                format!("{RETRY_DELAY}应在 0 至 {} 毫秒之间。", NetworkPrefs::MAX_RETRY_DELAY_MS)
+            })
             .and_then(|delay| {
                 if delay == self.settings.network.retry_delay_ms {
                     return Ok(());

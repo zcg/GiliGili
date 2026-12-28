@@ -173,8 +173,26 @@ impl CardGrid {
         cx: &gpui_kit::Context<V>,
         item: F,
     ) -> impl IntoElement + use<V, F> {
+        let rows = GridRows::Uniform {
+            count: count.div_ceil(usize::from(self.columns)),
+            height,
+            stride: height + row_gap,
+        };
+        self.items_in_rows(count, rows, cx, item)
+    }
+
+    fn items_in_rows<
+        V: 'static,
+        F: Fn(&mut V, usize, &gpui_kit::Context<V>) -> Option<AnyElement> + 'static,
+    >(
+        self,
+        count: usize,
+        rows: GridRows,
+        cx: &gpui_kit::Context<V>,
+        item: F,
+    ) -> impl IntoElement + use<V, F> {
         let owner = cx.weak_entity();
-        self.uniform_rows(count, height, row_gap, move |rows, _, cx| {
+        let build = move |rows: &VisibleRows, _: &mut Window, cx: &mut App| {
             if rows.is_empty() {
                 return Vec::new();
             }
@@ -185,8 +203,15 @@ impl CardGrid {
                     })
                 })
                 .unwrap_or_default()
-        })
-        .with_adjacent_rows()
+        };
+        VirtualGrid {
+            grid: self,
+            count,
+            rows,
+            build,
+            keyboard: None,
+            overscan: 1,
+        }
     }
 
     pub fn horizontal_items<V: 'static>(
@@ -737,7 +762,7 @@ struct GridRow {
 #[derive(Clone)]
 enum GridRows {
     Uniform { count: usize, height: Pixels, stride: Pixels },
-    Variable(Rc<[GridRow]>),
+    Variable(std::sync::Arc<[GridRow]>),
 }
 
 impl FromIterator<GridRow> for GridRows {
@@ -774,6 +799,104 @@ impl GridRows {
             }
         }
         range.start
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct VideoGrid {
+    grid: CardGrid,
+    layout: super::page::MediaLayout,
+    palette: Palette,
+    metrics: super::MediaRow,
+}
+
+impl VideoGrid {
+    pub fn new(
+        grid: CardGrid,
+        layout: super::page::MediaLayout,
+        palette: Palette,
+        window: &Window,
+    ) -> Self {
+        let scale = super::scale(window);
+        let metrics = super::MediaRow::new(grid.width / scale, scale);
+        Self { grid, layout, palette, metrics }
+    }
+
+    pub fn row(self, id: impl Into<ElementId>) -> super::page::VideoRow {
+        super::page::VideoRow::new(id, self.layout, self.metrics, self.palette)
+    }
+}
+
+#[derive(Default)]
+pub struct VideoRows(std::cell::RefCell<Option<Box<VideoRowLayout>>>);
+
+struct VideoRowLayout {
+    grid: CardGrid,
+    titles: Option<TitleLayout>,
+    rows: Option<GridRows>,
+}
+
+impl VideoRows {
+    pub fn items<
+        'a,
+        V: 'static,
+        F: Fn(&mut V, usize, &gpui_kit::Context<V>) -> Option<AnyElement> + 'static,
+    >(
+        &self,
+        video: VideoGrid,
+        count: usize,
+        title: impl Fn(usize) -> std::borrow::Cow<'a, str>,
+        window: &Window,
+        cx: &gpui_kit::Context<V>,
+        item: F,
+    ) -> AnyElement {
+        let VideoGrid { grid, layout, palette, metrics } = video;
+        let scale = super::scale(window);
+        let columns = usize::from(grid.columns);
+        if layout == super::page::MediaLayout::List {
+            return grid.items(count, metrics.height, cx, item).into_any_element();
+        }
+        let mut style = window.text_style();
+        style.font_weight = palette.title_weight();
+        if let (Some(fonts), Some(settings)) = (
+            cx.try_global::<super::theme::InterfaceFonts>(),
+            cx.try_global::<ui_core::services::CurrentSettings>(),
+        ) {
+            style.font_family = fonts.resolve(&settings.0).to_owned().into();
+        }
+        let padding = 2. + 8. * scale;
+        let width = (grid.width - padding).max(1.);
+        let size = window.rem_size() * 0.875;
+        let mut cache = self.0.borrow_mut();
+        let cached =
+            cache.get_or_insert_with(|| Box::new(VideoRowLayout { grid, titles: None, rows: None }));
+        if cached.grid == grid
+            && let Some(titles) = &cached.titles
+            && titles.size == size
+            && titles.style.font() == style.font()
+            && titles.wraps.len() == count
+            && let Some(rows) = &cached.rows
+        {
+            return grid.items_in_rows(count, rows.clone(), cx, item).into_any_element();
+        }
+        let measure = TitleLayout::prepare(&mut cached.titles, count, width, size, style);
+        let base = width * 9. / 16. + padding + (8. + 4. + 18.) * scale;
+        let mut offset = px(0.);
+        let rows = (0..count)
+            .step_by(columns)
+            .map(|start| {
+                let wraps = (start..(start + columns).min(count))
+                    .any(|i| measure.wraps[i].unwrap_or_else(|| measure.wraps(i, &title(i), window)));
+                let lines = if wraps { 2. } else { 1. };
+                let height = px((base + lines * super::page::GRID_TITLE_LINE * scale).ceil());
+                let row = GridRow { offset, height };
+                offset += height + px(grid.gap);
+                row
+            })
+            .collect::<GridRows>();
+        cached.grid = grid;
+        cached.rows = Some(rows.clone());
+        grid.items_in_rows(count, rows, cx, item).into_any_element()
     }
 }
 

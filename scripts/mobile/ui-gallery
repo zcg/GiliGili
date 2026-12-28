@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/../.."
+out=outputs/mobile/ui-gallery
+mkdir -p "$out"
+
+if (( $# )); then
+    if [[ $# != 7 || ! $5 =~ ^(phone|tablet)-(portrait|landscape|narrow|split)$ || ! $6 =~ ^(light|dark)$ ]]; then
+        echo 'Usage: scripts/mobile/ui-gallery [SERIAL VERSION PAGE COMPONENT FORM THEME STATE]' >&2
+        exit 2
+    fi
+    for field in "${@:2}"; do
+        [[ $field =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "Invalid ID: $field" >&2; exit 2; }
+    done
+    scripts/mobile/dev screenshot "$1" "$out/$2.$3.$4.$5.$6.$7.png"
+fi
+
+cd "$out"
+index=$(mktemp index.XXXXXX)
+trap 'rm -f "$index"' EXIT
+cat >"$index" <<'HTML'
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GiliGili · Android UI</title>
+<style>
+:root{color-scheme:dark;font:14px system-ui;background:#17191d;color:#edeff3}
+body{margin:20px}select,button{font:inherit;padding:5px 8px;border-radius:6px;margin:4px 8px 4px 0}
+section{display:flex;gap:12px;align-items:start;overflow:auto;max-height:calc(100vh - 180px);margin-bottom:24px}
+header{position:sticky;top:0;background:#17191d;padding:4px 0;z-index:1}
+h3{font-size:14px;color:#83c6fc}
+figure{margin:0;flex:none}figcaption{position:sticky;top:0;padding:8px 0;background:#17191d}
+p{color:#b8c1cf}img{display:block}main.fit img{max-height:calc(100vh - 220px);width:auto}
+</style>
+<header><form><strong>GiliGili · Android UI</strong>
+<select id="group" aria-label="横向对照">
+<option value="0">版本对照</option>
+<option value="5">状态对照</option>
+<option value="3">窗口对照</option>
+<option value="1">跨页面对照</option>
+<option value="4">主题对照</option>
+</select>
+<button type="reset">重置</button><label><input type="checkbox" checked>适应高度</label></form>
+<p></p></header>
+<main></main>
+<script>
+const files = [
+HTML
+for file in *.png; do
+    if [[ $file =~ ^([a-zA-Z0-9_-]+\.){6}png$ ]]; then
+        printf '"%s",\n' "$file" >>"$index"
+    fi
+done
+cat >>"$index" <<'HTML'
+]
+const form = document.querySelector('form')
+const strip = document.querySelector('main')
+const entries = files.map(file => file.split('.').slice(0,6))
+const fields = ['版本','页面','组件','窗口','主题','状态']
+const filters = fields.map((label,i) => {
+    const select = document.createElement('select')
+    select.setAttribute('aria-label', label)
+    select.add(new Option(label, ''))
+    for (const value of new Set(entries.map(row => row[i]))) select.add(new Option(value,value))
+    form.insertBefore(select,form.querySelector('button'))
+    return select
+})
+const group = document.querySelector('#group')
+const states = ['default','pressed','selected','disabled','focus']
+const stateOrder = state => states.includes(state) ? states.indexOf(state) : states.length
+function render() {
+    const rows = entries.filter(row => filters.every((f,i) => !f.value || f.value === row[i]))
+    strip.classList.toggle('fit', form.querySelector('input').checked)
+    strip.replaceChildren()
+    const axis = Number(group.value)
+    const groups = new Map()
+    for (const row of rows) {
+        const key = row.filter((_,i) => i !== axis).join(' · ')
+        if (!groups.has(key)) groups.set(key, [])
+        groups.get(key).push(row)
+    }
+    for (const [key, members] of groups) {
+        const heading = document.createElement('h3')
+        heading.textContent = key
+        if (axis === 5) {
+            members.sort((a,b) => stateOrder(a[5]) - stateOrder(b[5]))
+            const missing = states.filter(s => !members.some(row => row[5] === s))
+            if (missing.length && !filters[5].value) heading.append('　缺少 '+missing.join(' · '))
+        }
+        const section = document.createElement('section')
+        strip.append(heading, section)
+        for (const row of members) {
+            const figure = document.createElement('figure')
+            const caption = document.createElement('figcaption')
+            const image = new Image()
+            caption.textContent = image.alt = row[axis]
+            image.onload = () => caption.append('  /  '+image.naturalWidth+' × '+image.naturalHeight)
+            image.loading = 'lazy'
+            image.src = row.join('.')+'.png'
+            figure.append(caption,image)
+            section.append(figure)
+        }
+    }
+    document.querySelector('p').textContent = rows.length+' / '+entries.length+' 张　'+groups.size+' 组'
+}
+form.onchange = render
+form.onreset = () => requestAnimationFrame(render)
+render()
+</script>
+</html>
+HTML
+mv "$index" index.html

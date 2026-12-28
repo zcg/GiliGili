@@ -112,7 +112,6 @@ pub struct LibraryToolbar {
     pub search: Option<Input>,
     pub primary: Vec<AnyElement>,
     pub batch: Option<Button>,
-    pub more: Option<AnyElement>,
 }
 
 impl LibraryToolbar {
@@ -123,7 +122,22 @@ impl LibraryToolbar {
             .chain(self.primary)
             .chain(self.view)
             .chain(self.batch.map(IntoElement::into_any_element))
-            .chain(self.more)
+    }
+
+    pub fn with_title(mut self, title: &'static str, palette: Palette, batch: Option<BatchBar>) -> Div {
+        self.filters = Some(
+            toolbar()
+                .child(
+                    div()
+                        .flex_none()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .children(self.filters)
+                .into_any_element(),
+        );
+        self.without_title(palette, batch)
     }
 
     pub fn without_title(mut self, palette: Palette, batch: Option<BatchBar>) -> Div {
@@ -421,6 +435,10 @@ pub fn icon_button(id: impl Into<ElementId>, icon: IconName, label: &'static str
         .accessibility_label(label)
 }
 
+pub fn manage_button(id: &'static str) -> Button {
+    Button::new(id).small().ghost().h(CONTROL_HEIGHT).label("管理")
+}
+
 pub fn batch_button(id: &'static str, selecting: bool, palette: Palette, cx: &App) -> Button {
     icon_button(id, IconName::SquareCheckBig, "批量管理")
         .selected(selecting)
@@ -435,7 +453,7 @@ pub enum MediaLayout {
     Grid,
 }
 
-const GRID_TITLE_LINE: f32 = 22.;
+pub(super) const GRID_TITLE_LINE: f32 = 19.;
 
 impl MediaLayout {
     pub fn switch<V: 'static>(
@@ -468,35 +486,12 @@ impl MediaLayout {
             )
     }
 
-    pub fn row_grid(self, width: f32, settings: &Settings) -> (CardGrid, Pixels) {
-        self.row_grid_with_metadata(width, settings, true)
-    }
-
-    pub fn row_grid_with_metadata(
-        self,
-        width: f32,
-        settings: &Settings,
-        separate_metadata: bool,
-    ) -> (CardGrid, Pixels) {
+    pub fn row_grid(self, width: f32, settings: &Settings) -> CardGrid {
         let scale = settings.scale();
         match self {
-            Self::List => {
-                let grid = if width > 1100. * scale {
-                    CardGrid::fit(width, 12. * scale, 2)
-                } else {
-                    CardGrid::fit(width, 0., 1)
-                };
-                (grid, super::MediaRow::new(grid.width / scale, scale).height)
-            }
-            Self::Grid => {
-                let grid = CardGrid::library(width, settings);
-                let padding = 16. * scale + 2.;
-                let cover = (grid.width - padding).max(0.) * 9. / 16.;
-                let title = 2. * GRID_TITLE_LINE * scale;
-                let metadata = if separate_metadata { 36. } else { 18. } * scale;
-                let gaps = if separate_metadata { 16. } else { 12. } * scale;
-                (grid, px((cover + padding + title + metadata + gaps).ceil()))
-            }
+            Self::List if width > 1100. * scale => CardGrid::fit(width, 12. * scale, 2),
+            Self::List => CardGrid::fit(width, 0., 1),
+            Self::Grid => CardGrid::library(width, settings),
         }
     }
 }
@@ -505,15 +500,11 @@ const SOFT_ACCENT_RESTING_OPACITY: f32 = 0.14;
 
 pub fn soft_accent_colors(palette: Palette, cx: &App) -> ButtonCustomVariant {
     let accent = rgb(palette.selection_ink());
-    soft_accent_variant(accent, 0., cx).color(palette.soft_fill(SOFT_ACCENT_RESTING_OPACITY).into())
-}
-
-fn soft_accent_variant(accent: Rgba, surface_opacity: f32, cx: &App) -> ButtonCustomVariant {
-    let overlay = |opacity| accent.opacity((opacity - surface_opacity) / (1. - surface_opacity));
     ButtonCustomVariant::new(cx)
         .foreground(accent.into())
-        .hover(overlay(0.22).into())
-        .active(overlay(0.26).into())
+        .color(palette.soft_fill(SOFT_ACCENT_RESTING_OPACITY).into())
+        .hover(accent.opacity(0.22).into())
+        .active(accent.opacity(0.26).into())
 }
 
 pub fn section_more_link(
@@ -624,13 +615,9 @@ impl RenderOnce for ListPlaybackButton {
         const OPTIONS_LABEL: &str = "更多播放方式";
         const PLAY_WIDTH: Rems = rems(5.75);
         const GROUP: &str = "list-playback";
-        const FILL: f32 = 0.12;
 
         let palette = self.palette;
-        let colors =
-            soft_accent_variant(rgb(palette.selection_ink()), FILL * palette.interface_alpha(), cx);
-        let button =
-            |id: &'static str| Button::new(id).small().h(CONTROL_HEIGHT).rounded_md().custom(colors);
+        let button = |id: &'static str| Button::new(id).small().ghost().h(CONTROL_HEIGHT).rounded_md();
         let continuing = self
             .continuation
             .is_some_and(|target| !matches!(target, app_core::list::Continuation::First));
@@ -642,7 +629,6 @@ impl RenderOnce for ListPlaybackButton {
         let label = self.continuation.unwrap_or_default().label();
         let play_all = self.play.clone();
         let primary = button("play-all")
-            .min_w(PLAY_WIDTH)
             .rounded_tr(px(0.))
             .rounded_br(px(0.))
             .icon(Icon::empty().path("iconoir/play-outline.svg"))
@@ -706,15 +692,16 @@ impl RenderOnce for ListPlaybackButton {
             options.aria_expanded(false).into_any_element()
         };
 
-        let divider = div()
-            .flex_none()
-            .w(px(1.))
-            .h(rems(1.))
-            .bg(palette.accent_fill(0.25))
-            .when(!expanded, |line| {
-                line.opacity(0.)
-                    .when(self.enabled, |line| line.group_hover(GROUP, |line| line.opacity(1.)))
-            });
+        let divider =
+            div()
+                .flex_none()
+                .w(px(1.))
+                .h(rems(1.))
+                .bg(palette.panel_border())
+                .when(!expanded, |line| {
+                    line.opacity(0.)
+                        .when(self.enabled, |line| line.group_hover(GROUP, |line| line.opacity(1.)))
+                });
 
         div()
             .id(self.id)
@@ -725,7 +712,6 @@ impl RenderOnce for ListPlaybackButton {
             .h(CONTROL_HEIGHT)
             .rounded_md()
             .overflow_hidden()
-            .bg(palette.soft_fill(FILL))
             .flex_row_dir(cx)
             .when(!self.enabled, |group| group.opacity(0.55))
             .child(primary)
@@ -873,16 +859,20 @@ impl SelectionMark {
         }
     }
 
+    pub fn select_loaded(self, id: &'static str, count: usize) -> Checkbox {
+        let hint = format!("全选已加载的 {count} 项");
+        self.checkbox(id, "全选")
+            .small()
+            .accessibility_label(hint.clone())
+            .tooltip(hint)
+    }
+
     pub fn checkbox(self, id: impl Into<ElementId>, label: &'static str) -> Checkbox {
         Checkbox::new(id)
             .label(label)
             .checked(matches!(self, Self::All))
             .indeterminate(matches!(self, Self::Partial))
     }
-}
-
-pub fn selection_count(count: usize) -> Div {
-    div().text_sm().child(format!("已选 {count} 项"))
 }
 
 const ROW: &str = "page-row";
@@ -1265,7 +1255,7 @@ mod tests {
         for scale in [100, 125, 150] {
             settings.scale = scale;
             let layout =
-                |layout: MediaLayout, width| layout.row_grid(width * settings.scale(), &settings).0;
+                |layout: MediaLayout, width| layout.row_grid(width * settings.scale(), &settings);
             assert_eq!(layout(MediaLayout::Grid, 500.).columns, 2);
             assert_eq!(layout(MediaLayout::Grid, 1050.).columns, 4);
             assert_eq!(layout(MediaLayout::Grid, 1600.).columns, 5);

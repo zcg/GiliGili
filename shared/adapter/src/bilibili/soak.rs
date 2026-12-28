@@ -39,7 +39,7 @@ fn payload(url: &Url, replay: Replay) -> Option<Vec<u8>> {
     let number = |key: &str| url.query_pairs().find(|(k, _)| k == key)?.1.parse::<u64>().ok();
     let data = match url.path() {
         "/x/v2/search/trending/ranking" | "/x/v2/search/recommend" if fixed => {
-            let words = [
+            let hot = [
                 "海岸观测",
                 "夏日旅行手记",
                 "相机入门",
@@ -57,9 +57,25 @@ fn payload(url: &Url, replay: Replay) -> Option<Vec<u8>> {
                 "旧城新貌",
                 "海浪声",
             ];
+            let discovery = [
+                "相机入门",
+                "海岛露营",
+                "日常速写",
+                "天文望远镜",
+                "城市漫游",
+                "森林白噪音",
+                "环湖骑行",
+                "胶片冲洗",
+                "微距摄影",
+                "海洋生物",
+            ];
+            let words = if url.path().ends_with("recommend") {
+                &discovery[..]
+            } else {
+                &hot[..]
+            };
             let list = words
-                .into_iter()
-                .skip(if url.path().ends_with("recommend") { 8 } else { 0 })
+                .iter()
                 .map(|keyword| json!({"keyword":keyword}))
                 .collect::<Vec<_>>();
             json!({"list":list})
@@ -86,6 +102,12 @@ fn payload(url: &Url, replay: Replay) -> Option<Vec<u8>> {
             "img_url": "https://i0.hdslb.com/0123456789abcdef0123456789abcdef.png",
             "sub_url": "https://i0.hdslb.com/abcdef0123456789abcdef0123456789.png"
         }}),
+        "/x/web-interface/wbi/search/all/v2" if !fixed => json!({
+            "result": [{
+                "type":"video", "bvid":Bvid::from_aid(NonZeroU64::MIN)?.as_str(),
+                "title":"海岸观测", "author":"观测员", "duration":"03:00"
+            }]
+        }),
         "/x/web-interface/wbi/index/top/feed/rcmd" => {
             let start = 1 + number("fresh_idx")? * 40;
             let cards = (start..start + 40)

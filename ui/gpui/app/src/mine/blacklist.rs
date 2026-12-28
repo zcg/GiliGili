@@ -121,6 +121,22 @@ impl Blacklist {
 }
 
 impl MainView {
+    pub(super) fn dismiss_blacklist_management(&mut self, cx: &mut Context<Self>) -> bool {
+        match &self.blacklist.tab {
+            Tab::Local if self.blacklist.selection.is_active() => {
+                if self.blacklist.dialog.is_none() {
+                    self.blacklist.selection.finish();
+                    cx.notify();
+                }
+                true
+            }
+            Tab::Platform { list: PlatformList::Users(view, _), .. } => {
+                view.update(cx, RelationsView::dismiss_management)
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn restore_blacklist_subpage(
         &mut self,
         tab: BlacklistTab,
@@ -257,20 +273,16 @@ impl MainView {
                 |view| &mut view.blacklist.selection,
                 cx,
             ) {
-                header = header.batch(
-                    bar.remove(
-                        batch_remove(
-                            "remove-local-blacklist-selection",
-                            "批量解除本地屏蔽",
-                            palette,
-                            cx,
-                        )
-                        .disabled(busy || self.blacklist.selection.is_empty())
-                        .on_click(
-                            cx.listener(|view, _, window, cx| view.confirm_local_unblock(window, cx)),
+                header =
+                    header.batch(
+                        bar.remove(
+                            batch_remove("remove-local-blacklist-selection", "解除屏蔽", palette, cx)
+                                .disabled(busy || self.blacklist.selection.is_empty())
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.confirm_local_unblock(window, cx)
+                                })),
                         ),
-                    ),
-                );
+                    );
             }
         }
         let mut feedback = None;

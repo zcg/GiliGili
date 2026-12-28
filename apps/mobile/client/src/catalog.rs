@@ -198,6 +198,8 @@ pub struct Card {
     pub document: Option<Arc<crate::article::Document>>,
     #[serde(skip)]
     pub post: Option<Arc<social::PostPreview>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewed_at: Option<i64>,
     pub history_key: Option<HistoryKey>,
     pub progress: Option<Progress>,
     pub badge: Option<String>,
@@ -261,6 +263,7 @@ impl Card {
             published: card.published,
             owner_id: card.owner_id,
             danmaku: card.danmaku,
+            viewed_at: None,
             history_key: None,
             progress: None,
             badge: card.badge,
@@ -284,6 +287,7 @@ impl Card {
             published: None,
             owner_id: None,
             danmaku: None,
+            viewed_at: None,
             history_key: None,
             progress: None,
             badge: Some(if room.live { "直播中" } else { "未开播" }.into()),
@@ -303,6 +307,7 @@ impl Card {
             published: None,
             owner_id: None,
             danmaku: None,
+            viewed_at: item.viewed_at.map(|at| at.timestamp()),
             history_key: None,
             progress: item.progress,
             badge: item.viewed_at.map(|at| {
@@ -352,6 +357,7 @@ impl Browse {
 }
 
 pub struct Loaded {
+    pub history: Option<Arc<library::HistoryPage>>,
     pub bios: search::Bios,
     pub favorite_ids: library::ResourceIds,
     pub watch_later_aids: library::WatchLaterIds,
@@ -365,6 +371,7 @@ pub struct Loaded {
 impl From<Page> for Loaded {
     fn from(page: Page) -> Self {
         Self {
+            history: None,
             bios: Default::default(),
             favorite_ids: Default::default(),
             watch_later_aids: Default::default(),
@@ -416,13 +423,11 @@ pub async fn load(
     cursor: Option<Cursor>,
     prefs: FeedPrefs,
 ) -> Result<Loaded, RequestError> {
-    if let Browse::History(keyword) = route {
-        return client
-            .write(move |app| {
-                history(app, &keyword, cursor.as_ref())
-                    .map(|(owner, page)| Loaded::owned(page, owner))
-            })
-            .await;
+    if matches!(
+        &route,
+        Browse::History(_) | Browse::Library(library::Query::History { .. }, _)
+    ) {
+        return load_history(client, route, cursor, None).await;
     }
     let filters = client
         .preferences
@@ -433,6 +438,38 @@ pub async fn load(
     client
         .read(app_core::network::Priority::Interactive, move |app| {
             browse_content(app, &route, cursor.as_ref(), &prefs, &filters)
+        })
+        .await
+}
+
+pub async fn load_history(
+    client: &crate::Client,
+    route: Browse,
+    cursor: Option<Cursor>,
+    previous: Option<Arc<library::HistoryPage>>,
+) -> Result<Loaded, RequestError> {
+    if let Browse::History(keyword) = route {
+        return client
+            .write(move |app| {
+                history(app, &keyword, cursor.as_ref())
+                    .map(|(owner, page)| Loaded::owned(page, owner))
+            })
+            .await;
+    }
+    let Browse::Library(query @ library::Query::History { merged, .. }, _) = route else {
+        return Err(RequestError::Unavailable("观看历史来源无效。".into()));
+    };
+    if merged {
+        client.write(|_| Ok(())).await?;
+    }
+    let priority = if cursor.is_some() {
+        app_core::network::Priority::Background
+    } else {
+        app_core::network::Priority::Interactive
+    };
+    client
+        .read(priority, move |app| {
+            library::history_page(app, &query, cursor.as_ref(), previous)
         })
         .await
 }
@@ -497,6 +534,9 @@ fn browse_content(
         Browse::History(keyword) => {
             let (identity, page) = history(app, keyword, cursor)?;
             return Ok(Loaded::owned(page, identity));
+        }
+        Browse::Library(query @ library::Query::History { .. }, _) => {
+            return library::history_page(app, query, cursor, None);
         }
         Browse::Library(query, _) => {
             let cursor = match cursor {

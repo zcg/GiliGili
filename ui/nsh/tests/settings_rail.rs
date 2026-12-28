@@ -33,6 +33,11 @@ fn wide_tablet_settings_categories_are_visible_and_keep_the_active_page() -> Res
     }
     ui.press("id:settings-cat-1")?;
     ui.wait_for("id:settings-density")?;
+    let row = ui
+        .screen()
+        .layout("id:settings-density")?
+        .ok_or("density")?;
+    assert!(row.bounds.size.width.0 <= ui_nsh::tokens::space::SETTINGS_MAX_WIDTH);
     key(&mut ui, "left")?;
     key(&mut ui, "down")?;
     wait_selected(&mut ui, "id:settings-viewing")?;

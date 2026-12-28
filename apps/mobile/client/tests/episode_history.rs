@@ -7,7 +7,10 @@ use app_core::{
     pgc::SeasonLink,
 };
 use futures_executor::block_on;
-use mobile_client::{Client, catalog, history};
+use mobile_client::{
+    Client, catalog, history,
+    library::{HistoryFilter, Query},
+};
 
 #[test]
 fn episode_history_refreshes_the_link_and_removal_key_after_playback() -> Result<(), RequestError> {
@@ -61,6 +64,25 @@ fn episode_history_refreshes_the_link_and_removal_key_after_playback() -> Result
         assert_eq!(card.target, target(position));
         let newest = card.history_key.as_ref().unwrap().kid;
         client.save(move |app| save(app, true))?;
+        let route = |merged| {
+            catalog::Browse::Library(
+                Query::History {
+                    merged,
+                    category: HistoryFilter::All,
+                    keyword: String::new(),
+                },
+                String::new(),
+            )
+        };
+        let guest = catalog::load_history(&client, route(true), None, None).await?;
+        assert_eq!(guest.identity, Some(app_core::accounts::Identity::Guest));
+        assert!(guest.history.is_none());
+        assert_eq!(guest.page.items[0].target, target(Duration::ZERO));
+        assert!(
+            catalog::load_history(&client, route(false), None, None)
+                .await
+                .is_err_and(|e| e.needs_sign_in())
+        );
         let mut changes =
             catalog::history_changes(&client, identity, String::new(), newest, 40).await?;
         let updated = changes.take(card).unwrap();

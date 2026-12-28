@@ -1748,23 +1748,21 @@ impl Player {
                 ToolEntry::submenu("more-picture", ASPECT, "画面比例与方向", Some(pic_summary)),
                 Some(MoreToolAction::Fit),
             );
-            if !policy.is_phone() {
-                push(
-                    ToolEntry::submenu(
-                        "more-decode",
-                        SETTINGS,
-                        "解码方式",
-                        Some(
-                            mobile_client::preferences::hardware_decode_label(
-                                self.active_hardware_decode(),
-                            )
-                            .into(),
-                        ),
+            push(
+                ToolEntry::submenu(
+                    "more-decode",
+                    SETTINGS,
+                    "解码方式",
+                    Some(
+                        mobile_client::preferences::hardware_decode_label(
+                            self.active_hardware_decode(),
+                        )
+                        .into(),
                     ),
-                    Some(MoreToolAction::Decode),
-                );
-            }
-            if policy.is_tablet() {
+                ),
+                Some(MoreToolAction::Decode),
+            );
+            if !policy.is_tv() {
                 push(
                     ToolEntry::submenu(
                         "more-super-resolution",

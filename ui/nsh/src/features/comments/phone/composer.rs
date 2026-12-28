@@ -1122,7 +1122,7 @@ impl Discussion {
                     )
                 })
             } else {
-                "发一条友善的评论…".to_owned()
+                "写一条评论…".to_owned()
             }
         });
         field.reply = root.is_some();

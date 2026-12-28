@@ -1814,10 +1814,7 @@ impl MainView {
                                             .on_click(move |event, window, cx| play(event, window, cx)),
                                     );
                                     if let Some(cover) = quick_look(cx) {
-                                        menu = menu.menu(
-                                            "视频速览与封面",
-                                            Box::new(CoverActivation::Open(cover)),
-                                        );
+                                        menu = menu.menu("速览", Box::new(CoverActivation::Open(cover)));
                                     }
                                     if let Some(action) = &action {
                                         menu = menu.item(action.item());

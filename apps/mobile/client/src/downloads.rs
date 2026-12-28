@@ -383,21 +383,7 @@ fn pause_all(queue: &mut Queue) -> Result<(), String> {
 }
 
 fn hold_active(queue: &mut Queue) -> Result<(), String> {
-    let active: Vec<Key> = queue
-        .store
-        .entries()
-        .iter()
-        .filter(|entry| entry.state == State::Downloading)
-        .map(Entry::key)
-        .collect();
-    let Queue {
-        scheduler, store, ..
-    } = queue;
-    for key in active {
-        scheduler.activate(store.as_mut(), &key)?;
-        scheduler.activate(store.as_mut(), &key)?;
-    }
-    Ok(())
+    queue.scheduler.hold_active(queue.store.as_mut())
 }
 
 // Android may bind-mount the same files under /data/data and /data/user/… .
@@ -946,7 +932,10 @@ fn run(shared: Arc<Shared>, app: Application) {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             app.download_offline(&entry, None, &cancelled, |progress| {
                 let note = if let Ok(mut queue) = shared.state.lock() {
-                    queue.store.progress(&key, progress);
+                    let Queue {
+                        scheduler, store, ..
+                    } = &mut *queue;
+                    scheduler.report_progress(store.as_mut(), &key, progress);
                     queue.take_notification(true)
                 } else {
                     None

@@ -27,6 +27,16 @@ fn apply(user: &mut User, badges: mobile_client::mine::Badges) {
     user.coins = badges.coins;
     user.bcoins = badges.bcoins;
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RailStatus {
+    Loading,
+    Ready,
+    Notice(&'static str),
+    Failed,
+    SignIn,
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::features::feed) struct State {
     pub(in crate::features::feed) user: Signal<User>,
@@ -37,7 +47,7 @@ pub(in crate::features::feed) struct State {
     pub(super) reaction: Signal<Rail>,
     pub(super) offsets: Stored<[f32; 6]>,
     pub(super) rows: [Signal<Rc<Vec<Card>>>; 5],
-    pub(super) failed: [Signal<bool>; 5],
+    pub(super) status: [Signal<RailStatus>; 5],
     epoch: Stored<u64>,
     queue: Task,
 }
@@ -53,7 +63,7 @@ impl State {
             reaction: signal(Rail::Coins),
             offsets: stored([0.; 6]),
             rows: std::array::from_fn(|_| signal_with(Rc::default(), SignalEquals::Never)),
-            failed: std::array::from_fn(|_| signal(false)),
+            status: std::array::from_fn(|_| signal(RailStatus::Loading)),
             epoch: stored(0),
             queue: Task::new(),
         }
@@ -67,20 +77,25 @@ impl State {
             for rows in self.rows {
                 rows.set(Rc::default());
             }
-            for failed in self.failed {
-                failed.set(false);
+            for status in self.status {
+                status.set(RailStatus::Loading);
             }
         }
     }
     fn update(self, b: Browser, rail: Rail, result: Result<Vec<Card>, RequestError>) {
-        self.failed[rail as usize].set(result.is_err());
+        let status = self.status[rail as usize];
         let cards = match result {
-            Ok(cards) => cards,
+            Ok(cards) => {
+                status.set(RailStatus::Ready);
+                cards
+            }
             Err(err) => {
                 log::warn!("mine {rail:?}: {}", err.diagnostic());
                 if !err.needs_sign_in() {
+                    status.set(RailStatus::Failed);
                     return;
                 }
+                status.set(RailStatus::SignIn);
                 Vec::new()
             }
         };
@@ -125,15 +140,23 @@ impl State {
         }
     }
 
-    pub(super) fn playable(self) -> bool {
-        self.rows[Rail::Later as usize].with(|cards| {
-            cards
-                .iter()
-                .filter(|c| matches!(c.target, Target::Online(_)))
-                .nth(1)
-                .is_some()
-        })
+    pub(super) fn shelf_action(self, tv: bool, rail: Rail) -> Option<Entry> {
+        if !tv {
+            return None;
+        }
+        match rail {
+            Rail::History if self.user.with(|u| u.id.is_some()) => Some(Cloud),
+            Rail::Later => self.rows[rail as usize].with(|cards| {
+                cards
+                    .iter()
+                    .filter(|c| matches!(c.target, Target::Online(_)))
+                    .nth(1)
+                    .map(|_| PlayLater)
+            }),
+            _ => None,
+        }
     }
+
     pub(super) fn play_later(self, b: Browser) {
         let entries = self.rows[Rail::Later as usize]
             .with_untracked(|cards| Entries::capture(cards.iter(), None));
@@ -197,6 +220,11 @@ impl State {
                     let account = match result {
                         Ok(Some(account)) => account,
                         other => {
+                            self.status[Rail::Later as usize].set(if other.is_err() {
+                                RailStatus::Failed
+                            } else {
+                                RailStatus::SignIn
+                            });
                             self.user.set(User {
                                 name: if other.is_err() {
                                     "账号暂不可用"
@@ -260,16 +288,22 @@ impl State {
             let downloads = shell.offline.then(|| client.downloads()).flatten();
             self.pending.set(1 + u8::from(downloads.is_some()));
             let done = move || self.pending.update(|n| *n = n.saturating_sub(1));
+            let history_status = self.status[Rail::History as usize];
+            history_status.set(RailStatus::Loading);
+            let route = Browser::initial_history(shell);
             history.start(async move {
-                let result = client
-                    .write(|app| catalog::history(app, "", None).map(|(_, p)| p.items))
-                    .await;
+                let result = mobile_client::mine::history_preview(&client, route, !shell.tv).await;
                 if current() {
-                    self.update(b, Rail::History, result);
+                    let warning = result.as_ref().ok().and_then(|preview| preview.warning);
+                    self.update(b, Rail::History, result.map(|preview| preview.items));
+                    if let Some(message) = warning {
+                        history_status.set(RailStatus::Notice(message));
+                    }
                     done();
                 }
             });
             if let Some(downloads) = downloads {
+                self.status[Rail::Downloads as usize].set(RailStatus::Loading);
                 shell.load(
                     offline,
                     Priority::Interactive,
@@ -290,6 +324,8 @@ impl State {
                         }
                     },
                 );
+            } else if shell.offline {
+                self.status[Rail::Downloads as usize].set(RailStatus::Failed);
             }
         });
         let profile = Task::new();
@@ -310,6 +346,7 @@ impl State {
             let Some(mid) = identity.get() else {
                 return;
             };
+            self.status[Rail::Later as usize].set(RailStatus::Loading);
             let current = move || {
                 shell.identity_epoch.get_untracked() == epoch
                     && self.user.with_untracked(|u| u.id) == Some(mid)
@@ -432,6 +469,7 @@ fn offline_card(row: downloads::Row) -> Option<Card> {
         duration: (row.duration_ms > 0).then(|| Duration::from_millis(row.duration_ms)),
         progress: (row.position_ms > 0)
             .then(|| Progress::Elapsed(Duration::from_millis(row.position_ms))),
+        viewed_at: None,
         history_key: None,
         views: None,
         document: None,
@@ -494,31 +532,61 @@ mod tests {
         Ok(())
     }
 
+    fn make(part: u32, seconds: u64) -> Card {
+        let at = Duration::from_secs(seconds);
+        Card {
+            target: Target::Online(VideoLink {
+                id: VideoId::Av(NonZeroU64::MIN),
+                part: std::num::NonZeroU32::new(part),
+                start: Some(at),
+            }),
+            title: part.to_string(),
+            owner: String::new(),
+            owner_id: None,
+            cover: None,
+            danmaku: None,
+            views: None,
+            badge: None,
+            document: None,
+            post: None,
+            published: None,
+            viewed_at: None,
+            history_key: None,
+            duration: Some(Duration::from_secs(600)),
+            progress: Some(Progress::Elapsed(at)),
+        }
+    }
+
+    #[component]
+    fn ShelfActions() -> impl IntoElement {
+        let state = State::new();
+        state.user.update(|user| user.id = Some(NonZeroU64::MIN));
+        state.rows[Rail::Later as usize].set(Rc::new(vec![make(1, 1), make(2, 1)]));
+        view().size_full().children([false, true].map(|tv| {
+            view().children([Rail::History, Rail::Later].into_iter().filter_map(|rail| {
+                state.shelf_action(tv, rail).map(|entry| {
+                    view()
+                        .size(px(36.))
+                        .test_id(&format!("{tv}-{}", entry.id()))
+                })
+            }))
+        }))
+    }
+
+    #[test]
+    fn signed_in_previews_only_offer_cloud_and_play_all_on_tv() -> Result<(), String> {
+        let mut ui = Headless::start(EngineConfig::new(windowed_root::<ShelfActions>()))
+            .map_err(|e| e.to_string())?;
+        ui.first_render()?;
+        for id in ["mine-cloud", "mine-play-later"] {
+            assert!(ui.screen().id(&format!("id:false-{id}")).is_err());
+            ui.screen().id(&format!("id:true-{id}"))?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn return_updates_timestamps_without_moving_a_scrolled_part() {
-        let make = |part, seconds| {
-            let at = Duration::from_secs(seconds);
-            Card {
-                target: Target::Online(VideoLink {
-                    id: VideoId::Av(NonZeroU64::MIN),
-                    part: std::num::NonZeroU32::new(part),
-                    start: Some(at),
-                }),
-                title: part.to_string(),
-                owner: String::new(),
-                owner_id: None,
-                cover: None,
-                danmaku: None,
-                views: None,
-                badge: None,
-                document: None,
-                post: None,
-                published: None,
-                history_key: None,
-                duration: Some(Duration::from_secs(600)),
-                progress: Some(Progress::Elapsed(at)),
-            }
-        };
         let old = [make(1, 1), make(2, 3)];
         let mut updated = [make(2, 80), make(1, 1)];
         preserve_parts(&old, &mut updated);

@@ -14,6 +14,7 @@ mod phone;
 mod phone_tests;
 mod queue;
 mod reviews;
+mod strip;
 mod timeline;
 mod workflow;
 
@@ -173,6 +174,8 @@ pub(super) fn page(
                     .inset_0()
                     .bg(tokens::BG)
                     .test_id("detail")
+                    .accessibility_elements_hidden(move || nav.audio.get().is_some())
+                    .style_when(move || nav.audio.get().is_some(), |s| s.invisible())
                     .child(
                         Details::new(
                             shell,
@@ -267,19 +270,28 @@ pub(super) fn page(
                     Detail::offline(&queue, key, remember)
                 }
             },
-            move |result| loading.set(Some(result.map(Arc::new).map_err(|e| describe(&e)))),
+            move |result| {
+                if result.is_err() && nav.audio.get_untracked().is_some() {
+                    nav.audio.set(Some(strip::Strip::Failed));
+                }
+                loading.set(Some(result.map(Arc::new).map_err(|e| describe(&e))));
+            },
         );
     };
     spawn(async move { load() });
     on_back_press(move || {
-        if loading.with_untracked(|v| matches!(v, Some(Ok(_)))) {
+        if nav.audio.get_untracked().is_some()
+            || loading.with_untracked(|v| matches!(v, Some(Ok(_))))
+        {
             return false;
         }
         nav.pop();
         true
     });
     shell.on_key(move |key| {
-        if !loading.with_untracked(|v| matches!(v, Some(Ok(_)))) {
+        if nav.audio.get_untracked().is_none()
+            && !loading.with_untracked(|v| matches!(v, Some(Ok(_))))
+        {
             match key {
                 "pageUp" | "previous" => {
                     if let Some(target) =
@@ -300,11 +312,15 @@ pub(super) fn page(
         }
     });
     let ctx = shell.ui_ctx;
-    crate::kit::transition::page(shell.ui_ctx)
+    #[cfg(feature = "screenshots")]
+    let captured = stored(None);
+    let page = crate::kit::transition::page(shell.ui_ctx)
         .absolute()
         .inset_0()
         .bg(tokens::BG)
         .test_id("detail")
+        .accessibility_elements_hidden(move || nav.audio.get().is_some())
+        .style_when(move || nav.audio.get().is_some(), |s| s.invisible())
         .child(dynamic(move || match loading.get() {
             Some(Ok(data)) => untracked(|| {
                 let launch = launch.replace(None).unwrap_or(LaunchMode::Fresh {
@@ -312,9 +328,20 @@ pub(super) fn page(
                     follow: None,
                     watch_later: false,
                 });
-                Details::new(shell, data, nav, grid_link, browser, None, launch)
-                    .render()
-                    .into_element()
+                let details = Details::new(shell, data, nav, grid_link, browser, None, launch);
+                #[cfg(feature = "screenshots")]
+                if let Some(route) = shell.screenshot_route.get() {
+                    match route.as_str() {
+                        "comments" => {
+                            details.tab.set(Tab::Comments);
+                            details.discussion.show();
+                        }
+                        "description" => details.about_expanded.set(true),
+                        _ => {}
+                    }
+                    captured.replace(Some(details));
+                }
+                details.render().into_element()
             }),
             state => view()
                 .size_full()
@@ -339,7 +366,28 @@ pub(super) fn page(
                         .into_element(),
                 })
                 .into_element(),
-        }))
+        }));
+    #[cfg(feature = "screenshots")]
+    if let Some(route) = shell.screenshot_route.get() {
+        return feed::screenshots::report(page, move || {
+            if loading.with_untracked(|result| matches!(result, Some(Err(_)))) {
+                return "error";
+            }
+            let Some(details) = captured.get() else {
+                return "loading";
+            };
+            if route == "comments" {
+                if details.discussion.has_failed_untracked() {
+                    return "error";
+                }
+                if details.discussion.len() == 0 || details.tab.get_untracked() != Tab::Comments {
+                    return "loading";
+                }
+            }
+            details.player.screenshot_status()
+        });
+    }
+    page
 }
 
 impl Details {
@@ -374,7 +422,9 @@ impl Details {
         use ui_model::shortcuts::Shortcut;
 
         self.shell.on_shortcut(move |key| {
-            if self.workspace.actions().is_some_and(|p| p.visible()) {
+            if self.nav.audio.get_untracked().is_some()
+                || self.workspace.actions().is_some_and(|p| p.visible())
+            {
                 return;
             }
             let app_action = mobile_client::preferences::keyboard::resolve_app(key);
@@ -848,6 +898,10 @@ impl Details {
             this.observe_order();
         }
         this.bind_departure();
+        if nav.audio.get_untracked().is_some() {
+            nav.audio
+                .set(Some(strip::Strip::Ready(std::rc::Rc::new(this))));
+        }
         effect(move || {
             if this.focus.get() == Focus::Player {
                 this.player.on_focus_inline();
@@ -952,12 +1006,19 @@ impl Details {
             });
         }
         on_back_press(move || {
+            if nav.audio.get_untracked().is_some() {
+                if nav.audio_queue_open.get_untracked() {
+                    nav.audio_queue_open.set(false);
+                    return true;
+                }
+                return false;
+            }
             this.back();
             true
         });
         this.listen_for_shortcuts();
         shell.on_key(move |key| {
-            if !this.player.downloading.get_untracked() {
+            if nav.audio.get_untracked().is_none() && !this.player.downloading.get_untracked() {
                 this.key(key);
             }
         });
@@ -1207,6 +1268,12 @@ impl Details {
             && !matches!(self.tab.get_untracked(), Tab::About | Tab::Comments)
         {
             self.select_tab(0);
+            return;
+        }
+        if self.player.can_browse_audio() {
+            self.nav
+                .audio
+                .set(Some(strip::Strip::Ready(std::rc::Rc::new(self))));
             return;
         }
         self.player.leave();
@@ -1883,7 +1950,11 @@ impl Details {
     }
 
     fn comment_title(self) -> String {
-        self.discussion.title("评论")
+        if self.shell.tv {
+            self.discussion.title("评论")
+        } else {
+            Tab::Comments.label().to_owned()
+        }
     }
 
     fn comment_tool(self, tool: CommentTool, drawer: bool) {
@@ -1953,8 +2024,8 @@ impl Details {
             .child(when(
                 move || {
                     self.shell.tv
-                        || (!drawer && (self.tablet_upload() || self.workspace.phone().is_some()))
-                        || !self.discussion.in_replies()
+                        || (drawer || self.workspace.phone().is_none())
+                            && ((!drawer && self.tablet_upload()) || !self.discussion.in_replies())
                 },
                 move || {
                     if self.shell.tv {
@@ -2516,63 +2587,64 @@ impl Details {
         })
     }
 
+    fn episode_label(self, backing: Tab, i: usize) -> String {
+        let data = self.data;
+        match backing {
+            Tab::Queue => self
+                .nav
+                .playlist
+                .queue
+                .with(|q| {
+                    let list = q.as_ref()?.list();
+                    let source = ui_model::playlist::playback_position(
+                        i,
+                        list.entries().len(),
+                        list.order(),
+                    );
+                    list.entries()
+                        .get(source)
+                        .map(|c| format!("{}  ·  {}", i + 1, c.title()))
+                })
+                .unwrap_or_default(),
+            Tab::Parts => {
+                let d = data.get();
+                if let Some(series) = d.series() {
+                    series
+                        .episode(i)
+                        .map(|e| format!("{}  ·  {}", i + 1, e.title))
+                        .unwrap_or_default()
+                } else {
+                    d.video
+                        .parts
+                        .get(i)
+                        .map(|p| format!("P{}  ·  {}", p.number, p.title))
+                        .unwrap_or_default()
+                }
+            }
+            Tab::Collection => {
+                if i == 0 {
+                    data.get().collection_history.continuation().label()
+                } else {
+                    data.get()
+                        .video
+                        .collection
+                        .as_ref()
+                        .and_then(|c| c.episodes.get(i - 1))
+                        .map(|e| format!("{i}  ·  {}", e.title))
+                        .unwrap_or_default()
+                }
+            }
+            _ => String::new(),
+        }
+    }
+
     fn drawer_episodes_list(self, backing: Tab) -> impl IntoElement {
         let ctx = self.shell.ui_ctx;
         let count = self.count_for(backing);
         let active_idx = untracked(|| self.active_row(backing));
         let focus = self.drawer_row(FullscreenDrawerTab::Episodes);
-        let data = self.data;
         let list = list(count, move |at| {
-            let label_fn = move || {
-                let i = at.index();
-                match backing {
-                    Tab::Queue => self
-                        .nav
-                        .playlist
-                        .queue
-                        .with(|q| {
-                            let list = q.as_ref()?.list();
-                            let source = ui_model::playlist::playback_position(
-                                i,
-                                list.entries().len(),
-                                list.order(),
-                            );
-                            list.entries()
-                                .get(source)
-                                .map(|c| format!("{}  ·  {}", i + 1, c.title()))
-                        })
-                        .unwrap_or_default(),
-                    Tab::Parts => {
-                        let d = data.get();
-                        if let Some(series) = d.series() {
-                            series
-                                .episode(i)
-                                .map(|e| format!("{}  ·  {}", i + 1, e.title))
-                                .unwrap_or_default()
-                        } else {
-                            d.video
-                                .parts
-                                .get(i)
-                                .map(|p| format!("P{}  ·  {}", p.number, p.title))
-                                .unwrap_or_default()
-                        }
-                    }
-                    Tab::Collection => {
-                        if i == 0 {
-                            data.get().collection_history.continuation().label()
-                        } else {
-                            data.get()
-                                .video
-                                .collection
-                                .as_ref()
-                                .and_then(|c| c.episodes.get(i - 1))
-                                .map(|e| format!("{i}  ·  {}", e.title))
-                                .unwrap_or_default()
-                        }
-                    }
-                    _ => String::new(),
-                }
-            };
+            let label_fn = move || self.episode_label(backing, at.index());
             let selected = move || active_idx == Some(at.index());
             kit::sheet::sheet_row(
                 ctx,

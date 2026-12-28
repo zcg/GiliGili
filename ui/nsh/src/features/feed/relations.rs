@@ -1205,6 +1205,7 @@ impl Follows {
     }
 
     pub(super) fn creator_button(self, b: Browser, uid: NonZeroU64, on_scrim: bool) -> View {
+        let width = move || px(ui_nsh_widgets::UserCard::follow_width(b.shell.ui_ctx.get()));
         let following = move || self.values.with(|values| values.contains(&uid));
         let busy = move || self.busy.get() == Some(uid);
         let enabled = move || self.busy.get().is_none();
@@ -1238,6 +1239,7 @@ impl Follows {
                         move || enabled() && !busy(),
                         press,
                     )
+                    .w(width)
                     .test_id(&format!("follow-{uid}"))
                 } else {
                     view().flex_none().child(dynamic(move || {
@@ -1256,6 +1258,7 @@ impl Follows {
                             move || enabled() && !busy(),
                             press,
                         )
+                        .w(width)
                         .test_id(&format!("follow-{uid}"))
                     }))
                 }
@@ -1743,6 +1746,7 @@ mod tests {
                     document: None,
                     post: None,
                     published: None,
+                    viewed_at: None,
                     history_key: None,
                     danmaku: None,
                     progress: None,
@@ -1826,7 +1830,10 @@ mod tests {
             });
             view()
                 .size_full()
-                .child(b.large_workspace())
+                .child(match shell.family {
+                    UiFamily::Phone => b.phone_workspace(),
+                    UiFamily::LargeScreen => b.large_workspace(),
+                })
                 .child(dynamic(move || match b.sheet.get()? {
                     Sheet::FollowGroups(uid) => Some(untracked(|| b.follows.groups_sheet(b, uid))),
                     Sheet::AssignFollowGroups(uid) => {
@@ -2003,6 +2010,78 @@ mod tests {
         ui.send_host_event("test.switch_shelf", json!("blacklist"))?;
         ui.press("id:relation-batch-toggle")?;
         ui.wait_for("id:relation-batch-unblock")?;
+        Ok(())
+    }
+
+    #[test]
+    fn phone_follow_groups_and_batch_management_flow() -> Result<(), String> {
+        let private = tempfile::tempdir().unwrap();
+        let root = windowed_root::<RelationsPage>()
+            .app_id("io.github.giligili.relations.phone")
+            .capabilities_json(
+                r#"{"host":["giligili.environment","giligili.getEnvironment","giligili.key","giligili.codecs","test.partial_batch","test.switch_shelf","test.open_report","test.open_remove_fan"]}"#,
+            );
+        let mut cfg = EngineConfig::new(root);
+        cfg.environment.os = Os::Android;
+        cfg.viewport = Size {
+            width: px(390.),
+            height: px(780.),
+        };
+        cfg.support_dir = Some(private.path().join("runtime"));
+        cfg.data_dir = Some(private.path().join("state"));
+        cfg.host
+            .send(
+                "giligili.environment",
+                json!({"tv":false,"smallest_width_dp":390,"secure_storage":false,
+                    "files":crate::fixture_storage().join("files"),
+                    "cache":crate::fixture_storage().join("cache")}),
+            )
+            .unwrap();
+        cfg.host
+            .handle("giligili.codecs", |call| call.resolve(json!(["video/avc"])));
+        let mut ui = Headless::start(cfg).unwrap();
+        ui.first_render()?;
+
+        ui.wait_for("id:relation-toolbar")?;
+        assert!(ui.shows("全部关注") && ui.shows("技术 12") && ui.shows("音乐 5"));
+        for id in ["id:relation-manage-groups", "id:relation-batch-toggle"] {
+            let cell = ui.screen().layout(id)?.ok_or(id)?;
+            assert!(!cell.hidden && !cell.clipped, "{id}");
+        }
+
+        ui.press("id:relation-manage-groups")?;
+        ui.wait_for("id:follow-groups-sheet")?;
+        ui.type_text("id:follow-group-create-input", "游戏")?;
+        assert!(
+            !ui.screen()
+                .accessibility_state("id:follow-group-create-submit")?
+                .disabled
+        );
+        ui.send_host_event("giligili.key", json!("back"))?;
+        assert!(ui.screen().id("id:follow-groups-sheet").is_err());
+
+        ui.press("id:relation-batch-toggle")?;
+        ui.wait_for("id:relation-batch-bar")?;
+        for id in [
+            "id:relation-select-all",
+            "id:relation-batch-assign",
+            "id:relation-batch-unfollow",
+            "id:relation-batch-done",
+        ] {
+            let cell = ui.screen().layout(id)?.ok_or(id)?;
+            assert!(!cell.hidden && !cell.clipped, "{id}");
+        }
+        ui.press("id:relation-select-all")?;
+        ui.wait_for("text:已选 3 位")?;
+        ui.press("id:relation-batch-assign")?;
+        ui.wait_for("id:assign-follow-groups")?;
+        ui.press("id:assign-groups-cancel")?;
+        ui.press("id:relation-batch-done")?;
+
+        ui.send_host_event("test.switch_shelf", json!("fans"))?;
+        ui.wait_for("text:互相关注")?;
+        ui.press("id:relation-batch-toggle")?;
+        ui.wait_for("id:relation-batch-remove-fan")?;
         Ok(())
     }
 }

@@ -19,6 +19,16 @@ fn search_directory_keeps_direct_filters_in_compact_windows() -> Result<(), Stri
     for id in ["id:search-input", "id:search-hot", "id:search-discovery"] {
         ui.wait_for(id)?;
     }
+    let bounds = ui
+        .screen()
+        .layout("id:search-panel")?
+        .ok_or("panel")?
+        .bounds;
+    assert_eq!(bounds.origin.y, px(0.));
+    assert_eq!(bounds.size.height, px(800.));
+    let page = ui.screen().layout("id:search-box")?.ok_or("page")?.bounds;
+    assert_eq!(page.size, viewport(1280.));
+    assert!((bounds.origin.x.0 * 2. + bounds.size.width.0 - 1280.).abs() <= 1.);
     assert!(ui.screen().id("id:search-recent").is_err());
     ui.press("id:search-refresh")?;
     ui.press("id:search-recording")?;
@@ -26,6 +36,25 @@ fn search_directory_keeps_direct_filters_in_compact_windows() -> Result<(), Stri
     key(&mut ui, "back")?;
     ui.wait_for("id:search-input")?;
     ui.type_text("id:search-input", "Rust")?;
+    ui.set_environment("tablet keyboard", |env| env.keyboard_height = px(310.))?;
+    ui.set_viewport(viewport(360.))?;
+    let directory = ui
+        .screen()
+        .layout("id:search-directory")?
+        .ok_or("directory")?
+        .bounds;
+    assert_eq!(directory.origin.y + directory.size.height, px(490.));
+    for id in [
+        "id:search-back",
+        "id:search-input",
+        "id:search-clear",
+        "id:search-submit",
+    ] {
+        assert!(position(ui.screen(), id).is_some(), "{id}");
+    }
+    ui.set_environment("hide keyboard", |env| env.keyboard_height = px(0.))?;
+    ui.set_viewport(viewport(1280.))?;
+    assert_eq!(ui.screen().input_text("id:search-input")?, Some("Rust"));
     ui.submit("id:search-input")?;
     ui.wait_for("id:search-categories")?;
     assert!(ui.shows("直播"));

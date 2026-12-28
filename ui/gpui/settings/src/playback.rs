@@ -80,7 +80,7 @@ fn mini_player_controls<V: 'static>(
     cx: &Context<V>,
     toggle: fn(&mut V, MediaFlag, &mut Window, &mut Context<V>),
 ) -> Div {
-    let chip = |id: &'static str, label, selected, field: MediaFlag| {
+    let chip = |id: &'static str, label: &'static str, selected, field: MediaFlag| {
         toggle_chip(id, label, label, selected, palette)
             .debug_selector(move || label.to_owned())
             .on_click(cx.listener(move |view, _, window, cx| toggle(view, field, window, cx)))

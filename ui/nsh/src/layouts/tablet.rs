@@ -5,7 +5,7 @@ pub(super) const fn metrics(window: WindowClass) -> Metrics {
     let narrow = matches!(window, WindowClass::Compact);
     Metrics {
         rail_width: design::RAIL_WIDTH,
-        bar_height: 42.,
+        bar_height: 48.,
         grid_margin: if narrow {
             design::ITEM_GAP
         } else {

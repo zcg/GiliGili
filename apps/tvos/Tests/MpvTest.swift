@@ -55,11 +55,11 @@ enum MpvTest {
             "video": [origin + "video.mp4"], "audio": [origin + "audio.m4a"]] as [String: Any])
         surface.setProp("overlay", value: #"{"id":1,"danmaku":[{"timeMs":150,"text":"弹幕播放验证","mode":"scroll"}],"subtitles":[{"startMs":0,"endMs":4000,"text":"字幕播放验证"}]}"#)
         guard await check("split", { state["firstFrame"] as? Bool == true && position() > 400 && state["overlayAnimating"] as? Bool == true && (state["overlayLayers"] as? Int ?? 0) >= 2 }) else { return }
-        #if os(tvOS)
         guard UIApplication.shared.isIdleTimerDisabled else {
             fputs("[mpv-test] failed=idle-timer-active\n", stderr)
             return
         }
+        #if os(tvOS)
         if let window = parent.window {
             let rate = GiliGiliDisplayMatch.activeSpec(in: window)?.refreshRate ?? 0
             guard window.avDisplayManager.preferredDisplayCriteria != nil,
@@ -100,10 +100,13 @@ enum MpvTest {
         surface.command("seek", value: 2000)
         surface.command("seek", value: 5500)
         guard await check("seek", { state["playing"] as? Bool == false && state["phase"] as? String == "ready" && abs(position() - 5500) < 180 }) else { return }
-        #if os(tvOS)
-        guard !UIApplication.shared.isIdleTimerDisabled,
-              MPNowPlayingInfoCenter.default().playbackState == .paused else {
+        guard !UIApplication.shared.isIdleTimerDisabled else {
             fputs("[mpv-test] failed=idle-timer-paused\n", stderr)
+            return
+        }
+        #if os(tvOS)
+        guard MPNowPlayingInfoCenter.default().playbackState == .paused else {
+            fputs("[mpv-test] failed=system-media-paused\n", stderr)
             return
         }
         if let window = parent.window {
@@ -118,12 +121,10 @@ enum MpvTest {
         surface.command("rate", value: 1.5)
         surface.command("play", value: nil)
         guard await check("rate", { position() > 6300 && state["speed"] as? Double == 1.5 }) else { return }
-        #if os(tvOS)
         guard UIApplication.shared.isIdleTimerDisabled else {
             fputs("[mpv-test] failed=idle-timer-resumed\n", stderr)
             return
         }
-        #endif
         surface.setProp("source", value: ["id": 2, "playing": true, "muted": true, "video": [origin + "video.mp4"]] as [String: Any])
         guard await check("replace", { state["id"] as? NSNumber == 2 && position() > 300 && position() < 3000 }) else { return }
         NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
@@ -134,10 +135,13 @@ enum MpvTest {
             fputs("[mpv-test] failed=suspend\n", stderr)
             return
         }
-        #if os(tvOS)
-        guard !UIApplication.shared.isIdleTimerDisabled,
-              MPNowPlayingInfoCenter.default().nowPlayingInfo == nil else {
+        guard !UIApplication.shared.isIdleTimerDisabled else {
             fputs("[mpv-test] failed=idle-timer-background\n", stderr)
+            return
+        }
+        #if os(tvOS)
+        guard MPNowPlayingInfoCenter.default().nowPlayingInfo == nil else {
+            fputs("[mpv-test] failed=system-media-background\n", stderr)
             return
         }
         if let window = parent.window {
@@ -151,26 +155,25 @@ enum MpvTest {
         let saved = position()
         NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
         guard await check("restore", { state["firstFrame"] as? Bool == true && state["playing"] as? Bool == false && abs(position() - saved) < 200 }) else { return }
-        #if os(tvOS)
         guard !UIApplication.shared.isIdleTimerDisabled else {
             fputs("[mpv-test] failed=idle-timer-restored-paused\n", stderr)
             return
         }
-        #endif
         surface.command("play", value: nil)
         guard await check("resume", { position() > saved + 300 }) else { return }
-        #if os(tvOS)
         guard UIApplication.shared.isIdleTimerDisabled else {
             fputs("[mpv-test] failed=idle-timer-replayed\n", stderr)
             return
         }
-        #endif
         surface.command("stop", value: nil)
         guard state["released"] as? Bool == true else { return }
-        #if os(tvOS)
-        guard !UIApplication.shared.isIdleTimerDisabled,
-              MPNowPlayingInfoCenter.default().nowPlayingInfo == nil else {
+        guard !UIApplication.shared.isIdleTimerDisabled else {
             fputs("[mpv-test] failed=idle-timer-stopped\n", stderr)
+            return
+        }
+        #if os(tvOS)
+        guard MPNowPlayingInfoCenter.default().nowPlayingInfo == nil else {
+            fputs("[mpv-test] failed=system-media-stopped\n", stderr)
             return
         }
         if let window = parent.window {

@@ -55,6 +55,11 @@ fn handheld_navigation_survives_rotation_split_screen_and_settings() -> Result<(
     ui.first_render().map_err(|e| e.to_string())?;
 
     ui.wait_for("id:bottom-nav")?;
+    let top = ui
+        .screen()
+        .layout("id:phone-toolbar")?
+        .ok_or("phone toolbar")?;
+    assert_eq!(top.bounds.size.height, px(56.));
     assert!(ui.screen().id("id:rail-more").is_err());
     assert!(ui.screen().id("id:rail-search").is_err());
     assert!(ui.screen().id("id:rail-settings").is_err());
@@ -94,15 +99,12 @@ fn handheld_navigation_survives_rotation_split_screen_and_settings() -> Result<(
         last = bounds.bounds.origin.x.0 + bounds.bounds.size.width.0;
     }
     let button = ui.screen().layout("id:search-open")?.ok_or("search")?;
-    assert_eq!(
-        button.bounds.size,
-        Size {
-            width: px(48.),
-            height: px(48.)
-        }
-    );
-    assert!(button.bounds.origin.x.0 >= last - 0.1);
-    assert!(!ui.shows("搜索"));
+    let mine = ui.screen().layout("id:nav-mine")?.ok_or("mine")?;
+    assert_eq!(button.bounds.origin.y, mine.bounds.origin.y);
+    assert!(button.bounds.origin.x.0 >= mine.bounds.origin.x.0 + mine.bounds.size.width.0);
+    assert_eq!(button.bounds.size, mine.bounds.size);
+    assert!(button.bounds.size.height.0 >= 48.);
+    assert!(ui.shows("搜索"));
 
     let left = point(px(-156.), px(12.));
     let right = point(px(156.), px(-12.));
@@ -172,20 +174,25 @@ fn handheld_navigation_survives_rotation_split_screen_and_settings() -> Result<(
         height: px(915.),
     })?;
     ui.press("id:search-open")?;
-    ui.wait_for("id:search-recent")?;
     ui.wait_for("id:search-hot")?;
-    ui.wait_until("default hot tab", Duration::from_secs(3), |s| {
-        selected(s, "id:search-hot")
-    })?;
-    let bounds = ui.screen().layout("id:search-box")?.ok_or("search")?.bounds;
+    ui.wait_for("id:search-discovery")?;
+    let bounds = ui
+        .screen()
+        .layout("id:search-panel")?
+        .ok_or("search")?
+        .bounds;
     assert_eq!(bounds.size.width, px(412.));
-    assert_eq!(bounds.size.height, px(915.));
+    assert_eq!(bounds.origin.y, px(0.));
+    assert_eq!(bounds.origin.y + bounds.size.height, px(915.));
+    assert!(
+        ui.screen()
+            .layout("id:bottom-nav")?
+            .is_none_or(|l| l.hidden)
+    );
     ui.type_text("id:search-input", "C++")?;
     ui.press("id:search-clear")?;
     assert!(ui.screen().id("id:search-clear").is_err());
-    ui.press("id:search-recent")?;
-    ui.drag("text:暂无搜索记录", left, DragOptions::default())?;
-    assert!(selected(ui.screen(), "id:search-hot"));
+    assert!(ui.screen().id("id:search-categories").is_err());
     ui.back()?;
     assert!(selected(ui.screen(), "id:home-tab-1"));
 
@@ -214,6 +221,10 @@ fn handheld_navigation_survives_rotation_split_screen_and_settings() -> Result<(
     })?;
 
     ui.wait_for("id:mine-history")?;
+    ui.set_environment("landscape cutout", |env| {
+        env.safe_area.left = px(36.);
+        env.safe_area.bottom = px(24.);
+    })?;
     ui.set_viewport(Size {
         width: px(915.),
         height: px(412.),
@@ -222,6 +233,12 @@ fn handheld_navigation_survives_rotation_split_screen_and_settings() -> Result<(
     assert!(ui.screen().id("id:bottom-nav").is_err());
     assert!(ui.screen().id("id:rail-brand").is_err());
     assert!(selected(ui.screen(), "id:nav-mine"));
+    for id in ["id:rail-home", "id:rail-social", "id:nav-mine"] {
+        let button = ui.screen().layout(id)?.ok_or(id)?.bounds;
+        assert!(button.origin.x.0 >= 36. && button.bottom().0 <= 412. - 24.);
+        assert!(button.size.width.0 >= ui_nsh::tokens::MIN_TOUCH_TARGET);
+        assert_eq!(button.size.width, button.size.height);
+    }
     ui.press("id:rail-home")?;
     assert!(selected(ui.screen(), "id:home-tab-1"));
     assert!(ui.screen().id("id:rail-search").is_err());
@@ -231,7 +248,7 @@ fn handheld_navigation_survives_rotation_split_screen_and_settings() -> Result<(
 
     ui.press("id:nav-mine")?;
     ui.press("id:mine-history")?;
-    ui.wait_for("id:library-section-0")?;
+    ui.wait_for("id:history-find")?;
     ui.back()?;
     ui.wait_for("id:mine-history")?;
     Ok(())

@@ -157,11 +157,13 @@ pub fn parse_color(value: &str) -> Option<[u8; 3]> {
     Some([r, g, b])
 }
 
+pub(super) const SWATCH_WIDTH: f32 = 36.;
+
 pub fn swatch(colors: impl Fn() -> (u32, u32, u32) + Copy + 'static) -> View {
     view()
         .flex_row()
         .flex_none()
-        .w(px(36.))
+        .w(px(SWATCH_WIDTH))
         .h(px(17.))
         .rounded(px(4.))
         .overflow_hidden()

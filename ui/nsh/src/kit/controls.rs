@@ -59,16 +59,28 @@ pub(crate) fn send_button(
     ready: impl Fn() -> bool + Copy + 'static,
     send: impl Fn() + 'static,
 ) -> View {
+    let height = 34.;
+    let extra = px((tokens::MIN_TOUCH_TARGET - height) * 0.5);
     view()
         .test_id(id)
         .role(AccessibilityRole::Button)
         .label("发送")
-        .h(px(34.))
+        .h(px(height))
+        .hit_slop(EdgeInsets {
+            top: extra,
+            bottom: extra,
+            ..EdgeInsets::default()
+        })
         .min_w(px(58.))
         .items_center()
         .justify_center()
         .rounded(px(tokens::radius::SM))
         .disabled(move || !ready())
+        .accessibility_state(move || AccessibilityState {
+            disabled: !ready(),
+            ..Default::default()
+        })
+        .active(|s| s.bg(tokens::ACCENT_ACTIVE))
         .bg(move || {
             if ready() {
                 tokens::ACCENT

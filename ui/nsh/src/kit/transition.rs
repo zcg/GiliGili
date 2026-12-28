@@ -8,10 +8,17 @@ fn spec(x: f32, opacity: f32, ms: f32) -> MotionSpec {
 }
 
 pub(crate) fn panel(ctx: Memo<UiContext>) -> View {
-    if !ctx.get_untracked().is_tablet() {
-        return view();
+    if ctx.get_untracked().is_phone() && !untracked(reduce_motion) {
+        let rise = MotionSpec::new(KeyframeTiming::new(175.).easing(Easing::EaseOut))
+            .values(MotionChannel::Opacity, [0.65, 1.])
+            .values(MotionChannel::TranslateY, [22., 0.]);
+        return view().bind_motion(&motion().entering(rise));
     }
-    overlay()
+    if ctx.get_untracked().is_tablet() {
+        overlay()
+    } else {
+        view()
+    }
 }
 
 pub(crate) fn overlay() -> View {
@@ -30,10 +37,16 @@ pub(crate) fn overlay() -> View {
 }
 
 pub(crate) fn page(ctx: Memo<UiContext>) -> View {
-    view().when(
-        ctx.get_untracked().is_tablet() && !untracked(reduce_motion),
-        |v| v.bind_motion(&motion().entering(spec(14., 0.55, 200.))),
-    )
+    let policy = ctx.get_untracked();
+    if policy.is_tv() || untracked(reduce_motion) {
+        return view();
+    }
+    let enter = if policy.is_phone() {
+        spec(26., 0.75, 210.)
+    } else {
+        spec(14., 0.55, 200.)
+    };
+    view().bind_motion(&motion().entering(enter))
 }
 
 pub(crate) fn changes<V: Element, T: PartialEq + 'static>(
@@ -42,7 +55,7 @@ pub(crate) fn changes<V: Element, T: PartialEq + 'static>(
     direction: impl Fn(&T, &T) -> f32 + 'static,
 ) -> impl FnOnce(V) -> V {
     move |v| {
-        if !ctx.get_untracked().is_tablet() {
+        if ctx.get_untracked().is_tv() {
             return v;
         }
         let transition = motion();

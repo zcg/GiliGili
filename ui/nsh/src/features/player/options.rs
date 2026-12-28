@@ -13,16 +13,13 @@ const DECODE_MODES: [HardwareDecode; 3] = [
 
 impl Player {
     pub(super) fn active_hardware_decode(self) -> HardwareDecode {
-        if self.shell.policy_untracked().is_phone() {
-            return HardwareDecode::Auto;
-        }
         self.decode_override
             .get_untracked()
             .unwrap_or_else(|| self.shell.preferences.with_untracked(|p| p.hardware_decode))
     }
 
     pub(super) fn active_super_resolution_mode(self) -> SuperResolutionMode {
-        if !self.shell.policy_untracked().is_tablet() {
+        if self.shell.policy_untracked().is_tv() {
             return SuperResolutionMode::Off;
         }
         self.sr_override.get_untracked().unwrap_or_else(|| {

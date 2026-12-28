@@ -83,6 +83,7 @@ icons! {
     "circle-x" => "xmark-circle",
     "clapperboard" => "cinema-old",
     "clock" => "clock",
+    "clock-rotate-right" => "clock-rotate-right",
     "close" => "xmark",
     "closed-captions-tag" => "closed-captions-tag",
     "coins" => "coins",
@@ -103,12 +104,14 @@ icons! {
     "eye-off" => "eye-closed",
     "file" => "page",
     "file-text" => "page-edit",
+    "fire-flame" => "fire-flame",
     "flag" => "white-flag",
     "flash" => "flash",
     "folder" => "folder",
     "folder-closed" => "folder",
     "folder-open" => "folder",
     "frame" => "frame",
+    "funnel" => "filter",
     "gallery-vertical-end" => "view-structure-down",
     "github" => "github",
     "globe" => "globe",
@@ -124,6 +127,7 @@ icons! {
     "inspector" => "developer",
     "key-command" => "key-command",
     "layout-dashboard" => "view-grid",
+    "link" => "link",
     "list-video" => "playlist-play",
     "loader" => "refresh",
     "loader-circle" => "refresh",
@@ -263,6 +267,11 @@ impl AssetSource for Icons {
         }
         Ok(Vec::new())
     }
+}
+
+pub fn menu_icon(name: IconName) -> Icon {
+    use gpui_kit::Styled;
+    Icon::new(name).size(super::rem(16.)).mr_1()
 }
 
 pub fn sidebar_icon(name: IconName) -> Icon {

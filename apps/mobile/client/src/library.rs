@@ -18,6 +18,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog::{Card, Target};
 
+mod history;
+pub use history::HistoryPage;
+pub(crate) use history::history_page;
+
 const MAX_PAGES: u16 = 256;
 
 pub use app_core::favorites::FavoriteOrder as Sort;
@@ -104,32 +108,51 @@ pub enum HistoryFilter {
     #[default]
     All,
     Video,
+    Pgc,
     Live,
     Article,
+    ArticleList,
+    Cheese,
 }
 
 impl HistoryFilter {
-    pub const ALL: [Self; 4] = [Self::All, Self::Video, Self::Live, Self::Article];
+    pub const ALL: [Self; 5] = [Self::All, Self::Video, Self::Pgc, Self::Live, Self::Article];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "全部",
             Self::Video => "视频",
+            Self::Pgc => "番剧",
+            Self::ArticleList => "文集",
+            Self::Cheese => "课堂",
             Self::Live => "直播",
             Self::Article => "专栏",
         }
     }
 
+    fn kind(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Video => "archive",
+            Self::Pgc => "pgc",
+            Self::Live => "live",
+            Self::Article => "article",
+            Self::ArticleList => "article-list",
+            Self::Cheese => "cheese",
+        }
+    }
+
+    fn from_kind(kind: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .chain([Self::ArticleList, Self::Cheese])
+            .find(|category| category.kind() == kind)
+    }
+
     pub fn category(self) -> Option<app_core::list::HistoryCategory> {
-        let (kind, name) = match self {
-            Self::All => return None,
-            Self::Video => ("archive", "视频"),
-            Self::Live => ("live", "直播"),
-            Self::Article => ("article", "专栏"),
-        };
-        Some(app_core::list::HistoryCategory {
-            kind: kind.into(),
-            name: name.into(),
+        (self != Self::All).then(|| app_core::list::HistoryCategory {
+            kind: self.kind().into(),
+            name: self.label().into(),
         })
     }
 }
@@ -144,6 +167,8 @@ pub enum Query {
         keyword: String,
     },
     History {
+        #[serde(default)]
+        merged: bool,
         #[serde(default)]
         category: HistoryFilter,
         keyword: String,
@@ -187,6 +212,7 @@ impl Query {
                 FavoriteCategory::Courses => "课堂",
             },
             Self::WatchLater { .. } => "稍后再看",
+            Self::History { merged: true, .. } => "观看历史",
             Self::History { .. } => "云端历史",
             Self::Favorites {
                 folder: None,
@@ -409,6 +435,14 @@ fn cursor_valid(cursor: &Cursor, query: &Query, account: NonZeroU64) -> bool {
         {
             cursor.pages > 0 && page.get() >= 2 && page.get() <= u32::from(MAX_PAGES)
         }
+        (
+            Position::List(app_core::list::Cursor::Local(_)),
+            Query::History {
+                merged: true,
+                category: HistoryFilter::All | HistoryFilter::Pgc | HistoryFilter::Video,
+                ..
+            },
+        ) => cursor.pages > 0,
         (Position::List(app_core::list::Cursor::History(_)), Query::History { keyword, .. }) => {
             cursor.pages > 0 && keyword.is_empty()
         }
@@ -563,6 +597,7 @@ fn resources(
                 published: None,
                 owner_id: item.owner_id,
                 danmaku: None,
+                viewed_at: None,
                 history_key: None,
                 progress: None,
                 badge: None,
@@ -593,6 +628,7 @@ fn entry_card(item: app_core::favorites::FavoriteEntry) -> Option<Card> {
         published: None,
         owner_id: None,
         danmaku: None,
+        viewed_at: None,
         history_key: None,
         progress: None,
         badge: None,
@@ -604,6 +640,9 @@ pub fn page(
     query: &Query,
     cursor: Option<&Cursor>,
 ) -> Result<Page, RequestError> {
+    if matches!(query, Query::History { merged: true, .. }) {
+        return Err(changed());
+    }
     let account = capture(app, query.purpose())?;
     validate(query, cursor, account.uid)?;
     let cookie = account.source.cookie.as_ref().ok_or_else(sign_in)?;
@@ -930,6 +969,7 @@ mod tests {
         assert_eq!(query.purpose(), Purpose::Main);
         assert_eq!(
             Query::History {
+                merged: false,
                 category: HistoryFilter::All,
                 keyword: String::new()
             }
@@ -942,6 +982,7 @@ mod tests {
     #[test]
     fn history_search_and_recent_history_use_distinct_cursor_protocols() {
         let search = Query::History {
+            merged: false,
             category: HistoryFilter::Video,
             keyword: "合成".into(),
         };
@@ -956,6 +997,7 @@ mod tests {
         assert!(validate(&search, Some(&cursor), NonZeroU64::MIN).is_err());
         cursor.pages = 1;
         cursor.query = Query::History {
+            merged: false,
             category: HistoryFilter::Video,
             keyword: String::new(),
         };

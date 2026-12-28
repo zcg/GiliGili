@@ -472,13 +472,14 @@ impl ArticleView {
     }
 
     fn follow_button(&self, uid: NonZeroU64, cx: &Context<Self>) -> Option<Button> {
-        let button = Button::new("article-follow").flex_none();
+        let button = Button::new("article-follow").flex_none().w(ui::rem(84.));
         Some(match &self.following {
             Read::Idle => return None,
             Read::Loading { .. } => button.ghost().label("处理中…").disabled(true),
             Read::Failed(error) => button
                 .ghost()
-                .label("重查关注状态")
+                .label("重试")
+                .accessibility_label("重查关注状态")
                 .tooltip(error.to_string())
                 .on_click(cx.listener(|view, _, _, cx| view.load_following(cx))),
             Read::Ready(follows) => button

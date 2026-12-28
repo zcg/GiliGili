@@ -206,6 +206,7 @@ struct WindowStartup {
     home_tab: HomeTab,
     home_feeds: HomeFeeds,
     route: StartupRoute,
+    open_search: bool,
     accounts: Result<account_view::SavedAccounts, String>,
     wallpaper: Option<startup::WallpaperJob>,
 }
@@ -237,6 +238,7 @@ struct MainView {
     browse_resize: content::BrowseResize,
     messages: Entity<MessagesView>,
     settings_panel: navigation::SettingsPanel,
+    search_bar: Option<navigation::SearchBar>,
     live_input: Entity<InputState>,
     live_input_invalid: bool,
     link_request: Option<Task<()>>,
@@ -272,6 +274,9 @@ impl MainView {
             .as_ref()
             .map(navigation::Session::page)
             .unwrap_or_else(|| Self::root_page(settings.navigation.startup, home_tab, settings));
+        let open_search = page == Page::Section(Destination::Search)
+            && !session.as_ref().is_some_and(navigation::Session::has_search_results);
+        let page = if open_search { Page::Home(home_tab) } else { page };
         let home_tab = if let Page::Home(tab) = page { tab } else { home_tab };
         let route = match page {
             Page::Home(tab) => {
@@ -297,6 +302,7 @@ impl MainView {
             home_tab,
             home_feeds,
             route,
+            open_search,
             session,
             accounts,
             wallpaper: None,
@@ -501,6 +507,7 @@ impl MainView {
                 sample: None,
                 wallpaper: startup.wallpaper,
             },
+            search_bar: None,
             live_input,
             live_input_invalid: false,
             link_request: None,
@@ -547,6 +554,9 @@ impl MainView {
             view.show_current_on_entry(true, window, cx);
         } else {
             view.show_current(window, cx);
+        }
+        if startup.open_search && matches!(view.history.current(), Route::List(Page::Home(_), _)) {
+            view.open_search(window, cx);
         }
         view
     }
@@ -698,6 +708,7 @@ impl MainView {
 
     fn navigate(&mut self, destination: Destination, window: &mut Window, cx: &mut Context<Self>) {
         match destination {
+            Destination::Search => return self.open_search(window, cx),
             Destination::Home if matches!(self.history.current(), Route::List(Page::Home(_), _)) => {
                 return;
             }
@@ -748,17 +759,6 @@ impl MainView {
         }
     }
 
-    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let visit = self.history.current_visit_id();
-        self.navigate(Destination::Search, window, cx);
-        if self.history.current_visit_id() == visit {
-            self.cancel_pending_link(cx);
-        }
-        if let Some(search) = self.current_search() {
-            search.update(cx, |search, cx| search.focus(window, cx));
-        }
-    }
-
     fn open_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if page == Page::Section(Destination::Dynamics) {
             self.open_dynamics(DynamicsScreen::Feed, window, cx);
@@ -796,9 +796,6 @@ impl MainView {
             Page::Mine(MineTab::Media) => Some(Subpage::Space(space_view::SpaceSubpage::Home)),
             Page::Mine(MineTab::Profile) => Some(Subpage::Space(space_view::SpaceSubpage::dynamics())),
             Page::Mine(tab) => mine::MineSubpage::default_for(tab).map(Subpage::Mine),
-            page if page.library() == Some(Library::Offline) => {
-                mine::MineSubpage::default_for(MineTab::Library(Library::Offline)).map(Subpage::Mine)
-            }
             _ => None,
         });
         let departure = Departure::to_page(page, self.settings.media.home_mini_player);
@@ -1074,12 +1071,7 @@ impl MainView {
                 self.open_settings(OpenSettings::Section(SettingsSection::Accounts), window, cx)
             }
             DynamicsEvent::User(uid) => self.open_space(SpaceLink::home(*uid), window, cx),
-            DynamicsEvent::Search(query) => {
-                self.navigate(Destination::Search, window, cx);
-                if let Some(search) = self.current_search() {
-                    search.update(cx, |search, cx| search.search_text(query, window, cx));
-                }
-            }
+            DynamicsEvent::Search(query) => self.search_text(query, window, cx),
             DynamicsEvent::Link(url) => self.open_content_url(url.as_str(), window, cx),
             DynamicsEvent::Share(card) => self.share_message(card.clone(), window, cx),
             DynamicsEvent::Playlist(playback) => self.open_list_playback(playback, window, cx),
@@ -1148,17 +1140,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_detail(
-            playback.link(),
-            VideoOpen {
-                playlist: Some(playback.playlist().clone()),
-                audio_only: playback.audio_only,
-                play_now: true,
-                ..Default::default()
-            },
-            window,
-            cx,
-        );
+        self.open_detail(playback.link(), playback.open(), window, cx);
     }
 
     fn open_detail(
@@ -1393,10 +1375,7 @@ impl MainView {
             |view, detail, event: &SearchText, window, cx| {
                 if matches!(view.history.current(), Route::Detail { view: current, .. } if current == detail)
                 {
-                    view.navigate(Destination::Search, window, cx);
-                    if let Some(search) = view.current_search() {
-                        search.update(cx, |search, cx| search.search_text(&event.0, window, cx));
-                    }
+                    view.search_text(&event.0, window, cx);
                 }
             },
         );
@@ -1619,6 +1598,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_search(window, cx);
         self.set_theater_view(None, window, cx);
         self.playback.cancel_settling();
         self.remember_current_subpage(cx);
@@ -1911,6 +1891,9 @@ impl MainView {
     }
 
     fn travel(&mut self, direction: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_search(window, cx) {
+            return;
+        }
         self.cancel_history_swipe(cx);
         let dismissed = self.close_gallery(Some(window), cx)
             || (direction < 0
@@ -1932,6 +1915,9 @@ impl MainView {
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.has_active_dialog(cx) && self.escape_search(window, cx) {
+            return;
+        }
         self.cover_press.take();
         if self.cancel_mini_player_resize() {
             cx.notify();
@@ -1942,7 +1928,7 @@ impl MainView {
             cx.notify();
             return;
         }
-        if self.close_gallery(Some(window), cx) {
+        if self.close_gallery(Some(window), cx) || self.dismiss_management(window, cx) {
             return;
         }
         if !window.has_active_dialog(cx)
@@ -1961,20 +1947,15 @@ impl MainView {
         let dismissed = match self.history.current() {
             Route::Detail { view, .. } => view.update(cx, |view, cx| view.dismiss_player(window, cx)),
             Route::Live { view, .. } => view.update(cx, |view, cx| view.dismiss_player(window, cx)),
-            _ => self
+            _ if !window.has_active_dialog(cx) => self
                 .current_favorites()
                 .is_some_and(|view| view.update(cx, FavoritesView::dismiss_panel)),
+            _ => false,
         };
         if dismissed {
             return;
         }
-        if self
-            .current_search()
-            .is_some_and(|search| search.read(cx).back_on_escape())
-            && !window.has_active_dialog(cx)
-        {
-            self.travel(-1, window, cx);
-        } else if self.focus.contains_focused(window, cx) && shortcuts::has_context(window, "Input") {
+        if self.focus.contains_focused(window, cx) && shortcuts::has_context(window, "Input") {
             self.restore_page_focus(window, cx);
         } else {
             self.cancel_history_swipe(cx);
@@ -2072,6 +2053,7 @@ impl MainView {
             cx.notify();
             return;
         }
+        self.sync_search_bar(window, cx);
         self.refresh_platform_blocks(cx);
         let subpage = self.history.entry_subpage(&self.settings.navigation);
         match self.history.current() {
@@ -2095,7 +2077,7 @@ impl MainView {
                 match page {
                     Page::Home(tab) => self.enter_home_tab(tab, window, cx),
                     page if page.library() == Some(Library::Offline) => {
-                        downloads::global(cx).update(cx, |queue, cx| queue.check_media(cx));
+                        self.activate_offline(window, cx);
                     }
                     Page::Mine(MineTab::Blacklist) => self.refresh_local_blocks(cx),
                     Page::Mine(MineTab::Media | MineTab::Profile | MineTab::Connections) => {
@@ -2301,15 +2283,14 @@ impl Render for MainView {
         }
 
         let titlebar = (!player_fullscreen).then(|| desktop::titlebar(window, cx)).flatten();
-        let (playback_toolbar, title_placement) = if !player_fullscreen
-            && matches!(self.history.current(), Route::Detail { .. } | Route::Live { .. })
-        {
-            let (toolbar, title_placement) =
-                self.toolbar(sidebar_width, titlebar.is_some(), palette, window, cx);
-            (Some(toolbar), title_placement)
-        } else {
-            (None, PlaybackTitlePlacement::Page)
-        };
+        let (toolbar, title_placement, search_width) =
+            if !player_fullscreen || self.active_prompt().is_some() {
+                let (toolbar, placement, search_width) =
+                    self.toolbar(sidebar_width, titlebar.is_some(), palette, window, cx);
+                (Some(toolbar), placement, search_width)
+            } else {
+                (None, PlaybackTitlePlacement::Page, None)
+            };
         let content = match self.history.current().clone() {
             Route::List(Page::Section(Destination::Search), state) => {
                 let PageContent::Search { view: search, .. } = &state.content else {
@@ -2427,10 +2408,6 @@ impl Render for MainView {
         let sidebar_bar = sidebar.map(|layout| {
             self.sidebar_bar(active, layout, sidebar_height, audio.is_some(), palette, cx)
         });
-        let toolbar = playback_toolbar.or_else(|| {
-            (!player_fullscreen)
-                .then(|| self.toolbar(sidebar_width, titlebar.is_some(), palette, window, cx).0)
-        });
         let (titlebar, toolbar) = if let Some(titlebar) = titlebar {
             let titlebar = self
                 .style_toolbar_titlebar(titlebar, palette, window, cx)
@@ -2514,7 +2491,10 @@ impl Render for MainView {
                 .key_context(self.shortcut_context(audio.as_ref().is_some_and(|a| a.episodes.is_some())))
                 .track_focus(&self.focus)
                 .on_any_mouse_down(cx.listener(|view, _, window, cx| {
-                    if !window.default_prevented() && view.focus_playback_page_on_pointer(window, cx) {
+                    if view.active_prompt().is_none()
+                        && !window.default_prevented()
+                        && view.focus_playback_page_on_pointer(window, cx)
+                    {
                         window.prevent_default();
                     }
                 }))
@@ -2546,6 +2526,13 @@ impl Render for MainView {
                 }))
                 .capture_key_down(cx.listener(|view, event: &gpui_kit::KeyDownEvent, window, cx| {
                     view.clear_guide(cx);
+                    if let Some(prompt) = view.active_prompt() {
+                        if prompt.update(cx, |prompt, cx| prompt.key_down(event, window, cx)) {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        }
+                        return;
+                    }
                     view.background_audio_key(event, window, cx);
                 }))
                 .capture_key_up(cx.listener(Self::guide_key_up))
@@ -2657,17 +2644,15 @@ impl Render for MainView {
                     }
                 }))
                 .capture_action(cx.listener(|view, _: &InputEscape, window, cx| {
+                    if view.escape_search(window, cx) || view.dismiss_management(window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if view
                         .current_settings_visit()
                         .is_some_and(|visit| visit.escape_search_input(window, cx))
                     {
                         cx.notify();
-                        cx.stop_propagation();
-                        return;
-                    }
-                    if let Some(search) = view.current_search()
-                        && search.update(cx, |search, cx| search.dismiss_composition(window, cx))
-                    {
                         cx.stop_propagation();
                     }
                 }))
@@ -2704,6 +2689,7 @@ impl Render for MainView {
                     .children(mini_player),
             ))
             .children(bar)
+            .children(search_width.and_then(|width| self.search_layer(width, palette, cx)))
             .children(self.gallery.clone())
             .children(self.lightbox.clone())
             .children(self.scale_hud(player_fullscreen, window, cx));
@@ -2876,6 +2862,7 @@ fn run_with<B: Backend + 'static>(
         desktop::app_menu::init(cx);
         bind_application_keys(cx);
         ui::player::input::bind_fullscreen_tabs(cx);
+        cx.set_global(gallery::VideoFilterMenu(MainView::video_filter_menu));
         gallery::bind_keys(cx);
         #[cfg(target_os = "macos")]
         let session = session.filter(|_| activations.is_empty());

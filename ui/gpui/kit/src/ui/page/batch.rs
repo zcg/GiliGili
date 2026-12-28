@@ -8,16 +8,16 @@ use gpui_kit::{
     },
     div,
     prelude::*,
-    px, rems, rgb,
+    rgb,
 };
 
-use super::{Palette, selection_count, toolbar};
-use crate::ui::browse::section_divider;
+use super::{Palette, soft_accent_colors, toolbar};
+use crate::ui::{rem, tabular_numbers};
 
 #[derive(IntoElement)]
 pub struct BatchBar {
     palette: Palette,
-    select_all: Checkbox,
+    choices: Vec<AnyElement>,
     count: usize,
     actions: Vec<AnyElement>,
     remove: Option<Button>,
@@ -25,15 +25,20 @@ pub struct BatchBar {
 }
 
 impl BatchBar {
-    pub fn new(palette: Palette, select_all: Checkbox, count: usize, done: Button) -> Self {
+    pub fn new(palette: Palette, selector: impl IntoElement, count: usize, done: Button) -> Self {
         Self {
             palette,
-            select_all,
+            choices: vec![selector.into_any_element()],
             count,
             actions: Vec::new(),
             remove: None,
             done,
         }
+    }
+
+    pub fn choice(mut self, checkbox: Checkbox) -> Self {
+        self.choices.push(checkbox.into_any_element());
+        self
     }
 
     pub fn action(mut self, action: impl IntoElement) -> Self {
@@ -48,44 +53,42 @@ impl BatchBar {
 }
 
 impl RenderOnce for BatchBar {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        let muted = rgb(self.palette.muted);
-        let separator = || {
-            div()
-                .flex_none()
-                .w(px(1.))
-                .h(rems(0.875))
-                .bg(self.palette.panel_border())
-        };
-        let separate_remove = !self.actions.is_empty() && self.remove.is_some();
-        let separate_done = self.remove.is_some();
-        section_divider(toolbar(), self.palette)
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let palette = self.palette;
+        toolbar()
             .w_full()
-            .justify_between()
-            .px_2()
+            .min_h(rem(38.))
             .py_1()
             .child(
                 toolbar()
-                    .child(self.select_all)
-                    .child(div().text_color(muted).child("·"))
-                    .child(selection_count(self.count).text_color(muted).whitespace_nowrap()),
+                    .min_w_0()
+                    .gap_x_4()
+                    .children(self.choices)
+                    .when(self.count > 0, |group| {
+                        group.child(
+                            div()
+                                .text_sm()
+                                .font_features(tabular_numbers())
+                                .text_color(rgb(palette.selection_ink()))
+                                .whitespace_nowrap()
+                                .child(format!("已选 {}", self.count)),
+                        )
+                    }),
             )
             .child(
                 toolbar()
-                    .ml_auto()
                     .min_w_0()
+                    .ml_auto()
                     .justify_end()
                     .children(self.actions)
-                    .children(separate_remove.then(separator))
                     .children(self.remove)
-                    .children(separate_done.then(separator))
-                    .child(self.done),
+                    .child(self.done.custom(soft_accent_colors(palette, cx)).px_3()),
             )
     }
 }
 
 pub fn batch_action(id: &'static str, icon: IconName, label: &'static str) -> Button {
-    Button::new(id).small().secondary().icon(icon).label(label)
+    Button::new(id).small().ghost().icon(icon).label(label)
 }
 
 pub fn batch_remove(id: &'static str, label: &'static str, palette: Palette, cx: &App) -> Button {
@@ -93,12 +96,16 @@ pub fn batch_remove(id: &'static str, label: &'static str, palette: Palette, cx:
     Button::new(id).small().icon(IconName::Trash).label(label).custom(
         ButtonCustomVariant::new(cx)
             .foreground(danger.into())
-            .color(danger.opacity(0.06).into())
+            .color(gpui_kit::transparent_black())
             .hover(danger.opacity(0.14).into())
             .active(danger.opacity(0.20).into()),
     )
 }
 
 pub fn batch_done(id: &'static str) -> Button {
-    Button::new(id).small().ghost().label("完成")
+    Button::new(id).small().label("完成").tooltip_with_action(
+        "退出管理",
+        &ui_core::actions::Dismiss,
+        Some("Global"),
+    )
 }

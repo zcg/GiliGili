@@ -37,6 +37,17 @@ impl Connections {
 }
 
 impl RelationsView {
+    pub fn dismiss_management(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.selection.is_active() || self.editor.is_some() || self.connections.menu.is_some() {
+            return false;
+        }
+        if !self.edit.is_editing() {
+            self.selection.finish();
+            cx.notify();
+        }
+        true
+    }
+
     pub fn can_refresh_connections(&self) -> bool {
         !self.edit.is_editing()
     }

@@ -14,7 +14,14 @@ use nsh::jni::{
 };
 use std::path::PathBuf;
 
-const PACKAGE: &str = "io.github.giligili";
+const PACKAGE: &str = if cfg!(all(
+    feature = "screenshots",
+    not(feature = "screenshots-signed-in")
+)) {
+    "io.github.giligili.screenshots"
+} else {
+    "io.github.giligili"
+};
 
 /// Called synchronously by our Activity with Context-provided private roots.
 /// Re-entering the application in the same process cannot switch storage.
@@ -100,6 +107,10 @@ fn root() -> nsh_core::element::Root {
         "openUrl": {"schemes": ["https"]},
         "network": {"hosts": ["hdslb.com", "*.hdslb.com"]}
     });
+    #[cfg(feature = "screenshots")]
+    if let Some(host) = capabilities["host"].as_array_mut() {
+        host.push("giligili.screenshotReady".into());
+    }
     if let Ok(media) = storage::offline::media_root() {
         capabilities["fs"] = serde_json::json!({"read":[media]});
     }

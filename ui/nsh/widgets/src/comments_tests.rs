@@ -60,8 +60,7 @@ fn Fixture() -> impl IntoElement {
     });
     let card = Card::new("7", "Ada", body)
         .action(Action::Like, "1", false)
-        .action(Action::Reply, "回复", false)
-        .replies("查看回复", vec![text("一条预览")]);
+        .action(Action::Thread, "2", false);
     view()
         .w_full()
         .child(text(move || event.get()))
@@ -83,7 +82,7 @@ fn Fixture() -> impl IntoElement {
 }
 
 #[test]
-fn rich_body_actions_previews_and_draft_are_interactive() -> Result<(), String> {
+fn rich_body_thread_and_draft_are_interactive() -> Result<(), String> {
     let mut core = Core::new(
         ApproxTextEngine,
         Size {
@@ -130,7 +129,10 @@ fn rich_body_actions_previews_and_draft_are_interactive() -> Result<(), String> 
             })
             .ok_or("frame")
     };
-    assert!(frame(like)?.size.height.0 > 0. && frame(replies)?.size.width.0 < 320.);
+    assert!(has_text(&batch, "2"));
+    assert!(node(&batch, "comment-reply-7").is_none());
+    assert_eq!(frame(like)?.origin.y, frame(replies)?.origin.y);
+    assert!(frame(like)?.origin.x < frame(replies)?.origin.x);
     for (name, result) in [("comment-like-7", "Like"), ("comment-thread-7", "Thread")] {
         core.component_event(
             node(&batch, name).ok_or(name)?,

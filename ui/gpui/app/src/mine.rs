@@ -12,16 +12,19 @@ use app_core::{
     links::SpaceLink,
 };
 use gpui_kit::{
-    AnyElement, App, Context, Entity, Subscription, Window, component::button::Button, div, prelude::*,
+    AnyElement, App, Context, Entity, Subscription, Window,
+    component::{button::Button, WindowExt},
+    div,
+    prelude::*,
 };
 
 use ui_core::accounts::AccountChanges;
 use crate::{
     MainView, PageContent, PageState,
-    favorites_view::Location,
-    library_view::LibraryList,
+    favorites_view::{FavoritesView, Location},
+    library_view::{LibraryList, LibraryView},
     navigation::{Library, MineTab, Page, Route, Subpage},
-    offline_view::{CachePage, OfflineTab},
+    offline_view::CachePage,
     preferences::GridKind,
     relations_view::{OwnRelationsTab, RelationsEvent, RelationsView},
     space_view::SpaceView,
@@ -34,7 +37,6 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MineSubpage {
     Connections(OwnRelationsTab),
-    Offline(OfflineTab),
     Blacklist(BlacklistTab),
 }
 
@@ -42,7 +44,6 @@ impl MineSubpage {
     pub(crate) fn page(self) -> MineTab {
         match self {
             Self::Connections(_) => MineTab::Connections,
-            Self::Offline(_) => MineTab::Library(Library::Offline),
             Self::Blacklist(_) => MineTab::Blacklist,
         }
     }
@@ -50,7 +51,6 @@ impl MineSubpage {
     pub(crate) fn default_for(page: MineTab) -> Option<Self> {
         Some(match page {
             MineTab::Connections => Self::Connections(OwnRelationsTab::default()),
-            MineTab::Library(Library::Offline) => Self::Offline(OfflineTab::default()),
             MineTab::Blacklist => Self::Blacklist(BlacklistTab::default()),
             _ => return None,
         })
@@ -96,16 +96,29 @@ enum AccountPageView {
 }
 
 impl MainView {
-    pub(crate) fn mine_subpage(&self, cx: &Context<Self>) -> Option<MineSubpage> {
-        let Route::List(page, state) = self.history.current() else {
-            return None;
-        };
-        if let PageContent::Offline(cache) = &state.content
-            && page.library() == Some(Library::Offline)
-        {
-            return Some(MineSubpage::Offline(cache.borrow().tab()));
+    pub(super) fn dismiss_management(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if window.has_active_dialog(cx) {
+            return false;
         }
-        let Page::Mine(tab) = page else {
+        let dismissed = match self.current_page().map(|page| &page.content) {
+            Some(PageContent::Library { view, .. }) => view.update(cx, LibraryView::dismiss_management),
+            Some(PageContent::Offline(_)) => self.dismiss_cache_management(cx),
+            Some(PageContent::MineAccount(_)) => self
+                .mine_connections()
+                .is_some_and(|view| view.update(cx, RelationsView::dismiss_management)),
+            Some(PageContent::MineBlacklist) => self.dismiss_blacklist_management(cx),
+            _ => self
+                .current_favorites()
+                .is_some_and(|view| view.update(cx, FavoritesView::dismiss_management)),
+        };
+        if dismissed {
+            self.restore_page_focus(window, cx);
+        }
+        dismissed
+    }
+
+    pub(crate) fn mine_subpage(&self, cx: &Context<Self>) -> Option<MineSubpage> {
+        let Route::List(Page::Mine(tab), _) = self.history.current() else {
             return None;
         };
         match tab {
@@ -125,12 +138,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let matches = match (tab, self.history.current()) {
-            (MineSubpage::Offline(_), Route::List(page, _)) => page.library() == Some(Library::Offline),
-            (_, Route::List(Page::Mine(page), _)) => *page == tab.page(),
-            _ => false,
-        };
-        if !matches {
+        if !matches!(self.history.current(), Route::List(Page::Mine(page), _) if *page == tab.page()) {
             return;
         }
         match tab {
@@ -139,7 +147,6 @@ impl MainView {
                     view.update(cx, |view, cx| view.select_own_tab(tab, cx));
                 }
             }
-            MineSubpage::Offline(tab) => self.restore_offline_subpage(tab, cx),
             MineSubpage::Blacklist(tab) => self.restore_blacklist_subpage(tab, window, cx),
         }
     }
@@ -386,17 +393,8 @@ impl MainView {
             PageContent::Media(media) => {
                 return self.media_page(media, page, width, palette, window, cx);
             }
-            PageContent::Library { view, .. } => {
-                let scroll = view.read(cx).content_scroll().clone();
-                let pane = self.grid_pane(width, GridKind::Shared, &scroll, window, cx);
-                let content_width = pane.width();
-                let grid =
-                    view.update(cx, |list, cx| list.set_layout(width, Some(content_width), palette, cx));
-                let surface = self.grid_surface(pane, grid, view.clone(), palette, window, cx);
-                return self.media_detail(tab.label(), Some(content_width), surface, palette, cx);
-            }
-            PageContent::Favorites { view, .. } => {
-                return self.favorites_surface(view.clone(), width, palette, window, cx);
+            PageContent::Library { .. } | PageContent::Favorites { .. } | PageContent::Offline(_) => {
+                return self.section_library_page(page, width, palette, window, cx);
             }
             PageContent::MineAccount(account) => {
                 let account = account.borrow();
@@ -425,25 +423,6 @@ impl MainView {
                     None => ui::notice(palette, "正在读取主账号…", None),
                 }
                 .into_any_element()
-            }
-            PageContent::Offline(_) => {
-                let pane = self.grid_pane(width, GridKind::Shared, &page.scroll, window, cx);
-                let content_width = pane.width();
-                let (body, grid) = self.offline_page(
-                    &page.scroll,
-                    content_width,
-                    Some(gpui_kit::px(content_width)),
-                    palette,
-                    cx,
-                );
-                let surface = self.grid_surface(pane, grid, body, palette, window, cx);
-                return self.media_detail(
-                    Library::Offline.label(),
-                    Some(content_width),
-                    surface,
-                    palette,
-                    cx,
-                );
             }
             PageContent::MineBlacklist => {
                 return self

@@ -442,8 +442,7 @@ final class SystemPlaybackCoordinator {
     }
 }
 
-#if os(tvOS)
-import MediaPlayer
+#if os(tvOS) || os(iOS)
 import UIKit
 
 extension PlaybackIdleTimer {
@@ -451,6 +450,10 @@ extension PlaybackIdleTimer {
         UIApplication.shared.isIdleTimerDisabled = disabled
     }
 }
+#endif
+
+#if os(tvOS)
+import MediaPlayer
 
 @MainActor
 private final class TVSystemPlaybackHost {

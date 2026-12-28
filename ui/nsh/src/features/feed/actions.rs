@@ -45,7 +45,7 @@ struct Menu {
 
 impl Browser {
     pub(super) fn options(self, i: usize) {
-        if self.favorites.toggle(self, i) {
+        if self.history.toggle(self, i) || self.favorites.toggle(self, i) {
             return;
         }
         if self.watch_later_batch.toggle(self, i) {
@@ -742,7 +742,8 @@ mod tests {
         for width in [800u16, 390] {
             let (_dir, mut ui) = open_watch_later(false, width)?;
             assert!(ui.screen().id("id:watch-later-remove-0").is_err());
-            ui.press("id:card-more-0")?;
+            assert!(ui.screen().id("id:card-more-0").is_err());
+            ui.long_press("id:video-card-0")?;
             ui.wait_for("text:加入稍后再看")?;
             assert!(!ui.shows("移出稍后再看"));
             ui.back()?;
@@ -756,7 +757,8 @@ mod tests {
                 .ok_or("watch-later-remove-0")?;
             assert!(!remove_layout.hidden && !remove_layout.clipped);
 
-            ui.press("id:card-more-0")?;
+            assert!(ui.screen().id("id:card-more-0").is_err());
+            ui.long_press("id:video-card-0")?;
             ui.wait_for("text:移出稍后再看")?;
             assert!(!ui.shows("加入稍后再看"));
             ui.back()?;
@@ -820,7 +822,8 @@ mod tests {
 
         for width in [800u16, 390] {
             let (_dir, mut ui) = open_watch_later(false, width)?;
-            ui.press("id:card-more-0")?;
+            assert!(ui.screen().id("id:card-more-0").is_err());
+            ui.long_press("id:video-card-0")?;
             ui.wait_for("text:不感兴趣")?;
             ui.press("text:不感兴趣")?;
             ui.wait_for("text:选择不感兴趣的原因")?;
@@ -830,7 +833,8 @@ mod tests {
             ui.back()?;
             ui.wait_for_gone("id:card-actions", std::time::Duration::from_secs(2))?;
 
-            ui.press("id:card-more-1")?;
+            assert!(ui.screen().id("id:card-more-1").is_err());
+            ui.long_press("id:video-card-1")?;
             ui.wait_for("text:不感兴趣")?;
             ui.press("text:不感兴趣")?;
             ui.wait_for("id:feed-dismissed-1")?;
@@ -843,7 +847,8 @@ mod tests {
             assert!(ui.screen().id("id:feed-dismissed-1").is_err());
 
             ui.send_host_event("giligili.testWatchLaterRoute", json!(true))?;
-            ui.press("id:card-more-0")?;
+            assert!(ui.screen().id("id:card-more-0").is_err());
+            ui.long_press("id:video-card-0")?;
             ui.wait_for("text:移出稍后再看")?;
             assert!(!ui.shows("不感兴趣"));
         }

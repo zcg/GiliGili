@@ -2,67 +2,68 @@ use super::*;
 use crate::kit::focus::{focus_chrome, shows_focus};
 
 impl Browser {
-    fn phone_tab(
-        self,
-        id: &str,
-        title: &'static str,
-        focus: Focus,
-        selected: impl Fn() -> bool + Copy + 'static,
-        press: impl Fn() + 'static,
-    ) -> View {
-        crate::kit::tabs::fixed_tab(
-            self.shell,
-            title,
-            selected,
-            move || self.focused(focus),
-            press,
-        )
-        .test_id(id)
-    }
-
     pub(super) fn phone_tabs(self, social: bool) -> View {
-        let row = view().flex_1().min_w_0().h_full().flex_row().items_center();
-        if social {
-            row.child(
-                scroll()
-                    .horizontal()
-                    .scrollbar(false)
-                    .flex_1()
-                    .h_full()
-                    .child(
-                        view().h_full().flex_row().children(
-                            ["全部", "投稿", "图文", "转发", "番剧"]
-                                .into_iter()
-                                .enumerate()
-                                .map(move |(i, title)| {
-                                    self.phone_tab(
-                                        &format!("social-tab-{i}"),
-                                        title,
-                                        Focus::Filter(i),
-                                        move || self.route.with(social::phone_index) == Some(i),
-                                        move || social::activate(self, i),
-                                    )
-                                    .min_w(px(52.))
-                                }),
-                        ),
-                    ),
-            )
+        use crate::kit::controls::{SegmentedControl, SegmentedItem};
+
+        let items = if social {
+            ["全部", "投稿", "图文", "转发", "番剧"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, title)| SegmentedItem::new(title).with_test_id(format!("social-tab-{i}")))
+                .collect()
         } else {
-            row.children(PHONE_TABS.into_iter().map(move |tab| {
-                let id = match tab {
-                    Tab::Live => "home-tab-live".into(),
-                    Tab::Feed(home) => format!("home-tab-{}", home as usize),
-                };
-                let tool = navigation::tool(tab);
-                self.phone_tab(
-                    &id,
-                    tab.label(),
-                    Focus::Tool(tool),
-                    move || self.route.with(Tab::of).map(Tab::primary) == Some(tab),
-                    move || self.select_tool(tool),
-                )
-            }))
-        }
+            PHONE_TABS
+                .into_iter()
+                .map(|tab| {
+                    let id = match tab {
+                        Tab::Live => "home-tab-live".into(),
+                        Tab::Feed(home) => format!("home-tab-{}", home as usize),
+                    };
+                    SegmentedItem::new(tab.label()).with_test_id(id)
+                })
+                .collect()
+        };
+        let selected = move || {
+            self.route.with(|route| {
+                if social {
+                    social::phone_index(route)
+                } else {
+                    let current = Tab::of(route)?.primary();
+                    PHONE_TABS.iter().position(|&t| t == current)
+                }
+            })
+        };
+        let control = SegmentedControl::new()
+            .full_width(true)
+            .equal_width(true)
+            .role(AccessibilityRole::Tab)
+            .view(
+                self.shell.ui_ctx,
+                items,
+                selected,
+                move |i| {
+                    self.focused(if social {
+                        Focus::Filter(i)
+                    } else {
+                        Focus::Tool(navigation::tool(PHONE_TABS[i]))
+                    })
+                },
+                || true,
+                move |i| {
+                    self.shell.note_touch_input();
+                    if social {
+                        social::activate(self, i);
+                    } else {
+                        self.select_tool(navigation::tool(PHONE_TABS[i]));
+                    }
+                },
+            )
+            .min_h(move || px((self.shell.policy().top_bar_height() - 16.).max(34.)));
+        view()
+            .flex_1()
+            .min_w_0()
+            .px(px(tokens::space::SM))
+            .child(control)
     }
 
     pub(super) fn popular_entries(self) -> View {
@@ -168,7 +169,7 @@ impl Browser {
                     .w_full()
                     .flex_row()
                     .items_center()
-                    .h(px(48.))
+                    .h(move || px(ctx.get().top_bar_height()))
                     .child(back)
                     .child(title)
                     .child(when(

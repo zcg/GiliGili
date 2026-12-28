@@ -12,6 +12,7 @@ use app_core::{
     links::Bvid,
 };
 use gpui_kit::{App, Global};
+use media_core::playlist::EndBehavior;
 use media_output::Backend;
 
 use crate::{incognito::Incognito, preferences::Settings};
@@ -131,7 +132,10 @@ pub fn playback_backend(cx: &App) -> Arc<dyn Backend> {
     cx.global::<Services>().playback_backend.clone()
 }
 
-pub struct LocalHistory(Result<Box<dyn HistoryRepository>, String>);
+pub struct LocalHistory {
+    store: Result<Box<dyn HistoryRepository>, String>,
+    end_behavior: Cell<Option<EndBehavior>>,
+}
 
 impl Global for LocalHistory {}
 
@@ -179,11 +183,28 @@ impl LocalHistory {
         if let Err(error) = &result {
             local.record_error("无法打开本地历史", error);
         }
-        Self(result)
+        let history = Self { store: result, end_behavior: Cell::new(None) };
+        history.refresh_end_behavior();
+        history
+    }
+
+    pub fn refresh_end_behavior(&self) {
+        if let Ok(store) = self.store()
+            && let Ok(options) = store.player_options()
+        {
+            self.end_behavior.set(options.end_behavior);
+        }
+    }
+
+    pub fn advances_playlist(&self) -> bool {
+        matches!(
+            EndBehavior::resolve(self.end_behavior.get(), true),
+            EndBehavior::Advance | EndBehavior::RepeatList | EndBehavior::Related
+        )
     }
 
     pub fn store(&self) -> Result<&dyn HistoryRepository, String> {
-        self.0.as_deref().map_err(String::clone)
+        self.store.as_deref().map_err(String::clone)
     }
 
     pub fn playback_identity(api: &Application) -> Identity {
@@ -210,6 +231,7 @@ impl LocalHistory {
         edit(&mut options);
         options.normalize();
         store.set_player_options(&options).map_err(|error| error.to_string())?;
+        self.end_behavior.set(options.end_behavior);
         Ok(options)
     }
 }

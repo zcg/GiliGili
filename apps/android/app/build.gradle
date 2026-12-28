@@ -3,6 +3,8 @@ plugins {
 }
 
 android {
+    def capture = System.getenv('GILIGILI_SCREENSHOTS')
+    def screenshots = capture in ['screenshots', 'screenshots-signed-in']
     namespace = 'io.github.giligili'
     compileSdk = 36
     buildFeatures.buildConfig = true
@@ -30,6 +32,9 @@ android {
         buildConfigField 'boolean', 'TABLET_PREVIEW', (System.getenv('GILIGILI_TABLET_PREVIEW') == '1').toString()
     }
     sourceSets.androidTest.assets.srcDir '../../../outputs/mobile/build/fixtures'
+    if (screenshots) {
+        sourceSets.debug.manifest.srcFile 'src/screenshots/AndroidManifest.xml'
+    }
     sourceSets.androidTest.java.srcDir System.getenv('GILIGILI_IMAGES') == 'bounded' ?
             'src/patchedAndroidTest/java' : 'src/upstreamAndroidTest/java'
     sourceSets.main {
@@ -43,7 +48,12 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     buildTypes {
+        debug {
+            if (capture == 'screenshots') applicationIdSuffix = '.screenshots'
+            buildConfigField 'boolean', 'SCREENSHOTS', screenshots.toString()
+        }
         release {
+            buildConfigField 'boolean', 'SCREENSHOTS', 'false'
             if (System.getenv('GILIGILI_ANDROID_UNSIGNED') != '1') {
                 signingConfig = signingConfigs.debug
             }

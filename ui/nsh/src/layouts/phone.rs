@@ -4,7 +4,7 @@ pub(super) const fn metrics(window: WindowClass) -> Metrics {
     let landscape = matches!(window, WindowClass::ShortWide);
     Metrics {
         rail_width: 52.,
-        bar_height: if landscape { 44. } else { 48. },
+        bar_height: if landscape { 44. } else { 56. },
         grid_margin: 10.,
         grid_spacing: 10.,
         compact_card_width: 122.,

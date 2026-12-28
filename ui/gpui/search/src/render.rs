@@ -1,15 +1,6 @@
 use gpui_kit::{
-    AnyElement, Context, Div, Entity, FontWeight, IntoElement, SharedString, Window,
-    assets::IconName,
-    base::Button as BaseButton,
-    component::{
-        Icon, Sizable, Size,
-        button::{Button, ButtonCustomVariant, ButtonVariants},
-        input::Input,
-    },
-    div,
-    prelude::*,
-    px, rems, rgb, transparent_black,
+    AnyElement, Context, Div, FontWeight, IntoElement, SharedString, Window, div, prelude::*, px, rems,
+    rgb,
 };
 
 use app_core::{
@@ -28,20 +19,25 @@ use ui_kit::{
     },
 };
 
-use super::{
-    BrowseHints, Results, ResultsState, SearchAccount, SearchView, cards::ResultCard,
-    filters::SearchFilters, hints::BrowseHint,
-};
+use super::{Results, ResultsState, SearchAccount, SearchView, cards::ResultCard, filters::SearchFilters};
 
 const EMPTY_RESULTS_HEIGHT: f32 = 192.;
 
 impl Render for SearchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let scale = ui::scale(window);
+        let Some(results) = &self.results else {
+            return div();
+        };
         let inset = self.layout.inset;
         let width = self.layout.width;
         let center_content = |content: Div| content.w(width).max_w_full().mx_auto();
-        let feedback = self.notice.as_ref().map(|notice| {
+        let notice = self.notice.clone().or_else(|| {
+            self.history
+                .as_ref()
+                .err()
+                .map(|error| format!("无法读取搜索屏蔽规则。{error}"))
+        });
+        let feedback = notice.map(|notice| {
             div()
                 .flex_none()
                 .bg(self.palette.surface_fill())
@@ -49,23 +45,14 @@ impl Render for SearchView {
                 .border_color(self.palette.panel_border())
                 .px(inset)
                 .py_2()
-                .child(center_content(self.note(notice.clone())))
+                .child(center_content(self.note(notice)))
         });
-        let sections = BrowseSections::new().leading(self.suggestion_panel(cx));
-        let (header, body) = match &self.results {
-            Some(results) => {
-                (Some(self.results_header(window, cx)), self.results_body(results, window, cx))
-            }
-            None => (None, self.home_panel(f32::from(width) / scale, cx)),
-        };
-        let has_results = self.results.is_some();
-        let show_actions = has_results && ui::browse::scroll_actions_visible(&self.scroll);
+        let header = self.results_header(window, cx);
+        let body = self.results_body(results, window, cx);
+        let show_actions = ui::browse::scroll_actions_visible(&self.scroll);
         let scroll = self.scroll.clone();
         let view = cx.weak_entity();
-        let waiting = self
-            .results
-            .as_ref()
-            .is_some_and(|results| matches!(results.state, ResultsState::Waiting(_)));
+        let waiting = matches!(results.state, ResultsState::Waiting(_));
         div()
             .relative()
             .flex()
@@ -73,7 +60,7 @@ impl Render for SearchView {
             .flex_1()
             .min_h_0()
             .children(feedback)
-            .children(header.map(|header| div().flex_none().px(inset).child(center_content(header))))
+            .child(div().flex_none().px(inset).child(center_content(header)))
             .child(
                 ui::scroll_area(
                     &self.scroll,
@@ -82,11 +69,10 @@ impl Render for SearchView {
                         .track_focus(&self.results_focus)
                         .px(inset)
                         .pb_2()
-                        .child(center_content(sections.render()).child(body)),
+                        .child(center_content(body.pt_2())),
                 )
                 .on_children_prepainted(move |_, window, cx| {
-                    let changed =
-                        has_results && ui::browse::scroll_actions_visible(&scroll) != show_actions;
+                    let changed = ui::browse::scroll_actions_visible(&scroll) != show_actions;
                     let prefetch = waiting && ui::browse::near_scroll_end(&scroll);
                     if changed || prefetch {
                         let view = view.clone();
@@ -117,202 +103,6 @@ impl Render for SearchView {
 }
 
 impl SearchView {
-    pub fn toolbar_input(&self, view: &Entity<Self>, scale: f32, window: &Window) -> Input {
-        ui::page::titlebar_search_input(&self.input, scale, self.palette).prefix(
-            Button::new("submit-search")
-                .ghost()
-                .with_size(Size::Size(px(20. * scale)))
-                .icon(IconName::Search)
-                .accessibility_label("搜索")
-                .tooltip("搜索")
-                .on_click(window.listener_for(view, |view, _, window, cx| view.submit(window, cx))),
-        )
-    }
-
-    fn home_panel(&self, width: f32, cx: &Context<Self>) -> Div {
-        let accent = rgb(self.palette.accent);
-        let history = match &self.history {
-            Ok(history) if history.terms.is_empty() => None,
-            Ok(history) => Some(
-                self.panel()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(title("搜索历史"))
-                            .child(
-                                Button::new("clear-search-history")
-                                    .ghost()
-                                    .small()
-                                    .label("清空")
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.change_history(|store| store.clear_search_history(), cx);
-                                    })),
-                            ),
-                    )
-                    .child(div().flex().flex_wrap().gap_2().children(
-                        history.terms.iter().enumerate().map(|(index, term)| {
-                            let keyword = term.clone();
-                            let removed = term.clone();
-                            div()
-                                .id(("history-pill", index))
-                                .flex()
-                                .items_center()
-                                .h(ui::rem(26.))
-                                .rounded_full()
-                                .border_1()
-                                .border_color(transparent_black())
-                                .bg(self.palette.subtle_fill())
-                                .text_color(rgb(self.palette.muted))
-                                .hover(move |pill| {
-                                    pill.bg(accent.opacity(0.1))
-                                        .border_color(accent.opacity(0.25))
-                                        .text_color(accent)
-                                })
-                                .child(
-                                    BaseButton::new(("history-word", index))
-                                        .h_full()
-                                        .pl_2()
-                                        .justify_start()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .focus_visible(|button| button.underline())
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .max_w(ui::rem(204.))
-                                                .truncate()
-                                                .child(term.clone()),
-                                        )
-                                        .on_click(cx.listener(move |view, _, window, cx| {
-                                            view.search_term(keyword.clone(), window, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new(("remove-history", index))
-                                        .custom(
-                                            ButtonCustomVariant::new(cx).hover_foreground(accent.into()),
-                                        )
-                                        .rounded_full()
-                                        .h_full()
-                                        .label("×")
-                                        .px_2()
-                                        .accessibility_label(format!("删除搜索历史 {term}"))
-                                        .tooltip("删除搜索历史")
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            view.change_history(
-                                                |store| store.remove_search(&removed),
-                                                cx,
-                                            );
-                                        })),
-                                )
-                        }),
-                    )),
-            ),
-            Err(error) => Some(
-                self.panel()
-                    .child(title("搜索历史"))
-                    .child(self.note(format!("无法读取本地搜索历史。{error}"))),
-            ),
-        };
-
-        let hints = BrowseHints::entity(cx).read(cx);
-        let hot = hints.hot.as_ref();
-        let discovery = hints.discovery.as_ref();
-        let side_by_side = width >= 770. && hot.is_some() && discovery.is_some();
-        let hot_columns = if width >= 490. { 2 } else { 1 };
-
-        div().flex().flex_col().gap_4().children(history).child(
-            div()
-                .grid()
-                .grid_cols(if side_by_side { 3 } else { 1 })
-                .items_start()
-                .gap_4()
-                .children(hot.map(|hint| {
-                    self.panel()
-                        .min_w_0()
-                        .child(title("热搜"))
-                        .child(self.hint_body(hint, |words| self.hot_words(words, hot_columns, cx)))
-                        .when(side_by_side, |panel| panel.col_span(2))
-                }))
-                .children(discovery.map(|hint| {
-                    self.panel()
-                        .min_w_0()
-                        .child(title("搜索发现"))
-                        .child(self.hint_body(hint, |words| self.word_buttons("搜索发现", words, cx)))
-                })),
-        )
-    }
-
-    fn hint_body(&self, hint: &BrowseHint<Vec<String>>, content: impl FnOnce(&[String]) -> Div) -> Div {
-        match hint {
-            BrowseHint::Ready(words)
-            | BrowseHint::Loading { snapshot: Some(words), .. }
-            | BrowseHint::Failed(Some(words))
-                if !words.is_empty() =>
-            {
-                content(words)
-            }
-            BrowseHint::Ready(_) => self.note("暂无内容"),
-            BrowseHint::Loading { .. } => self.note("正在加载…"),
-            BrowseHint::Failed(_) => self.note("加载失败"),
-        }
-    }
-
-    fn hot_words(&self, words: &[String], columns: u16, cx: &Context<Self>) -> Div {
-        ui::page::ranked_columns(words, columns, |index, word| {
-            let word = word.clone();
-            ui::page::ranked_row(("hot-search", index), index + 1, word.clone(), self.palette).on_click(
-                cx.listener(move |view, _, window, cx| {
-                    view.search_text(&word, window, cx);
-                }),
-            )
-        })
-    }
-
-    fn suggestion_panel(&self, cx: &Context<Self>) -> Option<Div> {
-        let suggestions = &self.suggestions;
-        if suggestions.words.is_empty() && suggestions.uid.is_none() {
-            return None;
-        }
-        let words = self.word_buttons("suggestions", &suggestions.words, cx);
-        let uid_button = suggestions.uid.map(|uid| {
-            ui::soft_pill("open-uid", format!("UID {uid}"), self.palette)
-                .flex_row_reverse()
-                .gap_1()
-                .child(Icon::new(IconName::User).size(ui::rem(14.)))
-                .accessibility_label(format!("打开 UID {uid} 的个人主页"))
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.open_target(
-                        LinkTarget::Page(LinkTarget::user_home(uid)),
-                        None,
-                        None,
-                        false,
-                        cx,
-                    );
-                }))
-        });
-        Some(self.panel().child(title("搜索联想")).child(words.children(uid_button)))
-    }
-
-    fn word_buttons(&self, id: &'static str, words: &[String], cx: &Context<Self>) -> Div {
-        div()
-            .flex()
-            .flex_wrap()
-            .gap_2()
-            .children(words.iter().enumerate().map(|(index, word)| {
-                let word = word.clone();
-                ui::soft_pill((id, index), word.clone(), self.palette)
-                    .max_w(ui::rem(260.))
-                    .overflow_hidden()
-                    .on_click(
-                        cx.listener(move |view, _, window, cx| view.search_text(&word, window, cx)),
-                    )
-            }))
-    }
-
     fn results_header(&self, window: &Window, cx: &Context<Self>) -> Div {
         let tabs = sub_tab_bar(
             "search-category-tabs",
@@ -481,7 +271,8 @@ impl SearchView {
         let creator = VideoCreator::known(item.uid, video.author.as_deref().unwrap_or_default());
         let menu = VideoCardMenu::from_link(&target, &item.title, item.cover.as_deref(), creator)?;
         Some(
-            menu.metrics(video.duration, video.views, None)
+            menu.in_search()
+                .metrics(video.duration, video.views, None)
                 .on_window(cx.listener({
                     let target = target.clone();
                     move |view, _, _, cx| view.open_result(index, &target, CardOpen::NewWindow, cx)
@@ -544,7 +335,8 @@ impl SearchView {
         let external = matches!(&item.target, LinkTarget::Page(url)
             if NativePageLink::from_url(url).is_none());
         let width = self.layout.grid.width;
-        let stacked = width < 320. * scale;
+        let stacked_cover = super::cards::stacked_article_cover(width, scale);
+        let stacked = stacked_cover.is_some();
         let accent = self.palette.accent;
         let menu = focus
             .as_ref()
@@ -564,11 +356,12 @@ impl SearchView {
             } else {
                 self.palette.panel_border()
             })
+            .line_height(ui::rem(super::cards::CARD_LINE_HEIGHT))
             .when(stacked, |row| row.flex_col().items_start())
             .children(item.cover.as_ref().map(|cover| {
                 div()
                     .flex_none()
-                    .when(stacked, |cover| cover.w_full().h(px((width * 9. / 16.).min(160. * scale))))
+                    .when_some(stacked_cover, |cover, height| cover.w_full().h(px(height)))
                     .when(!stacked, |cover| cover.w(ui::rem(108.)).h(ui::rem(64.)))
                     .rounded_md()
                     .overflow_hidden()
@@ -607,18 +400,6 @@ impl SearchView {
         }
     }
 
-    fn panel(&self) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .rounded_lg()
-            .border_1()
-            .border_color(self.palette.panel_border())
-            .bg(self.palette.surface_fill())
-    }
-
     fn note(&self, label: impl Into<SharedString>) -> Div {
         ui::caption(self.palette).text_sm().child(label.into())
     }
@@ -635,10 +416,6 @@ fn results_error_spec(state: &ResultsState) -> Option<ui::RequestNoticeSpec> {
         ResultsState::Failed { error, .. } => Some(ui::request_notice_spec("加载失败", error)),
         _ => None,
     }
-}
-
-fn title(label: &'static str) -> Div {
-    div().font_weight(FontWeight::SEMIBOLD).child(label)
 }
 
 #[cfg(test)]

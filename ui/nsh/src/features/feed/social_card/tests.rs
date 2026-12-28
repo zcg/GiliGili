@@ -57,6 +57,7 @@ fn Fixture() -> impl IntoElement {
         signal(false),
         Some(320.),
     );
+    let saved = signal(false);
     let selected = signal("");
     let activate = move |action| {
         selected.set(match action {
@@ -67,6 +68,7 @@ fn Fixture() -> impl IntoElement {
             Action::Open(Target::Reading(_)) => "专栏阅读",
             Action::Pictures(items, 2) if items.len() == 4 => "大图三",
             Action::Read => "动态阅读",
+            Action::Menu => "动态菜单",
             _ => "未知目标",
         });
     };
@@ -113,7 +115,28 @@ fn Fixture() -> impl IntoElement {
                         .w_full()
                         .p(px(16.))
                         .on_press(move || activate(Action::Read))
-                        .child(post_view(ctx, &i.to_string(), item, activate))
+                        .child(post_view(
+                            ctx,
+                            &i.to_string(),
+                            item,
+                            activate,
+                            move |id, video| {
+                                assert_eq!(video, &VideoId::Av(NonZeroU64::MIN));
+                                Some(d::watch_later_button(
+                                    id,
+                                    move || saved.get(),
+                                    || false,
+                                    move || {
+                                        saved.update(|value| *value = !*value);
+                                        selected.set(if saved.get_untracked() {
+                                            "已加入"
+                                        } else {
+                                            "已移出"
+                                        });
+                                    },
+                                ))
+                            },
+                        ))
                 }),
         )
 }
@@ -138,6 +161,29 @@ fn narrow_feed_routes_each_tap_and_reserves_picture_space() -> Result<(), String
             .height
             .0
     };
+    for id in ["1-original", "2", "3", "4"] {
+        assert!(ui.screen().id(&format!("id:social-later-{id}")).is_err());
+    }
+    let button = "id:social-later-0";
+    let bounds = ui.screen().layout(button)?.ok_or(button)?.bounds;
+    let cover = ui
+        .screen()
+        .layout("id:social-cover-0")?
+        .ok_or("cover")?
+        .bounds;
+    assert!((bounds.origin.y.0 - cover.origin.y.0).abs() < 1.);
+    assert!(
+        (bounds.origin.x.0 + bounds.size.width.0 - cover.origin.x.0 - cover.size.width.0).abs()
+            < 1.
+    );
+    assert!(!ui.shows("更多"));
+    ui.long_press("id:social-cover-0")?;
+    assert!(ui.shows("动态菜单") && !ui.shows("视频播放"));
+    for (state, title) in [(true, "已加入"), (false, "已移出")] {
+        ui.press(button)?;
+        assert!(ui.shows(title));
+        assert_eq!(ui.screen().accessibility_state(button)?.selected, state);
+    }
     let collapsed = height(&ui);
     ui.press("text:展开全文")?;
     assert!(height(&ui) > collapsed);
@@ -298,7 +344,7 @@ fn InteractiveDynamicCardFixture() -> impl IntoElement {
         .p(px(12.))
         .gap(px(8.))
         .child(text(move || selected.get()))
-        .child(post_view(ctx, "0", &post, activate))
+        .child(post_view(ctx, "0", &post, activate, |_, _| None))
         .child(inline_attachments("0", &post, false, activate))
 }
 
@@ -319,7 +365,8 @@ fn social_card_exposes_pinned_badge_vote_reservation_and_more_actions() -> Resul
     assert!(ui.shows("vote"));
     ui.press("id:dynamic-reservation-toggle-0")?;
     assert!(ui.shows("reservation"));
-    ui.press("text:更多")?;
+    assert!(!ui.shows("更多"));
+    ui.long_press("id:social-author-0")?;
     assert!(ui.shows("menu"));
     Ok(())
 }

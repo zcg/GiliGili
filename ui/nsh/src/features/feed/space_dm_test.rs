@@ -95,6 +95,7 @@ fn directory_card(id: u64, name: &str, subtitle: &str) -> Card {
         published: None,
         owner_id: None,
         danmaku: None,
+        viewed_at: None,
         history_key: None,
         badge: None,
     }
@@ -846,6 +847,8 @@ fn phone_creator_space_separates_tabs_filters_stats_and_medals_notices() -> Resu
         );
     }
 
+    let follow = ui.screen().layout("id:follow-2002")?.ok_or("follow")?;
+    assert!((follow.bounds.size.width.0 - ui_nsh_widgets::UserCard::FOLLOW_WIDTH).abs() < 1.);
     let stats = ui.screen().layout("id:creator-stats")?.ok_or("stats")?;
     let bio = ui.screen().layout("id:creator-bio")?.ok_or("bio")?;
     assert!(
@@ -1318,9 +1321,24 @@ fn subfilter_bar_styles_match_light_phone_and_dark_tablet_tokens() -> Result<(),
     );
     assert_eq!(frame_of(&tbatch, t_trough)?.size.height, px(32.));
     let tab_dyn0 = find_id(&tbatch, "tab-dyn-0")?;
-    assert_eq!(props_of(&tbatch, tab_dyn0)?.hit_slop.top, px(0.));
+    let hit = props_of(&tbatch, tab_dyn0)?.hit_slop;
+    assert_eq!(hit.top, hit.bottom);
+    assert!(
+        frame_of(&tbatch, t_trough)?.origin.y + frame_of(&tbatch, tab_dyn0)?.origin.y >= hit.top
+    );
+    assert_eq!(
+        frame_of(&tbatch, tab_dyn0)?.size.height + hit.top + hit.bottom,
+        px(tokens::MIN_TOUCH_TARGET)
+    );
     let tab_up0 = find_id(&tbatch, "tab-up-0")?;
-    assert_eq!(frame_of(&tbatch, tab_up0)?.size.height, px(34.));
+    assert_eq!(
+        frame_of(&tbatch, tab_up0)?.size.height,
+        px(tokens::MIN_TOUCH_TARGET)
+    );
+    let visual = *children_of(&tbatch, tab_up0)
+        .first()
+        .ok_or("missing tablet chip")?;
+    assert_eq!(frame_of(&tbatch, visual)?.size.height, px(28.));
     Ok(())
 }
 

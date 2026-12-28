@@ -1,6 +1,7 @@
 //! Topics work without a saved account. Personal feeds and the followed
 //! author list are offered only on a host with protected account storage.
 mod large_screen;
+mod later;
 pub(in crate::features) mod modals;
 use std::num::NonZeroU64;
 use ui_model::navigation::FeedTab;
@@ -243,6 +244,7 @@ pub(super) fn tile(
 
 #[derive(Clone, Copy)]
 pub(super) struct Header {
+    later: later::Later,
     id: Stored<Option<NonZeroU64>>,
     data: Signal<Option<Rc<Heading>>>,
     request: Task,
@@ -254,6 +256,7 @@ pub(super) struct Header {
 impl Header {
     pub(super) fn new() -> Self {
         Self {
+            later: later::Later::new(),
             id: stored(None),
             data: signal_with(None, SignalEquals::Never),
             request: Task::new(),
@@ -574,6 +577,9 @@ impl Header {
     }
 
     pub(super) fn load(self, shell: Shell, query: &Query, refresh: bool) {
+        if refresh {
+            self.invalidate_later();
+        }
         let Stream::Topic { id, .. } = query.stream else {
             self.reset();
             return;
@@ -1079,10 +1085,14 @@ pub(super) fn post_menu(b: Browser, index: usize) -> View {
     };
     let dynamic_id = post.source.dynamic_id();
     let author = post.author.clone();
-    push(Entry::Open, "查看动态");
+    let inline =
+        b.shell.policy_untracked().is_phone() && post.folded.is_none() && dynamic_id.is_some();
+    if !inline {
+        push(Entry::Open, "查看动态");
+    }
     if dynamic_id.is_some() {
         push(Entry::Reactions, "赞转名单");
-        if b.shell.secure_storage {
+        if !inline && b.shell.secure_storage {
             push(Entry::Repost, "转发动态");
         }
         if post.post.is_some() {
@@ -1105,7 +1115,7 @@ pub(super) fn post_menu(b: Browser, index: usize) -> View {
             push(Entry::Report, "举报动态");
         }
     }
-    if author.is_some() {
+    if !inline && author.is_some() {
         push(Entry::Author, "作者主页");
     }
     if b.shell.clipboard {

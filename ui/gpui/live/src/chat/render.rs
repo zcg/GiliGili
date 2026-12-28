@@ -37,6 +37,7 @@ impl LiveView {
         self.chat.timeline.sync(ids);
         let state = &self.chat.session;
         let rank = state.pane == Some(Pane::Rank);
+        let show_bottom = !rank && !self.chat.timeline.state.is_following_tail();
         let root = div()
             .size_full()
             .min_w_0()
@@ -44,6 +45,14 @@ impl LiveView {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .when(show_bottom, |root| {
+                let list = self.chat.timeline.state.clone();
+                root.on_children_prepainted(move |_, window, _| {
+                    if list.is_following_tail() {
+                        window.request_animation_frame();
+                    }
+                })
+            })
             .child(
                 ui::player::sidebar_tabs(palette)
                     .px_2()
@@ -88,20 +97,21 @@ impl LiveView {
                                             cx.notify();
                                         })),
                                 )
-                                .child(
+                                .children(show_bottom.then(|| {
                                     ui::page::icon_button(
                                         "live-chat-bottom",
                                         IconName::ArrowDown,
                                         "回到底部",
                                     )
+                                    .debug_selector(|| "live-chat-bottom".into())
                                     .on_click(cx.listener(
                                         |view, event, window, cx| {
                                             focus_after_pointer(event, &view.focus, window, cx);
                                             view.chat.timeline.state.set_follow_mode(FollowMode::Tail);
                                             cx.notify();
                                         },
-                                    )),
-                                ),
+                                    ))
+                                })),
                         )
                     }),
             );
@@ -194,6 +204,7 @@ impl LiveView {
             .as_deref()
             .or(state.trace_feedback.as_deref())
             .or(self.message_error());
+        let has_message = super::Chat::has_message(self.chat.composer.read(cx));
         let medals_open = state.pane == Some(Pane::Medals);
         let worn = state
             .medals
@@ -284,10 +295,11 @@ impl LiveView {
                     .child(
                         ui::action_button("live-send")
                             .primary()
+                            .disabled(state.send.is_some() || !has_message)
                             .min_w(ui::rem(60.))
                             .label(if state.send.is_some() {
                                 "发送中"
-                            } else if state.send_confirmation.is_some() {
+                            } else if state.send_confirmation.is_some() && !has_message {
                                 "已发送"
                             } else {
                                 "发送"

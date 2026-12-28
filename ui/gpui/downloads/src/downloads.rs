@@ -80,7 +80,7 @@ pub struct Downloads {
     root: Result<PathBuf, String>,
     queue: Queue,
     scheduler: Scheduler,
-    transfer: Option<Task<()>>,
+    transfers: BTreeMap<Key, Task<()>>,
     refresh: Option<Refresh>,
     media: BTreeMap<Key, MediaAvailability>,
     media_check: Option<Task<()>>,
@@ -95,8 +95,8 @@ impl Downloads {
         Self {
             root,
             queue: Queue::Opening { task: None, check_media: false },
-            scheduler: Scheduler::default(),
-            transfer: None,
+            scheduler: Scheduler::with_limit(2),
+            transfers: BTreeMap::new(),
             refresh: None,
             media: BTreeMap::new(),
             media_check: None,
@@ -120,7 +120,7 @@ impl Downloads {
                     Ok(queue) => Queue::Ready(queue),
                     Err(error) => Queue::Failed(error),
                 };
-                downloads.start_next(cx);
+                downloads.fill_slots(cx);
                 if check_media {
                     downloads.check_pending_media(cx);
                 }
@@ -146,6 +146,10 @@ impl Downloads {
         }
     }
 
+    pub fn priority(&self) -> Option<&Key> {
+        self.scheduler.priority()
+    }
+
     pub fn opening(&self) -> bool {
         matches!(self.queue, Queue::Opening { .. })
     }
@@ -159,6 +163,10 @@ impl Downloads {
 
     pub fn media_availability(&self, key: &Key) -> Option<MediaAvailability> {
         self.media.get(key).copied()
+    }
+
+    pub fn has_cached_media(&self) -> bool {
+        self.checking_media() || !self.media.is_empty()
     }
 
     pub fn checking_media(&self) -> bool {
@@ -232,7 +240,7 @@ impl Downloads {
         let root = self.root.as_ref().map_err(String::clone)?;
         let queue = self.queue.as_mut().map_err(str::to_owned)?;
         let added = queue.enqueue(episodes, options, account, root)?;
-        self.start_next(cx);
+        self.fill_slots(cx);
         cx.notify();
         Ok(added)
     }
@@ -244,7 +252,7 @@ impl Downloads {
         if let Err(error) = self.scheduler.set_paused(queue, paused) {
             self.notice = Some(error);
         }
-        self.start_next(cx);
+        self.fill_slots(cx);
         cx.notify();
     }
 
@@ -257,7 +265,7 @@ impl Downloads {
             Ok(false) => return,
             Err(error) => self.notice = Some(error),
         }
-        self.start_next(cx);
+        self.fill_slots(cx);
         cx.notify();
     }
 
@@ -280,7 +288,7 @@ impl Downloads {
             self.media_check.take();
             self.check_pending_media(cx);
         }
-        self.start_next(cx);
+        self.fill_slots(cx);
         cx.notify();
     }
 
@@ -294,7 +302,7 @@ impl Downloads {
         match self.scheduler.retry_cached(queue, key) {
             Ok(true) => {
                 self.media.remove(key);
-                self.start_next(cx);
+                self.fill_slots(cx);
             }
             Ok(false) => return,
             Err(error) => self.notice = Some(error),
@@ -315,44 +323,49 @@ impl Downloads {
         Ok(())
     }
 
-    fn start_next(&mut self, cx: &mut Context<Self>) {
+    fn fill_slots(&mut self, cx: &mut Context<Self>) {
         let Ok(queue) = self.queue.as_mut() else {
             return;
         };
-        let (entry, cancelled) = match self.scheduler.start(queue) {
-            Ok(Some(job)) => job,
-            Ok(None) => return,
-            Err(error) => {
-                self.notice = Some(error);
-                return;
-            }
-        };
-        let key = entry.key();
-        let (sender, receiver) = async_channel::bounded(1);
-        let api = application(cx);
-        let sponsor_server = cx.global::<CurrentSettings>().0.segments.configured_server();
-        cx.background_executor()
-            .spawn_with_priority(Priority::Low, async move {
-                let result =
-                    api.download_offline(&entry, sponsor_server.as_ref(), &cancelled, |progress| {
-                        let _ = sender.force_send(TransferEvent::Progress(progress));
-                    });
-                let _ = sender.force_send(TransferEvent::Finished(result));
-            })
-            .detach();
-        let task = cx.spawn(async move |this, cx| {
-            while let Ok(event) = receiver.recv().await {
-                let finished = matches!(event, TransferEvent::Finished(_));
-                if this
-                    .update(cx, |view, cx| view.transfer_event(&key, event, cx))
-                    .is_err()
-                    || finished
-                {
-                    break;
+        loop {
+            let (entry, cancelled) = match self.scheduler.start(queue) {
+                Ok(Some(job)) => job,
+                Ok(None) => return,
+                Err(error) => {
+                    self.notice = Some(error);
+                    return;
                 }
-            }
-        });
-        self.transfer = Some(task);
+            };
+            let key = entry.key();
+            let (sender, receiver) = async_channel::bounded(1);
+            let api = application(cx);
+            let sponsor_server = cx.global::<CurrentSettings>().0.segments.configured_server();
+            cx.background_executor()
+                .spawn_with_priority(Priority::Low, async move {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        api.download_offline(&entry, sponsor_server.as_ref(), &cancelled, |progress| {
+                            let _ = sender.force_send(TransferEvent::Progress(progress));
+                        })
+                    }))
+                    .unwrap_or_else(|_| Err("离线工作线程意外终止，请重试。".into()));
+                    let _ = sender.force_send(TransferEvent::Finished(result));
+                })
+                .detach();
+            let task_key = key.clone();
+            let task = cx.spawn(async move |this, cx| {
+                while let Ok(event) = receiver.recv().await {
+                    let finished = matches!(event, TransferEvent::Finished(_));
+                    if this
+                        .update(cx, |view, cx| view.transfer_event(&key, event, cx))
+                        .is_err()
+                        || finished
+                    {
+                        break;
+                    }
+                }
+            });
+            self.transfers.insert(task_key, task);
+        }
     }
 
     fn transfer_event(&mut self, key: &Key, event: TransferEvent, cx: &mut Context<Self>) {
@@ -361,7 +374,7 @@ impl Downloads {
         };
         let finished = matches!(event, TransferEvent::Finished(_));
         if finished {
-            self.transfer.take();
+            self.transfers.remove(key);
         }
         if let Err(error) = self.scheduler.transfer_event(queue, key, event) {
             self.notice = Some(error);
@@ -373,7 +386,7 @@ impl Downloads {
             if queue.get(key).is_some_and(|entry| entry.state == State::Complete) {
                 self.check_pending_media(cx);
             }
-            self.start_next(cx);
+            self.fill_slots(cx);
         }
         cx.notify();
     }
@@ -511,16 +524,7 @@ mod tests {
     use super::*;
 
     fn downloads(queue: Queue) -> Downloads {
-        Downloads {
-            root: Ok(PathBuf::new()),
-            queue,
-            scheduler: Scheduler::default(),
-            transfer: None,
-            refresh: None,
-            media: BTreeMap::new(),
-            media_check: None,
-            notice: None,
-        }
+        Downloads { queue, ..Downloads::new(Ok(PathBuf::new())) }
     }
 
     #[test]

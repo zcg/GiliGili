@@ -303,7 +303,7 @@ impl Directory {
         )
         .test_id("favorite-folder-order-list")
         .flex_1()
-        .estimated_item_size(px(56.));
+        .estimated_item_size(move || px(if ctx.get().is_phone() { 88. } else { 56. }));
 
         adaptive_sheet(
             ctx,
@@ -588,7 +588,7 @@ impl Directory {
                 )
                 .test_id("favorite-resource-order-list")
                 .flex_1()
-                .estimated_item_size(px(56.)),
+                .estimated_item_size(move || px(if ctx.get().is_phone() { 88. } else { 56. })),
             )
         });
 

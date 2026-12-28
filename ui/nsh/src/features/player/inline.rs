@@ -169,22 +169,13 @@ impl Player {
                 "弹幕字号",
             ))
             .child(self.adjust(Control::Duration, "滚动速度"));
-        let types: &[(Control, &str)] = if self.shell.policy_untracked().is_phone() {
-            &[
-                (Scroll, "滚动"),
-                (Top, "顶部"),
-                (Bottom, "底部"),
-                (Colored, "彩色"),
-            ]
-        } else {
-            &[
-                (Scroll, "滚动"),
-                (Top, "顶部"),
-                (Bottom, "底部"),
-                (Colored, "彩色"),
-                (Advanced, "高级"),
-            ]
-        };
+        let types: &[(Control, &str)] = &[
+            (Scroll, "滚动"),
+            (Top, "顶部"),
+            (Bottom, "底部"),
+            (Colored, "彩色"),
+            (Advanced, "高级"),
+        ];
         for (name, items) in [
             (
                 "显示区域",

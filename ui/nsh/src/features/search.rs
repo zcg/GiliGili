@@ -1,5 +1,6 @@
 mod large_screen;
 mod navigation;
+mod panel;
 mod words;
 
 use super::feed::PageRail;
@@ -9,7 +10,6 @@ use crate::{
         controls::icon_button,
         search::{search_field, search_surface},
         sheet::{confirmation_dialog, confirmation_key},
-        tabs::swipe_tabs,
     },
     tokens::{self, ControlScale, TypeScale},
 };
@@ -26,7 +26,8 @@ struct Search {
     scope: Scope,
     sidebar: Option<PageRail>,
     input: ElementRef,
-    list: ElementRef,
+    expanded: Signal<bool>,
+    paste: Task,
     term: Signal<String>,
     history: Signal<Vec<String>>,
     words: Words,
@@ -116,7 +117,8 @@ fn page(shell: Shell, scope: Scope, initial: String, sidebar: Option<PageRail>) 
         scope,
         sidebar,
         input: element_ref(),
-        list: element_ref(),
+        expanded: signal(false),
+        paste: Task::new(),
         term: signal(initial),
         history: signal(vec![]),
         words: Words::new(),
@@ -149,8 +151,9 @@ fn page(shell: Shell, scope: Scope, initial: String, sidebar: Option<PageRail>) 
     }
     if panel.is_global() && shell.preferences.with_untracked(|p| p.remember()) {
         panel.read_history();
-    } else if panel.is_global() {
-        panel.default_tab();
+    }
+    if panel.is_global() {
+        panel.refresh_directory();
     }
     effect(move || {
         if lifecycle() == Lifecycle::Background {
@@ -169,6 +172,32 @@ fn page(shell: Shell, scope: Scope, initial: String, sidebar: Option<PageRail>) 
     let surface = match sidebar {
         Some(rail) => panel.large_search(rail),
         None => panel.view(),
+    };
+    #[cfg(feature = "screenshots")]
+    let surface = if shell.screenshot_route.get().as_deref() == Some("search") {
+        super::feed::screenshots::report(surface, move || {
+            let words = panel.words;
+            if words.loading.get_untracked()
+                || words
+                    .states
+                    .iter()
+                    .any(|s| s.get_untracked() == words::DirectoryState::Loading)
+            {
+                "loading"
+            } else if !panel.error.get_untracked().is_empty()
+                || !words.prompt.get_untracked().is_empty()
+                || words
+                    .states
+                    .iter()
+                    .any(|s| matches!(s.get_untracked(), words::DirectoryState::Message(_)))
+            {
+                "error"
+            } else {
+                "ready"
+            }
+        })
+    } else {
+        surface
     };
     surface
         .test_id("search-box")
@@ -283,19 +312,6 @@ impl Search {
         });
     }
 
-    fn default_tab(self) {
-        if self.shell.family == UiFamily::Phone
-            && self.focused.get_untracked() == Item::Field
-            && self.words.tab.get_untracked() == Tab::History
-            && let Some(tab) = [Tab::Hot, Tab::Discovery]
-                .into_iter()
-                .find(|t| self.visible(*t))
-        {
-            self.words.tab.set(tab);
-            self.request_words(tab);
-        }
-    }
-
     fn read_history(self) {
         self.shell.load(
             self.read,
@@ -303,9 +319,6 @@ impl Search {
             catalog::search_history,
             move |result| match result {
                 Ok(terms) => {
-                    if terms.is_empty() {
-                        self.default_tab();
-                    }
                     self.history.set(terms);
                 }
                 Err(_) => self.error.set("暂时无法读取搜索记录".into()),
@@ -351,12 +364,6 @@ impl Search {
             self.input.blur();
             dismiss_keyboard();
         }
-        if !self.is_large()
-            && let Item::Row(i) | Item::Delete(i) = target
-        {
-            self.list
-                .scroll_to_index(i as u32, Percentage(0.5), px(0.), false);
-        }
     }
 
     fn remove(self, index: Option<usize>) {
@@ -392,6 +399,10 @@ impl Search {
                 _ => {}
             });
             let count = self.history.with_untracked(Vec::len);
+            if !self.shell.tv && !self.shell.keys.get_untracked() {
+                self.focused.set(Item::Field);
+                return;
+            }
             self.focus(if count == 0 {
                 Item::Field
             } else {
@@ -401,6 +412,7 @@ impl Search {
     }
 
     fn submit(self, term: &str) {
+        self.paste.cancel();
         let term = term.trim();
         if self.confirm.get_untracked() || self.pending.get_untracked() {
             return;
@@ -493,13 +505,21 @@ impl Search {
             }
             Item::Voice => self.start_voice_search(),
             Item::Submit
-                if self.is_large()
+                if self.sidebar.is_some()
                     && self.default_word.get_untracked().is_none()
                     && self.term.with_untracked(|v| v.trim().is_empty()) =>
             {
                 self.refresh_directory()
             }
             Item::Submit => self.submit(&self.term.get_untracked()),
+            Item::Paste => self.paste_query(),
+            Item::Refresh => self.refresh_directory(),
+            Item::Recording => {
+                self.input.blur();
+                dismiss_keyboard();
+                self.recording_open.set(true);
+            }
+            Item::Expand => self.expanded.update(|v| *v = !*v),
             Item::Topics => {
                 if let Scope::Global(_, finish) = self.scope {
                     let term = self.term.get_untracked();
@@ -516,9 +536,10 @@ impl Search {
             }
             Item::Switch(tab) => self.change_tab(tab, true),
             Item::Clear => {
-                if self.words.tab.get_untracked() != Tab::History {
+                if self.history.with_untracked(Vec::is_empty) {
                     return;
                 }
+                self.words.tab.set(Tab::History);
                 self.focus(Item::Clear);
                 self.delete.set(false);
                 self.confirm.set(true);
@@ -560,7 +581,9 @@ impl Search {
             _ => {
                 let tab = self.words.tab.get_untracked();
                 let n = self.rows(tab).with_untracked(Vec::len);
-                let next = if self.is_large() {
+                let next = if self.is_global() && !self.shell.tv {
+                    self.panel_step(focus, key)
+                } else if self.sidebar.is_some() {
                     self.large_step(focus, key, tab, n)
                 } else {
                     self.tabs.with(|tabs| {
@@ -577,7 +600,7 @@ impl Search {
                 if next != focus {
                     // On TV, moving left/right across Search tabs switches tabs
                     // immediately (matching Detail tabs) rather than requiring OK.
-                    if (self.is_large() || self.shell.policy_untracked().is_tv())
+                    if self.sidebar.is_some()
                         && matches!(key, "left" | "right")
                         && let (Item::Switch(_), Item::Switch(next_tab)) = (focus, next)
                     {
@@ -606,13 +629,12 @@ impl Search {
             Scope::Within(Area::Library, _) => (128, "搜索此列表"),
             Scope::Global(..) => (2048, "搜索关键词、BV 号或链接"),
         };
-        let count = move || self.rows(self.words.tab.get()).with(Vec::len);
         let row_height = move || {
             let p = ctx.get();
             ControlScale::for_distance(p.distance).button
         };
-        let phone = self.is_global() && self.shell.family == UiFamily::Phone;
-        let field = if phone {
+        let global = self.is_global();
+        let field = if global {
             crate::kit::search::search_input(ctx, placeholder, limit).px(px(7.))
         } else {
             search_field(ctx, placeholder, limit, move || self.active(Item::Field))
@@ -634,25 +656,27 @@ impl Search {
                     .items_center()
                     .gap(px(tokens::space::SM))
                     .h(move || px(row_height()))
-                    .child(icon_button(
-                        ctx,
-                        BACK,
-                        "关闭搜索",
-                        move || self.active(Item::Back),
-                        || false,
-                        move || {
-                            self.shell.note_touch_input();
-                            self.back();
-                        },
-                    ))
-                    .child(if phone {
+                    .child(
+                        icon_button(
+                            ctx,
+                            BACK,
+                            "关闭搜索",
+                            move || self.active(Item::Back),
+                            || false,
+                            move || {
+                                self.shell.note_touch_input();
+                                self.back();
+                            },
+                        )
+                        .test_id("search-back"),
+                    )
+                    .child(if global {
                         view()
                             .flex_row()
                             .items_center()
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .pl(px(10.))
                             .rounded(px(tokens::radius::SM))
                             .bg(tokens::CHROME)
                             .border(move || px(1. / pixel_ratio().max(1.)))
@@ -663,7 +687,6 @@ impl Search {
                                     tokens::BORDER.rgba()
                                 }
                             })
-                            .child(icon(SEARCH, 17., || tokens::MUTED.rgba()))
                             .child(field)
                             .child(when(
                                 move || self.term.with(|s| !s.is_empty()),
@@ -702,41 +725,25 @@ impl Search {
                         .test_id("search-voice")
                     }))
                     .child(
-                        if phone {
-                            crate::kit::controls::pill_button(
-                                ctx,
-                                None,
-                                "搜索",
-                                move || self.active(Item::Submit),
-                                || false,
-                                move || {
-                                    self.shell.note_touch_input();
-                                    self.activate(Item::Submit)
-                                },
-                            )
-                            .px(px(6.))
-                            .h_full()
-                        } else {
-                            icon_button(
-                                ctx,
-                                if matches!(self.scope, Scope::Within(Area::Live, _)) {
-                                    BROADCAST
-                                } else {
-                                    SEARCH
-                                },
-                                if matches!(self.scope, Scope::Within(Area::Live, _)) {
-                                    "打开直播间"
-                                } else {
-                                    "开始搜索"
-                                },
-                                move || self.active(Item::Submit),
-                                || false,
-                                move || {
-                                    self.shell.note_touch_input();
-                                    self.activate(Item::Submit);
-                                },
-                            )
-                        }
+                        icon_button(
+                            ctx,
+                            if matches!(self.scope, Scope::Within(Area::Live, _)) {
+                                BROADCAST
+                            } else {
+                                SEARCH
+                            },
+                            if matches!(self.scope, Scope::Within(Area::Live, _)) {
+                                "打开直播间"
+                            } else {
+                                "开始搜索"
+                            },
+                            move || self.active(Item::Submit),
+                            || false,
+                            move || {
+                                self.shell.note_touch_input();
+                                self.activate(Item::Submit);
+                            },
+                        )
                         .test_id("search-submit"),
                     ),
             )
@@ -758,50 +765,26 @@ impl Search {
                     .text_color(tokens::MUTED)
                 },
             ))
-            .child(
-                view()
-                    .flex_1()
-                    .min_h_0()
-                    .gap(px(tokens::space::XS))
-                    .child(when(move || self.is_global(), move || self.tabs()))
-                    .child(self.words_content(count)),
-            );
-        if phone {
-            return panel
-                .absolute()
-                .inset_0()
-                .bg(tokens::BG)
-                .gap(px(6.))
-                .pt(move || px(ctx.get().overscan_padding().top + 6.))
-                .pb(move || px(ctx.get().overscan_padding().bottom.max(keyboard_height().0)))
-                .pl(move || px(ctx.get().overscan_padding().left + 6.))
-                .pr(move || px(ctx.get().overscan_padding().right + 6.));
+            .child(if global {
+                self.directory()
+            } else {
+                self.prompt()
+            });
+        if global {
+            return self.search_page(panel);
+        }
+        if !self.shell.tv {
+            return self.overlay(panel);
         }
         search_surface(
             ctx,
-            move || self.is_global().then(count),
-            self.is_global(),
+            || None,
+            false,
             move || {
                 self.shell.note_touch_input();
                 self.back();
             },
             panel,
-        )
-    }
-
-    fn words_content(self, count: impl Fn() -> usize + 'static) -> View {
-        let content = if self.is_global() {
-            swipe_tabs(self.shell, move |swipe| {
-                let tabs = self.tabs.get();
-                if let Some(index) = swipe.index(&tabs, self.words.tab.get_untracked()) {
-                    self.change_tab(tabs[index], true);
-                }
-            })
-        } else {
-            view()
-        };
-        content.flex_1().min_h_0().child(
-            when(move || count() > 0, move || self.word_list()).otherwise(move || self.prompt()),
         )
     }
 

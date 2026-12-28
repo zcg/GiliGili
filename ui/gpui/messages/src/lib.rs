@@ -728,10 +728,6 @@ impl Render for MessagesView {
                     ),
             )
             .child(
-                self.refresh_button("refresh-messages", "刷新")
-                    .on_click(cx.listener(|view, _, _, cx| view.refresh(cx))),
-            )
-            .child(
                 self.header_button("messages-settings", "消息设置", IconName::Settings)
                     .on_click(|_, window, cx| {
                         use ui_core::{actions::OpenSettings, navigation::SettingsSection as Section};

@@ -120,7 +120,7 @@ impl FilterStrip {
                     tokens::transparent()
                 }
             })
-            .hover(move |s| {
+            .group_hover(move |s| {
                 s.bg(move || {
                     if selected() {
                         tokens::active_fill_rgba()
@@ -129,6 +129,7 @@ impl FilterStrip {
                     }
                 })
             })
+            .group_active(|s| s.opacity(0.76))
             .child(dynamic(move || {
                 let style = ctx.get().controls();
                 let active = selected();
@@ -164,19 +165,18 @@ impl FilterStrip {
             .h(move || {
                 px(match ctx.get().controls().layout {
                     ControlLayout::Tv => 46.,
-                    ControlLayout::Desktop => 34.,
-                    ControlLayout::Phone => 44.,
+                    ControlLayout::Desktop | ControlLayout::Phone => tokens::MIN_TOUCH_TARGET,
                 })
             })
             .role(role)
             .label(move || a11y_label.clone().unwrap_or_else(|| label_for_a11y.get()))
             .accessibility_state(move || selection(selected() || is_focused()))
             .on_layout(move |_: &Bounds<Points>| {
-                if selected() || focused() {
+                if selected() || is_focused() {
                     reveal();
                 }
             })
-            .active(|s| s.opacity(0.76))
+            .group()
             .on_press(on_press)
             .child(visual.pointer_events(PointerEvents::None));
         if let Some(id) = item.test_id {

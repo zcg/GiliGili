@@ -57,7 +57,7 @@ impl Editor {
 
         let layout = ListSheetMetrics {
             max_rows: 9,
-            header: 96.,
+            header: 68. + 2. * tokens::space::SM,
             min_height: 220.,
             extra_width: 40.,
             min_width: 280.,

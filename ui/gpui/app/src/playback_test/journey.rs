@@ -229,7 +229,43 @@ async fn search(main: &WeakEntity<MainView>, cx: &mut AsyncWindowContext) -> gpu
     use std::num::NonZeroU64;
     let (send, requests) = async_channel::bounded(1);
     let executor = cx.background_executor().clone();
-    let search = main.update_in(cx, |main, window, cx| {
+    let find = if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-f"
+    };
+    let back = if cfg!(target_os = "macos") {
+        "cmd-["
+    } else {
+        "alt-left"
+    };
+    let (visit, offset, focus) = main.update_in(cx, |main, window, cx| {
+        let page = main.current_page().ok_or_else(|| io::Error::other("搜索前未在首页"))?;
+        Ok::<_, io::Error>((main.history.current_visit_id(), page.scroll.offset(), window.focused(cx)))
+    })??;
+    let at_origin = |main: &MainView| {
+        main.history.current_visit_id() == visit
+            && main.current_page().is_some_and(|page| page.scroll.offset() == offset)
+    };
+    key(find, cx)?;
+    draw_frame(cx).await?;
+    if !main.update_in(cx, |main, window, _| {
+        at_origin(main)
+            && main.active_prompt().is_some()
+            && ui_core::shortcuts::has_context(window, "Input")
+    })? {
+        return Err(io::Error::other("打开搜索浮层后页面变化或输入框未获得焦点").into());
+    }
+    key("escape", cx)?;
+    draw_frame(cx).await?;
+    if !main.update_in(cx, |main, window, cx| {
+        at_origin(main)
+            && main.active_prompt().is_none()
+            && (focus.is_none() || window.focused(cx) == focus)
+    })? {
+        return Err(io::Error::other("Esc 未关闭搜索浮层并恢复原页面、滚动位置与焦点").into());
+    }
+    cx.update(|_, cx| {
         cx.set_global(ui_search::SearchFixture(Box::new(move |term, _| {
             let (reply, rx) = async_channel::bounded(1);
             let _ = send.try_send((term.to_owned(), reply));
@@ -239,14 +275,56 @@ async fn search(main: &WeakEntity<MainView>, cx: &mut AsyncWindowContext) -> gpu
                     .map_err(|_| app_core::RequestError::Unavailable("测试请求已关闭".into()))
             })
         })));
-        main.open_search(window, cx);
+    })?;
+    key(find, cx)?;
+    draw_frame(cx).await?;
+    for letter in ["a", "l", "p", "h", "a"] {
+        key(letter, cx)?;
+    }
+    key("enter", cx)?;
+    draw_frame(cx).await?;
+    let search = main.read_with(cx, |main, cx| {
         main.current_search()
+            .filter(|search| {
+                main.active_prompt().is_none()
+                    && main.history.current_visit_id() != visit
+                    && search.read(cx).keyword() == Some("alpha")
+            })
             .cloned()
-            .ok_or_else(|| io::Error::other("未进入搜索页"))
+            .ok_or_else(|| io::Error::other("回车提交 alpha 后未关闭浮层并进入搜索结果页"))
     })??;
+    let input = main.update_in(cx, |main, window, _| {
+        gpui::point(window.viewport_size().width / 2., gpui::px(main.toolbar_height() / 2.))
+    })?;
+    super::click(input, cx)?;
+    draw_frame(cx).await?;
+    if !main.read_with(cx, |main, _| main.active_prompt().is_some())? {
+        return Err(io::Error::other("点击结果页搜索框未打开浮层").into());
+    }
+    key(
+        if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        },
+        cx,
+    )?;
+    key("backspace", cx)?;
+    draw_frame(cx).await?;
+    key("escape", cx)?;
+    draw_frame(cx).await?;
+    if !main.read_with(cx, |main, cx| {
+        main.active_prompt().is_none()
+            && main.current_search() == Some(&search)
+            && search.read(cx).keyword() == Some("alpha")
+    })? {
+        return Err(io::Error::other("取消搜索草稿后未保留已提交的搜索").into());
+    }
     let mut pending = Vec::new();
     for (i, word) in ["alpha", "beta", "gamma"].into_iter().enumerate() {
-        cx.update(|window, cx| search.update(cx, |view, cx| view.search_text(word, window, cx)))?;
+        if i > 0 {
+            cx.update(|window, cx| search.update(cx, |view, cx| view.search_text(word, window, cx)))?;
+        }
         let (term, reply) = requests.try_recv()?;
         if term != word {
             return Err(io::Error::other("搜索请求关键词错误").into());
@@ -292,6 +370,11 @@ async fn search(main: &WeakEntity<MainView>, cx: &mut AsyncWindowContext) -> gpu
         }
     }
     cx.update(|_, cx| cx.remove_global::<ui_search::SearchFixture>())?;
-    println!("连续搜索 alpha、beta、gamma，仅保留 gamma");
+    key(back, cx)?;
+    draw_frame(cx).await?;
+    if !main.read_with(cx, |main, _| at_origin(main) && main.active_prompt().is_none())? {
+        return Err(io::Error::other("从搜索结果后退未恢复原页面与滚动位置").into());
+    }
+    println!("搜索浮层 Esc 恢复焦点，回车提交 alpha，连续搜索仅保留 gamma，后退恢复首页位置");
     Ok(())
 }

@@ -89,6 +89,7 @@ impl MainView {
             Route::Favorites { view, .. } => observe(self, view, current, cx),
             Route::Detail { view, .. } => observe(self, view, current, cx),
             Route::Live { view, .. } => observe(self, view, current, cx),
+            Route::PgcReviews(view) => observe(self, view, current, cx),
             _ => None,
         };
     }
@@ -130,6 +131,9 @@ impl MainView {
     }
 
     pub(super) fn reselect_action(&self, destination: Destination, cx: &App) -> Option<Reselect> {
+        if destination == Destination::Search {
+            return None;
+        }
         match self.history.current() {
             Route::List(page, _) if page.destination() == destination => {}
             Route::Favorites { owner: Some(FavoritesOwner::Mine(_)), .. }

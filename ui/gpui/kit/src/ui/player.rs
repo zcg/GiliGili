@@ -333,6 +333,35 @@ pub fn sidebar_toolbar(summary: impl IntoElement, actions: Div, palette: Palette
         .child(actions.flex_none().flex().items_center().gap(px(2.)))
 }
 
+pub fn follow_chip(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    following: bool,
+    palette: Palette,
+) -> Button {
+    let accent = rgb(palette.accent);
+    super::chip(id, label, !following, palette)
+        .flex_none()
+        .w(rem(56.))
+        .h(rem(24.))
+        .px_2()
+        .rounded(px(5.))
+        .text_xs()
+        .border_1()
+        .when(!following, |button| {
+            button
+                .bg(accent.opacity(0.14))
+                .border_color(accent.opacity(0.32))
+                .text_color(rgb(palette.selection_ink()))
+        })
+        .when(following, |button| {
+            button
+                .bg(palette.subtle_fill())
+                .border_color(palette.panel_border().opacity(0.45))
+                .text_color(rgb(palette.muted))
+        })
+}
+
 pub fn detail_tool_button(id: impl Into<ElementId>, icon: &'static str, label: &str) -> Button {
     Button::new(id)
         .ghost()

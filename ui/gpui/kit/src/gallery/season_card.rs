@@ -53,7 +53,7 @@ impl SeasonAction {
             revision: AccountChanges::revision(cx, Purpose::Main),
             label,
             followed,
-            saving: matches!(state, Some(FollowState::Saving)),
+            saving: matches!(state, Some(FollowState::Saving(_))),
             error: match state {
                 Some(FollowState::Failed { error, .. }) => Some(error.to_string()),
                 _ => None,

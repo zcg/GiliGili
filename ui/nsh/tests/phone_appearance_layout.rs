@@ -71,7 +71,8 @@ fn phone_appearance_swatches_stack_and_fullscreen_caption_readout_fits_at_411dp(
         day_title.clipped
     );
     assert!((day0.bounds.size.width.0 - day1.bounds.size.width.0).abs() < 2.);
-    assert!(day2.bounds.origin.y.0 > day0.bounds.origin.y.0 + 20.);
+    assert!(day0.bounds.size.height.0 >= ui_nsh::tokens::MIN_TOUCH_TARGET);
+    assert!(day2.bounds.origin.y.0 >= day0.bounds.origin.y.0 + day0.bounds.size.height.0);
 
     let night_row = ui
         .screen()
@@ -110,6 +111,8 @@ fn phone_appearance_swatches_stack_and_fullscreen_caption_readout_fits_at_411dp(
     );
     assert!((night0.bounds.origin.y.0 - night1.bounds.origin.y.0).abs() < 2.);
     assert!((night1.bounds.origin.y.0 - night2.bounds.origin.y.0).abs() < 2.);
+    assert!((night0.bounds.size.width.0 - night1.bounds.size.width.0).abs() < 2.);
+    assert!((night1.bounds.size.width.0 - night2.bounds.size.width.0).abs() < 2.);
     assert!(
         night1.bounds.size.width.0 >= 110.,
         "expected 纯黑（OLED） option wide enough without clipping, got {}",
@@ -145,5 +148,21 @@ fn phone_appearance_swatches_stack_and_fullscreen_caption_readout_fits_at_411dp(
         .ok_or("missing 跟随窗口 slider readout text")?;
     assert!(!readout_text.clipped, "expected 跟随窗口 readout unclipped");
 
+    ui.set_viewport(Size {
+        width: px(891.),
+        height: px(411.),
+    })?;
+    ui.set_environment("landscape cutout", |env| {
+        env.safe_area.left = px(48.);
+        env.safe_area.right = px(16.);
+    })?;
+    let bar = ui
+        .screen()
+        .layout("id:settings-phone-categories")?
+        .ok_or("phone categories")?
+        .bounds;
+    assert!(bar.origin.x.0 >= 48.);
+    assert!(bar.origin.x.0 + bar.size.width.0 <= 891. - 16.);
+    wait_selected(&mut ui, "id:settings-cat-3")?;
     Ok(())
 }

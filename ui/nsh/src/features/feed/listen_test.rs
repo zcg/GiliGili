@@ -26,6 +26,7 @@ fn ListeningQueue() -> impl IntoElement {
         );
         view()
             .size_full()
+            .child(nav.audio_strip(shell))
             .child(dynamic(move || match nav.route.get() {
                 detail::DetailRoute::Closed => None,
                 route @ (detail::DetailRoute::Open { .. }
@@ -33,6 +34,7 @@ fn ListeningQueue() -> impl IntoElement {
                     detail::page(shell, route, nav, |_, _| {}, None)
                 })),
             }))
+            .child(nav.audio_queue(shell))
     })
 }
 
@@ -121,9 +123,29 @@ fn unsupported_entry_only_switches_to_video_after_explicit_play() -> Result<(), 
     };
     let first = next(&mut ui, 0, true)?;
     report(&mut ui, first, 52341, true)?;
-    key(&mut ui, "next")?;
-    blocked(&mut ui)?;
-    key(&mut ui, "next")?;
+    ui.back().map_err(|_| "fold audio")?;
+    ui.press("id:audio-strip-list").map_err(|_| "queue")?;
+    ui.press("id:audio-episode-1").map_err(|_| "blocked item")?;
+    ui.wait_for_within("text:本集没有独立音轨", Duration::from_secs(15))
+        .map_err(|_| "expected audio restriction")?;
+    assert!(ui.screen().id("id:native-player").is_err());
+    assert!(ui.screen().id("id:audio-strip-toggle").is_err());
+    ui.press("id:audio-strip-list")
+        .map_err(|_| "reopen queue")?;
+    ui.press("id:audio-episode-2").map_err(|_| "third item")?;
+    ui.wait_for_within("id:audio-strip-toggle", Duration::from_secs(15))
+        .map_err(|_| "missing third audio control")?;
+    assert!(ui.screen().id("id:native-player").is_err());
+    assert!(ui.screen().id("id:audio-queue").is_err());
+    ui.press("id:audio-strip-list").map_err(|_| "third queue")?;
+    assert!(
+        ui.screen()
+            .accessibility_state("id:audio-episode-2")
+            .is_ok_and(|s| s.selected)
+    );
+    ui.back().map_err(|_| "dismiss queue")?;
+    ui.press("id:audio-strip-resume")
+        .map_err(|_| "restore player")?;
     let third = next(&mut ui, first, true)?;
     assert_eq!(
         source(ui.screen()).ok_or("third audio")?["playing"].as_bool(),
@@ -138,12 +160,20 @@ fn unsupported_entry_only_switches_to_video_after_explicit_play() -> Result<(), 
     assert_eq!(state["playing"].as_bool(), Some(false));
     report(&mut ui, third, 0, false)?;
     key(&mut ui, "menu")?;
-    key(&mut ui, "down")?;
-    assert!(
+    ui.wait_for("id:more-audio-only")
+        .map_err(|_| "audio menu")?;
+    let audio_focused = |ui: &Headless| {
         ui.screen()
             .accessibility_state("id:more-audio-only")
             .is_ok_and(|s| s.selected)
-    );
+    };
+    for _ in 0..4 {
+        if audio_focused(&ui) {
+            break;
+        }
+        key(&mut ui, "down")?;
+    }
+    assert!(audio_focused(&ui));
     key(&mut ui, "ok")?;
     let listening = next(&mut ui, video, true)?;
     assert_eq!(

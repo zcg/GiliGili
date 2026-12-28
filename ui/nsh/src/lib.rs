@@ -52,6 +52,10 @@ struct Platform {
     smallest_width_dp: Option<f32>,
     #[serde(default)]
     report_home: bool,
+    #[cfg(feature = "screenshots")]
+    screenshot_route: Option<String>,
+    #[cfg(feature = "screenshots")]
+    screenshot_signed_in: Option<bool>,
     #[serde(default)]
     offline: bool,
     #[serde(default)]
@@ -125,6 +129,8 @@ impl OrientationMode {
 struct Shell {
     client: Stored<Client>,
     initial_page: Stored<Option<&'static str>>,
+    #[cfg(feature = "screenshots")]
+    screenshot_route: Stored<Option<String>>,
     offline: bool,
     background_download: bool,
     online_audio: bool,
@@ -216,6 +222,10 @@ impl Shell {
         self.family != UiFamily::Phone
     }
 
+    fn supports_shortcuts(self) -> bool {
+        self.family != UiFamily::Phone && !self.tv
+    }
+
     fn supports_playback_wheel(self) -> bool {
         self.family != UiFamily::Phone
     }
@@ -232,7 +242,7 @@ impl Shell {
     }
 
     fn on_shortcut(self, handler: impl Fn(&str) + 'static) {
-        if !self.supports_keyboard_navigation() {
+        if !self.supports_shortcuts() {
             return;
         }
         on_host_event("giligili.shortcut", move |event| {
@@ -542,7 +552,14 @@ async fn bootstrap(params: Value) -> Result<(Client, Platform), String> {
     let client = Client::open(launch.files, launch.cache, offline)
         .await
         .map_err(|e| describe(&e))?;
-    Ok((client, launch.platform))
+    let platform = launch.platform;
+    #[cfg(feature = "screenshots")]
+    let platform = {
+        let mut platform = platform;
+        features::feed::screenshots::check_account(&client, &mut platform).await;
+        platform
+    };
+    Ok((client, platform))
 }
 
 pub fn suspend_background_downloads() {
@@ -678,6 +695,10 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
                     device_kind: _,
                     smallest_width_dp,
                     report_home,
+                    #[cfg(feature = "screenshots")]
+                    screenshot_route,
+                    #[cfg(feature = "screenshots")]
+                        screenshot_signed_in: _,
                     secure_storage,
                     offline,
                     background_download,
@@ -774,6 +795,8 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
                 let shell = Shell {
                     owner: Owner::current(),
                     initial_page: stored(report_home.then_some("load")),
+                    #[cfg(feature = "screenshots")]
+                    screenshot_route: stored(screenshot_route),
                     preferences,
                     sidebars,
                     sleep: sleep_timer::Clock::new(),

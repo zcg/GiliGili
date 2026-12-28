@@ -10,6 +10,8 @@ use gpui_kit::{
         Disableable, Sizable,
         button::{Button, ButtonVariants},
         menu::{DropdownMenu, PopupMenuItem},
+        tab::Tab,
+        tooltip::{ManagedTooltipExt, Tooltip},
     },
     div,
     prelude::*,
@@ -17,7 +19,7 @@ use gpui_kit::{
 };
 
 use ui_core::services::CurrentSettings;
-use ui_core::watch_sync::{self, Status};
+use ui_core::watch_sync;
 
 use ui_kit::{
     gallery::{CardMenu, CardRemoval, VideoCardMenu, VideoCreator},
@@ -25,17 +27,20 @@ use ui_kit::{
         self, AuthGateEmptyState,
         browse::{CONTROL_HEIGHT, FilterBar},
         page::*,
-        settings::settings_switch,
     },
 };
 
-use super::{Append, Contents, HistoryFilter, LibraryEvent, LibraryList, LibraryView, actions::Change};
+use super::{
+    Append, Contents, HistorySource, LibraryEvent, LibraryList, LibraryView, SelectionPreset,
+    actions::Change,
+};
 
 #[derive(Default)]
 pub(super) struct HistoryGroups {
     day: Option<chrono::NaiveDate>,
     indexed: usize,
     groups: [Vec<usize>; 4],
+    rows: [ui::grid::VideoRows; 4],
 }
 
 fn entry_title(item: &ListItem) -> std::borrow::Cow<'_, str> {
@@ -71,7 +76,16 @@ impl LibraryView {
     fn filters(&self, cx: &Context<Self>) -> FilterBar {
         let row = FilterBar::wrapping();
         match self.list {
-            LibraryList::History => row.filter(self.history_filter(cx)),
+            LibraryList::History => {
+                let row = row.filter(self.history_source(cx));
+                if self.history_filter.source == HistorySource::Local
+                    || (self.history_categories.is_empty() && self.history_filter.category.is_none())
+                {
+                    row
+                } else {
+                    row.filter(self.history_filter(cx))
+                }
+            }
             LibraryList::WatchLater => {
                 let filters = [WatchLaterFilter::All, WatchLaterFilter::Unfinished];
                 let filter = segmented_filter("watch-later-filter")
@@ -119,29 +133,63 @@ impl LibraryView {
         }
     }
 
+    fn history_source(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let view = cx.weak_entity();
+        let current = self.history_filter.source;
+        let options = [
+            (HistorySource::All, "全部"),
+            (HistorySource::Local, "本机"),
+            (HistorySource::Cloud, "云端"),
+        ];
+        let title = match current {
+            HistorySource::All => "观看记录",
+            HistorySource::Local => "观看记录 · 本机",
+            HistorySource::Cloud => "观看记录 · 云端",
+        };
+        Button::new("history-source")
+            .ghost()
+            .compact()
+            .h(CONTROL_HEIGHT)
+            .accessibility_label(title)
+            .tooltip("切换记录来源")
+            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(title))
+            .dropdown_caret(true)
+            .disabled(self.actions.working())
+            .dropdown_menu_with_anchor(gpui_kit::Anchor::TopLeft, move |menu, _, _| {
+                options.into_iter().fold(menu, |menu, (source, label)| {
+                    menu.item(
+                        menu_item(&view, label, false, move |view, _, cx| {
+                            if !view.actions.working() && view.history_filter.source != source {
+                                view.history_filter.source = source;
+                                if source == HistorySource::Local {
+                                    view.history_filter.category = None;
+                                }
+                                view.submit(cx);
+                            }
+                        })
+                        .checked(current == source),
+                    )
+                })
+            })
+    }
+
     fn history_filter(&self, cx: &Context<Self>) -> gpui_kit::AnyElement {
-        let mut categories = [HistoryFilter::Local, HistoryFilter::Cloud(None)]
-            .into_iter()
-            .chain(
-                self.history_categories
-                    .iter()
-                    .cloned()
-                    .map(|category| HistoryFilter::Cloud(Some(category))),
-            )
+        let mut categories = std::iter::once(None)
+            .chain(self.history_categories.iter().cloned().map(Some))
             .collect::<Vec<_>>();
         let selected = categories
             .iter()
-            .position(|filter| *filter == self.history_filter)
+            .position(|category| category == &self.history_filter.category)
             .unwrap_or_else(|| {
-                categories.push(self.history_filter.clone());
+                categories.push(self.history_filter.category.clone());
                 categories.len() - 1
             });
         let labels = categories
             .iter()
-            .map(|category| match category {
-                HistoryFilter::Local => "本机".to_owned(),
-                HistoryFilter::Cloud(None) => "云端全部".to_owned(),
-                HistoryFilter::Cloud(Some(category)) => category.name.clone(),
+            .map(|category| {
+                category
+                    .as_ref()
+                    .map_or_else(|| "全部".to_owned(), |category| category.name.clone())
             })
             .collect::<Vec<_>>();
         let available =
@@ -156,8 +204,8 @@ impl LibraryView {
                 .children(labels)
                 .selected_index(selected)
                 .on_click(cx.listener(move |view, &index: &usize, _, cx| {
-                    if !view.actions.working() && view.history_filter != categories[index] {
-                        view.history_filter = categories[index].clone();
+                    if !view.actions.working() && view.history_filter.category != categories[index] {
+                        view.history_filter.category = categories[index].clone();
                         view.submit(cx);
                     }
                 }))
@@ -178,8 +226,10 @@ impl LibraryView {
                             let category = category.clone();
                             menu.item(
                                 menu_item(&view, label.clone(), false, move |view, _, cx| {
-                                    if !view.actions.working() && view.history_filter != category {
-                                        view.history_filter = category.clone();
+                                    if !view.actions.working()
+                                        && view.history_filter.category != category
+                                    {
+                                        view.history_filter.category = category.clone();
                                         view.submit(cx);
                                     }
                                 })
@@ -192,145 +242,150 @@ impl LibraryView {
         }
     }
 
-    fn menu(&self, cx: &Context<Self>) -> impl IntoElement {
-        let view = cx.weak_entity();
-        let list = self.list;
-        let has_completed = self.entries().is_some_and(|entries| entries.has_completed);
-        let local = self.local_history().is_some();
-        let recording = self
-            .account
-            .as_ref()
-            .and_then(|account| watch_sync::history_paused(account.uid, cx));
-        let (recording, retry_status) = match recording {
-            Some(Ok(paused)) => (Ok(paused), false),
-            Some(Err(_)) => (Err("重试查询记录状态"), true),
-            None => (Err("正在查询记录状态…"), false),
-        };
-        more_button("library-more")
-            .h(CONTROL_HEIGHT)
-            .disabled(self.actions.working() || self.entries().is_none())
-            .dropdown_menu_with_anchor(gpui_kit::Anchor::TopCenter, move |menu, _, _| match list {
-                LibraryList::History => {
-                    let recording = match recording {
-                        Ok(paused) => menu_item(
-                            &view,
-                            if paused {
-                                "恢复观看记录"
-                            } else {
-                                "暂停观看记录"
-                            },
-                            false,
-                            move |view, window, cx| {
-                                view.change(Change::PauseHistory(!paused), window, cx)
-                            },
-                        ),
-                        Err(label) => menu_item(&view, label, !retry_status, |view, _, cx| {
-                            view.refresh_history_status(cx)
-                        }),
-                    };
-                    menu.when(!local, |menu| menu.item(recording).separator())
-                        .item(menu_item(
-                            &view,
-                            "删除已加载的已看完记录",
-                            !has_completed,
-                            |view, window, cx| view.delete_completed(window, cx),
-                        ))
-                        .item(
-                            menu_item(
-                                &view,
-                                if local {
-                                    "清空本机记录"
-                                } else {
-                                    "清空云端记录"
-                                },
-                                false,
-                                |view, window, cx| view.change(Change::ClearHistory, window, cx),
-                            )
-                            .danger(),
-                        )
-                }
-                LibraryList::WatchLater => [
-                    (WatchLaterCleanup::Invalid, "清空失效视频"),
-                    (WatchLaterCleanup::Completed, "清空已看完视频"),
-                    (WatchLaterCleanup::All, "清空全部"),
-                ]
-                .into_iter()
-                .fold(menu, |menu, (cleanup, label)| {
-                    menu.item(
-                        menu_item(&view, label, false, move |view, window, cx| {
-                            view.change(Change::ClearLater(cleanup), window, cx)
-                        })
-                        .when(matches!(cleanup, WatchLaterCleanup::All), PopupMenuItem::danger),
-                    )
-                }),
-            })
-    }
-
-    fn watch_sync_control(&self, cx: &Context<Self>) -> Div {
-        let status = watch_sync::status(cx);
-        let disabled = matches!(status, Status::Incognito);
-        let label = match status {
-            Status::Incognito => "无痕模式 · 不同步进度".into(),
-            Status::Off => "进度同步已关闭".into(),
-            Status::Checking => "正在查询云端记录状态…".into(),
-            Status::SignIn => "进度同步需要登录观看记录账号".into(),
-            Status::Paused => "云端观看记录已暂停".into(),
-            Status::On => "进度同步已开启".into(),
-            Status::ShadowFailed(error) => format!("无法查询云端记录状态。{error}"),
-            Status::ReportFailed(error) => format!("未能确认进度同步。{error}"),
-        };
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_1()
-            .child(
+    fn recording_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let uid = self.account.as_ref()?.uid;
+        match watch_sync::history_paused(uid, cx)? {
+            Ok(true) => Some(
                 div()
-                    .text_xs()
-                    .font_weight(FontWeight::NORMAL)
-                    .text_color(rgb(self.palette.muted))
-                    .child("同步进度"),
-            )
-            .child(
-                settings_switch(
-                    "library-watch-sync",
-                    format!("同步进度：{label}"),
-                    cx.global::<ui_core::services::CurrentSettings>().0.watch_sync_enabled(),
-                    cx,
-                )
-                .disabled(disabled)
-                .tooltip(label)
-                .on_change(cx.listener(|_, enabled, _, cx| {
-                    cx.emit(LibraryEvent::WatchSync(*enabled));
-                })),
-            )
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(ui::caption(self.palette).child("B 站观看记录已暂停"))
+                    .child(
+                        Button::new("resume-history")
+                            .small()
+                            .ghost()
+                            .label("恢复记录")
+                            .disabled(
+                                self.actions.working() || watch_sync::global(cx).read(cx).mutating(),
+                            )
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.resume_recording(window, cx)),
+                            ),
+                    )
+                    .into_any_element(),
+            ),
+            Err(error) => Some(
+                Button::new("retry-history")
+                    .small()
+                    .ghost()
+                    .label("查询记录状态失败，重试")
+                    .tooltip(error.to_string())
+                    .on_click(|_, _, cx| watch_sync::refresh(true, cx))
+                    .into_any_element(),
+            ),
+            Ok(false) => watch_sync::report_error(cx).map(|error| {
+                let message = error.to_string();
+                ui::caption(self.palette)
+                    .child("进度同步失败")
+                    .id("history-sync-error")
+                    .managed_tooltip(move |window, cx| Tooltip::new(message.clone()).build(window, cx))
+                    .into_any_element()
+            }),
+        }
     }
 
     fn selection_bar(&self, cx: &Context<Self>) -> Option<BatchBar> {
         let selection = self.selection.as_ref()?;
-        let selectable = self.entries().map_or(0, |entries| entries.keys.len());
-        let has_entries = selectable > 0;
-        let all = has_entries && selection.len() == selectable;
-        let busy = self.actions.working() || self.entries().is_none();
-        let disabled = busy || selection.is_empty();
-        let select_all = SelectionMark::from_selection(all, !selection.is_empty())
-            .checkbox("select-loaded-library", "全选已加载")
-            .disabled(busy || !has_entries)
-            .on_click(cx.listener(|view, _, _, cx| view.select_loaded(cx)));
+        let entries = self.entries();
+        let count = selection.keys.len();
+        let selectable = entries.map_or(0, |entries| entries.keys.len());
+        let busy = self.actions.working() || entries.is_none();
+        let disabled = busy || count == 0;
+        let selector = match self.list {
+            LibraryList::History => {
+                let presets = [(SelectionPreset::All, "全部"), (SelectionPreset::Completed, "已看完")];
+                let active = entries.and_then(|entries| selection.active(entries));
+                let selected = presets.iter().position(|(preset, _)| Some(*preset) == active);
+                let segments = segmented_filter("history-selection")
+                    .h(CONTROL_HEIGHT)
+                    .children(presets.map(|(preset, label)| {
+                        let len = entries.map_or(0, |entries| preset.keys(entries).len());
+                        let hint = match preset {
+                            SelectionPreset::All => format!("全选已加载的 {len} 条记录"),
+                            SelectionPreset::Completed => format!("选择已加载的 {len} 条已看完记录"),
+                        };
+                        Tab::new().label(label).aria_label(hint).disabled(busy || len == 0)
+                    }))
+                    .when_some(selected, |tabs, index| tabs.selected_index(index))
+                    .on_click(cx.listener(move |view, &index: &usize, _, cx| {
+                        view.toggle_selection(presets[index].0, cx)
+                    }));
+                div()
+                    .id("history-selection-controls")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_sm().text_color(rgb(self.palette.muted)).child("选择"))
+                    .child(segments)
+                    .managed_tooltip(|window, cx| {
+                        Tooltip::new("仅选择已加载的记录，再次点击可取消选择").build(window, cx)
+                    })
+                    .into_any_element()
+            }
+            LibraryList::WatchLater => {
+                SelectionMark::from_selection(count > 0 && count == selectable, count > 0)
+                    .select_loaded("select-loaded-library", selectable)
+                    .disabled(busy || selectable == 0)
+                    .on_click(
+                        cx.listener(|view, _, _, cx| view.toggle_selection(SelectionPreset::All, cx)),
+                    )
+                    .into_any_element()
+            }
+        };
         let done = batch_done("finish-library-selection")
             .disabled(self.actions.working())
-            .on_click(cx.listener(|view, _, _, cx| view.set_selection_mode(false, cx)));
-        let bar = BatchBar::new(self.palette, select_all, selection.len(), done).remove(
-            batch_remove("delete-selected-library", "删除", self.palette, cx)
-                .disabled(disabled)
-                .on_click(cx.listener(|view, _, window, cx| view.delete_selected(window, cx))),
-        );
-        Some(if matches!(self.list, LibraryList::WatchLater) {
-            bar.action(self.transfer_action(WatchLaterTransfer::Copy, disabled, cx))
-                .action(self.transfer_action(WatchLaterTransfer::Move, disabled, cx))
-        } else {
-            bar
-        })
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.dismiss_management(cx);
+            }));
+        let mut bar = BatchBar::new(self.palette, selector, count, done);
+        if count > 0 {
+            bar = bar.remove(
+                batch_remove("delete-selected-library", "删除", self.palette, cx)
+                    .disabled(disabled)
+                    .on_click(cx.listener(|view, _, window, cx| view.delete_selected(window, cx))),
+            );
+        }
+        let bar = match self.list {
+            LibraryList::WatchLater if count == 0 => [
+                ("clean-invalid", "清除失效", WatchLaterCleanup::Invalid),
+                ("clean-completed", "清除已看完", WatchLaterCleanup::Completed),
+                ("clear-later", "清空列表", WatchLaterCleanup::All),
+            ]
+            .into_iter()
+            .fold(bar, |bar, (id, label, cleanup)| {
+                let button = if matches!(cleanup, WatchLaterCleanup::All) {
+                    batch_remove(id, label, self.palette, cx)
+                } else {
+                    Button::new(id).small().ghost().label(label)
+                };
+                bar.action(button.disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
+                    view.change(Change::ClearLater(cleanup), window, cx)
+                })))
+            }),
+            LibraryList::WatchLater => bar
+                .action(self.transfer_action(WatchLaterTransfer::Copy, disabled, cx))
+                .action(self.transfer_action(WatchLaterTransfer::Move, disabled, cx)),
+            LibraryList::History => {
+                if count == 0 && !self.combined_history() && entries.is_some() {
+                    let label = if self.local_history().is_some() {
+                        "清空本机记录"
+                    } else {
+                        "清空云端记录"
+                    };
+                    bar.remove(
+                        batch_remove("clear-history", label, self.palette, cx)
+                            .disabled(busy)
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.change(Change::ClearHistory, window, cx)
+                            })),
+                    )
+                } else {
+                    bar
+                }
+            }
+        };
+        Some(bar)
     }
 
     fn transfer_action(
@@ -389,21 +444,7 @@ impl LibraryView {
         let entries = self.entries();
         let items = entries.map_or(&[][..], |entries| &entries.items[..]);
         let settings = &cx.global::<CurrentSettings>().0;
-        let loading = matches!(
-            self.contents,
-            super::ContentsState::Idle | super::ContentsState::Loading { .. }
-        );
         let rail = MediaRail::preview(self.width, settings, &self.scroll, items.len());
-        let actions = div().when(!history && (loading || !items.is_empty()), |actions| {
-            actions.child(list_playback_button(
-                "watch-later-playback",
-                !loading && !self.actions.working(),
-                "播放全部稍后再看",
-                self.palette,
-                cx,
-                Self::play_list,
-            ))
-        });
         let can_load = !self.contents.is_revalidating() && !self.actions.working();
         let prefetch = entries.is_some_and(|entries| entries.prefetch());
         let next = entries.map(|entries| &entries.next);
@@ -412,16 +453,22 @@ impl LibraryView {
             Some(Append::Ready(_)) if !prefetch => Some("继续加载"),
             _ => None,
         };
-        let actions = actions.when_some(load_label, |row, label| {
-            row.child(
-                Button::new("more-preview")
-                    .small()
-                    .ghost()
-                    .disabled(!can_load)
-                    .label(label)
-                    .on_click(cx.listener(|view, _, _, cx| view.retry_append(cx))),
+        let actions = div()
+            .children(
+                entries
+                    .and_then(|entries| entries.unavailable)
+                    .map(|message| ui::caption(self.palette).child(message)),
             )
-        });
+            .when_some(load_label, |row, label| {
+                row.child(
+                    Button::new("more-preview")
+                        .small()
+                        .ghost()
+                        .disabled(!can_load)
+                        .label(label)
+                        .on_click(cx.listener(|view, _, _, cx| view.retry_append(cx))),
+                )
+            });
         let more = Button::new("view-all")
             .label("查看全部")
             .on_click(cx.listener(|_, _, _, cx| cx.emit(LibraryEvent::ViewAll)));
@@ -505,7 +552,7 @@ impl LibraryView {
         }))
     }
 
-    fn body(&self, width: f32, cx: &Context<Self>) -> Div {
+    fn body(&self, width: f32, window: &Window, cx: &Context<Self>) -> Div {
         let icon = match self.list {
             LibraryList::History => IconName::ListVideo,
             LibraryList::WatchLater => IconName::Clock,
@@ -550,18 +597,23 @@ impl LibraryView {
             }
             super::ContentsState::Ready { contents: Contents::Entries(entries), .. } => {
                 let settings = &cx.global::<CurrentSettings>().0;
-                let scale = settings.scale();
-                let metrics = ui::MediaRow::new(width / scale, scale);
                 let later = matches!(self.list, LibraryList::WatchLater);
-                let (grid, height) = self.layout.row_grid_with_metadata(width, settings, later);
+                let grid = ui::grid::VideoGrid::new(
+                    self.layout.row_grid(width, settings),
+                    self.layout,
+                    self.palette,
+                    window,
+                );
                 if later {
-                    return div().child(grid.items(
+                    return div().child(entries.later_rows.items(
+                        grid,
                         entries.items.len(),
-                        height,
+                        |index| entry_title(&entries.items[index]),
+                        window,
                         cx,
                         move |view, index, cx| {
                             let item = view.entries()?.items.get(index)?;
-                            Some(view.entry(index, item, metrics, None, cx).into_any_element())
+                            Some(view.entry(index, item, grid, None, cx).into_any_element())
                         },
                     ));
                 }
@@ -587,16 +639,18 @@ impl LibraryView {
                                         .text_color(rgb(self.palette.muted))
                                         .child(labels[group]),
                                 )
-                                .child(grid.items(
+                                .child(history.rows[group].items(
+                                    grid,
                                     indices.len(),
-                                    height,
+                                    |position| entry_title(&entries.items[indices[position]]),
+                                    window,
                                     cx,
                                     move |view, position, cx| {
                                         let entries = view.entries()?;
                                         let index = *entries.history.groups[group].get(position)?;
                                         let item = entries.items.get(index)?;
                                         Some(
-                                            view.entry(index, item, metrics, Some(group), cx)
+                                            view.entry(index, item, grid, Some(group), cx)
                                                 .into_any_element(),
                                         )
                                     },
@@ -611,7 +665,7 @@ impl LibraryView {
         &self,
         index: usize,
         item: &ListItem,
-        metrics: ui::MediaRow,
+        video: ui::grid::VideoGrid,
         group: Option<usize>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -628,8 +682,9 @@ impl LibraryView {
             thumbnail(image, item.duration, item.progress, self.palette)
         };
         let (menu, actions) = self.entry_controls(item, cx);
-        let row = VideoRow::new(("library-entry", index), self.layout, metrics, self.palette)
-            .compact(history || !grid)
+        let row = video
+            .row(("library-entry", index))
+            .compact(true)
             .menu(menu)
             .actions(actions.map(|actions| {
                 if grid {
@@ -639,7 +694,9 @@ impl LibraryView {
                 }
             }));
         let mut subtitle = item.subtitle.clone();
-        if !grid && let Some(progress) = &progress {
+        if (!grid || !history)
+            && let Some(progress) = &progress
+        {
             if !subtitle.is_empty() {
                 subtitle.push_str(" · ");
             }
@@ -655,13 +712,13 @@ impl LibraryView {
         let selection = self.selection.as_ref().zip(item.key.clone()).map(|(selection, key)| {
             RowSelection::new(
                 format!("选择 {title}"),
-                selection.contains(&key),
+                selection.keys.contains(&key),
                 self.actions.working(),
                 cx.listener(move |view, &checked: &bool, _, cx| view.set_selected(&key, checked, cx)),
             )
         });
         let metadata = if history && grid { None } else { viewed };
-        row.metadata(metadata.into_iter().chain(progress.filter(|_| !history && grid)))
+        row.metadata(metadata)
             .selection(selection)
             .render(content)
             .when(!grid, |row| {
@@ -707,13 +764,9 @@ impl LibraryView {
     fn entry_link(&self, content: Stateful<Div>, item: &ListItem, cx: &Context<Self>) -> Stateful<Div> {
         let accent = rgb(self.palette.accent);
         let hover = self.palette.hover_fill();
-        let action = item.target.clone().map(|target| LibraryEvent::Open {
-            target,
-            progress: item.progress,
-            play_now: false,
-        });
-        let busy = self.actions.working();
-        content.when_some(action.filter(|_| !busy), |content, action| {
+        let progress = item.progress;
+        let target = item.target.as_ref().filter(|_| !self.actions.working());
+        content.when_some(target.cloned(), |content, target| {
             content
                 .role(Role::Link)
                 .aria_label(entry_title(item).into_owned())
@@ -723,13 +776,12 @@ impl LibraryView {
                 .hover(move |content| content.text_color(accent))
                 .focus_visible(move |content| content.bg(hover).text_color(accent))
                 .on_click(cx.listener(move |view, event, window, cx| {
-                    if let LibraryEvent::Open { target, .. } = &action
-                        && view.selection.is_none()
-                        && ui_kit::gallery::WindowOpener::click_target(target, event, window, cx)
+                    if view.selection.is_none()
+                        && ui_kit::gallery::WindowOpener::click_target(&target, event, window, cx)
                     {
                         return;
                     }
-                    view.open_item(action.clone(), cx)
+                    view.open_item(&target, progress, false, cx)
                 }))
         })
     }
@@ -744,17 +796,9 @@ impl LibraryView {
         )?;
         let target = target.clone();
         let progress = item.progress;
-        let video =
-            video
-                .metrics(item.duration, None, None)
-                .on_play(cx.listener(move |view, _, _, cx| {
-                    if !view.actions.working() {
-                        view.open_item(
-                            LibraryEvent::Open { target: target.clone(), progress, play_now: true },
-                            cx,
-                        );
-                    }
-                }));
+        let video = video
+            .metrics(item.duration, None, None)
+            .on_play(cx.listener(move |view, _, _, cx| view.open_item(&target, progress, true, cx)));
         Some(match self.list {
             LibraryList::WatchLater => video.in_watch_later(),
             LibraryList::History => video,
@@ -767,11 +811,15 @@ impl LibraryView {
             ListKey::History(key) => ("删除此条观看记录", Change::RemoveHistory(vec![key])),
         };
         let revision = self.account_revision;
+        let source = self.history_filter.clone();
         Some(CardRemoval::new(
             label,
             self.actions.working(),
             cx.listener(move |view, _, window, cx| {
-                if view.selection.is_none() && view.account_revision == revision {
+                if view.selection.is_none()
+                    && view.account_revision == revision
+                    && view.history_filter == source
+                {
                     view.change(change.clone(), window, cx);
                 }
             }),
@@ -779,7 +827,18 @@ impl LibraryView {
     }
 
     fn append_status(&self, cx: &Context<Self>) -> Option<Div> {
-        match &self.entries()?.next {
+        let entries = self.entries()?;
+        match &entries.next {
+            Append::Ready(_) if !entries.prefetch() => Some(
+                div().flex().justify_center().child(
+                    Button::new("more-library")
+                        .small()
+                        .ghost()
+                        .label("继续加载")
+                        .disabled(self.actions.working())
+                        .on_click(cx.listener(|view, _, _, cx| view.retry_append(cx))),
+                ),
+            ),
             Append::Loading { .. } => Some(ui::append_loading(cx)),
             Append::Failed { error, .. } => Some(
                 div()
@@ -839,19 +898,40 @@ impl Render for LibraryView {
         let body_width = self
             .content_width
             .unwrap_or_else(|| library_body_width(self.width, window));
-        let body = self.body(body_width, cx);
+        let body = self.body(body_width, window, cx);
         let history = matches!(self.list, LibraryList::History);
         if !history
             && matches!(self.contents, super::ContentsState::Ready { contents: Contents::Guest, .. })
         {
-            return body;
+            let header = LibraryToolbar::default().with_title(self.list.label(), self.palette, None);
+            return PageLayout::library(&self.scroll, header, div().id("library-items").child(body))
+                .content_width(self.content_width.map(px))
+                .render();
         }
         let mut toolbar = LibraryToolbar {
-            search: Some(library_search(&self.search, cx).disabled(busy)),
+            search: (has_items || !self.keyword.is_empty() || !self.search.read(cx).value().is_empty())
+                .then(|| library_search(&self.search, cx).disabled(busy)),
             ..LibraryToolbar::default()
         };
         if self.account.is_some() {
             toolbar.filters = Some(self.filters(cx).into_any_element());
+        } else if self.local_history().is_some() {
+            toolbar.filters = Some(ui::caption(self.palette).child("仅本机保存").into_any_element());
+            if self.selection.is_none() {
+                toolbar.primary.push(
+                    Button::new("history-accounts")
+                        .small()
+                        .ghost()
+                        .label("账号设置")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(LibraryEvent::ManageAccounts)))
+                        .into_any_element(),
+                );
+            }
+        }
+        if history && self.selection.is_none() {
+            toolbar.primary.extend(self.recording_notice(cx));
+        }
+        if has_items && self.selection.is_none() {
             toolbar.view = Some(
                 self.layout
                     .switch("library-view", self.palette, cx, |view, layout, cx| {
@@ -864,12 +944,11 @@ impl Render for LibraryView {
                     })
                     .into_any_element(),
             );
-            let selecting = self.selection.is_some();
             if matches!(self.list, LibraryList::WatchLater) {
                 toolbar.primary.push(
                     list_playback_button(
                         "watch-later-playback",
-                        !busy && has_items && !selecting,
+                        !busy,
                         "播放当前稍后再看列表",
                         self.palette,
                         cx,
@@ -879,75 +958,36 @@ impl Render for LibraryView {
                 );
             }
             toolbar.batch = Some(
-                batch_button("library-selection-mode", selecting, self.palette, cx)
-                    .disabled(busy || (!has_items && !selecting))
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.set_selection_mode(view.selection.is_none(), cx)
-                    })),
-            );
-            toolbar.more = Some(self.menu(cx).into_any_element());
-        }
-        if self.local_history() == Some(app_core::accounts::Identity::Guest) {
-            toolbar.filters = Some(div().text_sm().child("仅本机保存").into_any_element());
-            let view = cx.weak_entity();
-            toolbar.primary.push(
-                Button::new("history-login")
-                    .ghost()
-                    .label("切换同步账号")
-                    .dropdown_menu_with_anchor(gpui_kit::Anchor::TopCenter, move |mut menu, _, cx| {
-                        use app_core::accounts::{Purpose, Identity};
-                        use ui_core::accounts::AccountChanges;
-                        if let Ok(accounts) =
-                            ui_core::services::application(cx).accounts().and_then(|s| s.accounts())
-                        {
-                            for account in accounts {
-                                menu = menu.item(menu_item(
-                                    &view,
-                                    account.name,
-                                    false,
-                                    move |_, window, cx| {
-                                        if let Err(error) = ui_core::services::application(cx)
-                                            .accounts()
-                                            .and_then(|store| {
-                                                AccountChanges::switch(
-                                                    store.as_ref(),
-                                                    Some(Purpose::History),
-                                                    Identity::Saved(account.mid),
-                                                    cx,
-                                                )
-                                            })
-                                        {
-                                            use gpui_kit::component::WindowExt;
-                                            window.push_notification(error, cx);
-                                        }
-                                    },
-                                ));
-                            }
-                        }
-                        menu.item(menu_item(&view, "登录其他账号", false, |_, window, cx| {
-                            ui_account::open_guest_login(Purpose::History, window, cx)
-                        }))
-                    })
-                    .into_any_element(),
-            );
-            toolbar.primary.push(
-                Button::new("clear-local")
-                    .ghost()
-                    .label("清空")
+                manage_button("library-selection-mode")
                     .disabled(busy)
-                    .on_click(
-                        cx.listener(|view, _, window, cx| view.change(Change::ClearHistory, window, cx)),
-                    )
-                    .into_any_element(),
+                    .on_click(cx.listener(|view, _, _, cx| view.set_selection_mode(true, cx))),
             );
-        } else if history {
-            toolbar.primary.push(self.watch_sync_control(cx).into_any_element());
         }
-        let header = toolbar.without_title(self.palette, self.selection_bar(cx));
-        let can_append = !busy
-            && self
-                .entries()
-                .is_some_and(|entries| matches!(entries.next, Append::Ready(_)));
+        let header = if history && self.account.is_some() {
+            toolbar.without_title(self.palette, self.selection_bar(cx))
+        } else {
+            toolbar.with_title(self.list.label(), self.palette, self.selection_bar(cx))
+        };
+        let notice = self.entries().and_then(|entries| entries.unavailable).or_else(|| {
+            (self.combined_history() && self.contents.preview_failed())
+                .then_some("刷新失败，显示上次的记录")
+        });
+        let header = header.children(notice.map(|message| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(ui::caption(self.palette).child(message))
+                .child(
+                    Button::new("retry-history-source")
+                        .small()
+                        .ghost()
+                        .label("重试")
+                        .disabled(busy || self.refreshing())
+                        .on_click(cx.listener(|view, _, _, cx| view.refresh(cx))),
+                )
+        }));
+        let can_append = !busy && self.entries().is_some_and(|entries| entries.prefetch());
         let on_bottom = cx.weak_entity();
         let threshold = window.rem_size() * 3.;
         let list = div()

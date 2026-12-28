@@ -9,13 +9,11 @@ enum Item {
     WatchLaterAll,
     WatchLaterBatch,
     WatchLaterDone,
-    CloudHistoryPausedBadge,
     CloudHistoryTogglePause,
     CloudHistoryManage,
     CloudHistoryClear,
-    CloudHistoryAll,
-    CloudHistoryDeleteSelected,
-    CloudHistoryDone,
+    HistoryMenu(Mode, String),
+    HistoryMore,
     Queue,
     Layout,
     Account,
@@ -28,8 +26,93 @@ pub(in crate::features::feed) fn swipe_target(
     swipe: Swipe,
     current: usize,
     secure: bool,
+    tv: bool,
 ) -> Option<usize> {
-    swipe.index(&SECTIONS[..if secure { 3 } else { 1 }], current)
+    let len = if !secure {
+        1
+    } else if tv {
+        3
+    } else {
+        2
+    };
+    swipe.index(&SECTIONS[..len], current)
+}
+
+fn history_items(b: Browser, route: &Browse, has_items: bool) -> Vec<Item> {
+    let mut rows = Vec::new();
+    let ctx = b.shell.policy();
+    let source = HistorySource::current(route);
+    if b.history_account() || source != HistorySource::Local {
+        rows.push(Item::HistoryMenu(
+            Mode::HistorySource,
+            format!("来源 · {}", source.label()),
+        ));
+    }
+    let width = ctx.workspace_width() - 2. * ctx.grid_margin();
+    if let Browse::Library(
+        Query::History {
+            merged,
+            category,
+            keyword,
+        },
+        _,
+    ) = route
+    {
+        let categories = history_categories(b, *category);
+        if categories.len() > 1 {
+            let needed = categories
+                .iter()
+                .map(|filter| 24. + 14. * filter.label().chars().count() as f32)
+                .sum::<f32>();
+            let reserved = if ctx.is_tablet() { 640. } else { 280. };
+            if width < needed + reserved {
+                rows.push(Item::HistoryMenu(
+                    Mode::HistoryCategory,
+                    format!("分类 · {}", category.label()),
+                ));
+            } else {
+                for (i, filter) in categories.into_iter().enumerate() {
+                    rows.push(Item::Visit(
+                        format!("cloud-history-cat-{i}"),
+                        filter.label(),
+                        *category == filter,
+                        Browse::Library(
+                            Query::History {
+                                merged: *merged,
+                                category: filter,
+                                keyword: keyword.clone(),
+                            },
+                            String::new(),
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    if ctx.is_tablet() && has_items {
+        rows.push(Item::Layout);
+    }
+    if b.shell.secure_storage {
+        if cloud_history(route) {
+            let compact = ctx.is_phone() || width < 680.;
+            if ctx.is_tablet() && has_items && b.cloud_history.can_manage(b) {
+                rows.push(Item::CloudHistoryManage);
+            }
+            if compact {
+                rows.push(Item::HistoryMore);
+            } else {
+                rows.push(Item::CloudHistoryTogglePause);
+                if source == HistorySource::Cloud && has_items && b.cloud_history.can_manage(b) {
+                    rows.push(Item::CloudHistoryClear);
+                }
+            }
+        }
+        rows.push(Item::Account);
+    }
+    if ctx.is_tablet() && matches!(route, Browse::History(s) if s.is_empty()) && has_items {
+        rows.push(Item::Clear);
+    }
+    rows
 }
 
 fn items(b: Browser, route: &Browse, queue: bool) -> Vec<Item> {
@@ -40,12 +123,8 @@ fn items(b: Browser, route: &Browse, queue: bool) -> Vec<Item> {
             Item::WatchLaterDone,
         ];
     }
-    if cloud_history(route) && b.cloud_history.selecting.get() {
-        return vec![
-            Item::CloudHistoryAll,
-            Item::CloudHistoryDeleteSelected,
-            Item::CloudHistoryDone,
-        ];
+    if !b.shell.tv && history(route) {
+        return history_items(b, route, queue);
     }
     let mut rows = vec![];
     let tv = b.shell.policy_untracked().is_tv();
@@ -133,14 +212,14 @@ fn items(b: Browser, route: &Browse, queue: bool) -> Vec<Item> {
         }
         _ => {
             for i in SECTIONS {
-                if i >= sections(b.shell.secure_storage) {
+                if i >= sections(b.shell.secure_storage) || (!tv && i == 3) {
                     continue;
                 }
                 let active =
                     controls(route, b.shell.secure_storage).is_some_and(|(active, _)| active == i);
                 rows.push(Item::Visit(
                     format!("library-section-{i}"),
-                    LABELS[i],
+                    if tv { LABELS[i] } else { PHONE_LABELS[i] },
                     active,
                     section(i),
                 ));
@@ -185,7 +264,15 @@ fn items(b: Browser, route: &Browse, queue: bool) -> Vec<Item> {
                     }
                     rows.push(Item::WatchLaterCleanup);
                 }
-            } else if let Browse::Library(Query::History { category, keyword }, _) = route {
+            } else if let Browse::Library(
+                Query::History {
+                    category,
+                    keyword,
+                    merged,
+                },
+                _,
+            ) = route
+            {
                 for (i, filter) in HistoryFilter::ALL.into_iter().enumerate() {
                     rows.push(Item::Visit(
                         format!("cloud-history-cat-{i}"),
@@ -193,6 +280,7 @@ fn items(b: Browser, route: &Browse, queue: bool) -> Vec<Item> {
                         *category == filter,
                         Browse::Library(
                             Query::History {
+                                merged: *merged,
                                 category: filter,
                                 keyword: keyword.clone(),
                             },
@@ -203,36 +291,15 @@ fn items(b: Browser, route: &Browse, queue: bool) -> Vec<Item> {
             }
         }
     }
-    if b.shell.policy_untracked().is_tablet() && history(route) {
-        if cloud_history(route) && b.cloud_history.paused.get() == Some(true) {
-            rows.push(Item::CloudHistoryPausedBadge);
-        }
-        if queue {
-            rows.push(Item::Layout);
-        }
-        if b.shell.secure_storage {
-            if cloud_history(route) {
-                rows.push(Item::CloudHistoryTogglePause);
-                if queue {
-                    rows.push(Item::CloudHistoryManage);
-                    rows.push(Item::CloudHistoryClear);
-                }
-            }
-            rows.push(Item::Account);
-        }
-        if matches!(route, Browse::History(s) if s.is_empty()) && queue {
-            rows.push(Item::Clear);
-        }
-    }
     if queue {
         rows.push(Item::Queue);
     }
     rows
 }
 
-pub(super) fn range(b: Browser, route: &Browse, queue: bool) -> (usize, usize) {
+pub(super) fn range(b: Browser, route: &Browse, queue: bool) -> Option<(usize, usize)> {
     let entries = untracked(|| items(b, route, queue));
-    (
+    Some((
         entries
             .iter()
             .position(|i| {
@@ -244,8 +311,8 @@ pub(super) fn range(b: Browser, route: &Browse, queue: bool) -> (usize, usize) {
                 )
             })
             .unwrap_or(0),
-        entries.len().saturating_sub(1),
-    )
+        entries.len().checked_sub(1)?,
+    ))
 }
 
 pub(super) fn activate(b: Browser, index: usize) {
@@ -253,6 +320,7 @@ pub(super) fn activate(b: Browser, index: usize) {
     let queue = b.count.get_untracked() > 0 && !b.history.editing.get_untracked();
     if let Some(item) = untracked(|| items(b, &route, queue)).into_iter().nth(index) {
         match item {
+            Item::Visit(_, _, _, Browse::History(_)) if !b.shell.tv => b.history_page(),
             Item::Visit(id, _, selected, next) if !selected || id == "watch-later-0" => b.go(next),
             Item::AutoRemoveWatchLater => b.toggle_watch_later_auto_remove(),
             Item::Folder(_, _) => b.sheet.set(Some(Sheet::Library(Mode::Folders))),
@@ -275,23 +343,14 @@ pub(super) fn activate(b: Browser, index: usize) {
                 b.watch_later_batch.finish();
                 b.focus.set(Focus::Filter(0));
             }
-            Item::CloudHistoryPausedBadge => b.cloud_history.toggle_paused(b),
             Item::CloudHistoryTogglePause => b.cloud_history.toggle_paused(b),
             Item::CloudHistoryManage => {
                 b.cloud_history.enter(b);
-                b.focus.set(Focus::Filter(0));
+                b.focus.set(Focus::Card(0));
             }
             Item::CloudHistoryClear => b.sheet.set(Some(Sheet::CloudHistoryConfirm(true))),
-            Item::CloudHistoryAll => b.cloud_history.select_all(b),
-            Item::CloudHistoryDeleteSelected => {
-                if b.cloud_history.selected.with_untracked(|s| !s.is_empty()) {
-                    b.sheet.set(Some(Sheet::CloudHistoryConfirm(false)));
-                }
-            }
-            Item::CloudHistoryDone => {
-                b.cloud_history.finish();
-                b.focus.set(Focus::Filter(0));
-            }
+            Item::HistoryMenu(mode, _) => b.sheet.set(Some(Sheet::Library(mode))),
+            Item::HistoryMore => b.sheet.set(Some(Sheet::Library(Mode::Auto))),
             Item::Queue => b.offer_queue(None),
             Item::Account => b.sheet.set(Some(Sheet::AccountFor(
                 app_core::accounts::Purpose::History,
@@ -303,8 +362,7 @@ pub(super) fn activate(b: Browser, index: usize) {
                 b.restore.start(async move {
                     next_frame().await;
                     if first < b.count.get_untracked() {
-                        b.list
-                            .scroll_to_index(first as u32, Percentage(0.), px(0.), false);
+                        b.scroll_to_card(first, 0., 0.);
                     }
                 });
             }
@@ -314,10 +372,25 @@ pub(super) fn activate(b: Browser, index: usize) {
 }
 
 pub(in crate::features::feed) fn large_bar(b: Browser) -> View {
+    view().flex_none().child(
+        when(
+            move || b.shell.policy().is_tablet() && b.route.with(history),
+            move || {
+                when(b.history.editing, move || b.history.batch(b))
+                    .otherwise(move || b.cloud_history.phone_strip(b))
+            },
+        )
+        .otherwise(move || filters_bar(b)),
+    )
+}
+
+pub(super) fn filters_bar(b: Browser) -> View {
     let bar = crate::kit::navigation::SectionBar::new(b.shell);
     bar.view(
         move || {
-            if b.shell.policy().is_tablet() && b.route.with(history) {
+            if b.shell.policy().is_phone() {
+                b.left_inset() + 4.
+            } else if b.shell.policy().is_tablet() && b.route.with(history) {
                 b.shell.policy().grid_margin()
             } else {
                 b.geometry.get().margin + TileMetrics::INSET
@@ -330,6 +403,19 @@ pub(in crate::features::feed) fn large_bar(b: Browser) -> View {
                 b.count.get() > 0 && !b.history.editing.get(),
             );
             let mut line = bar.line();
+            if !b.shell.tv
+                && b.route.with(history)
+                && !b.history_account()
+                && !b.route.with(cloud_history)
+            {
+                line = line.child(
+                    text("仅本机保存")
+                        .test_id("history-local-only")
+                        .number_of_lines(1)
+                        .text_size(px(13.))
+                        .text_color(tokens::MUTED),
+                );
+            }
             let mut pushed_spacer = false;
             for (i, item) in entries.into_iter().enumerate() {
                 let focused = move || b.focused(Focus::Filter(i));
@@ -419,13 +505,6 @@ pub(in crate::features::feed) fn large_bar(b: Browser) -> View {
                             .test_id("watch-later-done"),
                         );
                     }
-                    Item::CloudHistoryPausedBadge => {
-                        if !pushed_spacer {
-                            pushed_spacer = true;
-                            line = line.child(view().flex_1());
-                        }
-                        line = line.child(b.cloud_history.paused_badge());
-                    }
                     Item::CloudHistoryTogglePause => {
                         if !pushed_spacer {
                             pushed_spacer = true;
@@ -480,53 +559,41 @@ pub(in crate::features::feed) fn large_bar(b: Browser) -> View {
                             .test_id("cloud-history-clear-all"),
                         );
                     }
-                    Item::CloudHistoryAll => {
+                    Item::HistoryMenu(mode, title) => {
+                        let id = if mode == Mode::HistorySource {
+                            "history-source"
+                        } else {
+                            "history-category"
+                        };
                         line = line.child(
                             crate::kit::controls::pill_button(
                                 b.shell.ui_ctx,
                                 None,
-                                if b.cloud_history.all_selected(b) {
-                                    "取消全选"
-                                } else {
-                                    "全选已加载"
-                                },
+                                title,
                                 focused,
                                 || false,
                                 press,
                             )
-                            .test_id("cloud-history-select-all"),
+                            .child(icon(CHEVRON_DOWN, 13., || tokens::MUTED.rgba()))
+                            .test_id(id),
                         );
                     }
-                    Item::CloudHistoryDeleteSelected => {
-                        let count = b
-                            .cloud_history
-                            .selected
-                            .with(std::collections::BTreeSet::len);
-                        line = line.child(view().flex_1()).child(
-                            crate::kit::controls::pill_button(
-                                b.shell.ui_ctx,
-                                None,
-                                format!("删除所选 ({count})"),
-                                focused,
-                                || false,
-                                press,
-                            )
-                            .disabled(move || count == 0)
-                            .opacity(if count == 0 { 0.45_f32 } else { 1.0_f32 })
-                            .test_id("cloud-history-delete-selected"),
-                        );
-                    }
-                    Item::CloudHistoryDone => {
+                    Item::HistoryMore => {
+                        if !pushed_spacer {
+                            pushed_spacer = true;
+                            line = line.child(view().flex_1());
+                        }
                         line = line.child(
-                            crate::kit::controls::pill_button(
+                            crate::kit::controls::sized_icon_button(
                                 b.shell.ui_ctx,
-                                None,
-                                "完成",
+                                MORE_HORIZ,
+                                "记录选项",
+                                36.,
                                 focused,
                                 || false,
                                 press,
                             )
-                            .test_id("cloud-history-done"),
+                            .test_id("library-filters"),
                         );
                     }
                     Item::Layout => {
@@ -553,7 +620,17 @@ pub(in crate::features::feed) fn large_bar(b: Browser) -> View {
                             pushed_spacer = true;
                             line = line.child(view().flex_1());
                         }
-                        line = line.child(
+                        let account = if b.shell.policy().is_phone() && b.history_account() {
+                            crate::kit::controls::sized_icon_button(
+                                b.shell.ui_ctx,
+                                PROFILE,
+                                "切换同步账号",
+                                36.,
+                                focused,
+                                || false,
+                                press,
+                            )
+                        } else {
                             crate::kit::controls::pill_button(
                                 b.shell.ui_ctx,
                                 None,
@@ -562,8 +639,8 @@ pub(in crate::features::feed) fn large_bar(b: Browser) -> View {
                                 || false,
                                 press,
                             )
-                            .test_id("history-account"),
-                        );
+                        };
+                        line = line.child(account.test_id("history-account"));
                     }
                     Item::Clear => {
                         line = line.child(
@@ -646,8 +723,20 @@ pub(in crate::features::feed) fn large_bar(b: Browser) -> View {
                     }
                 }
             }
+            if !b.shell.tv
+                && b.route.with(cloud_history)
+                && b.cloud_history.paused.get() == Some(true)
+            {
+                line = line.child(b.cloud_history.paused_badge());
+            }
             line
         }),
     )
-    .test_id("library-sections")
+    .bind_test_id(move || {
+        if !b.shell.tv && b.route.with(history) {
+            "history-filters".to_owned()
+        } else {
+            "library-sections".to_owned()
+        }
+    })
 }

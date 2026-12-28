@@ -54,6 +54,15 @@ struct RawPage {
     total: Option<u64>,
 }
 
+impl Envelope<RawPage> {
+    fn into_followings(self) -> Result<RawPage, RequestError> {
+        if self.code == 22115 {
+            return Err(RequestError::PermissionDenied);
+        }
+        self.into_data()
+    }
+}
+
 impl RawPage {
     fn paginate(mut self, page: NonZeroU64) -> Self {
         if let Some(users) = self.list.take() {
@@ -143,8 +152,9 @@ impl SpaceClient {
         let mut followed = BTreeSet::new();
         for batch in targets.chunks(50) {
             let fids = batch.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
-            let rows: WireRelations = self.get("/x/relation/relations", &[("fids", &fids)])?;
-            followed.extend(rows.followed(batch));
+            let response: Envelope<WireRelations> =
+                self.get_response("/x/relation/relations", SPACE, &[("fids", &fids)], false)?;
+            followed.extend(response.followed(batch)?);
         }
         Ok(followed)
     }
@@ -175,7 +185,7 @@ impl SpaceClient {
                 if *order == FollowOrder::Frequent {
                     self.require_owner(*uid)?;
                 }
-                self.get_for(
+                let response: Envelope<RawPage> = self.get_response(
                     "/x/relation/followings",
                     LinkTarget::user_home(*uid).as_str(),
                     &[
@@ -187,7 +197,9 @@ impl SpaceClient {
                         ("gaia_source", "main_web"),
                         ("web_location", SPACE_LOCATION),
                     ],
-                )?
+                    false,
+                )?;
+                response.into_followings()?
             }
             RelationList::Fans(uid) => self.get_for(
                 "/x/relation/fans",
@@ -214,7 +226,7 @@ impl SpaceClient {
             RelationList::Mutual(uid) => {
                 let owner = self.auth()?.account().mid;
                 self.require_other(owner, *uid)?;
-                self.get_for(
+                let response: Envelope<RawPage> = self.get_response(
                     "/x/relation/same/followings",
                     LinkTarget::user_home(*uid).as_str(),
                     &[
@@ -224,7 +236,9 @@ impl SpaceClient {
                         ("web_location", "333.789"),
                         ("x-bili-device-req-json", DEVICE),
                     ],
-                )?
+                    false,
+                )?;
+                response.into_followings()?
             }
             RelationList::Blacklist => self.get(
                 "/x/relation/blacks",
@@ -552,21 +566,23 @@ impl From<WireFollowGroup> for FollowGroup {
     }
 }
 
-#[derive(Deserialize)]
-struct WireRelations(std::collections::BTreeMap<NonZeroU64, WireAttribute>);
+type WireRelations = std::collections::BTreeMap<NonZeroU64, WireAttribute>;
 
 #[derive(Deserialize)]
 struct WireAttribute {
     attribute: i16,
 }
 
-impl WireRelations {
-    fn followed(&self, targets: &[NonZeroU64]) -> BTreeSet<NonZeroU64> {
-        targets
+impl Envelope<WireRelations> {
+    fn followed(self, targets: &[NonZeroU64]) -> Result<BTreeSet<NonZeroU64>, RequestError> {
+        let Some(rows) = self.checked()? else {
+            return Ok(BTreeSet::new());
+        };
+        Ok(targets
             .iter()
             .copied()
             .filter(|uid| {
-                self.0.get(uid).is_some_and(|row| {
+                rows.get(uid).is_some_and(|row| {
                     Relationship::from(WireRelationship {
                         attribute: row.attribute,
                         ..Default::default()
@@ -574,7 +590,7 @@ impl WireRelations {
                     .follows()
                 })
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -634,14 +650,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hidden_followings_are_neither_an_empty_list_nor_a_retryable_error() {
+        let response = |code| Envelope::<RawPage> { code, message: None, data: None };
+        assert!(matches!(
+            response(22115).into_followings(),
+            Err(RequestError::PermissionDenied)
+        ));
+        assert!(matches!(response(0).into_followings(), Err(RequestError::InvalidResponse(_))));
+        assert!(matches!(response(-101).into_followings(), Err(RequestError::SignIn(_))));
+    }
+
+    #[test]
+    fn batch_following_accepts_null_only_for_successful_queries() {
+        let targets = [NonZeroU64::MIN];
+        let query = |code: i32| {
+            serde_json::from_value::<Envelope<WireRelations>>(json!({"code": code, "data": null}))
+                .unwrap()
+                .followed(&targets)
+        };
+        assert!(query(0).unwrap().is_empty());
+        assert!(matches!(query(-101), Err(RequestError::SignIn(_))));
+    }
+
+    #[test]
     fn batch_following_handles_sparse_relations_and_rejects_missing_attributes()
     -> Result<(), serde_json::Error> {
-        let rows: WireRelations = serde_json::from_value(json!({
+        let rows: Envelope<WireRelations> = serde_json::from_value(json!({"code": 0, "data": {
             "1": {"attribute": 1}, "2": {"attribute": 2}, "3": {"attribute": 6},
             "4": {"attribute": 128}, "5": {"attribute": 0}, "7": {"attribute": 2}
-        }))?;
+        }}))?;
         let targets: Vec<_> = (1..=6).filter_map(NonZeroU64::new).collect();
-        assert_eq!(rows.followed(&targets), targets[..3].iter().copied().collect());
+        assert_eq!(rows.followed(&targets).unwrap(), targets[..3].iter().copied().collect());
         assert!(serde_json::from_value::<WireRelations>(json!({"1": {}})).is_err());
         Ok(())
     }

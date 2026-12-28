@@ -66,16 +66,13 @@ pub fn checks_fit<'a>(
 }
 
 pub(crate) fn phone_hit_slop(ctx: impl ControlContext) -> EdgeInsets {
-    if ctx.controls().layout == ControlLayout::Phone {
-        EdgeInsets {
-            top: px(6.),
-            bottom: px(6.),
-            left: px(4.),
-            right: px(4.),
-        }
+    let style = ctx.controls();
+    let horizontal = if style.layout == ControlLayout::Phone {
+        4.
     } else {
-        EdgeInsets::default()
-    }
+        2.
+    };
+    touch_insets(ctx, style.scale.pill_height, Some(horizontal))
 }
 
 pub fn check_button(
@@ -94,6 +91,7 @@ pub fn check_button(
         }
     };
     let desktop = ctx.get_untracked().controls().layout == ControlLayout::Desktop;
+    let focused = move || enabled() && focused();
     let base = action(view(), ctx, focused, checked, enabled, press)
         .label(caption)
         .role(AccessibilityRole::Switch)
@@ -103,7 +101,7 @@ pub fn check_button(
         .min_w(px(48.))
         .h(px(30.))
         .px(px(CHECK_PADDING))
-        .hit_slop(move || phone_hit_slop(ctx.get()))
+        .hit_slop(move || touch_insets(ctx.get(), 30., Some(4.)))
         .when(desktop, |button| {
             button.px(px(6.)).gap(px(CHECK_GAP)).child(
                 view().size(px(CHECK_ICON)).child(when(checked, move || {
@@ -192,8 +190,10 @@ pub fn icon_button_base(
     press: impl Fn() + 'static,
 ) -> View {
     let focused = move || enabled() && focused();
+    let side = move || size.unwrap_or_else(|| ctx.get().controls().scale.button);
     action(view(), ctx, focused, active, enabled, press)
-        .size(move || px(size.unwrap_or_else(|| ctx.get().controls().scale.button)))
+        .size(move || px(side()))
+        .hit_slop(move || touch_insets(ctx.get(), side(), None))
         .label(name)
         .tooltip(icon_hint(name))
         .child(dynamic(move || {
@@ -222,6 +222,7 @@ pub fn button(
 ) -> View {
     let caption = caption.into_reactive();
     let label = caption.clone();
+    let focused = move || enabled() && focused();
     let ring = move || shows_focus(ctx.get(), focused());
     let ink = move || {
         (if variant == ButtonVariant::Primary {
@@ -237,13 +238,26 @@ pub fn button(
         })
         .rgba()
     };
+    let ghost = matches!(variant, ButtonVariant::Ghost | ButtonVariant::Subtle);
+    let border = move || {
+        if ring() {
+            focus_border_width(ctx.get())
+        } else {
+            1.
+        }
+    };
     let base = action(view(), ctx, focused, active, enabled, press)
         .h(move || px(ctx.get().controls().scale.pill_height))
         .px(move || {
-            px(if ctx.get().controls().layout == ControlLayout::Tv {
+            let padding = if ctx.get().controls().layout == ControlLayout::Tv {
                 tokens::space::LG
             } else {
                 tokens::space::MD
+            };
+            px(if ghost {
+                padding
+            } else {
+                padding + 1. - border()
             })
         })
         .gap(px(tokens::space::SM))
@@ -259,7 +273,7 @@ pub fn button(
                 .font_weight(FontWeight::MEDIUM)
                 .number_of_lines(1),
         );
-    if matches!(variant, ButtonVariant::Ghost | ButtonVariant::Subtle) {
+    if ghost {
         return focus_chrome(base, ctx, focused, active, move || {
             ctx.get().controls().radii.small
         });
@@ -267,13 +281,7 @@ pub fn button(
     let primary = variant == ButtonVariant::Primary;
     let quiet = variant == ButtonVariant::Quiet;
     base.rounded(move || px(ctx.get().controls().radii.small))
-        .border(move || {
-            px(if ring() {
-                focus_border_width(ctx.get())
-            } else {
-                1.
-            })
-        })
+        .border(move || px(border()))
         .border_color(move || {
             if ring() && primary {
                 tokens::INK.rgba()
@@ -294,10 +302,10 @@ pub fn button(
         .bg(move || {
             if primary {
                 tokens::ACCENT.rgba()
-            } else if ring() {
-                tokens::FOCUS_SURFACE.rgba()
             } else if active() {
                 tokens::active_fill_rgba()
+            } else if ring() {
+                tokens::FOCUS_SURFACE.rgba()
             } else if quiet {
                 tokens::transparent()
             } else {
@@ -305,10 +313,14 @@ pub fn button(
             }
         })
         .hover(move |s| {
-            s.bg(if primary {
-                tokens::ACCENT_HOVER
-            } else {
-                tokens::HOVER
+            s.bg(move || {
+                if primary {
+                    tokens::ACCENT_HOVER.rgba()
+                } else if active() {
+                    tokens::active_fill_rgba()
+                } else {
+                    tokens::HOVER.rgba()
+                }
             })
         })
         .active(|s| s.opacity(0.76))

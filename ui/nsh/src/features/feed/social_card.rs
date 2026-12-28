@@ -140,12 +140,16 @@ impl Browser {
                                 .source
                                 .dynamic_id()
                                 .is_some_and(|id| self.social.is_card_busy(id));
-                            base.on_long_press(move || {
-                                self.shell.note_touch_input();
-                                self.focus.set(Focus::Card(index));
-                                self.sheet.set(Some(Sheet::Post(index)));
+                            crate::kit::controls::with_card_menu(base, move || {
+                                activate(Action::Menu)
                             })
-                            .child(post_view(ctx, &index.to_string(), post, activate))
+                            .child(post_view(
+                                ctx,
+                                &index.to_string(),
+                                post,
+                                activate,
+                                move |id, video| self.social.later_button(self, index, id, video),
+                            ))
                             .child(inline_attachments(
                                 &index.to_string(),
                                 post,
@@ -203,10 +207,12 @@ fn post_view(
     id: &str,
     post: &PostPreview,
     activate: impl Fn(Action) + Copy + 'static,
+    later: impl Fn(&str, &app_core::links::VideoId) -> Option<View> + Copy,
 ) -> View {
     let c = ctx.get_untracked();
     let width = c.content_width().min(748.) - 36.;
-    model(post).render(
+    let show_more = c.card_shows_overflow_button();
+    model(post, show_more).render_with_overlay(
         id,
         d::Layout {
             width,
@@ -214,6 +220,11 @@ fn post_view(
             ..Default::default()
         },
         activate,
+        |id, action| match action {
+            Action::Open(Target::Online(link)) => later(id, &link.id),
+            _ => None,
+        },
+        (!show_more).then_some(move || activate(Action::Menu)),
     )
 }
 
@@ -225,7 +236,7 @@ fn large_post(
     activate: impl Fn(Action) + Copy + 'static,
 ) -> View {
     let scale = TypeScale::for_distance(ctx.get_untracked().distance);
-    model(post).render(
+    model(post, true).render(
         id,
         d::Layout {
             width,
@@ -238,7 +249,7 @@ fn large_post(
 
 use ui_nsh_widgets::{dynamics as d, rich_text::Run};
 
-fn model(post: &PostPreview) -> d::Card<Action> {
+fn model(post: &PostPreview, show_more: bool) -> d::Card<Action> {
     let byline = [
         post.pinned.then_some("置顶"),
         Some(post.published.as_str()),
@@ -367,7 +378,7 @@ fn model(post: &PostPreview) -> d::Card<Action> {
         })
         .collect();
     card.original = post.original.as_ref().map(|p| {
-        let mut original = model(p);
+        let mut original = model(p, false);
         original.open = Some(Action::Open(Target::Reading(p.source)));
         original.actions.clear();
         Box::new(original)
@@ -377,8 +388,11 @@ fn model(post: &PostPreview) -> d::Card<Action> {
         d::Tool::new(number(stats.forwards), Action::Repost).icon(REPEAT, false),
         d::Tool::new(number(stats.comments), Action::Read).icon(CHAT, false),
         d::Tool::new(number(stats.likes), Action::Like).icon(THUMB, stats.liked),
-        d::Tool::new("更多", Action::Menu).icon(MORE_HORIZ, false),
     ];
+    if show_more {
+        card.actions
+            .push(d::Tool::new("更多", Action::Menu).icon(MORE_HORIZ, false));
+    }
     card
 }
 

@@ -49,67 +49,29 @@ impl Directory {
         }
     }
 
-    pub(in crate::features::feed) fn mark(self, b: Browser, at: Position) -> View {
+    pub(in crate::features::feed) fn mark(
+        self,
+        b: Browser,
+        index: impl Fn() -> usize + Copy + 'static,
+    ) -> View {
         let id = computed(move || {
             b.revision.get();
-            self.resource(b, at.index())
+            self.resource(b, index())
         });
         let checked = move || {
             id.get()
                 .is_some_and(|id| self.selected.with(|s| s.contains(&id)))
         };
-        view()
-            .absolute()
-            .inset_0()
-            .bind_test_id(move || format!("favorite-select-{}", at.index()))
-            .role(AccessibilityRole::Button)
-            .label(move || {
-                let index = at.index();
-                b.rows.with(|r| {
-                    r.items
-                        .get(index)
-                        .map_or_else(String::new, |c| format!("选择 {}", c.title))
-                })
-            })
-            .accessibility_state(move || selection(checked()))
-            .on_press(move || {
-                b.shell.note_touch_input();
-                self.toggle(b, at.index());
-            })
-            .rounded(px(tokens::radius::SM))
-            .border_2()
-            .border_color(move || {
-                if checked() {
-                    tokens::ACCENT.rgba()
-                } else {
-                    tokens::transparent()
-                }
-            })
-            .child(when(
-                move || id.get().is_some(),
-                move || {
-                    view()
-                        .absolute()
-                        .left(px(10.))
-                        .top(px(10.))
-                        .size(px(24.))
-                        .border_1()
-                        .border_color(tokens::INK)
-                        .rounded(px(tokens::radius::SM))
-                        .bg(move || {
-                            if checked() {
-                                tokens::ACCENT.rgba()
-                            } else {
-                                tokens::BG.rgba().opacity(0.8)
-                            }
-                        })
-                        .items_center()
-                        .justify_center()
-                        .child(when(checked, move || {
-                            icon(DONE, 17., || tokens::ON_ACCENT.rgba())
-                        }))
-                },
-            ))
+        crate::features::feed::library::selection_overlay(
+            b,
+            "favorite",
+            index,
+            move || id.get().is_some(),
+            checked,
+            move || {
+                self.toggle(b, index());
+            },
+        )
     }
 
     pub(in crate::features::feed) fn batch(self, b: Browser) -> View {

@@ -115,7 +115,7 @@ impl DetailView {
                 .custom(soft_accent_colors(palette, cx))
                 .h(CONTROL_HEIGHT)
                 .px_2()
-                .label("设为全局默认")
+                .label("设为默认")
                 .on_click(cx.listener(|view, _, _, cx| {
                     if let Some(quick) = view.danmaku_quick_mut(cx)
                         && !quick.defaults.is_empty()
@@ -141,9 +141,9 @@ impl DetailView {
                         status
                             .text_color(accent)
                             .child(Icon::new(IconName::Check).size(ui::rem(12.)).text_color(accent))
-                            .child("已设为全局")
+                            .child("已设为默认")
                     },
-                    |status| status.child("已同步全局默认"),
+                    |status| status.child("默认"),
                 )
                 .into_any_element()
         };

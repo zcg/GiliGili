@@ -17,6 +17,7 @@ pub fn tab(
 ) -> View {
     let label = label.into();
     let target = element_ref();
+    let focused = move || crate::focus::shows_focus(ctx.get(), focused());
     let reveal = move || {
         target.reveal(
             RevealOptions::default()
@@ -50,18 +51,7 @@ pub fn tab(
             })
         })
         .h(move || px(ctx.get().tabs().height))
-        .hit_slop(move || {
-            if ctx.get().controls().layout == ControlLayout::Phone {
-                EdgeInsets {
-                    top: px(8.),
-                    bottom: px(8.),
-                    left: px(2.),
-                    right: px(2.),
-                }
-            } else {
-                EdgeInsets::default()
-            }
-        })
+        .hit_slop(move || controls::touch_insets(ctx.get(), ctx.get().tabs().height, Some(2.)))
         .on_layout(move |_: &Bounds<Points>| {
             if active || focused() {
                 reveal();
@@ -205,6 +195,25 @@ pub struct Grid {
     pub margin: f32,
     pub gap: f32,
     pub row_gap: f32,
+}
+
+impl Grid {
+    pub fn skeleton(self, height: f32, card: impl Fn() -> View + Copy) -> View {
+        let rows = (height / (self.estimated_height + self.row_gap)).ceil() as usize;
+        view()
+            .test_id("grid-loading")
+            .role(AccessibilityRole::Status)
+            .label("正在加载…")
+            .w_full()
+            .gap(px(self.row_gap))
+            .children((0..rows.min(6)).map(move |_| {
+                view()
+                    .flex_row()
+                    .flex_none()
+                    .gap(px(self.gap))
+                    .children((0..self.columns).map(move |_| card()))
+            }))
+    }
 }
 
 pub fn grid<K: std::hash::Hash>(

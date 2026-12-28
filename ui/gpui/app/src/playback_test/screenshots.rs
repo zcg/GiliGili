@@ -730,21 +730,25 @@ impl Album {
                 })));
             })?;
         }
-        let search = self
-            .main
-            .update_in(cx, |main, window, cx| {
-                main.open_search(window, cx);
-                main.current_search().cloned()
-            })?
-            .ok_or_else(|| io::Error::other("未进入搜索页"))?;
         if self.wants("搜索/发现") {
+            self.main
+                .update_in(cx, |main, window, cx| main.navigate(Destination::Home, window, cx))?;
+            draw_frame(cx).await?;
+            self.main
+                .update_in(cx, |main, window, cx| main.open_search(window, cx))?;
             settle(1800, cx).await?;
             self.page("搜索/发现", cx).await?;
             if self.targets.len() == 1 {
                 return Ok(());
             }
         }
-        cx.update(|window, cx| search.update(cx, |view, cx| view.search_text("三体", window, cx)))?;
+        self.main.update_in(cx, |main, window, cx| {
+            main.search_text("三体", window, cx);
+            if main.current_search().is_none() {
+                return Err(io::Error::other("提交关键词后未进入搜索页"));
+            }
+            Ok(())
+        })??;
         for category in app_core::search::Category::ALL {
             if !self.visits(&format!("搜索/{}", category.label())) {
                 continue;

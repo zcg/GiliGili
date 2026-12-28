@@ -173,12 +173,14 @@ pub(in crate::features::feed) fn profile_banner(
 ) -> View {
     view()
         .w_full()
-        .rounded(px(tokens::radius::MD))
+        .rounded(px(tokens::radius::SM))
         .overflow_hidden()
         .bg(tokens::CHROME)
         .h(move || {
             px(if ctx.get().content_height() < 460. {
                 if narrow { 118. } else { 86. }
+            } else if ctx.get().content_width() < 360. {
+                132.
             } else {
                 150.
             })
@@ -524,7 +526,7 @@ impl Space {
                 policy.rail_width()
             };
         let narrow = available < 650.;
-        let compact = available < 360.;
+        let compact = available <= 360.;
         let info = self.info.get();
         let user = b.mine_state.user.get();
         let s = q.at.shelf;
@@ -540,7 +542,12 @@ impl Space {
         let mut metrics = view().flex_row().items_center().gap(px(4.));
         let mut identity = view().flex_1().min_w_0().gap(px(2.));
         let mut title = view().flex_row().items_center().gap(px(5.)).min_w_0();
-        let mut details = view().flex_row().items_center().gap(px(4.)).pl(px(5.));
+        let mut details = view()
+            .flex_row()
+            .min_w_0()
+            .items_center()
+            .gap(px(4.))
+            .pl(px(5.));
         let white = tokens::player::INK;
         let badge = |id: &'static str, title: String, color: Rgba| {
             view()
@@ -608,21 +615,24 @@ impl Space {
                                 .then(|| badge("space-vip-badge", "大会员".into(), rgb(0xff91b6))),
                         );
                     let mut coins = format!("硬币 {}", user.coins.as_deref().unwrap_or("—"));
-                    if !compact && let Some(n) = &user.bcoins {
+                    if available >= 360.
+                        && let Some(n) = &user.bcoins
+                    {
                         coins.push_str(&format!("  ·  B币 {n}"));
                     }
                     details = details.child(
                         label(format!("{coins}  ·"), 12., white)
                             .number_of_lines(1)
+                            .flex_shrink(1.)
                             .min_w_0(),
                     );
                 }
                 Action::Uid => {
                     details = details.child(
                         button(
-                            view()
-                                .px(px(2.))
-                                .child(label(format!("UID {}", q.at.uid), 12., white)),
+                            view().px(px(2.)).min_w_0().child(
+                                label(format!("UID {}", q.at.uid), 12., white).number_of_lines(1),
+                            ),
                             "复制 UID",
                         )
                         .test_id("space-uid")
@@ -638,18 +648,22 @@ impl Space {
                     metrics = metrics.child(
                         button(
                             view()
-                                .px(px(if compact { 6. } else { 8. }))
+                                .when(compact, |v| v.flex_1().min_w_0().items_center())
+                                .px(px(if compact { 1. } else { 8. }))
                                 .h(px(36.))
                                 .justify_center()
-                                .child(label(
-                                    format!(
-                                        "{} {}",
-                                        n.map(number).unwrap_or_else(|| "—".into()),
-                                        kind.label()
-                                    ),
-                                    if compact { 13. } else { 14. },
-                                    white,
-                                )),
+                                .child(
+                                    label(
+                                        format!(
+                                            "{} {}",
+                                            n.map(number).unwrap_or_else(|| "—".into()),
+                                            kind.label()
+                                        ),
+                                        if compact { 12. } else { 14. },
+                                        white,
+                                    )
+                                    .number_of_lines(1),
+                                ),
                             kind.label(),
                         )
                         .test_id(&format!("space-metric-{kind:?}")),
@@ -762,9 +776,12 @@ impl Space {
         let row = view()
             .flex_row()
             .items_center()
-            .gap(px(12.))
+            .gap(px(if compact { 8. } else { 12. }))
             .min_w_0()
-            .child(crate::kit::media::avatar(user.avatar.as_deref(), 56.))
+            .child(crate::kit::media::avatar(
+                user.avatar.as_deref(),
+                if compact { 48. } else { 56. },
+            ))
             .child(identity);
         let margin = move || ctx.get().grid_margin();
         let content_pad = move || margin().max(tokens::space::LG);

@@ -549,12 +549,12 @@ fn comment_action_nav(
     side: Focus,
 ) -> Option<Focus> {
     Some(match (action, key) {
-        (Interaction::Like, "right") => Focus::CommentAction(i, Interaction::Dislike),
-        (Interaction::Dislike, "right") => Focus::CommentAction(i, Interaction::Reply),
-        (Interaction::Dislike, "left") => Focus::CommentAction(i, Interaction::Like),
-        (Interaction::Reply, "left") => Focus::CommentAction(i, Interaction::Dislike),
-        (Interaction::Reply, "right") if related > 0 => Focus::Recommendation(0),
-        (Interaction::Reply, "right") => side,
+        (Interaction::Like, "right") => Focus::CommentAction(i, Interaction::Reply),
+        (Interaction::Reply, "right") => Focus::CommentAction(i, Interaction::Dislike),
+        (Interaction::Reply, "left") => Focus::CommentAction(i, Interaction::Like),
+        (Interaction::Dislike, "left") => Focus::CommentAction(i, Interaction::Reply),
+        (Interaction::Dislike, "right") if related > 0 => Focus::Recommendation(0),
+        (Interaction::Dislike, "right") => side,
         (_, "left" | "menu") => Focus::MainComment(i),
         (_, "up" | "down") => Focus::MainComment(step(i, comments, key)),
         _ => return None,
@@ -575,27 +575,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn comment_action_keyboard_navigation_steps_through_like_dislike_and_reply() {
+    fn comment_action_keyboard_navigation_steps_through_like_reply_and_dislike() {
         let side = Focus::Tab(0);
         assert!(
             comment_action_nav(0, Interaction::Like, "right", 3, 2, side)
-                == Some(Focus::CommentAction(0, Interaction::Dislike))
-        );
-        assert!(
-            comment_action_nav(0, Interaction::Dislike, "right", 3, 2, side)
                 == Some(Focus::CommentAction(0, Interaction::Reply))
         );
         assert!(
             comment_action_nav(0, Interaction::Reply, "right", 3, 2, side)
-                == Some(Focus::Recommendation(0))
-        );
-        assert!(comment_action_nav(0, Interaction::Reply, "right", 3, 0, side) == Some(side));
-        assert!(
-            comment_action_nav(0, Interaction::Reply, "left", 3, 2, side)
                 == Some(Focus::CommentAction(0, Interaction::Dislike))
         );
         assert!(
+            comment_action_nav(0, Interaction::Dislike, "right", 3, 2, side)
+                == Some(Focus::Recommendation(0))
+        );
+        assert!(comment_action_nav(0, Interaction::Dislike, "right", 3, 0, side) == Some(side));
+        assert!(
             comment_action_nav(0, Interaction::Dislike, "left", 3, 2, side)
+                == Some(Focus::CommentAction(0, Interaction::Reply))
+        );
+        assert!(
+            comment_action_nav(0, Interaction::Reply, "left", 3, 2, side)
                 == Some(Focus::CommentAction(0, Interaction::Like))
         );
         assert!(
@@ -603,15 +603,15 @@ mod tests {
                 == Some(Focus::MainComment(0))
         );
         assert!(
-            comment_action_nav(1, Interaction::Dislike, "menu", 3, 2, side)
+            comment_action_nav(1, Interaction::Reply, "menu", 3, 2, side)
                 == Some(Focus::MainComment(1))
         );
         assert!(
-            comment_action_nav(1, Interaction::Dislike, "down", 3, 2, side)
+            comment_action_nav(1, Interaction::Reply, "down", 3, 2, side)
                 == Some(Focus::MainComment(2))
         );
         assert!(
-            comment_action_nav(1, Interaction::Dislike, "up", 3, 2, side)
+            comment_action_nav(1, Interaction::Reply, "up", 3, 2, side)
                 == Some(Focus::MainComment(0))
         );
     }

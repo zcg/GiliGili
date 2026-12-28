@@ -21,10 +21,28 @@ impl MediaRail {
     fn gap(self) -> f32 {
         if self.large() { design::GUTTER } else { 6. }
     }
+    fn inset(self) -> f32 {
+        if self.large() { 0. } else { 12. }
+    }
+    fn style(self) -> ui_nsh_widgets::RailStyle {
+        let large = self.large();
+        let scale = TypeScale::for_distance(self.ctx.get_untracked().distance);
+        ui_nsh_widgets::RailStyle {
+            title_size: if large { scale.card_title } else { 13. },
+            title_lines: 2,
+            title_weight: Some(if large {
+                design::CARD_WEIGHT
+            } else {
+                design::TITLE_WEIGHT
+            }),
+            subtitle_size: if large { scale.meta } else { 11. },
+            gap: if large { design::TITLE_GAP } else { 4. },
+        }
+    }
     pub fn item_width(self) -> f32 {
         let ctx = self.ctx.get();
         if !self.large() {
-            return ((ctx.content_width() - 34.) / 2.2).clamp(96., 215.);
+            return ((ctx.content_width() - 2. * self.inset()) * 0.41).clamp(112., 182.);
         }
         let width = self.width.get().max(1.);
         let target = if ctx.is_tv() { 238. } else { 204. };
@@ -36,7 +54,7 @@ impl MediaRail {
         !self.ctx.get().is_tv() && width > 440. && self.extent(count) > width
     }
     fn extent(self, count: usize) -> f32 {
-        (count as f32 * (self.item_width() + self.gap()) - self.gap()).max(0.)
+        (count as f32 * (self.item_width() + self.gap()) - self.gap() + 2. * self.inset()).max(0.)
     }
     pub fn page(self, count: usize, current: f32, forward: bool) {
         let width = self.width.get();
@@ -56,26 +74,18 @@ impl MediaRail {
         drag: impl Fn() + 'static,
         items: impl IntoIterator<Item = View>,
     ) -> Scroll {
-        let large = self.large();
         ui_nsh_widgets::MediaRail::scroll(&self.scroller, initial, track, drag)
             .on_layout(move |bounds: &Bounds<Points>| self.width.set(bounds.size.width.0))
             .h(move || {
-                let scale = TypeScale::for_distance(self.ctx.get().distance);
-                px(self.item_width() * 9. / 16.
-                    + if large {
-                        scale.card_title + scale.meta + 30.
-                    } else {
-                        55.
-                    })
+                let border = 2. * crate::kit::focus::focus_border_width(self.ctx.get());
+                px(
+                    (self.item_width() - border) * 9. / 16.
+                        + self.style().caption_height()
+                        + border,
+                )
             })
             .test_id(id)
-            .child(
-                ui_nsh_widgets::MediaRail::strip(self.gap(), items).px(px(if large {
-                    0.
-                } else {
-                    12.
-                })),
-            )
+            .child(ui_nsh_widgets::MediaRail::strip(self.gap(), items).px(px(self.inset())))
     }
     pub fn item(
         self,
@@ -88,12 +98,19 @@ impl MediaRail {
         let ctx = self.ctx;
         let large = self.large();
         let scale = TypeScale::for_distance(ctx.get_untracked().distance);
-        let secondary = [Some(video.owner.clone()), video.watched(true)]
-            .into_iter()
-            .flatten()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ");
+        let style = self.style();
+        let owner = video.owner.clone();
+        let watched = video
+            .watched(true)
+            .or_else(|| video.history.then(|| "刚刚开始".to_owned()))
+            .map(|text| {
+                let color = if video.finished() {
+                    tokens::status::SUCCESS
+                } else {
+                    tokens::MUTED
+                };
+                (text, color)
+            });
         let title = video.title.clone();
         let summary = video.summary();
         let views = video.views;
@@ -102,12 +119,40 @@ impl MediaRail {
             ctx,
             data: computed(move || video.clone()),
         };
-        let style = ui_nsh_widgets::RailStyle {
-            title_size: if large { scale.card_title } else { 13. },
-            title_lines: 1,
-            title_weight: large.then_some(design::CARD_WEIGHT),
-            subtitle_size: if large { scale.meta } else { 11. },
-            gap: if large { design::TITLE_GAP } else { 4. },
+        let policy = ctx.get_untracked();
+        let action = more
+            .filter(|_| policy.card_shows_overflow_button() || policy.is_tv())
+            .map(|open| {
+                view()
+                    .w(px(26.))
+                    .h(px(22.))
+                    .items_center()
+                    .justify_center()
+                    .test_id(&format!("{id}-more"))
+                    .role(AccessibilityRole::Button)
+                    .label("更多操作")
+                    .child(icon(MORE_HORIZ, 15., || tokens::MUTED.rgba()))
+                    .on_press(open)
+            });
+        let details = if let Some((progress, color)) = watched {
+            Some(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .child(label(progress, style.subtitle_size, color))
+                    .child(action),
+            )
+        } else {
+            action.or_else(|| {
+                views.filter(|_| large).map(|count| {
+                    view()
+                        .flex_row()
+                        .gap(px(3.))
+                        .items_center()
+                        .child(icon(EYE, scale.meta, || tokens::MUTED.rgba()))
+                        .child(label(number(count), scale.meta, tokens::MUTED))
+                })
+            })
         };
         let base = style
             .tile(
@@ -119,30 +164,9 @@ impl MediaRail {
                     )
                     .w_full(),
                 title,
-                secondary,
+                owner,
                 [tokens::INK, tokens::MUTED],
-                more.map(|open| {
-                    view()
-                        .w(px(26.))
-                        .h(px(22.))
-                        .items_center()
-                        .justify_center()
-                        .test_id(&format!("{id}-more"))
-                        .role(AccessibilityRole::Button)
-                        .label("更多操作")
-                        .child(icon(MORE_HORIZ, 15., || tokens::MUTED.rgba()))
-                        .on_press(open)
-                })
-                .or_else(|| {
-                    views.filter(|_| large).map(|count| {
-                        view()
-                            .flex_row()
-                            .gap(px(3.))
-                            .items_center()
-                            .child(icon(EYE, scale.meta, || tokens::MUTED.rgba()))
-                            .child(label(number(count), scale.meta, tokens::MUTED))
-                    })
-                }),
+                details,
             )
             .test_id(id)
             .element_ref(&reveal_focused(ctx, focused))
@@ -151,11 +175,83 @@ impl MediaRail {
             .on_press(press)
             .w(move || px(self.item_width()));
         let base = if let Some(open) = more {
-            base.on_long_press(open)
-                .on_context_menu(move |_: &ContextMenuEvent| open())
+            with_card_menu(base, open)
         } else {
             base
         };
         focus_chrome(base, ctx, focused, || false, tokens::radius::MD)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::{DeviceKind, reactive_context};
+    use nsh_core::platform::Os;
+    use nsh_engine::EngineConfig;
+    use nsh_testing::{Headless, windowed_root};
+
+    #[component]
+    fn ResumeRail() -> impl IntoElement {
+        let ctx = reactive_context(DeviceKind::Handheld, signal(false), Some(320.));
+        let rail = MediaRail::new(ctx);
+        view().size_full().child(
+            rail.row(
+                "history",
+                0.,
+                |_| {},
+                || {},
+                [
+                    ("山川", "小林", 30),
+                    ("北京中轴线的前世今生：从钟鼓楼一直走到永定门", "小江", 90),
+                ]
+                .map(|(title, owner, elapsed)| {
+                    rail.item(
+                        owner,
+                        Video {
+                            title: title.into(),
+                            owner: owner.into(),
+                            duration: Some(Duration::from_secs(100)),
+                            progress: Some(WatchProgress::Elapsed(Duration::from_secs(elapsed))),
+                            history: true,
+                            ..Default::default()
+                        },
+                        Some(|| {}),
+                        || false,
+                        || {},
+                    )
+                }),
+            ),
+        )
+    }
+
+    #[test]
+    fn mixed_titles_keep_author_and_resume_progress_aligned() -> Result<(), String> {
+        let mut cfg = EngineConfig::new(windowed_root::<ResumeRail>());
+        cfg.environment.os = Os::Android;
+        cfg.viewport = Size {
+            width: px(320.),
+            height: px(480.),
+        };
+        let mut ui = Headless::start(cfg).map_err(|e| e.to_string())?;
+        ui.first_render()?;
+        let mut baseline = None;
+        for (owner, status) in [
+            ("text:小林", "text:已看 00:30"),
+            ("text:小江", "text:已看 01:30"),
+        ] {
+            let author = ui.screen().layout(owner)?.ok_or(owner)?;
+            let progress = ui.screen().layout(status)?.ok_or(status)?;
+            assert!(!author.clipped && !progress.clipped);
+            assert!(
+                author.bounds.origin.x.0 + author.bounds.size.width.0 <= progress.bounds.origin.x.0
+            );
+            assert_eq!(author.bounds.origin.y, progress.bounds.origin.y);
+            assert_eq!(
+                author.bounds.origin.y,
+                *baseline.get_or_insert(author.bounds.origin.y)
+            );
+        }
+        Ok(())
     }
 }

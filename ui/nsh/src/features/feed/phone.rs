@@ -1,5 +1,30 @@
 use super::*;
 
+fn slide(old: &Browse, new: &Browse) -> f32 {
+    fn position(route: &Browse) -> Option<(usize, usize)> {
+        if chart(route) {
+            return None;
+        }
+        if let Some(tab) = Tab::of(route) {
+            return PHONE_TABS
+                .iter()
+                .position(|item| *item == tab.primary())
+                .map(|i| (0, i));
+        }
+        if let Some(index) = social::phone_index(route) {
+            return Some((1, index));
+        }
+        (route == &Browse::Mine).then_some((2, 0))
+    }
+    match (position(old), position(new)) {
+        (Some(a), Some(b)) if a < b => 16.,
+        (Some(a), Some(b)) if a > b => -16.,
+        (Some(_), None) => 22.,
+        (None, Some(_)) => -18.,
+        _ => 0.,
+    }
+}
+
 impl Browser {
     pub(super) fn phone_workspace(self) -> View {
         let b = self;
@@ -54,7 +79,10 @@ impl Browser {
                                             && !library::favorites::active(ctx.get(), r)
                                     })
                                 },
-                                move || library::bar(b),
+                                move || {
+                                    when(b.history.editing, move || b.history.batch(b))
+                                        .otherwise(move || library::bar(b))
+                                },
                             ))
                             .child(when(
                                 move || route.with(|r| library::favorites::active(ctx.get(), r)),
@@ -66,10 +94,6 @@ impl Browser {
                                         && b.watch_later_batch.selecting.get()
                                 },
                                 move || b.watch_later_batch.phone_bar(b),
-                            ))
-                            .child(when(
-                                move || route.with(library::cloud_history),
-                                move || b.cloud_history.phone_strip(b),
                             ))
                             .child(when(
                                 move || {
@@ -104,10 +128,6 @@ impl Browser {
                                 },
                             ))
                             .child(when(
-                                move || route.with(relations::Follows::relation_route).is_some(),
-                                move || view().px(px(12.)).child(b.follows.toolbar(b)),
-                            ))
-                            .child(when(
                                 move || {
                                     route.with(|r| {
                                         matches!(r, Browse::Social(_)) && social::topic(r)
@@ -125,6 +145,11 @@ impl Browser {
                                     .flex_1()
                                     .min_w_0()
                                     .min_h_0()
+                                    .map(crate::kit::transition::changes(
+                                        ctx,
+                                        move || route.get(),
+                                        slide,
+                                    ))
                                     .pl(move || {
                                         if b.geometry.get().bottom || in_chart.get() {
                                             px(ctx.get().overscan_padding().left)
@@ -133,15 +158,6 @@ impl Browser {
                                         }
                                     })
                                     .pr(move || px(ctx.get().overscan_padding().right))
-                                    .pb(move || {
-                                        if b.geometry.get().bottom
-                                            || route.with(|r| mine::space::account(r).is_some())
-                                        {
-                                            px(0.)
-                                        } else {
-                                            px(ctx.get().overscan_padding().bottom)
-                                        }
-                                    })
                                     .child(
                                         when(move || route.get() == Browse::Mine, move || b.mine())
                                             .otherwise(move || {
@@ -167,7 +183,17 @@ impl Browser {
                                                     }))
                                             }),
                                     ),
-                            ),
+                            )
+                            .pb(move || {
+                                if b.geometry.get().bottom
+                                    || route.with(|r| mine::space::account(r).is_some())
+                                {
+                                    px(0.)
+                                } else {
+                                    px(ctx.get().overscan_padding().bottom)
+                                }
+                            })
+                            .child(b.detail.audio_strip(shell)),
                     ),
             )
             .child(when(
@@ -197,19 +223,12 @@ impl Browser {
                     .w_full()
                     .flex_row()
                     .items_center()
-                    .h(px(48.))
+                    .h(move || px(ctx.get().top_bar_height()))
+                    .test_id("phone-toolbar")
                     .child(self.phone_tabs(social))
                     .child(when(
                         move || social && self.shell.secure_storage,
                         move || self.social.compose_button(self),
-                    ))
-                    .child(crate::kit::search::search_trigger(
-                        ctx,
-                        move || self.focused(Focus::Tool(SEARCH_TOOL)),
-                        move || {
-                            self.shell.note_touch_input();
-                            self.select_tool(SEARCH_TOOL);
-                        },
                     )),
             )
             .child(when(
@@ -380,6 +399,7 @@ impl Browser {
                             .items_center()
                             .child(self.tool_icon(BACK_TOOL, BACK, "返回", "browse-back"))
                             .child(self.page_title())
+                            .child(self.history.phone_tools(self))
                             .child(
                                 when(
                                     move || matches!(self.route.get(), Browse::History(_)),

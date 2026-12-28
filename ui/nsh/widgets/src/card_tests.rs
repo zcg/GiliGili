@@ -136,6 +136,23 @@ fn check(label: &str, part: &str, bounds: [f32; 3]) -> Result {
         _ => None,
     });
     assert_eq!(update, Some(expected.as_str()));
+    if follow {
+        let bounds = batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Frame { id, frame } if *id == control => Some(frame),
+                _ => None,
+            })
+            .ok_or("missing follow bounds")?;
+        for item in &next.items {
+            if let MountItem::Frame { id, frame } = item
+                && *id == control
+            {
+                assert_eq!(frame, bounds);
+            }
+        }
+    }
     if part == "progress" {
         assert!(next.items.iter().any(|item| {
             matches!(item, MountItem::Frame { id: node, frame }

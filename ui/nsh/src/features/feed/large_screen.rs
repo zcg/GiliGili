@@ -67,7 +67,6 @@ impl Browser {
                         .min_w_0()
                         .min_h_0()
                         .pr(move || px(ctx.get().overscan_padding().right))
-                        .pb(move || px(ctx.get().overscan_padding().bottom))
                         .child(
                             when(move || route.get() == Browse::Mine, move || self.mine())
                                 .otherwise(move || {
@@ -102,7 +101,9 @@ impl Browser {
                                 }),
                         )
                         .child(self.grid_width.overlay(self)),
-                );
+                )
+                .pb(move || px(ctx.get().overscan_padding().bottom))
+                .child(self.detail.audio_strip(self.shell));
         let content = view()
             .flex_row()
             .flex_1()

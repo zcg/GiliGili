@@ -1,19 +1,26 @@
-use std::{collections::BTreeSet, future::Future, num::NonZeroU64};
+use std::{future::Future, num::NonZeroU64};
 
 use app_core::{
     Application, RequestError,
     accounts::Identity,
     favorites::Folder,
+    links::LinkTarget,
     list::{
-        HistoryKey, List, ListAction, ListItem, ListKey, Progress, WatchLaterCleanup, WatchLaterTransfer,
+        HistoryKey, HistoryKeys, ListAction, ListKey, Progress, WatchLaterQueue, WatchLaterCleanup,
+        WatchLaterTransfer,
     },
 };
 use gpui_kit::{Context, SharedString, Task, Window, component::WindowExt};
 
-use ui_core::{accounts::AccountChanges, feed::WatchLater, watch_sync};
+use ui_core::{
+    accounts::AccountChanges,
+    feed::WatchLater,
+    playback::{EpisodePage, ListOrigin, ListPlayback},
+    watch_sync,
+};
 use ui_kit::ui::{ConfirmAction, confirm};
 
-use super::{LibraryAccount, LibraryEvent, LibraryList, LibraryView};
+use super::{Append, LibraryAccount, LibraryEvent, LibraryList, LibraryView, Selection, SelectionPreset};
 
 #[derive(Default)]
 pub(super) struct Actions {
@@ -38,8 +45,8 @@ pub(super) enum Change {
     ClearLater(WatchLaterCleanup),
     TransferLater(Vec<NonZeroU64>, Folder, WatchLaterTransfer),
     RemoveHistory(Vec<HistoryKey>),
+    RemoveMerged(usize, HistoryKeys),
     ClearHistory,
-    PauseHistory(bool),
 }
 
 impl Change {
@@ -56,33 +63,52 @@ impl Change {
                     WatchLaterCleanup::Completed => "清空稍后再看中已看完的视频？",
                     WatchLaterCleanup::All => "清空整个稍后再看列表？",
                 };
-                (title.into(), None, ConfirmAction::Danger("清空"))
+                (
+                    title.into(),
+                    Some("范围是整个稍后再看列表，包括未加载和被筛选隐藏的视频。".into()),
+                    ConfirmAction::Danger("清空"),
+                )
             }
             Self::TransferLater(aids, folder, WatchLaterTransfer::Move) => (
                 format!("将 {} 项移动到「{}」？", aids.len(), folder.title),
                 Some("这些视频将从稍后再看移除。".into()),
                 ConfirmAction::Primary("移动"),
             ),
+            Self::RemoveMerged(count, keys) => (
+                format!("删除所选的 {count} 条观看记录？"),
+                Some(
+                    format!(
+                        "将删除已加载的本机记录 {} 条、云端记录 {} 条，以及对应的本机续播进度。",
+                        keys.local.len(),
+                        keys.cloud.len()
+                    )
+                    .into(),
+                ),
+                ConfirmAction::Danger("删除"),
+            ),
             Self::RemoveHistory(_) | Self::ClearHistory => {
                 let (scope, detail) = match local {
-                    Some(Identity::Guest) => ("本机游客", Some("对应的续播进度也会删除。".into())),
-                    Some(Identity::Saved(_)) => (
-                        "本机",
-                        Some("仅影响当前账号在本机的记录和续播进度，云端记录不受影响。".into()),
-                    ),
-                    None => ("云端", Some("将删除 B 站账号的记录，本机记录不受影响。".into())),
+                    Some(Identity::Guest) => ("本机游客", "对应的续播进度也会删除。"),
+                    Some(Identity::Saved(_)) => {
+                        ("本机", "仅影响当前账号在本机的记录和续播进度，云端记录不受影响。")
+                    }
+                    None => ("云端", "将删除 B 站账号的记录，本机记录不受影响。"),
                 };
                 if let Self::RemoveHistory(keys) = self {
                     (
                         format!("删除 {} 条{scope}观看记录？", keys.len()),
-                        detail,
+                        Some(detail.into()),
                         ConfirmAction::Danger("删除"),
                     )
                 } else {
-                    (format!("清空全部{scope}观看记录？"), detail, ConfirmAction::Danger("清空"))
+                    (
+                        format!("清空全部{scope}观看记录？"),
+                        Some(format!("包括未加载和被筛选隐藏的记录。{detail}").into()),
+                        ConfirmAction::Danger("清空"),
+                    )
                 }
             }
-            Self::PauseHistory(_) | Self::TransferLater(_, _, WatchLaterTransfer::Copy) => {
+            Self::TransferLater(_, _, WatchLaterTransfer::Copy) => {
                 return None;
             }
         };
@@ -110,9 +136,10 @@ impl Change {
                 api.invalidate_folders(account.uid, &[folder.id]);
                 Ok(())
             }
-            Self::RemoveHistory(keys) => api.library().delete_history(cookie, csrf, keys),
+            Self::RemoveHistory(keys) | Self::RemoveMerged(_, HistoryKeys { cloud: keys, .. }) => {
+                api.library().delete_history(cookie, csrf, keys)
+            }
             Self::ClearHistory => api.library().clear_history(cookie, csrf),
-            Self::PauseHistory(paused) => api.library().set_history_paused(cookie, csrf, *paused),
         }
     }
 
@@ -136,9 +163,8 @@ impl Change {
             Self::RemoveHistory(keys) => {
                 format!("已删除 {} 条观看记录", keys.len())
             }
+            Self::RemoveMerged(count, _) => format!("已删除 {count} 条观看记录"),
             Self::ClearHistory => "已清空观看记录".into(),
-            Self::PauseHistory(true) => "已暂停观看记录".into(),
-            Self::PauseHistory(false) => "已恢复观看记录".into(),
         }
     }
 }
@@ -194,74 +220,81 @@ impl LibraryView {
         cx.notify();
     }
 
-    pub(super) fn refresh_history_status(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.list, LibraryList::History) && !self.actions.working() {
-            watch_sync::refresh(true, cx);
+    pub(super) fn resume_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(account) = self.action_account(cx) else {
+            return;
+        };
+        if !matches!(watch_sync::history_paused(account.uid, cx), Some(Ok(true))) {
+            return;
         }
+        let request = watch_sync::set_history_paused(account.uid, false, cx);
+        self.track_action(window, cx, request, |_, result, window, cx| {
+            if let Err(error) = result {
+                window.push_notification(format!("无法恢复 B 站观看记录。{error}"), cx);
+            }
+        });
     }
 
     pub(super) fn set_selected(&mut self, key: &ListKey, checked: bool, cx: &mut Context<Self>) {
-        if self.action_account(cx).is_none() {
+        if !self.can_act(cx) {
             return;
         }
         let Some(selection) = &mut self.selection else {
             return;
         };
+        selection.preset = None;
         if checked {
-            selection.insert(key.clone());
+            selection.keys.insert(key.clone());
         } else {
-            selection.remove(key);
+            selection.keys.remove(key);
         }
         self.actions.transfer = None;
         cx.notify();
     }
 
     pub(super) fn set_selection_mode(&mut self, selecting: bool, cx: &mut Context<Self>) {
-        if self.selection.is_some() != selecting && self.action_account(cx).is_some() {
-            self.selection = selecting.then(BTreeSet::new);
+        if self.selection.is_some() != selecting
+            && self.can_act(cx)
+            && (!selecting || self.entries().is_some())
+        {
+            self.selection = selecting.then(Selection::default);
             self.actions.transfer = None;
             cx.notify();
         }
     }
 
-    pub(super) fn select_loaded(&mut self, cx: &mut Context<Self>) {
-        if self.action_account(cx).is_none() {
+    pub fn dismiss_management(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.selection.is_none() {
+            return false;
+        }
+        self.set_selection_mode(false, cx);
+        true
+    }
+
+    pub(super) fn toggle_selection(&mut self, preset: SelectionPreset, cx: &mut Context<Self>) {
+        if !self.can_act(cx) {
             return;
         }
-        let keys = self.loaded_keys().cloned().collect::<BTreeSet<_>>();
-        if let Some(selection) = &mut self.selection {
-            if keys.is_subset(selection) {
-                selection.clear();
-            } else {
-                *selection = keys;
-            }
-            self.actions.transfer = None;
-            cx.notify();
+        let (Some(selection), Some(entries)) = (&self.selection, self.entries()) else {
+            return;
+        };
+        let keys = preset.keys(entries);
+        if keys.is_empty() {
+            return;
         }
-    }
-
-    pub(super) fn loaded_keys(&self) -> impl Iterator<Item = &ListKey> {
-        self.entries()
-            .into_iter()
-            .flat_map(|entries| entries.items.iter().filter_map(|item| item.key.as_ref()))
-    }
-
-    pub(super) fn completed_history(&self) -> impl Iterator<Item = &HistoryKey> {
-        self.entries().into_iter().flat_map(|entries| {
-            entries
-                .items
-                .iter()
-                .filter_map(|item| match (&item.key, item.progress) {
-                    (Some(ListKey::History(key)), Some(Progress::Completed)) => Some(key),
-                    _ => None,
-                })
-        })
+        self.selection = Some(if selection.active(entries) == Some(preset) {
+            Selection::default()
+        } else {
+            Selection { keys: keys.clone(), preset: Some(preset) }
+        });
+        self.actions.transfer = None;
+        cx.notify();
     }
 
     fn selected_aids(&self) -> Vec<NonZeroU64> {
         self.selection
             .iter()
-            .flatten()
+            .flat_map(|selection| &selection.keys)
             .filter_map(|key| match key {
                 ListKey::WatchLater(aid) => Some(*aid),
                 ListKey::History(_) => None,
@@ -275,7 +308,7 @@ impl LibraryView {
             LibraryList::History => Change::RemoveHistory(
                 self.selection
                     .iter()
-                    .flatten()
+                    .flat_map(|selection| &selection.keys)
                     .filter_map(|key| match key {
                         ListKey::History(key) => Some(key.clone()),
                         ListKey::WatchLater(_) => None,
@@ -284,10 +317,6 @@ impl LibraryView {
             ),
         };
         self.change(change, window, cx);
-    }
-
-    pub(super) fn delete_completed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.change(Change::RemoveHistory(self.completed_history().cloned().collect()), window, cx);
     }
 
     pub(super) fn choose_transfer(
@@ -299,7 +328,11 @@ impl LibraryView {
         let Some(account) = self.action_account(cx) else {
             return;
         };
-        if self.selection.as_ref().is_none_or(BTreeSet::is_empty) {
+        if self
+            .selection
+            .as_ref()
+            .is_none_or(|selection| selection.keys.is_empty())
+        {
             return;
         }
         self.actions.transfer = None;
@@ -329,10 +362,31 @@ impl LibraryView {
     }
 
     pub(super) fn change(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_act(cx) || self.entries().is_none() {
+        if !self.can_act(cx) {
             return;
         }
-        let local = self.local_history();
+        let Some(entries) = self.entries() else { return };
+        if self.combined_history() && matches!(change, Change::ClearHistory) {
+            return;
+        }
+        let mut local = self.local_history();
+        let change = match (change, &entries.merged) {
+            (Change::RemoveHistory(selected), Some(merged)) => {
+                let Some(keys) = merged.deletion_keys(&selected) else {
+                    return;
+                };
+                if keys.cloud.is_empty() {
+                    let Some(account) = &self.account else { return };
+                    local = Some(Identity::Saved(account.uid));
+                    Change::RemoveHistory(keys.local)
+                } else if keys.local.is_empty() {
+                    Change::RemoveHistory(keys.cloud)
+                } else {
+                    Change::RemoveMerged(selected.len(), keys)
+                }
+            }
+            (change, _) => change,
+        };
         let account = match local {
             Some(_) if matches!(change, Change::ClearHistory | Change::RemoveHistory(_)) => None,
             Some(_) => return,
@@ -405,28 +459,29 @@ impl LibraryView {
             view.complete_change(change, result, window, cx);
         };
         if matches!(self.list, LibraryList::History) {
-            let refresh_shadow = matches!(operation, Change::PauseHistory(_));
             let response = watch_sync::mutate_history(
                 account.uid,
-                refresh_shadow,
+                false,
                 move |api| {
                     operation.submit(&api, &account)?;
                     api.invalidate_history(account.uid);
+                    if let Change::RemoveMerged(_, keys) = operation {
+                        let removed = api.history().is_ok_and(|history| {
+                            history
+                                .delete_local_history(Identity::Saved(account.uid), Some(&keys.local))
+                                .is_ok()
+                        });
+                        if !removed {
+                            return Err(RequestError::Unavailable(
+                                "云端记录已删除，本机记录删除失败。".into(),
+                            ));
+                        }
+                    }
                     Ok(())
                 },
                 cx,
             );
-            self.track_action(
-                window,
-                cx,
-                async move {
-                    response?
-                        .recv()
-                        .await
-                        .map_err(|_| RequestError::Unavailable("观看记录操作未完成。".into()))?
-                },
-                complete,
-            );
+            self.track_action(window, cx, response, complete);
         } else {
             self.run_action(
                 window,
@@ -454,7 +509,7 @@ impl LibraryView {
                 match change {
                     Change::TransferLater(_, _, WatchLaterTransfer::Copy) => {
                         if let Some(selection) = &mut self.selection {
-                            selection.clear();
+                            *selection = Selection::default();
                         }
                         self.actions.transfer = None;
                     }
@@ -467,11 +522,15 @@ impl LibraryView {
                         WatchLater::clear(cx);
                         self.first_page(&[], cx);
                     }
-                    Change::PauseHistory(_) => {}
                     _ => self.first_page(&[], cx),
                 }
             }
-            Err(error) => window.push_notification(format!("操作失败。{error}"), cx),
+            Err(error) => {
+                window.push_notification(format!("操作失败。{error}"), cx);
+                if matches!(change, Change::RemoveMerged(..)) {
+                    self.first_page(&[], cx);
+                }
+            }
         }
     }
 
@@ -479,31 +538,23 @@ impl LibraryView {
         let Some(account) = self.action_account(cx) else {
             return;
         };
-        let query = self.watch_later;
-        let keyword = self.keyword.clone();
+        let mut queue = WatchLaterQueue {
+            query: self.watch_later,
+            keyword: self.keyword.clone(),
+            ..Default::default()
+        };
         self.run_action(
             window,
             cx,
             move |api| {
-                let mut episodes = Vec::new();
-                let mut cursor = None;
-                loop {
-                    let page = api.library().content_list(
-                        List::WatchLater(query),
-                        &keyword,
-                        cursor.as_ref(),
-                        &account.cookie,
-                    )?;
-                    episodes.extend(page.items.into_iter().filter_map(ListItem::into_queued_episode));
-                    let Some(next) = page.next else {
-                        break;
-                    };
-                    cursor = Some(next);
+                let mut episodes = queue.load_page(&api, &account.cookie)?;
+                while queue.next.is_some() {
+                    episodes.extend(queue.load_page(&api, &account.cookie)?);
                 }
                 Ok(episodes)
             },
             move |_, result, window, cx| match result {
-                Ok(episodes) => match ui_core::playback::ListPlayback::new(episodes, action, cx) {
+                Ok(episodes) => match ListPlayback::new(ListOrigin::WatchLater, episodes, action, cx) {
                     Some(playback) => cx.emit(LibraryEvent::Playlist(playback)),
                     None => window.push_notification("当前列表没有可连续播放的普通视频。", cx),
                 },
@@ -512,9 +563,44 @@ impl LibraryView {
         );
     }
 
-    pub(super) fn open_item(&mut self, action: LibraryEvent, cx: &mut Context<Self>) {
-        if self.selection.is_none() && self.can_act(cx) && self.entries().is_some() {
-            cx.emit(action);
+    pub(super) fn open_item(
+        &mut self,
+        target: &LinkTarget,
+        progress: Option<Progress>,
+        play_now: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selection.is_some() || !self.can_act(cx) {
+            return;
+        }
+        let Some(entries) = self.entries() else { return };
+        if matches!(self.list, LibraryList::WatchLater)
+            && let LinkTarget::Video(link) = target
+            && let Some(mut playback) = entries.play_from(link)
+        {
+            if let Some(account) = &self.account
+                && let Append::Ready(cursor)
+                | Append::Loading { cursor, .. }
+                | Append::Failed { cursor, .. } = &entries.next
+            {
+                let cookie = account.cookie.clone();
+                let mut queue = WatchLaterQueue {
+                    next: Some(cursor.clone()),
+                    query: self.watch_later,
+                    keyword: self.keyword.clone(),
+                    excluded: entries.keys.clone(),
+                };
+                queue
+                    .excluded
+                    .extend(entries.removed.iter().copied().map(ListKey::WatchLater));
+                playback = playback.with_pages(move |api| {
+                    let entries = queue.load_page(api, &cookie)?;
+                    Ok(EpisodePage { entries, has_more: queue.next.is_some() })
+                });
+            }
+            cx.emit(LibraryEvent::Playlist(playback));
+        } else {
+            cx.emit(LibraryEvent::Open { target: target.clone(), progress, play_now });
         }
     }
 }

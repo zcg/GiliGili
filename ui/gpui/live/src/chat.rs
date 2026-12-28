@@ -43,7 +43,7 @@ pub(super) struct Chat {
     timeline: ChatList,
     typography: ui_kit::ui::ListTypography,
     session: RoomSession,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 struct ChatList {
@@ -284,6 +284,10 @@ impl RoomSession {
 }
 
 impl Chat {
+    fn has_message(input: &InputState) -> bool {
+        !input.is_composing() && input.text().chars().any(|c| !c.is_whitespace())
+    }
+
     pub(super) fn update_typography(&mut self, window: &Window) {
         self.typography.update(window, &self.timeline.state);
     }
@@ -301,6 +305,14 @@ impl Chat {
                 InputEvent::Blur | InputEvent::Change => cx.notify(),
             });
         let shield_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入关键词或用户 UID"));
+        let mut had_text = false;
+        let draft = cx.observe(&composer, move |_, input, cx| {
+            let has_text = Self::has_message(input.read(cx));
+            if has_text != had_text {
+                had_text = has_text;
+                cx.notify();
+            }
+        });
         let compose_events = cx.subscribe_in(&composer, window, |view, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 view.send_sidebar_chat(window, cx);
@@ -326,7 +338,7 @@ impl Chat {
             timeline: ChatList::new(),
             typography: ui_kit::ui::ListTypography::new(window),
             session: RoomSession::default(),
-            _subscriptions: [compose_events, player_events, shield_events],
+            _subscriptions: [compose_events, player_events, shield_events, draft],
         }
     }
 
@@ -508,7 +520,11 @@ impl LiveView {
     }
 
     fn send_sidebar_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let draft = self.chat.composer.read(cx).value().to_string();
+        let input = self.chat.composer.read(cx);
+        if !Chat::has_message(input) {
+            return;
+        }
+        let draft = input.value().to_string();
         let reply = self.chat.session.reply.as_ref().map(|(_, reply)| reply.clone());
         self.send_chat(ChatPost::Sidebar { draft, reply }, window, cx);
     }

@@ -167,7 +167,30 @@ impl FavoritesView {
                                 cx.listener(|view, _, window, cx| view.edit_folder(None, window, cx)),
                             ),
                     )
-                    .child(self.favorite_menu(cx)),
+                    .when(
+                        self.folders
+                            .iter()
+                            .filter(|folder| !folder.default_folder)
+                            .nth(1)
+                            .is_some(),
+                        |tools| {
+                            tools.child(
+                                icon_button("sort-folders", IconName::ArrowUpDown, "收藏夹排序")
+                                    .disabled(
+                                        self.busy()
+                                            || self.panel.is_some()
+                                            || self.batch_selection.is_some(),
+                                    )
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.panel = Some(Panel::FolderOrder(OrderList::new(
+                                            view.folders.clone(),
+                                        )));
+                                        view.scroll.set_offset(Default::default());
+                                        cx.notify();
+                                    })),
+                            )
+                        },
+                    ),
             );
         let content = div()
             .id("favorites-directory")

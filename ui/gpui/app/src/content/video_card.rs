@@ -1,14 +1,13 @@
-use app_core::{
-    RequestError,
-    accounts::{LoginTarget, Purpose},
-};
+use std::num::NonZeroU64;
+
+use app_core::accounts::{LoginTarget, Purpose};
 use gpui_kit::{App, Context, WeakEntity, Window, component::WindowExt};
 use ui_core::{
     accounts::{AccountChanges, VideoIdentity},
     feed::WatchLater,
 };
 use ui_kit::{
-    gallery::{VideoCardAction, VideoCardWrite, VideoCreator, WriteResult},
+    gallery::{VideoCardAction, VideoCardWrite, WriteResult},
     ui::feedback::Feedback,
 };
 
@@ -39,31 +38,6 @@ impl MainView {
                 if video_card_account_current(*revision, window, cx) {
                     self.run_video_card_write(action.clone(), feedback.clone(), window, cx);
                 }
-            }
-            VideoCardAction::Block(id, creator) => {
-                if let Some(creator) = creator {
-                    self.block_video_creator(creator, window, cx);
-                    return;
-                }
-                let id = id.clone();
-                let identity = ui_core::feed::BrowseIdentity::playback(cx);
-                let api = crate::application(cx);
-                cx.spawn_in(window, async move |view, cx| {
-                    let result = cx
-                        .background_executor()
-                        .spawn(async move {
-                            let detail = identity.detail(&api, &id)?;
-                            VideoCreator::known(detail.owner_id, &detail.owner).ok_or_else(|| {
-                                RequestError::Unavailable("无法识别该视频的 UP 主。".into())
-                            })
-                        })
-                        .await;
-                    let _ = view.update_in(cx, |view, window, cx| match result {
-                        Ok(creator) => view.block_video_creator(&creator, window, cx),
-                        Err(error) => window.push_notification(error.to_string(), cx),
-                    });
-                })
-                .detach();
             }
         }
     }
@@ -142,36 +116,20 @@ impl MainView {
         .detach();
     }
 
-    fn block_video_creator(
-        &mut self,
-        creator: &VideoCreator,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let result = cx.global::<crate::LocalHistory>().store().and_then(|store| {
-            store
-                .block_author(creator.id, &creator.name)
-                .map_err(|error| error.to_string())
-        });
-        match result {
-            Ok(()) => {
-                self.refresh_local_blocks(cx);
-                if let Some(search) = self.current_search() {
-                    search.update(cx, |search, cx| search.refresh_local_blocks(cx));
-                }
-                match self.history.current() {
-                    Route::Dynamics { view, .. } => view.update(cx, |dynamics, cx| {
-                        dynamics.refresh_local_blocks(cx);
-                        cx.notify();
-                    }),
-                    Route::Detail { view, .. } => view.update(cx, |detail, cx| {
-                        detail.hide_blocked_related_creator(creator.id, cx);
-                    }),
-                    _ => {}
-                }
-                window.push_notification("已在本地屏蔽该 UP 主", cx);
+    pub(super) fn refresh_video_blocks(&mut self, blocked: Option<NonZeroU64>, cx: &mut Context<Self>) {
+        self.refresh_local_blocks(cx);
+        if let Some(search) = self.current_search() {
+            search.update(cx, |search, cx| search.refresh_local_blocks(cx));
+        }
+        match self.history.current() {
+            Route::Dynamics { view, .. } => view.update(cx, |dynamics, cx| {
+                dynamics.refresh_local_blocks(cx);
+                cx.notify();
+            }),
+            Route::Detail { view, .. } => {
+                view.update(cx, |detail, cx| detail.refresh_related_blocks(blocked, cx))
             }
-            Err(error) => window.push_notification(error, cx),
+            _ => {}
         }
     }
 }

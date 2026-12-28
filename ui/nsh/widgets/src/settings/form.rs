@@ -3,6 +3,29 @@ use crate::controls::{icon_button, switch_indicator, switch_state};
 use crate::focus::{focus_border_width, shows_focus};
 use crate::icons::{MOVE_DOWN, MOVE_UP};
 
+const SEGMENT_FONT: f32 = 13.;
+const SEGMENT_GAP: f32 = 2.;
+const SEGMENT_INSET: f32 = 3.;
+const SEGMENT_PADDING: f32 = 5.;
+const SWATCH_GAP: f32 = 5.;
+
+pub fn segments_width(labels: &[String], swatch: bool) -> f32 {
+    let font = format!("500 {}px sans-serif", SEGMENT_FONT * font_scale());
+    let longest = labels
+        .iter()
+        .map(|label| measure_text(&font, label).0)
+        .fold(0., f32::max);
+    let extra = if swatch {
+        SWATCH_WIDTH + SWATCH_GAP
+    } else {
+        0.
+    };
+    let width = (longest.ceil() + 2. * SEGMENT_PADDING + extra).max(tokens::MIN_TOUCH_TARGET);
+    width * labels.len() as f32
+        + SEGMENT_GAP * labels.len().saturating_sub(1) as f32
+        + 2. * SEGMENT_INSET
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn segments(
     id: &'static str,
@@ -15,18 +38,25 @@ pub fn segments(
     choose: impl Fn(usize, bool) + Copy + 'static,
 ) -> View {
     let two_columns = stacked && swatch && labels.len() > 3;
-    let fill_swatch = stacked && swatch && !two_columns;
-    let equal_width = stacked && !swatch && (2..=4).contains(&labels.len());
-    let len = labels.len();
+    let vertical_swatch = stacked && swatch && !two_columns;
+    let height = if stacked && swatch {
+        tokens::MIN_TOUCH_TARGET
+    } else {
+        28.
+    };
     view()
         .flex_row()
         .items_center()
-        .when(!equal_width, |v| v.flex_wrap())
+        .when(two_columns, |v| v.flex_wrap())
         .when(stacked, |v| v.w_full())
-        .when(!stacked, |v| v.max_w(px(430.)))
+        .when(!stacked, |v| v.w(px(segments_width(&labels, swatch))))
         .rounded(px(tokens::radius::MD))
-        .p(px(3.))
-        .when(!two_columns, |v| v.gap(px(2.)))
+        .p(px(SEGMENT_INSET))
+        .when(!two_columns, |v| v.gap(px(SEGMENT_GAP)))
+        .hit_slop(controls::touch_insets_for_height(
+            height + 2. * SEGMENT_INSET,
+            Some(0.),
+        ))
         .bg(tokens::SEGMENT_TROUGH)
         .children(labels.into_iter().enumerate().map(move |(i, label)| {
             let active = move || selected() == i;
@@ -36,31 +66,28 @@ pub fn segments(
                 .items_center()
                 .justify_center()
                 .when(two_columns, |v| v.w(relative(0.5)))
-                .when(equal_width, |v| v.flex_1().min_w_0())
-                .when(fill_swatch, |v| v.flex_grow(1.))
-                .px(px(if two_columns {
-                    2.
-                } else if equal_width || fill_swatch {
-                    6.
-                } else if len >= 4 {
-                    7.
+                .when(!two_columns, |v| v.flex_1().min_w_0())
+                .when(vertical_swatch, |v| v.flex_col())
+                .px(px(if stacked { 2. } else { SEGMENT_PADDING }))
+                .min_h(px(height))
+                .gap(px(if vertical_swatch {
+                    SEGMENT_GAP
                 } else {
-                    9.
+                    SWATCH_GAP
                 }))
-                .min_h(px(28.))
-                .gap(px(5.))
                 .rounded(px(tokens::radius::SM))
                 .when(!two_columns, |v| {
-                    v.hit_slop(EdgeInsets {
-                        top: px(8.),
-                        bottom: px(8.),
-                        left: px(2.),
-                        right: px(2.),
-                    })
+                    v.hit_slop(controls::touch_insets_for_height(
+                        height,
+                        Some(SEGMENT_GAP * 0.5),
+                    ))
                 })
                 .role(AccessibilityRole::Button)
                 .label(label.clone())
-                .accessibility_state(move || controls::selection(active()))
+                .accessibility_state(move || AccessibilityState {
+                    disabled: !enabled(),
+                    ..controls::selection(active())
+                })
                 .disabled(move || !enabled())
                 .opacity(move || if enabled() { 1. } else { 0.45_f32 })
                 .hover(move |v| {
@@ -80,8 +107,10 @@ pub fn segments(
                 .child(dynamic(move || {
                     let is_active = active();
                     text(label.clone())
+                        .min_w_0()
+                        .flex_shrink(1.)
                         .number_of_lines(1)
-                        .text_size(px(13.))
+                        .text_size(px(SEGMENT_FONT))
                         .font_weight(if is_active {
                             FontWeight::MEDIUM
                         } else {
@@ -182,7 +211,7 @@ pub fn order_entry(
         .when(!is_remote, |v| {
             let move_button = |up: bool, enabled: bool| {
                 if !enabled {
-                    return view().w(px(42.));
+                    return view().w(move || px(ctx.get().controls().scale.button));
                 }
                 let (delta, glyph, caption, suffix) = if up {
                     (-1, MOVE_UP, "上移", "up")
@@ -225,7 +254,7 @@ pub fn field(
         .h(move || px(ctx.get().controls().scale.button))
         .px(px(tokens::space::MD))
         .rounded(px(tokens::radius::SM))
-        .bg(tokens::SURFACE)
+        .bg(tokens::INPUT)
         .border(move || {
             px(if shows_focus(ctx.get(), focused()) {
                 focus_border_width(ctx.get())
@@ -310,6 +339,7 @@ pub fn slider(
             view()
                 .flex_1()
                 .h(px(34.))
+                .hit_slop(controls::touch_insets_for_height(34., Some(0.)))
                 .justify_center()
                 .role(AccessibilityRole::Adjustable)
                 .focusable(true)

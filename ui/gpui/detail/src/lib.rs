@@ -51,7 +51,7 @@ use gpui_kit::{
     SharedString, Size, Subscription, Task, UniformListScrollHandle, Window, WindowVisibility,
     base::{ElementExt, SelectableText, TextSelection},
     component::{
-        Sizable, WindowExt,
+        WindowExt,
         menu::{ContextMenuExt, PopupMenuItem},
         slider::{SliderEvent, SliderState, SliderValue},
         text::TextView,
@@ -853,7 +853,7 @@ pub struct DetailView {
     watch: watch::PlaybackWatch,
     review: app_core::watch_sync::ReviewGuard,
     protected_review: bool,
-    resume_notice: Option<(Duration, Task<()>)>,
+    resume_notice: Option<overlay::ResumeNotice>,
     watched: WatchedPlayback,
     startup_trace: Option<StartupTrace>,
     settings: PlaybackSettings,
@@ -954,7 +954,12 @@ impl DetailView {
         let (card, hint) =
             detail_preview(&link, open.playlist.as_ref().map(|list| list.current()), card);
         open.card = card;
+        let origin = open.list_origin;
+        let pages = open.pages.take();
         let mut view = Self::build(PlaybackMode::vod(link), open, timer, window, cx);
+        if let Some(origin) = origin {
+            view.open_playlist(origin, pages, cx);
+        }
         if view.options.autoplay {
             view.playback = PlaybackSession::PendingAutoplay;
         }
@@ -1030,7 +1035,7 @@ impl DetailView {
 
     fn build(
         mode: PlaybackMode,
-        VideoOpen { card, playlist, anchor, play_now, audio_only }: VideoOpen,
+        VideoOpen { card, playlist, anchor, play_now, audio_only, .. }: VideoOpen,
         timer: Entity<shutdown::Timer>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2780,16 +2785,7 @@ impl DetailView {
             && self.playback_kind().is_online()
             && (self.resume_target() || self.mode.video_link().is_some_and(|link| link.start.is_none()))
         {
-            self.resume_notice = Some((
-                position,
-                cx.spawn(async move |view, cx| {
-                    cx.background_executor().timer(Duration::from_secs(5)).await;
-                    let _ = view.update(cx, |view, cx| {
-                        view.resume_notice = None;
-                        cx.notify();
-                    });
-                }),
-            ));
+            self.resume_notice = Some(overlay::ResumeNotice::new(position, cx));
             cx.notify();
         }
         if let Some(position) = position {
@@ -3534,7 +3530,12 @@ impl DetailView {
         }
     }
 
-    fn player(&self, layout: PlayerLayout, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn player(
+        &mut self,
+        layout: PlayerLayout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let size = layout.stage();
         let fullscreen_layout = layout.fullscreen();
         let fullscreen = fullscreen_layout.is_some();
@@ -3877,39 +3878,6 @@ impl DetailView {
             .children(self.hint.render(self.palette.player().accent, window, cx).map(|hint| {
                 hint.when(fullscreen, |hint| hint.top(ui::rem(player::FULLSCREEN_HEADER_HEIGHT)))
             }))
-            .children(
-                self.resume_notice
-                    .as_ref()
-                    .filter(|_| {
-                        foreground_clear && !self.controls_locked(window) && self.playback.is_active()
-                    })
-                    .map(|(position, _)| {
-                        div()
-                            .absolute()
-                            .left_3()
-                            .bottom(ui::rem(76.))
-                            .rounded_sm()
-                            .bg(gpui_kit::rgba(player_color::OVERLAY))
-                            .px_2()
-                            .py_1()
-                            .text_sm()
-                            .text_color(gpui_kit::white())
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(format!("续播至 {}", timestamp(position.as_secs_f64())))
-                            .child(
-                                gpui_kit::component::button::Button::new("restart-resume")
-                                    .small()
-                                    .label("从头播放")
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.resume_notice = None;
-                                        view.seek_to_time(Duration::ZERO, window, cx);
-                                        cx.notify();
-                                    })),
-                            )
-                    }),
-            )
             .children(self.danmaku_feedback(cx))
             .children(foreground.into_iter().flatten());
         ui::theme::PlayerTheme::scope(

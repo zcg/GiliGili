@@ -1100,8 +1100,8 @@ impl Reader {
                     self.shell.ui_ctx,
                     None,
                     move || match self.following.get() {
-                        Relation::Failed => "重查关注状态",
-                        Relation::Loading => "处理中…",
+                        Relation::Failed => "重试",
+                        Relation::Loading => "处理中",
                         Relation::Ready(s) if s.following => "已关注",
                         _ => "＋ 关注",
                     },
@@ -1120,6 +1120,11 @@ impl Reader {
                         }
                     },
                 )
+                .w(move || {
+                    px(ui_nsh_widgets::UserCard::follow_width(
+                        self.shell.ui_ctx.get(),
+                    ))
+                })
                 .test_id("article-follow")
             },
         )

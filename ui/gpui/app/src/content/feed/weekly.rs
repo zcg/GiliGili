@@ -86,7 +86,9 @@ impl MainView {
                         .map(|(card, id)| video_episode(card, id))
                         .collect()
                 };
-                if let Some(playback) = ListPlayback::new(entries, action, cx) {
+                if let Some(playback) =
+                    ListPlayback::new(ui_core::playback::ListOrigin::Weekly, entries, action, cx)
+                {
                     view.open_list_playback(&playback, window, cx);
                 }
             },

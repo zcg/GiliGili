@@ -25,10 +25,31 @@ impl Append {
         };
         next.map_or(Self::Finished, Self::Ready)
     }
+
+    fn after_merge(self, repeated: bool, overlap_until: &mut Option<NonZeroU64>) -> Self {
+        let overlapping = match (&self, *overlap_until) {
+            (Self::Ready(after), Some(until)) if *after <= until => {
+                if *after == until {
+                    *overlap_until = None;
+                }
+                true
+            }
+            _ => {
+                *overlap_until = None;
+                false
+            }
+        };
+        if repeated && !overlapping {
+            Self::Finished
+        } else {
+            self
+        }
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Resources {
+    pub(super) rows: ui_kit::ui::grid::VideoRows,
     pub(super) items: Vec<FavoriteResource>,
     pub(super) positions: HashMap<ResourceId, usize>,
     pub(super) next: Append,
@@ -36,6 +57,54 @@ pub(super) struct Resources {
 }
 
 impl Resources {
+    pub(super) fn playback_for(
+        &self,
+        link: &VideoLink,
+        source: Source,
+        reverse: bool,
+        uid: Option<NonZeroU64>,
+    ) -> Option<ListPlayback> {
+        let entries = self
+            .items
+            .iter()
+            .cloned()
+            .filter_map(FavoriteResource::episode)
+            .collect();
+        let playback = ListPlayback::from_video(source.origin(), entries, link)?;
+        let mut page = match self.next {
+            Append::Ready(page) | Append::Loading { page, .. } | Append::Failed { page, .. } => page,
+            Append::Finished => return Some(playback),
+        };
+        let mut seen = self.positions.keys().copied().collect::<std::collections::HashSet<_>>();
+        let mut overlap_until = self.overlap_until;
+        let mut cookie = None;
+        Some(playback.with_pages(move |api| {
+            if let Some(uid) = uid
+                && cookie.is_none()
+            {
+                let identity = VideoIdentity::required(api)?;
+                if identity.mid() != uid {
+                    return Err(RequestError::Unavailable("主账号已切换".into()));
+                }
+                cookie = Some(identity.account().cookie.clone());
+            }
+            let (mut batch, _) = source.resources(api, Some(page), reverse, cookie.as_ref())?;
+            let filtered = batch.items.is_empty();
+            batch.items.retain(|item| item.id.is_none_or(|id| seen.insert(id)));
+            let next = batch
+                .next
+                .after_merge(!filtered && batch.items.is_empty(), &mut overlap_until);
+            let entries = batch.items.into_iter().filter_map(FavoriteResource::episode).collect();
+            let has_more = if let Append::Ready(next) = next {
+                page = next;
+                true
+            } else {
+                false
+            };
+            Ok(EpisodePage { entries, has_more })
+        }))
+    }
+
     fn extend(&mut self, items: Vec<FavoriteResource>) {
         for item in items {
             if let Some(id) = item.id {
@@ -50,6 +119,7 @@ impl Resources {
     }
 
     fn rebuild_positions(&mut self) {
+        self.rows = Default::default();
         self.positions.clear();
         for (index, item) in self.items.iter().enumerate() {
             if let Some(id) = item.id {
@@ -159,23 +229,10 @@ impl Page {
                 let before = resources.items.len();
                 let filtered = batch.items.is_empty();
                 resources.extend(batch.items);
-                let overlapping = match (&batch.next, resources.overlap_until) {
-                    (Append::Ready(after), Some(until)) if *after <= until => {
-                        if *after == until {
-                            resources.overlap_until = None;
-                        }
-                        true
-                    }
-                    _ => {
-                        resources.overlap_until = None;
-                        false
-                    }
-                };
-                resources.next = if !filtered && !overlapping && before == resources.items.len() {
-                    Append::Finished
-                } else {
-                    batch.next
-                };
+                resources.next = batch.next.after_merge(
+                    !filtered && before == resources.items.len(),
+                    &mut resources.overlap_until,
+                );
             }
             (Self::Entries { items, next }, Self::Entries { items: more, next: after }) => {
                 if items.len() >= more.len()
@@ -420,6 +477,47 @@ mod tests {
         assert!(snapshots::favorite_page(uid, uid).read(&store).into_value().is_none());
         snapshot.remove(&store);
         assert!(snapshot.read(&store).into_value().is_none());
+    }
+
+    #[test]
+    fn selecting_a_favorite_uses_display_order_and_skips_non_video_rows() {
+        let source = Source::Favorites(
+            FavoriteScope::Folder(NonZeroU64::MIN),
+            "Rust".into(),
+            FavoriteOrder::Added,
+        );
+        let mut items = response(1, 5, false);
+        for (item, id) in items.items.iter_mut().zip(1..=5) {
+            if id != 2 {
+                item.target = LinkTarget::parse(&format!("av{id}"));
+            }
+        }
+        let (resources, _) = source
+            .resource_batch(None, true, |_| {
+                Ok(FavoritePage {
+                    complete: true,
+                    total: Some(5),
+                    items: items.items.clone(),
+                    info: None,
+                    has_more: false,
+                })
+            })
+            .unwrap();
+        let link = VideoLink::parse("av3").unwrap();
+        let playback = resources.playback_for(&link, source.clone(), true, None).unwrap();
+        assert_eq!(playback.link(), link);
+        let open = playback.open();
+        assert_eq!(open.list_origin, Some(ListOrigin::Favorites));
+        assert!(open.pages.is_none());
+        let list = open.playlist.unwrap();
+        assert_eq!(list.current().title, "Rust 3");
+        assert_eq!(list.entries()[list.previous_index().unwrap()].title, "Rust 4");
+        assert_eq!(list.entries()[list.next_index().unwrap()].title, "Rust 1");
+        assert!(
+            resources
+                .playback_for(&VideoLink::parse("av2").unwrap(), source, true, None)
+                .is_none()
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::{
     UserCard, VideoCard,
-    controls::selection,
+    controls::{selection, with_card_menu},
     icons::*,
     rich_text::{self, Run},
     tokens::*,
@@ -164,8 +164,9 @@ fn photos<A: Clone + 'static>(
     id: &str,
     items: &[Photo<A>],
     send: impl Fn(A) + Copy + 'static,
+    menu: Option<impl Fn() + Copy + 'static>,
 ) -> View {
-    let gap = 7.;
+    let gap = space::SM;
     let count = items.len();
     let visible = count.min(9);
     let columns = match visible {
@@ -197,11 +198,12 @@ fn photos<A: Clone + 'static>(
                 .w_full()
                 .aspect_ratio(ratio)
                 .overflow_hidden()
-                .rounded(px(5.))
+                .rounded(px(radius::XS))
                 .bg(HOVER)
                 .role(AccessibilityRole::Button)
                 .label(format!("查看第 {} 张图片", index + 1))
                 .on_press(move || send(action.clone()))
+                .when_some(menu, with_card_menu)
                 .child(
                     image(ImageSrc::from(pic.url.clone()))
                         .absolute()
@@ -249,7 +251,14 @@ pub struct Media<A> {
     pub action: Option<A>,
 }
 impl<A: Clone + 'static> Media<A> {
-    fn render(&self, id: &str, layout: Layout, send: impl Fn(A) + Copy + 'static) -> View {
+    fn render(
+        &self,
+        id: &str,
+        layout: Layout,
+        send: impl Fn(A) + Copy + 'static,
+        overlay: impl Fn(&str, &A) -> Option<View>,
+        menu: Option<impl Fn() + Copy + 'static>,
+    ) -> View {
         let horizontal = layout.horizontal || !matches!(self.kind, Kind::Video | Kind::Live);
         let cover_width = (layout.width * 0.34).clamp(80., 210.);
         let cover = self.cover.clone().map(|url| {
@@ -259,11 +268,12 @@ impl<A: Clone + 'static> Media<A> {
                     .inset_0()
                     .size_full()
                     .object_fit(ResizeMode::Cover),
-                6.,
+                radius::SM,
             )
             .test_id(&format!("social-cover-{id}"))
             .when(horizontal, |v| v.w(px(cover_width)).flex_none())
             .when(!horizontal, |v| v.w_full())
+            .child(self.action.as_ref().and_then(|action| overlay(id, action)))
             .child(
                 self.badge
                     .clone()
@@ -274,10 +284,10 @@ impl<A: Clone + 'static> Media<A> {
             .test_id(&format!("social-media-{id}"))
             .w_full()
             .gap(px(9.))
-            .rounded(px(6.))
-            .p(px(7.))
-            .bg(SURFACE)
-            .when(horizontal, |v| v.flex_row().items_center())
+            .rounded(px(radius::SM))
+            .when(horizontal, |v| {
+                v.flex_row().items_center().bg(SURFACE).p(px(space::SM))
+            })
             .when_some(self.action.clone(), |v, a| {
                 v.role(AccessibilityRole::Button)
                     .label(self.title.clone())
@@ -285,6 +295,7 @@ impl<A: Clone + 'static> Media<A> {
                     .hover(|v| v.bg(HOVER))
                     .active(|v| v.opacity(0.75))
             })
+            .when_some(menu, with_card_menu)
             .child(cover)
             .child(
                 view()
@@ -345,18 +356,33 @@ pub struct Card<A> {
 }
 impl<A: Clone + 'static> Card<A> {
     pub fn render(&self, id: &str, layout: Layout, send: impl Fn(A) + Copy + 'static) -> View {
+        self.render_with_overlay(id, layout, send, |_, _| None, None::<fn()>)
+    }
+
+    pub fn render_with_overlay(
+        &self,
+        id: &str,
+        layout: Layout,
+        send: impl Fn(A) + Copy + 'static,
+        overlay: impl Fn(&str, &A) -> Option<View> + Copy,
+        menu: Option<impl Fn() + Copy + 'static>,
+    ) -> View {
         let font = layout.font;
         let mut body = view()
             .w_full()
             .gap(px(8.))
+            .when_some(menu, with_card_menu)
             .when_some(self.open.clone(), |v, a| {
                 v.on_press(move || send(a.clone()))
             });
         if let Some((name, avatar, a)) = &self.author {
             let a = a.clone();
-            let size = font * 2.6;
+            let size = font * 2.5;
+            let mut author = UserCard::new(size, font, font * 0.8);
+            author.line_gap = 2.;
+            author.gap = 10.;
             body = body.child(
-                UserCard::new(size, font, font * 0.8)
+                author
                     .identity(
                         UserCard::avatar(avatar.clone(), size),
                         name.clone(),
@@ -366,6 +392,7 @@ impl<A: Clone + 'static> Card<A> {
                     )
                     .test_id(&format!("social-author-{id}"))
                     .label(format!("查看{name}的空间"))
+                    .when_some(menu, with_card_menu)
                     .on_press(move || send(a.clone())),
             );
         } else if !self.byline.is_empty() {
@@ -413,7 +440,7 @@ impl<A: Clone + 'static> Card<A> {
         }
         body = body.child(has_text.then_some(prose_area));
         if !self.pictures.is_empty() {
-            body = body.child(photos(id, &self.pictures, send));
+            body = body.child(photos(id, &self.pictures, send, menu));
         }
         body = body.children(self.media.iter().enumerate().map(|(i, m)| {
             m.render(
@@ -424,6 +451,8 @@ impl<A: Clone + 'static> Card<A> {
                 },
                 layout,
                 send,
+                overlay,
+                menu,
             )
         }));
         if let Some(original) = &self.original {
@@ -431,23 +460,26 @@ impl<A: Clone + 'static> Card<A> {
                 view()
                     .test_id(&format!("social-original-{id}"))
                     .w_full()
-                    .rounded(px(8.))
+                    .rounded(px(radius::SM))
                     .border_l(px(2.))
                     .border_color(BORDER)
                     .bg(SURFACE)
                     .p(px(12.))
+                    .when_some(menu, with_card_menu)
                     .when_some(original.open.clone(), |v, a| {
                         v.role(AccessibilityRole::Button)
                             .label("查看原动态")
                             .on_press(move || send(a.clone()))
                     })
-                    .child(original.render(
+                    .child(original.render_with_overlay(
                         &format!("{id}-original"),
                         Layout {
                             width: (layout.width - 26.).max(1.),
                             ..layout
                         },
                         send,
+                        overlay,
+                        menu,
                     )),
             );
         }
@@ -456,4 +488,52 @@ impl<A: Clone + 'static> Card<A> {
         }
         body
     }
+}
+
+pub fn watch_later_button(
+    id: &str,
+    saved: impl Fn() -> bool + Copy + 'static,
+    busy: impl Fn() -> bool + Copy + 'static,
+    press: impl Fn() + 'static,
+) -> View {
+    let label = move || {
+        if saved() {
+            "移出稍后再看"
+        } else {
+            "加入稍后再看"
+        }
+    };
+    view()
+        .test_id(&format!("social-later-{id}"))
+        .absolute()
+        .top_0()
+        .right_0()
+        .size(px(44.))
+        .items_center()
+        .justify_center()
+        .role(AccessibilityRole::Button)
+        .label(label)
+        .tooltip(crate::controls::icon_hint(label))
+        .accessibility_state(move || AccessibilityState {
+            disabled: busy(),
+            ..selection(saved())
+        })
+        .on_press(move || {
+            if !busy() {
+                press();
+            }
+        })
+        .active(|v| v.opacity(0.72))
+        .child(
+            view()
+                .size(px(30.))
+                .rounded(px(radius::SM))
+                .items_center()
+                .justify_center()
+                .bg(rgb(player::SCRIM).opacity(player::COVER_SCRIM_ALPHA))
+                .opacity(move || if busy() { 0.6_f32 } else { 1. })
+                .child(dynamic(move || {
+                    icon(if saved() { DONE } else { CLOCK }, 19., || rgb(0xffffff))
+                })),
+        )
 }

@@ -7,7 +7,6 @@ use gpui_kit::{
     prelude::*,
     px, relative, rgb, rgba,
 };
-use media_core::playback::SEEK_SECONDS;
 
 use crate::ui;
 
@@ -206,14 +205,15 @@ impl<T: PipSource> MiniPlayer<T> {
                     PipAction::Skip(f64::from(delta)),
                 )
                 .with_size(Size::XSmall)
+                .debug_selector(|| id.into())
                 .label(seconds.to_string())
                 .px_0()
                 .h(ui::rem(28.))
                 .w(ui::rem(42.))
             };
             let mut controls = capsule().relative();
-            if content.timeline.is_some() {
-                controls = controls.child(skip("pip-back", "undo", "后退", -SEEK_SECONDS));
+            if let Some(timeline) = &content.timeline {
+                controls = controls.child(skip("pip-back", "undo", "后退", -timeline.step));
             }
             if let Some(playback) = content.playback {
                 let (id, icon, label, action) = match playback {
@@ -230,8 +230,8 @@ impl<T: PipSource> MiniPlayer<T> {
                         .w(ui::rem(34.)),
                 );
             }
-            if content.timeline.is_some() {
-                controls = controls.child(skip("pip-forward", "redo", "快进", SEEK_SECONDS));
+            if let Some(timeline) = &content.timeline {
+                controls = controls.child(skip("pip-forward", "redo", "快进", timeline.step));
             }
             if content.can_refresh {
                 controls = controls.child(Self::action_button(

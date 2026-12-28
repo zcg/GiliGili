@@ -9,6 +9,8 @@ pub(crate) mod links;
 mod returning;
 mod snapshots;
 mod session;
+mod search;
+pub(crate) use search::SearchBar;
 pub(crate) use session::Session;
 mod subpages;
 pub(crate) mod swipe;
@@ -270,6 +272,7 @@ pub(crate) enum Subpage {
     Search(app_core::search::Category),
     Dynamics(crate::dynamics_view::FeedTab),
     Mine(crate::mine::MineSubpage),
+    Offline(Option<crate::offline_view::SeriesId>),
     Space(crate::space_view::SpaceSubpage),
 }
 
@@ -279,11 +282,8 @@ impl Subpage {
             (Self::Settings(_), Route::List(Page::Settings(_), _)) => true,
             (Self::Browse(tab), Route::List(page, _)) => *page == tab.page(),
             (Self::Search(_), Route::List(Page::Section(Destination::Search), _)) => true,
-            (Self::Mine(tab), Route::List(page, _)) => {
-                *page == Page::Mine(tab.page())
-                    || (matches!(tab, crate::mine::MineSubpage::Offline(_))
-                        && page.library() == Some(Library::Offline))
-            }
+            (Self::Offline(_), Route::List(page, _)) => page.library() == Some(Library::Offline),
+            (Self::Mine(tab), Route::List(page, _)) => *page == Page::Mine(tab.page()),
             (Self::Space(tab), Route::List(Page::Mine(MineTab::Media), _)) => tab.is_media(),
             (Self::Dynamics(_), Route::Dynamics { .. })
             | (Self::Space(_), Route::Space { .. } | Route::List(Page::Mine(MineTab::Profile), _)) => {
@@ -950,7 +950,7 @@ mod tests {
     }
 
     #[test]
-    fn standalone_library_sections_stay_independent_from_mine_tabs_and_keep_offline_subpages() {
+    fn standalone_library_sections_stay_independent_from_mine_tabs() {
         for destination in [
             Destination::WatchLater,
             Destination::Favorites,
@@ -966,18 +966,5 @@ mod tests {
                 (destination == Destination::Favorites).then_some(FavoritesOwner::Section)
             );
         }
-
-        let offline = PageState::list(
-            Page::Section(Destination::Offline),
-            ScrollHandle::new(),
-            PageContent::Plain,
-        );
-        let queue =
-            Subpage::Mine(crate::mine::MineSubpage::Offline(crate::offline_view::OfflineTab::Queue));
-        assert!(queue.belongs_to(&offline));
-        let mut history = History::new(offline.clone());
-        history.push_at(offline, Some(queue.clone()));
-        assert_eq!(history.destination(), Some(Destination::Offline));
-        assert!(history.subpage() == Some(queue));
     }
 }

@@ -21,6 +21,7 @@ fn live_page(rooms: std::ops::RangeInclusive<u64>, next: Option<u32>) -> catalog
             published: None,
             owner_id: None,
             danmaku: None,
+            viewed_at: None,
             history_key: None,
             badge: Some("直播中".into()),
         })

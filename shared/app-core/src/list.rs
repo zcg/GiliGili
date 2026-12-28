@@ -1,3 +1,6 @@
+mod merged_history;
+pub use merged_history::{HistoryKeys, MergedHistory};
+
 use crate::{
     Application, Episode, RequestError,
     accounts::Identity,
@@ -10,7 +13,7 @@ use chrono::{DateTime, Utc};
 use http::HeaderValue;
 use media_core::playlist::Order;
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     num::{NonZeroU32, NonZeroU64},
     sync::{
         Mutex,
@@ -125,7 +128,7 @@ pub struct ListPage {
     pub categories: Option<Vec<HistoryCategory>>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ListItem {
     pub title: String,
     pub subtitle: String,
@@ -153,6 +156,43 @@ impl ListItem {
             });
         }
         None
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct WatchLaterQueue {
+    pub query: WatchLaterQuery,
+    pub keyword: String,
+    pub next: Option<Cursor>,
+    pub excluded: BTreeSet<ListKey>,
+}
+
+impl WatchLaterQueue {
+    pub fn load_page(
+        &mut self,
+        api: &Application,
+        cookie: &HeaderValue,
+    ) -> Result<Vec<Episode>, RequestError> {
+        let page = api.library().content_list(
+            List::WatchLater(self.query),
+            &self.keyword,
+            self.next.as_ref(),
+            cookie,
+        )?;
+        Ok(self.accept(page))
+    }
+
+    fn accept(&mut self, page: ListPage) -> Vec<Episode> {
+        self.next = page.next.filter(|next| match (&self.next, next) {
+            (Some(Cursor::Page(current)), Cursor::Page(next)) => next > current,
+            (None, Cursor::Page(_)) => true,
+            _ => false,
+        });
+        page.items
+            .into_iter()
+            .filter(|item| item.key.as_ref().is_none_or(|key| self.excluded.insert(key.clone())))
+            .filter_map(ListItem::into_queued_episode)
+            .collect()
     }
 }
 
@@ -921,6 +961,35 @@ mod tests {
         }
     }
     use crate::links::VideoLink;
+
+    #[test]
+    fn watch_later_pages_skip_removed_duplicate_and_unavailable_videos() {
+        let key = |id| ListKey::WatchLater(NonZeroU64::new(id).unwrap());
+        let mut queue = WatchLaterQueue {
+            next: NonZeroU32::new(2).map(Cursor::Page),
+            excluded: BTreeSet::from([key(1), key(3)]),
+            ..Default::default()
+        };
+        let items = [1, 2, 3, 4, 2, 5]
+            .into_iter()
+            .map(|id| ListItem {
+                title: id.to_string(),
+                subtitle: String::new(),
+                cover: None,
+                owner_id: None,
+                target: LinkTarget::parse(&format!("av{id}")),
+                key: Some(key(id)),
+                progress: None,
+                duration: None,
+                viewed_at: None,
+                queueable: id != 4,
+            })
+            .collect();
+        let page = ListPage { items, next: queue.next.clone(), categories: None };
+        let episodes = queue.accept(page);
+        assert_eq!(episodes.iter().map(|item| &*item.title).collect::<Vec<_>>(), ["2", "5"]);
+        assert!(queue.next.is_none());
+    }
 
     #[test]
     fn continue_matches_av_links_to_history_stored_by_bvid() {

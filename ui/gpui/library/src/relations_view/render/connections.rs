@@ -657,9 +657,9 @@ impl RelationsView {
             .filter(|user| self.connection_selectable(panel, user))
             .map(|user| user.uid);
         let (label, change) = match panel {
-            Panel::Following => ("批量取消关注", RelationshipChange::Unfollow),
-            Panel::Fans => ("批量移除粉丝", RelationshipChange::RemoveFan),
-            Panel::Blacklist => ("批量解除拉黑", RelationshipChange::Unblock),
+            Panel::Following => ("取消关注", RelationshipChange::Unfollow),
+            Panel::Fans => ("移除粉丝", RelationshipChange::RemoveFan),
+            Panel::Blacklist => ("解除拉黑", RelationshipChange::Unblock),
             _ => return None,
         };
         let bar = self
@@ -707,7 +707,7 @@ impl RelationsView {
             false
         };
         let view = cx.weak_entity();
-        batch_action("move-connections", IconName::FolderCog, "批量移动分组")
+        batch_action("move-connections", IconName::FolderCog, "移动分组")
             .dropdown_caret(true)
             .disabled(self.edit.is_editing() || self.selection.is_empty() || !ready)
             .dropdown_menu_with_anchor(Anchor::TopCenter, move |menu, _, _| {

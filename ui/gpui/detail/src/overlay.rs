@@ -1,8 +1,12 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    Context, Div, ElementId, HoverListenerMode, Pixels, Size, Window,
+    App, Context, Div, ElementId, HoverListenerMode, Pixels, Size, Stateful, Task, Window,
     base::motion::{Transition, transition},
+    component::{
+        Icon, Sizable,
+        button::{Button, ButtonCustomVariant, ButtonVariants},
+    },
     deferred, div,
     prelude::*,
     px, rgb, rgba, white,
@@ -10,6 +14,7 @@ use gpui_kit::{
 use media_core::playback::{Phase, ProgressStyle};
 
 use ui_core::preferences::media::PlayerSidebarWidth;
+use ui_kit::ui::{self, theme::player as color};
 use ui_kit::ui::player::{
     self,
     overlay::{ControlPolicy, ExpandedSidebar, ControlsOverlay, PlayerControls, bottom_scrim},
@@ -23,6 +28,94 @@ const DOCK_MAX_WIDTH: f32 = 960.;
 const DOCK_RADIUS: Pixels = px(6.);
 pub(super) const DOCK_SIDE_INSET: f32 = 24.;
 pub(super) const DOCK_BOTTOM: f32 = 8.;
+
+pub(super) struct ResumeNotice {
+    position: Duration,
+    remaining: Duration,
+    timer: Option<(Instant, Task<()>)>,
+}
+
+impl ResumeNotice {
+    pub(super) fn new(position: Duration, cx: &mut Context<DetailView>) -> Self {
+        let mut notice = Self {
+            position,
+            remaining: Duration::from_secs(5),
+            timer: None,
+        };
+        notice.set_hovered(false, cx);
+        notice
+    }
+
+    fn set_hovered(&mut self, hovered: bool, cx: &mut Context<DetailView>) {
+        if hovered {
+            if let Some((start, _)) = self.timer.take() {
+                self.remaining = self
+                    .remaining
+                    .saturating_sub(cx.background_executor().now().saturating_duration_since(start));
+            }
+        } else if self.timer.is_none() && !self.remaining.is_zero() {
+            let delay = cx.background_executor().timer(self.remaining);
+            self.timer = Some((
+                cx.background_executor().now(),
+                cx.spawn(async move |view, cx| {
+                    delay.await;
+                    let _ = view.update(cx, |view, cx| {
+                        if let Some(notice) = &mut view.resume_notice {
+                            notice.remaining = Duration::ZERO;
+                            cx.notify();
+                        }
+                    });
+                }),
+            ));
+        }
+    }
+}
+
+fn resume_chip(
+    position: Duration,
+    layout: PlayerLayout,
+    strip: Size<f32>,
+    accent: u32,
+    restart: Button,
+    window: &Window,
+    cx: &App,
+) -> Stateful<Div> {
+    let restart = restart
+        .small()
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .foreground(rgb(accent).into())
+                .hover_foreground(rgb(accent).blend(rgb(0xffffff).opacity(0.2)).into()),
+        )
+        .h(ui::rem(30.))
+        .px(ui::rem(6.))
+        .text_size(ui::rem(13.))
+        .icon(Icon::empty().data(include_bytes!("../../../../assets/icons/custom/restart.svg")))
+        .label("从头播放");
+    let fullscreen = layout.fullscreen().is_some();
+    let left = if fullscreen {
+        (layout.stage()[0] - strip.width) / 2.
+    } else {
+        12. * ui::scale(window)
+    };
+    let bottom = strip.height + 8. + if fullscreen { DOCK_BOTTOM } else { 0. };
+    div()
+        .id("resume-prompt")
+        .absolute()
+        .left(px(left))
+        .bottom(px(bottom))
+        .flex()
+        .items_center()
+        .gap_1()
+        .pl(ui::rem(10.))
+        .pr(ui::rem(4.))
+        .rounded(ui::rem(4.))
+        .bg(rgba(color::OVERLAY))
+        .text_size(ui::rem(13.))
+        .text_color(rgb(color::INK).opacity(0.8))
+        .child(format!("续播至 {}", super::timestamp(position.as_secs_f64())))
+        .child(restart)
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum PlayerLayout {
@@ -271,8 +364,56 @@ impl DetailView {
         self.update_controls(true, window, cx);
     }
 
+    fn resume_prompt(
+        &mut self,
+        layout: PlayerLayout,
+        visible: bool,
+        strip: Size<f32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let notice = self.resume_notice.as_mut()?;
+        if !visible || self.timeline_preview.read(cx).is_active() {
+            notice.set_hovered(false, cx);
+            return None;
+        }
+        let presence = player::presence(
+            (ElementId::View(cx.entity_id()), "resume-prompt"),
+            !notice.remaining.is_zero(),
+            false,
+            window,
+            cx,
+        );
+        if !presence.should_render() {
+            self.resume_notice = None;
+            return None;
+        }
+        let restart = Button::new("restart-resume").on_click(cx.listener(|view, _, window, cx| {
+            view.resume_notice = None;
+            view.seek_to_time(Duration::ZERO, window, cx);
+            cx.notify();
+        }));
+        Some(
+            resume_chip(
+                notice.position,
+                layout,
+                strip,
+                self.palette.player().accent,
+                restart,
+                window,
+                cx,
+            )
+            .opacity(presence.progress)
+            .on_hover(cx.listener(|view, &hovered, _, cx| {
+                if let Some(notice) = &mut view.resume_notice {
+                    notice.set_hovered(hovered, cx);
+                }
+            })),
+        )
+    }
+
     pub(super) fn vod_overlay(
-        &self,
+        &mut self,
         layout: PlayerLayout,
         foreground_clear: bool,
         window: &mut Window,
@@ -280,7 +421,6 @@ impl DetailView {
     ) -> Div {
         let transitioning = window.is_fullscreen_transitioning();
         let locked = self.controls_locked(window);
-        let active = self.playback.active().map(|active| &active.status);
         let immediate = locked
             || transitioning
             || (window.last_input_was_keyboard() && self.controls_focus.contains_focused(window, cx));
@@ -298,13 +438,21 @@ impl DetailView {
             .left_0()
             .right_0()
             .child(self.subtitle_overlay.clone());
+        let width = self.controls.read(cx).width;
+        let scale = player::control_scale(ui::scale(window), width, 336.);
+        let height = player::vod_strip_height(scale);
+        let prompt = self.resume_prompt(
+            layout,
+            foreground_clear && !locked && !transitioning && self.playback.is_active(),
+            Size { width, height },
+            window,
+            cx,
+        );
         if transitioning {
             return footer;
         }
+        let active = self.playback.active().map(|active| &active.status);
         if presence.should_render() {
-            let width = self.controls.read(cx).width;
-            let scale = player::control_scale(ui_kit::ui::scale(window), width, 336.);
-            let height = player::vod_strip_height(scale);
             self.sync_timeline_preview_for_render(
                 active.map(AsRef::as_ref),
                 layout.fullscreen().is_some(),
@@ -351,7 +499,7 @@ impl DetailView {
                 } else {
                     dock.into_any_element()
                 };
-                let footer = footer.pb(px(DOCK_BOTTOM + height)).child(dock);
+                let footer = footer.pb(px(DOCK_BOTTOM + height)).child(dock).children(prompt);
                 return div().absolute().inset_0().child(footer).child(self.fullscreen_header(
                     layout,
                     presence.progress,
@@ -365,12 +513,13 @@ impl DetailView {
                 .child(bottom_scrim(SCRIM_HEIGHT))
                 .child(controls);
             return if foreground_clear && layout.sidebar_overlays_stage() {
-                footer.child(deferred(strip))
+                footer.child(deferred(strip)).children(prompt.map(deferred))
             } else {
-                footer.child(strip)
+                footer.child(strip).children(prompt)
             };
         }
         footer
+            .children(prompt)
             .when(locked, |footer| {
                 footer.child(div().flex().justify_end().p_2().child(
                     player::text_button("unlock-controls", "解锁控件", cx).on_click(
@@ -477,6 +626,62 @@ mod tests {
 
     fn fullscreen(viewport: Size<Pixels>, sidebar: Option<(PlayerSidebarWidth, f32)>) -> ExpandedLayout {
         ExpandedLayout::new(ExpandedPlayerMode::Fullscreen, viewport, sidebar, 1.)
+    }
+
+    #[test]
+    fn resume_chip_stays_above_the_strip_and_aligns_with_the_fullscreen_dock() {
+        use gpui_kit::{TestAppContext, TestDispatcher, size};
+
+        let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+        app.update(gpui_kit::init);
+        struct Stage(PlayerLayout, Size<f32>, bool);
+
+        impl Render for Stage {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                window.set_rem_size(ui::BASE_REM_SIZE);
+                let [width, height] = self.0.stage();
+                div().relative().w(px(width)).h(px(height)).child(
+                    resume_chip(
+                        Duration::from_secs(36001),
+                        self.0,
+                        self.1,
+                        ui::Palette::DARK.accent,
+                        Button::new("restart").on_click(cx.listener(|stage, _, _, _| stage.2 = true)),
+                        window,
+                        cx,
+                    )
+                    .debug_selector(|| "resume".into()),
+                )
+            }
+        }
+
+        for width in [360., 640., 2560.] {
+            let viewport = size(px(width), px(480.));
+            let full = fullscreen(viewport, Some((420.into(), 1.)));
+            for layout in [PlayerLayout::Inline([width, 480.]), PlayerLayout::Expanded(full)] {
+                let dock = layout.fullscreen();
+                let strip =
+                    size(dock.map_or(width, ExpandedLayout::dock_width), player::vod_strip_height(1.));
+                let (stage, cx) = app.add_window_view(|_, _| Stage(layout, strip, false));
+                cx.run_until_parked();
+                let bounds = cx.debug_bounds("resume").unwrap();
+                let expected = if dock.is_some() {
+                    (width - strip.width) / 2.
+                } else {
+                    12.
+                };
+                assert!((bounds.left() - px(expected)).abs() <= px(1.));
+                assert!(bounds.right() <= viewport.width);
+                assert_eq!(bounds.size.height, px(30.));
+                let inset = if dock.is_some() { DOCK_BOTTOM } else { 0. };
+                assert_eq!(bounds.bottom(), viewport.height - px(strip.height + inset + 8.));
+                if width == 360. {
+                    let action = gpui_kit::point(bounds.right() - px(24.), bounds.center().y);
+                    cx.simulate_click(action, Default::default());
+                    assert!(cx.update(|_, cx| stage.read(cx).2));
+                }
+            }
+        }
     }
 
     #[test]

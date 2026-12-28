@@ -3,10 +3,6 @@ use std::time::Duration;
 use mobile_client::search::hints;
 
 use super::*;
-use crate::{
-    kit::controls::icon_button,
-    tokens::{self, ControlScale, TypeScale},
-};
 
 #[derive(Clone, PartialEq, Eq, Default)]
 pub(super) enum DirectoryState {
@@ -79,9 +75,17 @@ impl Search {
             return;
         }
         let already = self.words.tab.get_untracked() == tab;
+        if !self.shell.tv && tab == Tab::Suggestions && already {
+            self.words.tab.set(Tab::History);
+            self.request_words(Tab::History);
+            self.focus(Item::Field);
+            return;
+        }
         self.words.tab.set(tab);
         self.error.set(String::new());
-        if explicit && tab == Tab::Suggestions && self.term.with_untracked(|s| s.trim().is_empty())
+        if explicit
+            && tab == Tab::Suggestions
+            && (!self.shell.tv || self.term.with_untracked(|s| s.trim().is_empty()))
         {
             self.focus(Item::Field);
         } else {
@@ -92,9 +96,6 @@ impl Search {
         if !(already && self.words.loading.get_untracked()) {
             self.request_words(tab);
         }
-        if !self.is_large() && self.rows(tab).with_untracked(|r| !r.is_empty()) {
-            self.list.scroll_to_index(0, Percentage(0.), px(0.), false);
-        }
     }
 
     pub(super) fn request_words(self, tab: Tab) {
@@ -102,25 +103,22 @@ impl Search {
         words.request.cancel();
         words.loading.set(false);
         words.prompt.set(String::new());
-        if self.is_large() && matches!(tab, Tab::Hot | Tab::Discovery) {
+        if matches!(tab, Tab::Hot | Tab::Discovery) {
             if self.rows(tab).with_untracked(Vec::is_empty) && !self.loading_directory(tab) {
                 self.load_directory(tab);
             }
             return;
         }
-        let Some(source) = tab.source() else { return };
-        let rows = self.rows(tab);
-        let mut term = String::new();
-        if tab == Tab::Suggestions {
-            rows.set(vec![]);
-            term = self.term.get_untracked();
-            if !hints::suggestible(&term) {
-                words.prompt.set(
-                    "输入 2 至 64 个字获取联想。关键词会发给哔哩哔哩，链接和编号除外。".into(),
-                );
-                return;
-            }
-        } else if rows.with_untracked(|r| !r.is_empty()) {
+        if tab != Tab::Suggestions {
+            return;
+        }
+        let rows = words.suggestions;
+        rows.set(vec![]);
+        let term = self.term.get_untracked();
+        if !hints::suggestible(&term) {
+            words
+                .prompt
+                .set("输入 2 至 64 个字获取联想。关键词会发给哔哩哔哩，链接和编号除外。".into());
             return;
         }
         let shell = self.shell;
@@ -128,9 +126,7 @@ impl Search {
         let epoch = shell.identity_epoch.get_untracked();
         words.loading.set(true);
         words.request.start(async move {
-            if tab == Tab::Suggestions {
-                timer(Duration::from_millis(250)).await;
-            }
+            timer(Duration::from_millis(250)).await;
             let valid = move || {
                 shell.identity_epoch.get_untracked() == epoch
                     && words.tab.get_untracked() == tab
@@ -142,7 +138,7 @@ impl Search {
             }
             let result = client
                 .read(Priority::Interactive, move |app| {
-                    hints::load(app, source, &term)
+                    hints::load(app, hints::Source::Suggestions, &term)
                 })
                 .await;
             words.loading.set(false);
@@ -184,112 +180,17 @@ impl Search {
             .px(px(tokens::space::MD))
             .child(
                 text(move || {
-                    if !self.is_global() {
-                        if matches!(self.scope, Scope::Within(Area::Live, _)) {
-                            "打开直播间".into()
-                        } else if matches!(self.scope, Scope::Within(Area::Topics, _)) {
-                            "留空返回话题广场。本机不保存搜索记录。".into()
-                        } else {
-                            "留空查看全部。列表内搜索不保存记录。".into()
-                        }
-                    } else if self.words.tab.get() == Tab::History {
-                        if self.shell.preferences.with(|p| p.remember()) {
-                            "暂无搜索记录".into()
-                        } else {
-                            "本机不保存记录，搜索和联想仍会联网。".into()
-                        }
-                    } else if self.words.loading.get() {
-                        "正在加载…".into()
+                    if matches!(self.scope, Scope::Within(Area::Live, _)) {
+                        "打开直播间"
+                    } else if matches!(self.scope, Scope::Within(Area::Topics, _)) {
+                        "留空返回话题广场。本机不保存搜索记录。"
                     } else {
-                        self.words.prompt.get()
+                        "留空查看全部。列表内搜索不保存记录。"
                     }
                 })
                 .number_of_lines(3)
                 .text_size(move || px(TypeScale::for_distance(ctx.get().distance).meta))
                 .text_color(tokens::MUTED),
             )
-    }
-
-    pub(super) fn tabs(self) -> View {
-        let ctx = self.shell.ui_ctx;
-        let current = self.words.tab;
-        view()
-            .flex_row()
-            .items_center()
-            .flex_none()
-            .gap(px(tokens::space::XS))
-            .h(move || px(ControlScale::for_distance(ctx.get().distance).tab_height))
-            .children(self.tabs.get().into_iter().map(move |tab| {
-                let focus = move || self.active(Item::Switch(tab));
-                let selected = move || current.get() == tab;
-                crate::kit::tabs::fixed_tab(self.shell, tab.title(), selected, focus, move || {
-                    self.change_tab(tab, true)
-                })
-                .max_w(px(120.))
-                .test_id(tab.id())
-                .label(if tab == Tab::Suggestions {
-                    "在线搜索联想"
-                } else {
-                    tab.title()
-                })
-            }))
-            .child((self.shell.family == UiFamily::Phone).then(|| {
-                crate::kit::tabs::fixed_tab(
-                    self.shell,
-                    "话题",
-                    || false,
-                    move || self.active(Item::Topics),
-                    move || self.activate(Item::Topics),
-                )
-                .test_id("search-topics")
-            }))
-            .child(when(
-                move || current.get() == Tab::History && self.history.with(|v| !v.is_empty()),
-                move || {
-                    view().flex_1().items_end().child(
-                        icon_button(
-                            ctx,
-                            ERASE,
-                            "清空搜索记录",
-                            move || self.active(Item::Clear),
-                            || false,
-                            move || {
-                                self.shell.note_touch_input();
-                                self.activate(Item::Clear);
-                            },
-                        )
-                        .test_id("clear-searches"),
-                    )
-                },
-            ))
-    }
-
-    pub(super) fn word_list(self) -> impl IntoElement {
-        let ctx = self.shell.ui_ctx;
-        let current = self.words.tab;
-        ui_nsh_widgets::search::word_list(
-            ctx,
-            self.list,
-            move || current.get().group(),
-            move || self.rows(current.get()).with(Vec::len),
-            |at| view().bind_test_id(move || format!("search-word-{}", at.index())),
-            move |at| list_item(self.rows(current.get()), at).unwrap_or_default(),
-            move |i, delete| {
-                self.active(if delete {
-                    Item::Delete(i)
-                } else {
-                    Item::Row(i)
-                })
-            },
-            move |i, delete| {
-                self.shell.note_touch_input();
-                self.activate(if delete {
-                    Item::Delete(i)
-                } else {
-                    Item::Row(i)
-                });
-            },
-            move || self.shell.note_touch_input(),
-        )
     }
 }

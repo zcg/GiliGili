@@ -111,19 +111,12 @@ fn workspace_keeps_player_size_while_reading_and_restores_video() -> Result<(), 
     }
     ui.press("id:detail-parts")?;
     expect(&mut ui, "id:find-episode")?;
-    let comments = ui
-        .screen()
-        .texts()
-        .into_iter()
-        .find(|s| s.starts_with("评论"))
-        .ok_or("comments")?
-        .to_string();
-    ui.press(&format!("text:{comments}"))?;
+    ui.press("text:评论")?;
     expect(&mut ui, "id:comment-input")?;
     expect(&mut ui, "id:comment-1")?;
     assert!(rect(&ui, "id:comment-input").origin.x.0 >= rect(&ui, "id:detail-browser").origin.x.0);
     ui.set_environment("show keyboard", |env| env.keyboard_height = px(320.))?;
-    assert!(ui.screen().id("id:comment-send").is_err());
+    assert!(ui.screen().accessibility_state("id:comment-send")?.disabled);
     let field = rect(&ui, "id:comment-input");
     assert!(field.origin.y.0 + field.size.height.0 <= 480.);
     ui.set_environment("hide keyboard", |env| env.keyboard_height = px(0.))?;

@@ -1,6 +1,7 @@
 use ui_core::network::{Priority, ReadExecutor};
 use media_core::playlist::{Order, Playlist};
 mod actions;
+mod filter;
 mod preview;
 mod render;
 mod weekly;
@@ -49,6 +50,7 @@ trait DesktopFeed {
     fn snapshot(self) -> Option<Snapshot<CardPage>>;
     fn rolling_head(self) -> Option<Snapshot<CardPage>>;
     fn head(self) -> Option<Snapshot<CardPage>>;
+    fn opens_from_cache(self) -> bool;
     fn start(self, operation: LoadKind, priority: Priority, cx: &gpui_kit::App) -> FeedRequest;
     fn response(
         self,
@@ -81,6 +83,10 @@ impl DesktopFeed for Feed {
         self.snapshot().or_else(|| self.rolling_head())
     }
 
+    fn opens_from_cache(self) -> bool {
+        !matches!(self, Self::Recommended(_))
+    }
+
     fn start(self, operation: LoadKind, priority: Priority, cx: &gpui_kit::App) -> FeedRequest {
         let api = crate::application(cx);
         let identity = BrowseIdentity::recommendations(cx);
@@ -89,15 +95,12 @@ impl DesktopFeed for Feed {
             started: Instant::now(),
             task: cx.background_executor().spawn_read(priority, async move {
                 let reader = identity.reader(&api)?;
-                if matches!(operation, LoadKind::Initial)
-                    && let Some(snapshot) = self.head().map(|head| head.for_reader(reader.uid()))
-                {
-                    let (cached, refresh) = LoadMode::Open.plan(|| snapshot.read(api.snapshots()));
-                    if let Some(page) = cached {
-                        return Ok(FeedResponse { page, revalidate: refresh });
-                    }
+                let fetch = || self.response(&api, operation, &reader, revision);
+                if matches!(operation, LoadKind::Initial) {
+                    FeedResponse::open(self, api.snapshots(), reader.uid(), fetch)
+                } else {
+                    fetch()
                 }
-                self.response(&api, operation, &reader, revision)
             }),
         }
     }
@@ -163,6 +166,37 @@ struct FeedResponse {
     revalidate: bool,
 }
 
+impl FeedResponse {
+    fn open(
+        feed: Feed,
+        store: &dyn snapshots::SnapshotStore,
+        uid: Option<NonZeroU64>,
+        fetch: impl FnOnce() -> Result<Self, RequestError>,
+    ) -> Result<Self, RequestError> {
+        let Some(snapshot) = feed.head().map(|head| head.for_reader(uid)) else {
+            return fetch();
+        };
+        if !feed.opens_from_cache() {
+            return fetch().or_else(|error| {
+                if !error.can_retry() {
+                    return Err(error);
+                }
+                snapshot
+                    .read(store)
+                    .into_value()
+                    .filter(|page| !page.cards.is_empty())
+                    .map(|page| Self { page, revalidate: false })
+                    .ok_or(error)
+            });
+        }
+        let (cached, revalidate) = LoadMode::Open.plan(|| snapshot.read(store));
+        match cached {
+            Some(page) => Ok(Self { page, revalidate }),
+            None => fetch(),
+        }
+    }
+}
+
 enum AppendTrigger {
     Prefetch { visible_cards: usize },
     Button,
@@ -180,12 +214,6 @@ enum Status {
     Failed(LoadKind, RequestError),
 }
 
-enum Revalidation {
-    Idle,
-    Restored,
-    Running { _task: Task<()> },
-}
-
 struct FeedState {
     keyboard: RefCell<super::GridSelection<CardTarget>>,
     cards: Vec<Card>,
@@ -197,7 +225,7 @@ struct FeedState {
     cover_reveal: RefCell<CoverReveal>,
     titles: RefCell<Option<super::TitleLayout>>,
     status: Status,
-    revalidation: Revalidation,
+    revalidation: Option<Task<()>>,
     request_started: Instant,
     last_used: Instant,
     last_prefetch_card_count: Option<usize>,
@@ -217,7 +245,7 @@ impl FeedState {
             cover_reveal: RefCell::default(),
             titles: RefCell::default(),
             status: Status::Ready,
-            revalidation: Revalidation::Idle,
+            revalidation: None,
             request_started: now,
             last_used: now,
             last_prefetch_card_count: None,
@@ -273,15 +301,11 @@ impl FeedState {
         }
     }
 
-    fn should_revalidate(&self, feed: Feed, mode: LoadMode) -> bool {
-        if self.mixed_identity || !matches!(self.status, Status::Ready) {
-            return false;
-        }
-        match self.revalidation {
-            Revalidation::Running { .. } => false,
-            Revalidation::Restored => true,
-            Revalidation::Idle => mode == LoadMode::Refresh || !matches!(feed, Feed::Recommended(_)),
-        }
+    fn should_revalidate(&self, feed: Feed) -> bool {
+        feed.opens_from_cache()
+            && !self.mixed_identity
+            && matches!(self.status, Status::Ready)
+            && self.revalidation.is_none()
     }
 
     fn can_prefetch(&self, visible_cards: usize) -> bool {
@@ -526,7 +550,6 @@ impl HomeFeed {
         if let Some(feed) = home.current(tab) {
             let mut state = FeedState::new(Instant::now());
             state.replace_snapshot(cards);
-            state.revalidation = Revalidation::Restored;
             home.insert_feed(feed, state);
         }
         home
@@ -539,6 +562,9 @@ impl HomeFeed {
         uid: Option<NonZeroU64>,
     ) -> Option<CardPage> {
         let feed = Self::new(source).current(tab)?;
+        if !feed.opens_from_cache() {
+            return None;
+        }
         feed.head()?.for_reader(uid).read(store).into_value()
     }
 
@@ -615,7 +641,7 @@ impl HomeFeed {
     fn cancel_fetches(&mut self) {
         self.weekly.cancel();
         self.lists.retain(|_, list| {
-            list.revalidation = Revalidation::Idle;
+            list.revalidation = None;
             if let Status::Loading { appending, .. } = list.status {
                 if !appending && list.cards.is_empty() {
                     return false;
@@ -868,7 +894,7 @@ impl MainView {
         let Some(state) = home.lists.get_mut(&feed) else {
             return;
         };
-        if !state.should_revalidate(feed, mode) {
+        if !state.should_revalidate(feed) {
             return;
         }
         let api = crate::application(cx);
@@ -898,7 +924,7 @@ impl MainView {
                 let Some(state) = home.lists.get_mut(&feed) else {
                     return;
                 };
-                state.revalidation = Revalidation::Idle;
+                state.revalidation = None;
                 if let Err(error) = result {
                     if matches!(state.status, Status::Ready) {
                         if let Some(message) = state.fail(LoadKind::Refresh(1), error)
@@ -921,7 +947,7 @@ impl MainView {
                 }
             });
         });
-        state.revalidation = Revalidation::Running { _task: task };
+        state.revalidation = Some(task);
     }
 
     pub(crate) fn home_refreshing(page: &PageState, tab: HomeTab) -> bool {
@@ -1242,7 +1268,7 @@ impl MainView {
             _delay: delay,
         };
         if let Some(state) = state.lists.get_mut(&feed) {
-            state.revalidation = Revalidation::Idle;
+            state.revalidation = None;
             state.status = status;
             state.request_started = request_started;
             state.last_used = request_started;
@@ -1362,7 +1388,9 @@ impl MainView {
             let options = VideoOpen {
                 card,
                 playlist: Some(playlist),
-                play_now: open == CardOpen::Play,
+                list_origin: matches!(feed, Feed::Weekly { .. })
+                    .then_some(ui_core::playback::ListOrigin::Weekly),
+                play_now: open == CardOpen::Play || matches!(feed, Feed::Weekly { .. }),
                 ..Default::default()
             };
             if open == CardOpen::NewWindow {
@@ -1564,13 +1592,13 @@ mod tests {
         list.next = Some(Continuation::Cursor(42));
         list.loaded_cursors.push_back(2);
         list.refresh_buffer.push(card(3));
-        list.revalidation = Revalidation::Running { _task: Task::ready(()) };
+        list.revalidation = Some(Task::ready(()));
         home.insert_feed(Feed::Recommended(Source::App), list);
         home.change_privacy(Source::Web, None);
         assert!(home.unloaded_feed(HomeTab::Recommend).is_none());
         assert!(home.save(HomeTab::Recommend).is_none());
         let list = home.lists.get_mut(&Feed::Recommended(Source::Web)).unwrap();
-        assert!(matches!(list.revalidation, Revalidation::Idle));
+        assert!(list.revalidation.is_none());
         assert!(list.refresh_buffer.is_empty());
         assert_eq!(list.cards, [card(1)]);
         assert_eq!(list.ready_cursor(), Some(Continuation::Restart));
@@ -1623,6 +1651,36 @@ mod tests {
     }
 
     #[test]
+    fn recommendations_fetch_first_and_only_fall_back_to_the_same_readers_cache() {
+        use ui_core::snapshot::fixtures::Snapshots;
+
+        let feed = Feed::Recommended(Source::Web);
+        let uid = Some(NonZeroU64::MIN);
+        let cached = CardPage { cards: vec![card(1)], next: Some(2) };
+        let fresh = CardPage { cards: vec![card(2)], next: Some(3) };
+        let offline = || Err(RequestError::Retryable("连接失败".into()));
+        for store in [Snapshots::default(), Snapshots::stale()] {
+            feed.head().unwrap().for_reader(uid).write(&store, &cached);
+            let response = FeedResponse::open(feed, &store, uid, || {
+                Ok(FeedResponse { page: fresh.clone(), revalidate: false })
+            })
+            .unwrap();
+            assert_eq!(response.page, fresh);
+            assert!(!response.revalidate);
+            let fallback = FeedResponse::open(feed, &store, uid, offline).unwrap();
+            assert_eq!(fallback.page, cached);
+            assert!(!fallback.revalidate);
+            assert!(FeedResponse::open(feed, &store, None, offline).is_err());
+            let other = Feed::Recommended(Source::App);
+            assert!(FeedResponse::open(other, &store, uid, offline).is_err());
+            assert!(matches!(
+                FeedResponse::open(feed, &store, uid, || Err(RequestError::PermissionDenied)),
+                Err(RequestError::PermissionDenied)
+            ));
+        }
+    }
+
+    #[test]
     fn only_browse_heads_hydrate_and_unchanged_revalidation_keeps_revealed_covers() {
         use app_core::links::Bvid;
         use ui_core::snapshot::fixtures::Snapshots;
@@ -1672,7 +1730,7 @@ mod tests {
         assert!(!state.cover_reveal.get_mut().tracks(0));
     }
 
-    fn card(id: usize) -> Card {
+    pub(super) fn card(id: usize) -> Card {
         Card {
             target: CardTarget::Video(VideoId::Av(NonZeroU64::new(id as u64).unwrap())),
             title: String::new(),
@@ -1765,7 +1823,7 @@ mod tests {
         let feed = Feed::Recommended(Source::Web);
         let cards = CardPage { cards: vec![card(1), card(2)], next: Some(42) };
         let home = HomeFeed::resume(tab, Source::Web, RankCategory::All, cards.clone());
-        assert!(home.lists[&feed].should_revalidate(feed, LoadMode::Open));
+        assert!(!home.lists[&feed].should_revalidate(feed));
         let mut history = History::new(PageState::list(
             Page::Home(tab),
             ScrollHandle::new(),
@@ -1785,7 +1843,7 @@ mod tests {
                 unreachable!();
             };
             let home = page.feed().borrow();
-            assert!(!home.lists[&feed].should_revalidate(feed, LoadMode::Open));
+            assert!(!home.lists[&feed].should_revalidate(feed));
             assert_eq!(home.save(tab).unwrap().2, cards);
             assert_eq!(page.scroll.offset().y, px(offset));
         }
@@ -1835,8 +1893,7 @@ mod tests {
             assert!(home.unloaded_feed(tab).is_none());
             let feed = home.current(tab).unwrap();
             let list = &home.lists[&feed];
-            assert_eq!(list.should_revalidate(feed, LoadMode::Open), tab != HomeTab::Recommend);
-            assert!(list.should_revalidate(feed, LoadMode::Refresh));
+            assert_eq!(list.should_revalidate(feed), tab != HomeTab::Recommend);
             assert_eq!(list.cards[0].target, card(index + 1).target);
             assert_eq!(list.next, u32::try_from(index + 2).ok().map(Continuation::Cursor));
         }

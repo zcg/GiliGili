@@ -14,6 +14,23 @@ pub use preview::*;
 mod tests;
 
 pub const WIDTH: f32 = 800.;
+pub const RAIL_WIDTH: f32 = 124.;
+
+pub fn detail_padding(width: f32) -> f32 {
+    if width < 540. {
+        tokens::space::MD
+    } else {
+        tokens::space::XXL
+    }
+}
+
+pub fn row_padding(ctx: impl ControlContext) -> f32 {
+    if ctx.controls().layout == ControlLayout::Phone {
+        tokens::space::MD
+    } else {
+        tokens::space::LG
+    }
+}
 
 pub fn destination(index: usize, delta: isize, len: usize) -> Option<usize> {
     index
@@ -49,7 +66,7 @@ pub fn categories(
     choose: impl Fn(usize) + Copy + 'static,
 ) -> View {
     if rail {
-        return view().w(px(124.)).h_full().flex_none().child(
+        return view().w(px(RAIL_WIDTH)).h_full().flex_none().child(
             scroll().flex_1().child(
                 view()
                     .gap(px(4.))
@@ -160,7 +177,7 @@ pub fn phone(categories: View, body: View) -> View {
 
 #[allow(clippy::too_many_arguments)]
 pub fn detail(
-    width: impl Fn() -> f32 + 'static,
+    width: impl Fn() -> f32 + Copy + 'static,
     scrollable: impl Fn() -> bool + 'static,
     header: impl IntoElement + 'static,
     list: ElementRef,
@@ -172,14 +189,8 @@ pub fn detail(
         .w_full()
         .flex_1()
         .min_h_0()
-        .max_w(px(WIDTH + 2. * tokens::space::XXL))
-        .px(move || {
-            px(if width() < 540. {
-                12.
-            } else {
-                tokens::space::XXL
-            })
-        })
+        .max_w(move || px(width()))
+        .px(move || px(detail_padding(width())))
         .child(header)
         .child(
             scroll()
@@ -212,10 +223,11 @@ pub fn card(content: impl IntoElement + 'static, raised: impl Fn() -> bool + 'st
 }
 
 pub fn divider() -> View {
-    view()
-        .w_full()
-        .px(px(12.))
-        .child(view().h(px(0.5)).bg(|| tokens::INK.rgba().opacity(0.065)))
+    view().w_full().px(px(tokens::space::MD)).child(
+        view()
+            .h(move || px(1. / pixel_ratio().max(1.)))
+            .bg(tokens::hairline),
+    )
 }
 
 pub fn section(
@@ -228,7 +240,7 @@ pub fn section(
     view()
         .w_full()
         .items_center()
-        .pt(px(22.))
+        .pt(px(tokens::space::XL))
         .children(title.map(|title| {
             controls::section_header(title, ctx)
                 .w_full()
@@ -267,13 +279,7 @@ pub fn row(
         .element_ref(&target)
         .child(
             content
-                .px(move || {
-                    px(if ctx.get().controls().layout == ControlLayout::Phone {
-                        12.
-                    } else {
-                        16.
-                    })
-                })
+                .px(move || px(row_padding(ctx.get())))
                 .py(px(5.))
                 .min_h(move || {
                     px(if ctx.get().controls().layout == ControlLayout::Tv {
@@ -284,7 +290,7 @@ pub fn row(
                 })
                 .test_id(id),
         )
-        .children(show_divider.then(divider))
+        .children(show_divider.then(|| divider().px(move || px(row_padding(ctx.get())))))
 }
 
 pub fn diagnostics(

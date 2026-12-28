@@ -9,32 +9,35 @@ use std::sync::Arc;
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct Message {
     pub key: u64,
+    pub sender: Option<NonZeroU64>,
     pub author: String,
     pub medal: Option<String>,
     pub parts: Vec<Run<()>>,
 }
 
 pub fn message(row: &Message, font: f32) -> View {
-    let head = line()
-        .flex_wrap()
-        .child(row.medal.clone().map(|s| UserCard::badge(s, ACCENT)))
-        .child(
-            text(row.author.clone())
-                .number_of_lines(1)
-                .text_size(px(font * 0.9))
-                .line_height(px(font * 16. / 13.))
-                .font_weight(TITLE_WEIGHT)
-                .text_color(ACCENT),
-        );
-    view()
-        .min_w_0()
-        .flex_1()
-        .child((!row.author.is_empty() || row.medal.is_some()).then_some(head))
-        .child(
-            rich_text::paragraph(row.parts.clone(), font, false, |_| {})
-                .line_height(px(font * 18. / 13.))
-                .test_id("live-message"),
-        )
+    chat_line(row, font, 1)
+}
+
+fn chat_line(row: &Message, font: f32, count: usize) -> View {
+    view().min_w_0().flex_1().child(
+        text("")
+            .test_id("live-message")
+            .text_size(px(font))
+            .line_height(px(font * 1.5))
+            .child(
+                row.medal
+                    .clone()
+                    .map(|s| UserCard::badge(s, ACCENT).align_middle()),
+            )
+            .child((!row.author.is_empty()).then(|| {
+                text(format!("{}  ", row.author))
+                    .font_weight(TITLE_WEIGHT)
+                    .text_color(ACCENT)
+            }))
+            .child(rich_text::paragraph(row.parts.clone(), font, false, |_| {}))
+            .child((count > 1).then(|| caption(format!("  ×{count}")))),
+    )
 }
 
 pub type Rows = Vec<Arc<Message>>;
@@ -64,8 +67,8 @@ impl Tail {
     pub fn paused(&self) -> bool {
         self.0.is_some()
     }
-    pub fn visible(&self, latest: impl FnOnce() -> Rows) -> Rows {
-        self.0.clone().unwrap_or_else(latest)
+    pub fn visible<T>(&self, latest: impl FnOnce() -> T, paused: impl FnOnce(&Rows) -> T) -> T {
+        self.0.as_ref().map_or_else(latest, paused)
     }
     pub fn scroll(&mut self, rows: &Rows, distance: f32) {
         if distance <= 2. || rows.is_empty() {
@@ -79,13 +82,26 @@ impl Tail {
     }
 }
 
+pub(crate) fn grouped(rows: &[Arc<Message>]) -> Vec<(Arc<Message>, usize)> {
+    rows.chunk_by(|a, b| {
+        a.sender.is_some()
+            && a.sender == b.sender
+            && a.author == b.author
+            && a.medal == b.medal
+            && a.parts == b.parts
+    })
+    .map(|group| (group[group.len() - 1].clone(), group.len()))
+    .collect()
+}
+
 fn feed(
     style: Style,
     rows: Memo<Rows>,
     tail: Signal<Tail>,
     send: impl Fn(Action) + Copy + 'static,
 ) -> View {
-    let visible = computed(move || tail.with(|t| t.visible(|| rows.get())));
+    let visible =
+        computed(move || tail.with(|t| t.visible(|| rows.with(|r| grouped(r)), |r| grouped(r))));
     let scroll = element_ref();
     effect(move || {
         if !rows.with(Vec::is_empty) && !tail.with(Tail::paused) {
@@ -100,7 +116,7 @@ fn feed(
                 visible.with(|r| r.get(i).cloned())
             });
             dynamic(move || {
-                let row = current.get()?;
+                let (row, count) = current.get()?;
                 let key = row.key;
                 Some(
                     line()
@@ -111,7 +127,7 @@ fn feed(
                         .on_press(move || send(Action::Message(key)))
                         .on_long_press(move || send(Action::Message(key)))
                         .on_context_menu(move |_: &ContextMenuEvent| send(Action::Message(key)))
-                        .child(message(&row, style.get().typography.body)),
+                        .child(chat_line(&row, style.get().typography.body, count)),
                 )
             })
         },
@@ -120,9 +136,9 @@ fn feed(
     .alignment(nsh_core::ListAlignment::Bottom)
     .flex_1()
     .element_ref(&scroll)
-    .estimated_item_size(px(42.))
+    .estimated_item_size(px(26.))
     .content_padding(px(10.))
-    .row_gap(px(6.))
+    .row_gap(px(8.))
     .on_scroll(move |e: &ScrollEvent| {
         let remaining = e.content_size.height.0 - e.size.height.0 - e.offset.y.0;
         if tail.with_untracked(Tail::paused) != (remaining > 2.) {
@@ -352,7 +368,7 @@ fn composer(
         .element_ref(&draft.input)
         .flex_1()
         .min_w_0()
-        .h(px(36.))
+        .h(move || px(style.get().scale.pill_height))
         .px(px(9.))
         .rounded(px(radius::SM))
         .bg(CHROME)
@@ -402,7 +418,8 @@ fn composer(
         move || submit(&draft.text.get_untracked()),
     )
     .test_id("live-send")
-    .h(px(30.));
+    .w(px(72.))
+    .px(|| px(4.));
     view()
         .flex_none()
         .p(px(8.))
@@ -411,19 +428,14 @@ fn composer(
         .border_color(BORDER)
         .on_layout(move |b: &Bounds<Points>| width.set(b.size.width.0))
         .child(
-            line().child(field).child(
-                button(style, "表情", Action::ToggleEmotes, send)
-                    .element_ref(&trigger)
-                    .test_id("live-emotes")
-                    .disabled(move || !available()),
-            ),
-        )
-        .child(
             line()
-                .justify_end()
-                .child(caption(move || {
-                    draft.text.with(|s| format!("{} 字", s.chars().count()))
-                }))
+                .child(field)
+                .child(
+                    button(style, "表情", Action::ToggleEmotes, send)
+                        .element_ref(&trigger)
+                        .test_id("live-emotes")
+                        .disabled(move || !available()),
+                )
                 .child(submit_button),
         )
         .child(dynamic(move || {

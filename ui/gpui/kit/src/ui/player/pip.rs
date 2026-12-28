@@ -106,12 +106,14 @@ pub enum PipPlayback {
 
 pub struct PipTimeline {
     fraction: f32,
+    step: i32,
 }
 
 impl PipTimeline {
-    pub fn new(position: f64, duration: f64) -> Self {
+    pub fn new(position: f64, duration: f64, step: i32) -> Self {
         Self {
             fraction: (position / duration).clamp(0., 1.) as f32,
+            step,
         }
     }
 }
@@ -1766,6 +1768,7 @@ mod tests {
         keys: PressedKeys,
         volume: super::super::volume::VolumeControl,
         level: media_core::playback::Volume,
+        skip: Option<f64>,
     }
 
     impl StubPipSource {
@@ -1778,6 +1781,7 @@ mod tests {
                 keys: PressedKeys::default(),
                 volume,
                 level,
+                skip: None,
             }
         }
 
@@ -1828,7 +1832,7 @@ mod tests {
                 playback: Some(PipPlayback::Playing),
                 danmaku: None,
                 volume: Some(self.volume.effective(self.level).level),
-                timeline: None,
+                timeline: Some(PipTimeline::new(30., 60., 15)),
                 can_refresh: false,
             }
         }
@@ -1839,6 +1843,7 @@ mod tests {
 
         fn pip_action(&mut self, action: PipAction, window: &mut Window, cx: &mut Context<Self>) {
             match action {
+                PipAction::Skip(seconds) => self.skip = Some(seconds),
                 PipAction::VolumeStep(delta) => {
                     self.on_volume(super::super::volume::VolumeAction::Step(delta), window, cx)
                 }
@@ -1891,7 +1896,7 @@ mod tests {
     }
 
     #[test]
-    fn pip_shows_volume_hint_for_wheel_mute_and_shortcuts() {
+    fn pip_controls_use_the_source_seek_step_and_show_volume_hints() {
         use gpui_kit::{Keystroke, ScrollDelta, ScrollEvent, ScrollSource};
 
         let mut app = TestAppContext::build(TestDispatcher::new(0), None);
@@ -1944,6 +1949,16 @@ mod tests {
         });
         pip_cx.update(|window, _| window.activate_window());
         pip_cx.run_until_parked();
+
+        #[cfg(debug_assertions)]
+        {
+            pip_cx.simulate_mouse_move(point(px(40.), px(40.)), None, Default::default());
+            for (id, seconds) in [("pip-back", -15.), ("pip-forward", 15.)] {
+                let button = pip_cx.debug_bounds(id).unwrap();
+                pip_cx.simulate_click(button.center(), Default::default());
+                assert_eq!(pip_cx.update(|_, cx| source.read(cx).skip), Some(seconds));
+            }
+        }
 
         pip_cx.simulate_event(ScrollEvent {
             position: point(px(40.), px(40.)),

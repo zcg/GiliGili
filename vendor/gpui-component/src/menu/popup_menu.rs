@@ -7,7 +7,7 @@ use crate::scroll::ScrollableElement;
 use crate::{ActiveTheme, ElementExt, Icon, IconName, Sizable as _, h_flex, v_flex};
 use crate::{Side, Size, kbd::Kbd};
 use gpui::{
-    Action, Anchor, AnyElement, App, AppContext, AvailableSpace, Bounds, Context, DismissEvent,
+    Action, Anchor, AnyElement, AnyView, App, AppContext, AvailableSpace, Bounds, Context, DismissEvent,
     Edges, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyBinding, ParentElement, Pixels, Rems, Render, Role, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Task, WeakEntity, Window, anchored, canvas, deferred, div,
@@ -352,7 +352,10 @@ impl PopupMenuItem {
     }
 }
 
+type MenuPanel = Box<dyn Fn(&mut Window, &mut App) -> (AnyView, FocusHandle)>;
+
 pub struct PopupMenu {
+    panel: Option<MenuPanel>,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) menu_items: Vec<PopupMenuItem>,
     /// The focus handle of Entity to handle actions.
@@ -427,6 +430,7 @@ impl PopupMenu {
             accessibility_label: None,
             parent_menu: None,
             menu_items: Vec::new(),
+            panel: None,
             selected_index: None,
             confirmation: None,
             min_width: None,
@@ -525,6 +529,22 @@ impl PopupMenu {
     pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
         self.accessibility_label = Some(label.into());
         self
+    }
+
+    pub fn panel<V: Render + Focusable>(
+        mut self,
+        build: impl Fn(&mut Window, &mut App) -> Entity<V> + 'static,
+    ) -> Self {
+        let view = std::cell::OnceCell::new();
+        self.panel = Some(Box::new(move |window, cx| {
+            let view = view.get_or_init(|| build(window, cx));
+            (view.clone().into(), view.focus_handle(cx))
+        }));
+        self
+    }
+
+    pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss(&Cancel, window, cx);
     }
 
     /// Set min width of the popup menu, default is 8rem
@@ -867,6 +887,7 @@ impl PopupMenu {
     ) {
         let mut menu = std::mem::replace(self, Self::new(cx));
         menu.menu_items.clear();
+        menu.panel = None;
         menu.selected_index = None;
         menu.confirmation = None;
         menu.checkable.clear();
@@ -951,13 +972,13 @@ impl PopupMenu {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.menu_items.is_empty()
+        self.panel.is_none() && self.menu_items.is_empty()
     }
 
     /// Whether any item can be chosen, which separators, labels and disabled
     /// items cannot.
     pub(crate) fn has_enabled_items(&self) -> bool {
-        self.menu_items.iter().any(PopupMenuItem::is_clickable)
+        self.panel.is_some() || self.menu_items.iter().any(PopupMenuItem::is_clickable)
     }
 
     fn clickable_menu_items(&self) -> impl Iterator<Item = (usize, &PopupMenuItem)> {
@@ -1224,7 +1245,11 @@ impl PopupMenu {
                     view.selected_index = None;
                     cx.notify();
                 }
-                view.focus_handle.focus(window, cx);
+                if let Some(panel) = &view.panel {
+                    panel(window, cx).1.focus(window, cx);
+                } else {
+                    view.focus_handle.focus(window, cx);
+                }
             });
             cx.notify();
             return true;
@@ -1836,7 +1861,8 @@ impl Render for PopupMenu {
             .text_color(cx.theme().popover_foreground)
             .relative()
             .occlude()
-            .child(
+            .children(self.panel.as_ref().map(|render| render(window, cx).0))
+            .children((items_count > 0).then(|| {
                 v_flex()
                     .id("items")
                     .p_1()
@@ -1868,8 +1894,8 @@ impl Render for PopupMenu {
                                         this.position_in_set(position, set_size)
                                     })
                             }),
-                    ),
-            )
+                    )
+            }))
             // Measure on this element, not on the scrolling `items` container:
             // the probe is a full-size absolute child, which would count as
             // scrollable content there and, with the container's padding added

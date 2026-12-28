@@ -44,7 +44,7 @@ fn KitFixture() -> impl IntoElement {
             None,
             "Disabled",
             ButtonVariant::Primary,
-            || false,
+            || true,
             || false,
             || false,
             move || signed_in.set(true),
@@ -221,6 +221,12 @@ fn focus_ring_replaces_selection_tint_only_for_keyboard_focus() -> Result {
     );
     let next = core.commit().ok_or("no focus update")?;
     assert_eq!(chrome(&next), Some((palette.hover.to_packed(), true)));
+    let disabled = find(&batch, "Disabled")?.0;
+    assert!(!next.items.iter().any(|item| match item {
+        MountItem::ViewProps { id, props } if *id == disabled => props.accessibility.state.selected,
+        MountItem::ViewStyle { id, style } if *id == disabled => style.borders.is_visible(),
+        _ => false,
+    }));
     Ok(())
 }
 
@@ -267,6 +273,12 @@ fn tablet_controls_show_check_and_accent_underline_with_quiet_switch_thumb() -> 
             _ => None,
         })
         .ok_or("missing thumb")?;
+    let track_frame = frame_of(&batch, track)?;
+    let thumb_frame = frame_of(&batch, thumb)?;
+    assert_eq!(
+        thumb_frame.origin.y * 2. + thumb_frame.size.height,
+        track_frame.size.height
+    );
     let palette = UiPalette::default();
     assert!(
         batch
@@ -289,6 +301,12 @@ fn tablet_controls_show_check_and_accent_underline_with_quiet_switch_thumb() -> 
     );
     core.component_event(id, EventKind::Press, &EventPayload::None);
     let next = core.commit().ok_or("no toggle")?;
+    let moved = frame_of(&next, thumb)?;
+    assert_eq!(moved.origin.y, thumb_frame.origin.y);
+    assert_eq!(
+        moved.origin.x + moved.size.width + thumb_frame.origin.x,
+        track_frame.size.width
+    );
     assert_eq!(
         find(&next, "Option")?.1.accessibility.state.checked,
         Some(nsh_core::Checked::True)
@@ -659,7 +677,7 @@ fn light_phone_design_system_tokens_shadows_radii_and_hit_targets() -> Result {
     let check_style = style_of(&batch, check_id)?;
     let check_props = props_of(&batch, check_id)?;
     assert_eq!(check_style.border_radius, px(tokens::radius::SM));
-    assert_eq!(check_props.hit_slop.top, px(6.));
+    assert_eq!(check_props.hit_slop.top, px(7.));
 
     let drag_wrap = find_by_test_id(&batch, "drag-wrap")?;
     let drag_bar = *children_of(&batch, drag_wrap)
@@ -744,7 +762,13 @@ fn dark_desktop_and_tv_segmented_controls_match_parity_and_focus_rings() -> Resu
     assert_eq!(frame_of(&batch, desk_trough)?.size.height, px(32.));
 
     let desk_a = find_by_test_id(&batch, "desk-a")?;
-    assert_eq!(props_of(&batch, desk_a)?.hit_slop, EdgeInsets::default());
+    for id in [desk_trough, desk_a] {
+        let slop = props_of(&batch, id)?.hit_slop;
+        assert_eq!(
+            frame_of(&batch, id)?.size.height + slop.top + slop.bottom,
+            px(tokens::MIN_TOUCH_TARGET)
+        );
+    }
 
     let dark_thumb_present = batch.items.iter().any(|item| match item {
         MountItem::ViewStyle { style, .. } => {
@@ -764,6 +788,7 @@ fn dark_desktop_and_tv_segmented_controls_match_parity_and_focus_rings() -> Resu
     let tv_trough = find_by_test_id(&batch, "tv-trough")?;
     assert_eq!(frame_of(&batch, tv_trough)?.size.height, px(42.));
     let tv_1 = find_by_test_id(&batch, "tv-1")?;
+    assert_eq!(props_of(&batch, tv_1)?.hit_slop, EdgeInsets::default());
     let tv_1_style = style_of(&batch, tv_1)?;
     assert!(tv_1_style.borders.is_visible());
     assert_eq!(tv_1_style.borders.colors[0], dark.accent_hover.to_packed());
@@ -933,7 +958,8 @@ fn Tier0FoundationWidgetFixture() -> impl IntoElement {
 }
 
 #[test]
-fn tier0_widgets_align_settings_compact_nav_pill_avatar_speed_grid_and_sheet_absorber() -> Result {
+fn tier0_widgets_align_settings_compact_nav_indicator_avatar_speed_grid_and_sheet_absorber()
+-> Result {
     let mut core = Core::new(
         ApproxTextEngine,
         Size {
@@ -984,13 +1010,14 @@ fn tier0_widgets_align_settings_compact_nav_pill_avatar_speed_grid_and_sheet_abs
     assert_eq!(frame_of(&batch, avatar)?.size.height, px(24.));
 
     let mine_tab = find_by_test_id(&batch, "tab-mine")?;
-    assert!(style_of(&batch, mine_tab).is_err());
-    let mine_pill = *children_of(&batch, mine_tab)
-        .first()
-        .ok_or("missing nav icon pill")?;
-    assert_eq!(frame_of(&batch, mine_pill)?.size.width, px(52.));
-    assert_eq!(frame_of(&batch, mine_pill)?.size.height, px(28.));
-    assert!(style_of(&batch, mine_pill).is_ok());
+    assert!(style_of(&batch, mine_tab).is_ok());
+    let home_tab = find_by_test_id(&batch, "tab-home")?;
+    let tab_size = frame_of(&batch, mine_tab)?.size;
+    assert_eq!(tab_size, frame_of(&batch, home_tab)?.size);
+    assert!(tab_size.height >= px(48.));
+    let marker = find_by_test_id(&batch, "bottom-nav-indicator")?;
+    assert_eq!(frame_of(&batch, marker)?.size.width, px(28.));
+    assert_eq!(frame_of(&batch, marker)?.size.height, px(2.));
 
     let sheet_panel = find_by_test_id(&batch, "sheet-panel")?;
     let panel_absorbs_press = batch.items.iter().any(|item| {

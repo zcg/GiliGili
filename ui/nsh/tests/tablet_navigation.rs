@@ -102,7 +102,7 @@ fn tablet_workspace_keeps_grouped_navigation_in_narrow_windows() -> Result<(), S
     let toolbar = ui.screen().layout("id:workspace-toolbar")?.unwrap().bounds;
     let rail = ui.screen().layout("id:side-rail")?.unwrap().bounds;
     assert!(toolbar.size.width.0 >= 1279. && rail.origin.y.0 >= toolbar.size.height.0);
-    assert!((toolbar.size.height.0 - 42.).abs() < 2.);
+    assert!((toolbar.size.height.0 - 48.).abs() < 2.);
     ui.press("id:recording-mode")?;
     ui.wait_for("text:本机观看和搜索记录")?;
     key(&mut ui, "back")?;
@@ -146,9 +146,9 @@ fn tablet_workspace_keeps_grouped_navigation_in_narrow_windows() -> Result<(), S
     assert_eq!(anchors(ui.screen()), home);
     assert!(selected(ui.screen(), "id:channel-option-0"));
     ui.press("id:channel-option-1")?;
-    assert!(selected(ui.screen(), "id:channel-option-1"));
+    wait_selected(&mut ui, "id:channel-option-1")?;
     ui.press("id:channel-option-2")?;
-    assert!(selected(ui.screen(), "id:channel-option-2"));
+    wait_selected(&mut ui, "id:channel-option-2")?;
     ui.press("id:rail-live")?;
     assert!(!ui.shows("直播分区"));
     ui.press("id:live-open")?;
@@ -179,15 +179,15 @@ fn tablet_workspace_keeps_grouped_navigation_in_narrow_windows() -> Result<(), S
     key(&mut ui, "left")?;
     assert!(selected(ui.screen(), "id:history-find"));
     key(&mut ui, "left")?;
-    assert!(selected(ui.screen(), "id:library-section-0"));
+    assert!(ui.screen().id("id:history-local-only").is_ok());
     assert!(selected(ui.screen(), "id:mine-media"));
     key(&mut ui, "down")?;
     ui.drag("id:grid-empty", left, DragOptions::default())?;
-    assert!(selected(ui.screen(), "id:library-section-0"));
+    assert!(ui.screen().id("id:history-local-only").is_ok());
     ui.drag("id:videos", left, DragOptions::default())?;
-    assert!(selected(ui.screen(), "id:library-section-0"));
+    assert!(ui.screen().id("id:history-local-only").is_ok());
     ui.drag("id:videos", right, DragOptions::default())?;
-    assert!(selected(ui.screen(), "id:library-section-0"));
+    assert!(ui.screen().id("id:history-local-only").is_ok());
 
     ui.send_host_event("giligili.key", json!("back"))?;
     ui.press("id:rail-settings")?;

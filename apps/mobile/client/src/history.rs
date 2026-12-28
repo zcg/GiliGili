@@ -8,7 +8,7 @@ use app_core::{
     Application, RequestError, VideoDetail,
     accounts::{AccountReader, AccountScope, AccountSelection, Identity, Purpose},
     history::{LocalWatch, PlaybackHistory, ResumePoint, WatchPoint, WatchProgress},
-    list::{HistoryKey, ListPage},
+    list::{HistoryKey, HistoryKeys, ListPage},
 };
 
 struct Privacy {
@@ -364,6 +364,43 @@ pub fn delete_cloud(
     verify_cloud_account(app, uid)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DeleteOutcome {
+    Complete,
+    CloudOnly,
+}
+
+pub fn delete_selected(
+    app: &Application,
+    expected: Identity,
+    keys: &HistoryKeys,
+) -> Result<DeleteOutcome, RequestError> {
+    if keys.local.is_empty() && keys.cloud.is_empty() {
+        return Err(RequestError::Unavailable(
+            "请先选择要删除的观看记录。".into(),
+        ));
+    }
+    if !keys.cloud.is_empty() {
+        let Identity::Saved(uid) = expected else {
+            return Err(RequestError::SignIn("请先登录观看记录账号。".into()));
+        };
+        delete_cloud(app, uid, &keys.cloud)?;
+    }
+    if !keys.local.is_empty()
+        && let Err(error) = delete(app, expected, Some(&keys.local))
+    {
+        if keys.cloud.is_empty() {
+            return Err(error);
+        }
+        log::warn!(
+            "local history deletion after cloud removal: {}",
+            error.diagnostic()
+        );
+        return Ok(DeleteOutcome::CloudOnly);
+    }
+    Ok(DeleteOutcome::Complete)
+}
+
 pub fn clear_cloud(app: &Application, expected: NonZeroU64) -> Result<(), RequestError> {
     let (uid, source, csrf) = cloud_account(app, Some(expected))?;
     let cookie = source
@@ -567,6 +604,29 @@ mod tests {
         state.remember(true);
         assert!(!state.current(current));
         assert!(state.current(state.capture(true).unwrap()));
+    }
+
+    #[test]
+    fn merged_history_rejects_empty_selection_and_guest_cloud_deletion() {
+        let client = crate::catalog::engagement::test_client();
+        let empty = futures_executor::block_on(
+            client.write(move |app| delete_selected(app, Identity::Guest, &HistoryKeys::default())),
+        );
+        assert!(matches!(empty, Err(RequestError::Unavailable(_))));
+        let mixed = HistoryKeys {
+            local: vec![HistoryKey {
+                business: "local".into(),
+                kid: uid(1),
+            }],
+            cloud: vec![HistoryKey {
+                business: "archive".into(),
+                kid: uid(2),
+            }],
+        };
+        let guest = futures_executor::block_on(
+            client.write(move |app| delete_selected(app, Identity::Guest, &mixed)),
+        );
+        assert!(matches!(guest, Err(RequestError::SignIn(_))));
     }
 
     #[test]

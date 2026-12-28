@@ -34,6 +34,16 @@ pub struct Playlist<T> {
     cursor: usize,
 }
 
+impl<T> Extend<T> for Playlist<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, entries: I) {
+        let start = self.entries.len();
+        self.entries.extend(entries);
+        if self.order == Order::Shuffle {
+            self.shuffled.extend(start..self.entries.len());
+        }
+    }
+}
+
 impl<T> Playlist<T> {
     pub fn single(entry: T, order: Order) -> Self {
         Self::from_valid_index(vec![entry], 0, order)
@@ -90,11 +100,7 @@ impl<T> Playlist<T> {
 
     pub fn append(&mut self, entry: T) {
         match self.order {
-            Order::Forward => self.entries.push(entry),
-            Order::Shuffle => {
-                self.shuffled.push(self.entries.len());
-                self.entries.push(entry);
-            }
+            Order::Forward | Order::Shuffle => self.extend([entry]),
             Order::Reverse => {
                 self.entries.insert(0, entry);
                 self.current_index += 1;
@@ -179,6 +185,26 @@ mod tests {
         assert_eq!(list.on_finished(EndBehavior::RepeatList), Some(&4));
         seen.sort();
         assert_eq!(seen, (0..10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn extending_from_another_page_keeps_the_selection_and_source_order() {
+        for order in [Order::Forward, Order::Reverse, Order::Shuffle] {
+            let mut list = Playlist::new(vec![1, 2], 1, order).unwrap();
+            list.extend([3, 4]);
+            assert_eq!(list.current(), &2);
+            assert_eq!(list.entries(), &[1, 2, 3, 4]);
+            match order {
+                Order::Forward => assert_eq!(list.next_item(), Some(&3)),
+                Order::Reverse => assert_eq!(list.next_item(), Some(&1)),
+                Order::Shuffle => {
+                    let mut remaining =
+                        std::iter::from_fn(|| list.next_item().copied()).collect::<Vec<_>>();
+                    remaining.sort_unstable();
+                    assert_eq!(remaining, [1, 3, 4]);
+                }
+            }
+        }
     }
 
     #[test]

@@ -149,7 +149,7 @@ impl Editor {
     }
 
     pub(super) fn section_tabs(self, section: Section) -> &'static [Page] {
-        if section == Section::System && !self.shell.supports_keyboard_navigation() {
+        if section == Section::System && !self.shell.supports_shortcuts() {
             &[Page::General, Page::NetworkData]
         } else {
             section.tabs()
@@ -195,12 +195,12 @@ impl Editor {
             .min_h_0()
             .items_center()
             .min_w_0()
-            .pr(move || px(ctx.get().overscan_padding().right))
+            .when(self.shell.family == UiFamily::LargeScreen, |body| {
+                body.pr(move || px(ctx.get().overscan_padding().right))
+            })
             .pb(move || px(ctx.get().overscan_padding().bottom))
             .child(settings::detail(
-                move || {
-                    self.rail.content_width(ctx.get()) - if self.has_rail() { 124. } else { 0. }
-                },
+                move || self.detail_width(),
                 move || self.overlay.get().is_none(),
                 dynamic(move || match self.category.get() {
                     Category::Detail(page) => Some(self.detail_header(page)),

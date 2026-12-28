@@ -40,25 +40,7 @@ impl FollowTarget {
     ) -> Result<Option<FollowChange>, RequestError> {
         match self {
             Self::User(uid) => {
-                let client = api.space_client()?;
-                let owner = identity.mid();
-                if client.uid() != Some(owner) {
-                    return Err(RequestError::SignIn("主账号已切换，请重试。".into()));
-                }
-                if uid == owner {
-                    return Err(RequestError::Unavailable("无法关注自己。".into()));
-                }
-                let relation = client.relationship(owner, uid)?;
-                if relation.blocked() {
-                    return Err(RequestError::Unavailable("请先在用户主页解除拉黑。".into()));
-                }
-                if relation.follows() != intent.followed() {
-                    let change = match intent {
-                        FollowIntent::Follow => RelationshipChange::Follow,
-                        FollowIntent::Unfollow => RelationshipChange::Unfollow,
-                    };
-                    client.edit_relations(owner, RelationEdit::Relationship(uid, change))?;
-                }
+                intent.apply_user(api, identity.mid(), uid)?;
             }
             Self::Season(id, kind) => {
                 let account = identity.account();
@@ -89,6 +71,37 @@ pub enum FollowIntent {
 }
 
 impl FollowIntent {
+    pub fn toggle(followed: bool) -> Self {
+        if followed { Self::Unfollow } else { Self::Follow }
+    }
+
+    pub fn apply_user(
+        self,
+        api: &Application,
+        owner: NonZeroU64,
+        uid: NonZeroU64,
+    ) -> Result<RelationshipChange, RequestError> {
+        let client = api.space_client()?;
+        if client.uid() != Some(owner) {
+            return Err(RequestError::SignIn("主账号已切换，请重试。".into()));
+        }
+        if uid == owner {
+            return Err(RequestError::Unavailable("无法关注自己。".into()));
+        }
+        let relation = client.relationship(owner, uid)?;
+        if relation.blocked() {
+            return Err(RequestError::Unavailable("请先在用户主页解除拉黑。".into()));
+        }
+        let change = match self {
+            Self::Follow => RelationshipChange::Follow,
+            Self::Unfollow => RelationshipChange::Unfollow,
+        };
+        if relation.follows() != self.followed() {
+            client.edit_relations(owner, RelationEdit::Relationship(uid, change))?;
+        }
+        Ok(change)
+    }
+
     fn followed(self) -> bool {
         self == Self::Follow
     }
@@ -96,7 +109,7 @@ impl FollowIntent {
 
 pub enum FollowState {
     Confirmed(bool),
-    Saving,
+    Saving(bool),
     Failed {
         followed: bool,
         intent: FollowIntent,
@@ -106,15 +119,18 @@ pub enum FollowState {
 
 impl FollowState {
     pub fn followed(&self) -> bool {
-        matches!(self, Self::Confirmed(true) | Self::Failed { followed: true, .. })
+        matches!(
+            self,
+            Self::Confirmed(true) | Self::Saving(true) | Self::Failed { followed: true, .. }
+        )
     }
 
     fn intent(state: Option<&Self>) -> Option<FollowIntent> {
         match state {
-            Some(Self::Saving) => None,
-            Some(Self::Confirmed(true)) => Some(FollowIntent::Unfollow),
+            Some(Self::Saving(_)) => None,
+            Some(Self::Confirmed(followed)) => Some(FollowIntent::toggle(*followed)),
             Some(Self::Failed { intent, .. }) => Some(*intent),
-            _ => Some(FollowIntent::Follow),
+            None => Some(FollowIntent::Follow),
         }
     }
 }
@@ -155,7 +171,7 @@ impl CardFollows {
         };
         let target = FollowTarget::User(uid);
         if revision == AccountChanges::revision(cx, Purpose::Main)
-            && !matches!(Self::state(target, cx), Some(FollowState::Saving))
+            && !matches!(Self::state(target, cx), Some(FollowState::Saving(_)))
         {
             Self::current(cx)
                 .states
@@ -170,7 +186,7 @@ impl CardFollows {
             if change.kind.map_or(state.is_none(), |other| other != kind) {
                 continue;
             }
-            if !matches!(state, Some(FollowState::Saving)) {
+            if !matches!(state, Some(FollowState::Saving(_))) {
                 Self::current(cx)
                     .states
                     .insert(target, FollowState::Confirmed(change.status != FollowStatus::Unfollowed));
@@ -194,7 +210,7 @@ impl CardFollows {
         let revision = AccountChanges::revision(cx, Purpose::Main);
         let snapshot_revision = api.snapshots().revision();
         let identity = VideoIdentity::required(&api);
-        Self::current(cx).states.insert(target, FollowState::Saving);
+        Self::current(cx).states.insert(target, FollowState::Saving(followed));
         cx.spawn(async move |cx| {
             let result = match identity {
                 Ok(identity) => {
@@ -256,12 +272,19 @@ mod tests {
             CardFollows::apply_change(&change, cx);
             assert!(CardFollows::state(anime, cx).is_some_and(FollowState::followed));
             assert!(CardFollows::state(film, cx).is_none());
-            CardFollows::current(cx).states.insert(anime, FollowState::Saving);
+            CardFollows::current(cx).states.insert(anime, FollowState::Saving(true));
             CardFollows::apply_change(&change, cx);
-            assert!(matches!(CardFollows::state(anime, cx), Some(FollowState::Saving)));
+            assert!(matches!(CardFollows::state(anime, cx), Some(FollowState::Saving(_))));
             AccountChanges::notify(cx, Some(Purpose::Main));
             assert!(CardFollows::state(anime, cx).is_none());
         });
+    }
+
+    #[test]
+    fn saving_an_unfollow_keeps_the_confirmed_label_until_the_result_arrives() {
+        let state = FollowState::Saving(true);
+        assert!(state.followed());
+        assert_eq!(FollowState::intent(Some(&state)), None);
     }
 
     #[test]
@@ -275,7 +298,7 @@ mod tests {
             FollowState::intent(Some(&FollowState::Confirmed(false))),
             Some(FollowIntent::Follow)
         );
-        assert_eq!(FollowState::intent(Some(&FollowState::Saving)), None);
+        assert_eq!(FollowState::intent(Some(&FollowState::Saving(false))), None);
     }
 
     #[test]

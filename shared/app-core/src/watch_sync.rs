@@ -128,6 +128,18 @@ impl Application {
         self.library().history_paused(&session.cookie_header(buvid.as_ref()))
     }
 
+    pub fn set_watch_shadow(&self, uid: NonZeroU64, paused: bool) -> Result<(), RequestError> {
+        let (session, buvid) = self.watch_account(uid)?;
+        let csrf = session
+            .csrf()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| RequestError::SignIn("当前登录缺少 CSRF 凭据，请重新登录。".into()))?;
+        self.library()
+            .set_history_paused(&session.cookie_header(buvid.as_ref()), csrf, paused)?;
+        self.invalidate_history(uid);
+        Ok(())
+    }
+
     pub fn read_watch_point(
         &self,
         uid: NonZeroU64,

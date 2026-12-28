@@ -801,13 +801,16 @@ impl DetailView {
         )
     }
 
-    pub fn hide_blocked_related_creator(&mut self, creator: NonZeroU64, cx: &mut Context<Self>) {
-        if let Read::Ready(cards) = &mut self.tools.related {
-            cards.retain(|card| card.owner_id != Some(creator));
+    pub fn refresh_related_blocks(&mut self, blocked: Option<NonZeroU64>, cx: &mut Context<Self>) {
+        self.episode_queue.cancel_related();
+        if let (Some(uid), Read::Ready(cards)) = (blocked, &mut self.tools.related) {
+            cards.retain(|card| card.owner_id != Some(uid));
             self.tools.finished_recommendations_warmed = false;
             self.warm_finished_recommendations(cx);
-            cx.notify();
+        } else {
+            self.reset_related_videos();
         }
+        cx.notify();
     }
 
     pub(crate) fn player_sidebar_intro(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {

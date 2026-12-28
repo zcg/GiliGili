@@ -240,8 +240,15 @@ impl<F: Fn(Sample)> Session<F> {
                 3 => {
                     self.open(
                         cx,
-                        |main, window, cx| main.navigate(Destination::Search, window, cx),
-                        |route, _| route.list_page() == Some(Page::Section(Destination::Search)),
+                        |main, window, cx| main.search_text("海岸观测", window, cx),
+                        |route, cx| {
+                            let Route::List(_, page) = route else { return false };
+                            let PageContent::Search { view, .. } = &page.content else {
+                                return false;
+                            };
+                            let search = view.read(cx);
+                            search.keyword() == Some("海岸观测") && !search.refreshing()
+                        },
                     )
                     .await?
                 }

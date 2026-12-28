@@ -32,7 +32,7 @@ use crate::{
     space_view::SpaceSubpage,
 };
 
-use super::{Destination, Library, Route, Subpage};
+use super::{Library, Route, Subpage};
 
 #[derive(Clone)]
 pub(crate) enum LinkStatus {
@@ -343,10 +343,7 @@ impl MainView {
             PageLink::WatchLater => self.open_page(self.library_page(Library::WatchLater), window, cx),
             PageLink::History => self.open_page(self.library_page(Library::History), window, cx),
             PageLink::Search(keyword) => {
-                self.navigate(Destination::Search, window, cx);
-                if let Some(search) = self.current_search() {
-                    search.update(cx, |search, cx| search.search_text(&keyword, window, cx));
-                }
+                self.search_text(&keyword, window, cx);
             }
         }
     }

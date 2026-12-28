@@ -11,6 +11,7 @@ use crate::{
 use nsh_core::{ResizeMode, element::ImageSrc, prelude::*};
 use std::rc::Rc;
 
+const BUBBLE: &str = include_str!("../../../../assets/icons/iconoir/chat-bubble.svg");
 const DOWN: &str = include_str!("../../../../assets/icons/iconoir/thumbs-down.svg");
 const LIKED: &str = include_str!("../../../../assets/icons/iconoir/thumbs-up-solid.svg");
 
@@ -118,7 +119,7 @@ pub fn toolbar(
     ctx: Memo<impl ControlContext>,
     selected: impl Fn() -> Tool + Copy + 'static,
     mine: impl Fn() -> bool + Copy + 'static,
-    count: impl IntoReactive<SharedString>,
+    count: Option<impl IntoReactive<SharedString>>,
     focus: impl Fn() -> Option<Tool> + Copy + 'static,
     busy: impl Fn() -> bool + Copy + 'static,
     tap: impl Fn(Tool) + Copy + 'static,
@@ -127,9 +128,11 @@ pub fn toolbar(
     let desktop = style.layout == ControlLayout::Desktop;
     let compact = style.layout != ControlLayout::Tv;
     let scale = style.typography.body / 14.;
+    let inline = count.is_none() && style.layout == ControlLayout::Phone;
     let sort_control = dynamic(move || {
         let mut items = vec![
-            SegmentedItem::new("热门").with_test_id("comment-sort-hot"),
+            SegmentedItem::new(if inline { "最热" } else { "热门" })
+                .with_test_id("comment-sort-hot"),
             SegmentedItem::new("最新").with_test_id("comment-sort-new"),
         ];
         if mine() {
@@ -154,39 +157,41 @@ pub fn toolbar(
             move |index| tap(tool_for(index)),
         )
     });
-    let count = count.into_reactive();
-    let has_count = count.clone();
+    let count = count.map(IntoReactive::into_reactive);
     view()
         .flex_none()
         .flex_row()
         .items_center()
-        .px(px(if desktop { 0. } else { 12. }))
+        .px(px(if desktop || inline { 0. } else { 12. }))
         .when(desktop, |v| v.justify_end())
-        .when(compact && !desktop, |v| {
+        .when(compact && !desktop && !inline, |v| {
             v.py(px(7.))
                 .border_b(move || px(1. / pixel_ratio().max(1.)))
                 .border_color(BORDER)
         })
         .gap(px(space::XS))
         .child(sort_control)
-        .child(when(
-            move || compact || !has_count.get().is_empty(),
-            move || {
-                label(
-                    count.clone(),
-                    if desktop {
-                        style.typography.meta
-                    } else if compact {
-                        12.
-                    } else {
-                        16.
-                    },
-                    MUTED,
-                )
-                .min_w_0()
-                .when(!desktop, |v| v.flex_1())
-            },
-        ))
+        .child(count.map(|count| {
+            let has_count = count.clone();
+            when(
+                move || compact || !has_count.get().is_empty(),
+                move || {
+                    label(
+                        count.clone(),
+                        if desktop {
+                            style.typography.meta
+                        } else if compact {
+                            12.
+                        } else {
+                            16.
+                        },
+                        MUTED,
+                    )
+                    .min_w_0()
+                    .when(!desktop, |v| v.flex_1())
+                },
+            )
+        }))
         .child(desktop.then(|| view().w(px(1.)).h(px(14. * scale)).bg(BORDER)))
         .child(
             render_icon_button(
@@ -227,9 +232,9 @@ impl Action {
                 if selected { "取消点赞" } else { "点赞" },
             ),
             Self::Dislike => ("dislike", DOWN, if selected { "取消点踩" } else { "点踩" }),
-            Self::Reply => ("reply", CHAT, "回复"),
+            Self::Reply => ("reply", BUBBLE, "回复"),
             Self::More => ("more", MORE_HORIZ, "更多操作"),
-            Self::Thread => ("thread", CHAT, "查看回复"),
+            Self::Thread => ("thread", BUBBLE, "查看回复"),
             Self::Author => ("author", PROFILE, "作者主页"),
             Self::Open => ("open", CHEVRON_RIGHT, "打开"),
         }
@@ -248,7 +253,6 @@ pub struct Card {
     pub accessible_label: Option<String>,
     body: AnyElement,
     actions: Vec<(Action, String, bool)>,
-    preview: Option<(String, Vec<Text>)>,
 }
 
 impl Card {
@@ -265,15 +269,10 @@ impl Card {
             reply: false,
             accessible_label: None,
             actions: vec![],
-            preview: None,
         }
     }
     pub fn action(mut self, kind: Action, caption: impl Into<String>, selected: bool) -> Self {
         self.actions.push((kind, caption.into(), selected));
-        self
-    }
-    pub fn replies(mut self, title: impl Into<String>, previews: Vec<Text>) -> Self {
-        self.preview = Some((title.into(), previews));
         self
     }
     pub fn render(
@@ -343,6 +342,7 @@ impl Card {
                         if prominent { ACCENT } else { MUTED },
                     ))
             }))
+            .child((phone && !self.meta.is_empty()).then(|| view().flex_1().min_w_0()))
             .child((!self.meta.is_empty()).then(|| label(self.meta, scale.meta, MUTED)));
         let head = view()
             .gap(px(5.))
@@ -365,10 +365,18 @@ impl Card {
                     .gap(px(3.))
                     .children(self.actions.into_iter().map(|(kind, caption, selected)| {
                         let (key, glyph, title) = kind.button(selected);
+                        let title = match kind {
+                            Action::Thread if !caption.is_empty() => {
+                                format!("查看 {caption} 条回复")
+                            }
+                            Action::Reply => format!("回复 {}", self.author),
+                            _ => title.to_owned(),
+                        };
                         let tint = if selected { ACCENT } else { MUTED };
                         let button = view()
                             .test_id(&format!("comment-{key}-{}", self.id))
                             .role(AccessibilityRole::Button)
+                            .tooltip(crate::controls::icon_hint(title.clone()))
                             .label(title)
                             .accessibility_state(move || selection(selected))
                             .flex_row()
@@ -399,31 +407,17 @@ impl Card {
                     })),
             );
         }
-        if let Some((title, previews)) = self.preview {
-            content = content.child(
-                view()
-                    .test_id(&format!("comment-thread-{}", self.id))
-                    .role(AccessibilityRole::Button)
-                    .label("查看回复")
-                    .rounded(px(7.))
-                    .p(px(8.))
-                    .gap(px(4.))
-                    .bg(hairline)
-                    .on_press(on(Action::Thread))
-                    .children(previews.into_iter().take(2).map(|p| p.number_of_lines(2)))
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .child(label(title, scale.label, ACCENT))
-                            .child(icon(CHEVRON_RIGHT, 14., || ACCENT.rgba())),
-                    ),
-            );
-        }
         let item = view()
             .w_full()
             .px(px(if phone { 12. } else { 2. }))
-            .py(px(if self.reply { 7. } else { 11. }))
+            .pt(px(if self.reply { 7. } else { 11. }))
+            .pb(px(if phone && more {
+                4.
+            } else if self.reply {
+                7.
+            } else {
+                11.
+            }))
             .flex_row()
             .gap(px(10.))
             .role(AccessibilityRole::Button)

@@ -358,6 +358,10 @@ impl UiContext {
         !self.is_phone()
     }
 
+    pub const fn supports_shortcuts(&self) -> bool {
+        self.is_tablet()
+    }
+
     pub const fn supports_playback_wheel(&self) -> bool {
         !self.is_phone()
     }
@@ -518,9 +522,8 @@ impl UiContext {
         raw.clamp(grid.min_columns, grid.max_columns)
     }
 
-    /// Touch overflow (`...`) button is hidden on TV (where OK long-press / Menu opens options).
-    pub const fn card_shows_overflow_button(&self) -> bool {
-        !self.is_tv()
+    pub fn card_shows_overflow_button(&self) -> bool {
+        !self.is_tv() && try_os() != Some(nsh_core::platform::Os::Android)
     }
 
     // ---- Detail & player queries ----

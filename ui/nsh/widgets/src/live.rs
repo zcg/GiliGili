@@ -90,8 +90,7 @@ fn button(
         || true,
         move || send(action.clone()),
     )
-    .h(px(30.))
-    .px(px(6.))
+    .px(|| px(6.))
 }
 
 fn line() -> View {
@@ -142,8 +141,8 @@ pub fn anchor_bar(style: Style, h: Header, send: impl Fn(Action) + Copy + 'stati
         .flex_none()
         .gap(px(5.))
         .p(px(8.))
-        .child(title)
         .child(identity)
+        .child(title)
 }
 
 fn room_info(style: Style, info: RoomInfo, send: impl Fn(Action) + Copy + 'static) -> View {

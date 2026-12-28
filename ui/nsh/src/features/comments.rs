@@ -12,7 +12,7 @@ use super::rich::{CommentAction, Links};
 use crate::kit::paging::{EpochGate, TailState};
 use app_core::{
     accounts::Identity,
-    comments::{Comment, Sort},
+    comments::{Comment, Sort, Vote},
     history::SentComments,
     links::CommentAnchor,
 };
@@ -437,6 +437,33 @@ impl Discussion {
             card.media = Some(self.links.gallery_grid(&prose::pictures(row), 76.));
         }
         card
+    }
+
+    fn has_thread(self, row: &Comment) -> bool {
+        row.reply_count > 0
+            || self.my_reply(row.id).is_some()
+            || self
+                .anchor
+                .get()
+                .is_some_and(|a| a.root == Some(row.id) && a.id != row.id)
+    }
+
+    fn actions(card: Card, row: &Comment, top_level: bool) -> Card {
+        let count = |value| {
+            if value > 0 {
+                number(value)
+            } else {
+                String::new()
+            }
+        };
+        let card = card.action(CardAction::Like, count(row.likes), row.vote == Vote::Like);
+        let card = if top_level && row.reply_count > 0 {
+            card.action(CardAction::Thread, count(row.reply_count), false)
+        } else {
+            card.action(CardAction::Reply, "", false)
+        };
+        card.action(CardAction::Dislike, "", row.vote == Vote::Dislike)
+            .action(CardAction::More, "", false)
     }
 
     fn comment_body(self, row: &Comment, font: f32) -> Text {

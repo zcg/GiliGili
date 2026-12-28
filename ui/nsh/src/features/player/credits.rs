@@ -471,6 +471,10 @@ impl Credits {
     }
 }
 
+fn supports_community_submission(ctx: crate::policy::UiContext, enabled: bool) -> bool {
+    !ctx.is_tv() && enabled
+}
+
 impl Player {
     fn community_target(self) -> Option<mobile_client::sponsor::Target> {
         let detail = self.detail.get();
@@ -482,7 +486,7 @@ impl Player {
     }
 
     fn can_submit_community(self) -> bool {
-        !self.shell.tv && self.shell.policy_untracked().is_tablet() && self.community_enabled()
+        supports_community_submission(self.shell.policy_untracked(), self.community_enabled())
     }
 
     pub(super) fn load_community(self) {
@@ -2143,5 +2147,17 @@ mod tests {
         assert!(!mute_targets.contains(&Category::Padding));
 
         assert!(compatible_categories(Category::PoiHighlight, Action::Poi).is_empty());
+    }
+
+    #[test]
+    fn community_submission_is_available_on_phone_and_tablet_only() {
+        let phone = policy_ctx(DeviceKind::Handheld, InputMode::Touch, 390., 844.);
+        let tablet = policy_ctx(DeviceKind::Handheld, InputMode::Touch, 1024., 768.);
+        let tv = policy_ctx(DeviceKind::AndroidTv, InputMode::DpadRemote, 960., 540.);
+
+        assert!(supports_community_submission(phone, true));
+        assert!(supports_community_submission(tablet, true));
+        assert!(!supports_community_submission(phone, false));
+        assert!(!supports_community_submission(tv, true));
     }
 }

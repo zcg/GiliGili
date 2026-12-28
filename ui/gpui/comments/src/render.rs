@@ -34,7 +34,7 @@ use url::Url;
 
 use super::{
     CommentsView, Id, Panel, Thread, ThreadMode,
-    compose::{Destination, Editor, MAX_PICTURES, Picker, SendOrigin, emote_url},
+    compose::{Destination, Editor, MAX_PICTURES, Picker, SendOrigin, can_submit_comment, emote_url},
     format,
     sent::{Filter, Sent},
 };
@@ -1823,9 +1823,7 @@ impl CommentsView {
                 div()
                     .key_context(COMMENT_INPUT_CONTEXT)
                     .on_action(cx.listener(move |view, _: &SendComment, window, cx| {
-                        if !view.composers[editor].input.read(cx).is_composing() {
-                            view.send(destination, SendOrigin::Shortcut, window, cx);
-                        }
+                        view.send(destination, SendOrigin::Shortcut, window, cx);
                     }))
                     .child(field)
                     .when(editor == Editor::Main && !focused, |field| {
@@ -1965,7 +1963,8 @@ impl CommentsView {
                     },
                     busy || self.request_in_flight()
                         || self.thread_request.is_some()
-                        || composer.picture_import.is_some(),
+                        || composer.picture_import.is_some()
+                        || !can_submit_comment(composer.input.read(cx), &composer.pictures),
                 )
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.send(destination, SendOrigin::Button, window, cx)

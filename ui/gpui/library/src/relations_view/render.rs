@@ -153,33 +153,40 @@ impl RelationsView {
     pub fn profile_controls(&self, entity: &Entity<Self>, window: &Window) -> Option<Div> {
         self.viewer.filter(|_| !self.is_own())?;
         use RelationshipChange::{Follow, Unfollow};
+        let button = |id| Button::new(id).small().w(ui::rem(76.)).flex_none();
         let follow = match &self.status {
-            Read::Ready(status) if status.relationship.blocked() => None,
-            Read::Ready(status) if status.relationship.follows() => Some(
-                Button::new("space-unfollow")
-                    .small()
-                    .outline()
-                    .label("取消关注")
-                    .disabled(self.edit.is_editing())
-                    .on_click(window.listener_for(entity, |view, _, window, cx| {
-                        view.change_relationship("取消关注", Unfollow, window, cx);
-                    })),
-            ),
-            Read::Ready(_) => Some(
-                Button::new("space-follow")
-                    .small()
-                    .primary()
-                    .icon(IconName::Plus)
-                    .label("关注")
-                    .disabled(self.edit.is_editing())
-                    .on_click(window.listener_for(entity, |view, _, window, cx| {
-                        view.change_relationship("关注", Follow, window, cx);
-                    })),
-            ),
-            _ => None,
+            Read::Idle | Read::Loading { .. } => button("space-loading-status")
+                .ghost()
+                .label("查询中")
+                .accessibility_label("正在读取关注关系")
+                .disabled(true),
+            Read::Failed(error) => button("space-retry-status")
+                .ghost()
+                .label("重试")
+                .accessibility_label("重试关注关系")
+                .tooltip(error.to_string())
+                .on_click(window.listener_for(entity, |view, _, _, cx| view.load_status(cx))),
+            Read::Ready(status) if status.relationship.blocked() => {
+                button("space-blocked").ghost().label("已拉黑").disabled(true)
+            }
+            Read::Ready(status) if status.relationship.follows() => button("space-unfollow")
+                .outline()
+                .label("取消关注")
+                .disabled(self.edit.is_editing())
+                .on_click(window.listener_for(entity, |view, _, window, cx| {
+                    view.change_relationship("取消关注", Unfollow, window, cx);
+                })),
+            Read::Ready(_) => button("space-follow")
+                .primary()
+                .icon(IconName::Plus)
+                .label("关注")
+                .disabled(self.edit.is_editing())
+                .on_click(window.listener_for(entity, |view, _, window, cx| {
+                    view.change_relationship("关注", Follow, window, cx);
+                })),
         };
         Some(
-            row().gap_1().children(follow).child(
+            row().gap_1().child(follow).child(
                 Button::new("space-message")
                     .small()
                     .outline()
@@ -301,20 +308,14 @@ impl RelationsView {
 
     fn profile_status(&self, cx: &Context<Self>) -> Option<Div> {
         self.viewer.filter(|_| !self.is_own())?;
-        let retry = |id, label| self.action(id, label, false, cx, |view, _, cx| view.load_status(cx));
-        match &self.status {
-            Read::Idle | Read::Loading { .. } => Some(self.muted("正在读取关注关系…")),
-            Read::Failed(error) => Some(
-                row()
-                    .child(self.muted(&error.to_string()))
-                    .child(retry("space-retry-status", "重试关注关系")),
-            ),
-            Read::Ready(status) => status.followed_by.as_ref().err().map(|error| {
-                row()
-                    .child(self.muted(&format!("粉丝关系：{error}")))
-                    .child(retry("space-retry-inbound", "重试"))
-            }),
-        }
+        let error = self.status.ready()?.followed_by.as_ref().err()?;
+        Some(
+            row()
+                .child(self.muted(&format!("粉丝关系：{error}")))
+                .child(self.action("space-retry-inbound", "重试", false, cx, |view, _, cx| {
+                    view.load_status(cx);
+                })),
+        )
     }
 
     fn render_panel(&self, panel: Panel, cx: &Context<Self>) -> Div {
@@ -527,12 +528,19 @@ impl RelationsView {
         let next = list.page.saturating_add(1);
         match &list.data {
             Read::Idle | Read::Loading { .. } => self.muted("正在读取列表…"),
+            Read::Failed(app_core::RequestError::PermissionDenied)
+                if !self.is_own() && matches!(panel, Panel::Following | Panel::Mutual) =>
+            {
+                self.muted("对方的关注列表不可见。")
+            }
             Read::Failed(error) => column().child(self.muted(&error.to_string())).child(
                 row()
                     .children(previous.map(|page| self.page_button("上一页", page, cx)))
-                    .child(self.action("space-retry-list", "重试", false, cx, |view, _, cx| {
-                        view.load_page(view.current_page(), cx);
-                    })),
+                    .when(ui::can_retry_request(error), |row| {
+                        row.child(self.action("space-retry-list", "重试", false, cx, |view, _, cx| {
+                            view.load_page(view.current_page(), cx);
+                        }))
+                    }),
             ),
             Read::Ready(list) => column()
                 .when(list.users.is_empty(), |body| body.child(self.empty_list(panel)))

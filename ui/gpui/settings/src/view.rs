@@ -323,6 +323,7 @@ impl SettingsView {
                     cx.emit(SettingsEvent::PreviewToolbarHeight(None));
                 }
             }),
+            cx.observe(&ui_core::watch_sync::global(cx).clone(), |_, _, cx| cx.notify()),
             cx.subscribe(&cloud_privacy, |_, _, detail, cx| cx.emit(*detail)),
             cx.subscribe(&message_settings, |_, _, detail, cx| cx.emit(*detail)),
             cx.observe_global_in::<CurrentSettings>(window, Self::settings_synced),

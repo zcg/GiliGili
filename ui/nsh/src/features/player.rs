@@ -1208,6 +1208,19 @@ pub(super) struct Player {
 }
 
 impl Player {
+    #[cfg(feature = "screenshots")]
+    pub(super) fn screenshot_status(self) -> &'static str {
+        self.session.with_untracked(|state| match state {
+            SessionState::Failed { .. } => "error",
+            SessionState::Active { native, .. }
+                if native.is_ready() && (native.first_frame || native.rendered_frames > 0) =>
+            {
+                "ready"
+            }
+            _ => "loading",
+        })
+    }
+
     pub(in crate::features) fn is_fullscreen(self) -> bool {
         self.presentation.get().is_fullscreen()
     }

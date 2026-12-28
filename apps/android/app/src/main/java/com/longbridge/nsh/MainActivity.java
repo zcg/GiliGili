@@ -30,6 +30,7 @@ import java.util.HashMap;
 import java.util.Map;
 
 public final class MainActivity extends Activity {
+    private static final int TABLET_MIN_WIDTH_DP = 600;
     private static native void prepareStorage(String files, String cache);
     private static native void suspendBackgroundDownloads();
     private record Retained(NshView app, SettingsDocument documents, QrScanBridge qrScan, VoiceSearchBridge voiceSearch, boolean keyboardNavigation) {}
@@ -46,13 +47,17 @@ public final class MainActivity extends Activity {
     private int secureGeneration;
     private PlayerPictureInPicture pip;
     private HomeLaunch launchTiming;
+    private Screenshot screenshot;
     private boolean retainedView;
     private boolean envPulled;
 
     @Override protected void onCreate(Bundle state) {
         String action = getIntent().getAction();
         if (state == null && (action == null || Intent.ACTION_MAIN.equals(action))) {
-            launchTiming = new HomeLaunch();
+            if (BuildConfig.SCREENSHOTS && !HostDevice.isTelevision(this)) {
+                screenshot = Screenshot.from(getIntent());
+            }
+            if (screenshot == null) launchTiming = new HomeLaunch();
         }
         super.onCreate(state);
         VideoSurface.install(getApplication());
@@ -136,11 +141,40 @@ public final class MainActivity extends Activity {
                 && new File(getFilesDir(), "allow-account-preview").isFile();
     }
 
+    private record Screenshot(String route, String token) {
+        static Screenshot from(Intent intent) {
+            String route = intent.getStringExtra("screenshot_route");
+            String token = intent.getStringExtra("screenshot_token");
+            if (route == null || !route.matches("[a-z0-9-]{1,64}")
+                    || token == null || !token.matches("[a-f0-9]{32}")) return null;
+            return new Screenshot(route, token);
+        }
+    }
+
+    private void screenshotReady(Object value, int smallestWidth) {
+        if (!(value instanceof String status) || !status.matches("ready|empty|error|loading|account-required|account-error")) return;
+        View root = app;
+        if (root == null || !root.isAttachedToWindow() || screenshot == null) return;
+        String token = screenshot.token();
+        screenshot = null;
+        root.getViewTreeObserver().registerFrameCommitCallback(() -> {
+            if (isDestroyed() || isFinishing() || !root.isShown()) return;
+            boolean secure = (getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE) != 0;
+            String device = smallestWidth >= TABLET_MIN_WIDTH_DP ? "tablet" : "phone";
+            Log.i("GiliScreenshot", token + " " + device + " " + (secure ? "error" : status));
+        });
+        root.invalidate();
+    }
+
     private Map<String, Object> environmentPayload() {
         Map<String, Object> launch = new HashMap<>();
         Configuration config = getResources().getConfiguration();
         boolean tv = HostDevice.isTelevision(this);
         launch.put("report_home", launchTiming != null);
+        if (screenshot != null) {
+            launch.put("screenshot_route", screenshot.route());
+            launch.put("screenshot_signed_in", getPackageName().equals("io.github.giligili"));
+        }
         launch.put("secure_storage", CredentialStore.initialize());
         launch.put("offline", !tv);
         launch.put("online_audio", !tv);
@@ -178,7 +212,7 @@ public final class MainActivity extends Activity {
     }
 
     static boolean supportsKeyboardNavigation(boolean tv, int smallestWidthDp) {
-        return tv || smallestWidthDp >= 600;
+        return tv || smallestWidthDp >= TABLET_MIN_WIDTH_DP;
     }
 
     private void connect(boolean starting) {
@@ -189,6 +223,9 @@ public final class MainActivity extends Activity {
             boolean tv = Boolean.TRUE.equals(launch.get("tv"));
             int smallestWidth = launch.get("smallest_width_dp") instanceof Number n ? n.intValue() : 0;
             keyboardNavigation = supportsKeyboardNavigation(tv, smallestWidth);
+            if (screenshot != null && smallestWidth > 0) {
+                app.handle("giligili.screenshotReady", (value, reply) -> screenshotReady(value, smallestWidth));
+            }
             app.send("giligili.environment", launch);
         }
         // Always serve pull requests even when reattaching a retained NshView so

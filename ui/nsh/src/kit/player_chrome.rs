@@ -174,7 +174,13 @@ pub(crate) fn tools_menu(
             },
             rows: entries.with_untracked(Vec::len) + 1,
         }
-        .view_with_row_height(ctx, compact.then_some(36.), body, |_| {}, on_dismiss)
+        .view_with_row_height(
+            ctx,
+            compact.then_some(tokens::MIN_TOUCH_TARGET),
+            body,
+            |_| {},
+            on_dismiss,
+        )
     } else {
         adaptive_sheet(
             ctx,

@@ -1,5 +1,6 @@
+use super::state::RailStatus;
 use super::*;
-use crate::kit::media::MediaRail;
+use crate::kit::{SegmentedControl, SegmentedItem, media::MediaRail};
 
 impl Browser {
     pub(super) fn library_sections(self) -> impl IntoElement {
@@ -13,10 +14,7 @@ impl Browser {
             }))
             .child(self.shelf(Rail::History))
             .child(when(
-                move || {
-                    self.shell.secure_storage
-                        && (!self.shell.ui_ctx.get().is_tv() || state.user.with(|u| u.id.is_some()))
-                },
+                move || self.shows_later(),
                 move || self.shelf(Rail::Later),
             ))
             .child(dynamic(move || {
@@ -82,10 +80,11 @@ impl Browser {
         } else {
             Section(rail)
         };
-        let all_title = if rail == Rail::Downloads {
-            "下载管理"
-        } else {
-            "查看全部"
+        let all_title = match rail {
+            Rail::History if self.shell.tv => "观看历史",
+            Rail::History => "观看记录",
+            Rail::Downloads => "下载管理",
+            _ => "查看全部",
         };
         view()
             .w_full()
@@ -93,21 +92,46 @@ impl Browser {
             .child(
                 view()
                     .w_full()
-                    .px(px(if phone { 10. } else { 0. }))
+                    .px(px(if phone { 12. } else { 0. }))
                     .flex_row()
                     .items_center()
                     .gap(px(4.))
                     .child(if reactions {
-                        view()
-                            .flex_row()
-                            .children([Rail::Coins, Rail::Likes].map(move |choice| {
-                                when(
-                                    move || state.rows[choice as usize].with(|v| !v.is_empty()),
-                                    move || {
-                                        heading(Section(choice), choice.label(), choice == rail)
-                                    },
-                                )
-                            }))
+                        view().child(dynamic(move || {
+                            let choices = [Rail::Coins, Rail::Likes];
+                            let available =
+                                |choice: Rail| state.rows[choice as usize].with(|v| !v.is_empty());
+                            if phone && choices.into_iter().all(available) {
+                                let focused =
+                                    move |i: usize| self.focused(Focus::Mine(Section(choices[i])));
+                                let reveal = reveal_focused(ctx, move || focused(0) || focused(1));
+                                return SegmentedControl::new()
+                                    .compact(true)
+                                    .view(
+                                        ctx,
+                                        choices
+                                            .into_iter()
+                                            .map(|choice| {
+                                                SegmentedItem::new(choice.label())
+                                                    .with_test_id(Section(choice).id())
+                                            })
+                                            .collect(),
+                                        move || usize::from(rail == Rail::Likes),
+                                        focused,
+                                        || true,
+                                        move |i| {
+                                            self.shell.note_touch_input();
+                                            self.open_mine(Section(choices[i]));
+                                        },
+                                    )
+                                    .element_ref(&reveal);
+                            }
+                            view().flex_row().children(
+                                choices.into_iter().filter(|r| available(*r)).map(|choice| {
+                                    heading(Section(choice), choice.label(), choice == rail)
+                                }),
+                            )
+                        }))
                     } else {
                         view().flex_shrink(1.).min_w_0().child(
                             label(rail.label(), scale.section, tokens::INK)
@@ -115,20 +139,12 @@ impl Browser {
                         )
                     })
                     .child(view().flex_1())
-                    .child((rail == Rail::History).then(|| {
-                        when(
-                            move || {
-                                (phone && self.shell.secure_storage)
-                                    || state.user.with(|u| u.id.is_some())
-                            },
-                            move || heading(Cloud, "云端历史", false),
-                        )
-                    }))
-                    .child((rail == Rail::Later).then(|| {
-                        when(
-                            move || state.playable(),
-                            move || heading(PlayLater, "播放全部", true),
-                        )
+                    .child(dynamic(move || {
+                        match state.shelf_action(self.shell.tv, rail) {
+                            Some(Cloud) => Some(heading(Cloud, "云端历史", false)),
+                            Some(PlayLater) => Some(heading(PlayLater, "播放全部", true)),
+                            _ => None,
+                        }
                     }))
                     .child(when(
                         move || shelf.has_controls(rows.with(|v| v.len())),
@@ -162,7 +178,7 @@ impl Browser {
                                 .h(px(40.))
                                 .px(px(4.))
                                 .gap(px(3.))
-                                .child(label(all_title, scale.label, tokens::INK))
+                                .child(label(all_title, scale.label, tokens::MUTED))
                                 .child(icon(CHEVRON_RIGHT, 14., || tokens::MUTED.rgba())),
                             format!("{} {all_title}", rail.label()),
                             || false,
@@ -171,18 +187,21 @@ impl Browser {
             )
             .child(dynamic(move || {
                 let items = rows.get();
+                let status = state.status[rail as usize];
                 if items.is_empty() {
-                    let title = if state.failed[rail as usize].get() {
-                        "读取失败，请刷新"
-                    } else {
-                        match rail {
-                            Rail::History => "暂无观看记录",
+                    let title = match status.get() {
+                        RailStatus::Loading => "加载中…",
+                        RailStatus::Failed => "读取失败，请刷新",
+                        RailStatus::Notice(message) => message,
+                        RailStatus::SignIn if rail == Rail::Later => "登录后查看稍后再看",
+                        RailStatus::SignIn => "登录后查看",
+                        RailStatus::Ready => match rail {
+                            Rail::History if self.shell.tv => "暂无观看记录",
+                            Rail::History => "暂无未看完的视频",
                             Rail::Downloads => "暂无离线缓存",
-                            Rail::Later if state.user.with(|u| u.id.is_none()) => {
-                                "登录后查看稍后再看"
-                            }
+                            Rail::Later => "暂无稍后再看",
                             _ => "暂无视频",
-                        }
+                        },
                     };
                     if !ctx.get().is_tv() {
                         return ui_nsh_widgets::mine::strip_empty(rail, title, scale.label)
@@ -195,7 +214,24 @@ impl Browser {
                         .child(label(title, scale.meta, tokens::MUTED))
                         .into_element();
                 }
-                self.shelf_items(shelf, rail, &items).into_element()
+                view()
+                    .w_full()
+                    .child(dynamic(move || {
+                        let warning = match status.get() {
+                            RailStatus::Notice(message) => Some(message),
+                            RailStatus::Failed => Some("刷新失败，显示上次结果"),
+                            _ => None,
+                        };
+                        warning.map(|message| {
+                            label(message, scale.meta, tokens::MUTED).mx(px(if phone {
+                                14.
+                            } else {
+                                0.
+                            }))
+                        })
+                    }))
+                    .child(self.shelf_items(shelf, rail, &items))
+                    .into_element()
             }))
     }
 

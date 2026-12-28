@@ -117,18 +117,8 @@ pub fn fixed_tab(
                     })
                     .rgba()
                 }),
-        )
-        .child(when(selected, || {
-            view()
-                .absolute()
-                .bottom(px(2.))
-                .w(px(22.))
-                .h(px(3.))
-                .rounded(px(2.))
-                .bg(tokens::ACCENT)
-                .pointer_events(PointerEvents::None)
-        }));
-    super::focus::focus_chrome(base, ctx, focused, || false, tokens::radius::SM)
+        );
+    super::focus::focus_chrome(base, ctx, focused, selected, tokens::radius::SM)
 }
 
 pub fn section_tab(

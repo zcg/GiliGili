@@ -49,7 +49,7 @@ impl Browser {
             Messages => self.sheet.set(Some(Sheet::Notifications)),
             Settings => self.select_rail(Primary::Settings),
             Section(Rail::Downloads) => self.select_rail(Primary::Downloads),
-            Section(Rail::History) => self.select_rail(Primary::History),
+            Section(Rail::History) => self.history_page(),
             Section(Rail::Later) => self.go(library::section(1)),
             Favorites | AllFolders => self.go(library::section(2)),
             AllFollowing => self.open_grid(
@@ -148,52 +148,46 @@ impl Browser {
             return self.media_library();
         }
         let shell = self.shell;
-        view().test_id("mine-page").w_full().flex_1().child(
-            scroll()
-                .test_id("media-library")
-                .scrollable(move || !self.covered())
-                .flex_1()
-                .content_offset(point(px(0.), px(state.offsets.get()[5])))
-                .on_scroll(move |e: &ScrollEvent| {
-                    state.offsets.with(|v| v[5] = e.offset.y.0.max(0.))
-                })
-                .on_scroll_drag_start(move |_: &Point<Points>| shell.note_touch_input())
-                .child(
-                    view()
-                        .w_full()
-                        .pb(px(18.))
-                        .child(header(
-                            state.user,
-                            self.notices.total,
-                            shell.secure_storage,
-                            move |entry, base, title| {
-                                self.mine_button(entry, base, title, || false)
-                            },
-                        ))
-                        .child(self.library_sections()),
-                ),
-        )
+        view()
+            .test_id("mine-page")
+            .w_full()
+            .flex_1()
+            .child(header(
+                state.user,
+                self.notices.total,
+                shell.secure_storage,
+                move |entry, base, title| self.mine_button(entry, base, title, || false),
+            ))
+            .child(
+                scroll()
+                    .test_id("media-library")
+                    .scrollable(move || !self.covered())
+                    .flex_1()
+                    .content_offset(point(px(0.), px(state.offsets.get()[5])))
+                    .on_scroll(move |e: &ScrollEvent| {
+                        state.offsets.with(|v| v[5] = e.offset.y.0.max(0.))
+                    })
+                    .on_scroll_drag_start(move |_: &Point<Points>| shell.note_touch_input())
+                    .child(view().w_full().pb(px(18.)).child(self.library_sections())),
+            )
     }
 
-    fn append_media_lines(
-        self,
-        lines: &mut Vec<Vec<Entry>>,
-        account_strips: bool,
-        cloud: bool,
-        require_active_reaction: bool,
-    ) {
+    fn shows_later(self) -> bool {
+        self.shell.secure_storage
+            && (!self.shell.tv || self.mine_state.user.with(|u| u.id.is_some()))
+    }
+
+    fn append_media_lines(self, lines: &mut Vec<Vec<Entry>>) {
         let state = self.mine_state;
         for rail in ui_nsh_widgets::mine::strips(
-            account_strips,
+            untracked(|| self.shows_later()),
             Some(state.reaction.get_untracked()),
             self.shell.offline,
         ) {
             let count = state.rows[rail as usize].with_untracked(|cards| cards.len());
             let headings = match rail {
-                Rail::History if cloud => vec![Cloud, Section(rail)],
-                Rail::Later if state.playable() => vec![PlayLater, Section(rail)],
                 Rail::Coins | Rail::Likes => {
-                    if require_active_reaction && count == 0 {
+                    if count == 0 {
                         continue;
                     }
                     let available: Vec<_> = [Rail::Coins, Rail::Likes]
@@ -208,7 +202,10 @@ impl Browser {
                     }
                     available.into_iter().chain([AllReactions]).collect()
                 }
-                _ => vec![Section(rail)],
+                _ => untracked(|| state.shelf_action(self.shell.tv, rail))
+                    .into_iter()
+                    .chain([Section(rail)])
+                    .collect(),
             };
             lines.push(headings);
             if count > 0 {
@@ -234,12 +231,7 @@ impl Browser {
         }
         first.extend([Messages, Settings]);
         let mut lines = vec![first];
-        self.append_media_lines(
-            &mut lines,
-            shell.secure_storage,
-            shell.secure_storage,
-            false,
-        );
+        self.append_media_lines(&mut lines);
         lines
     }
 

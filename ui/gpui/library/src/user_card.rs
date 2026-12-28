@@ -84,7 +84,7 @@ impl UserSelection {
             !selected.is_empty(),
         );
         let select_all = all
-            .checkbox("select-loaded-users", "全选已加载")
+            .select_loaded("select-loaded-users", candidates.len())
             .disabled(busy || candidates.is_empty())
             .on_click(cx.listener(move |view, &checked: &bool, _, cx| {
                 if let Some(selected) = &mut selection(view).0 {

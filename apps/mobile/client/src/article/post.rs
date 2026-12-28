@@ -550,6 +550,7 @@ pub(crate) fn video_card(post: Post) -> Option<crate::catalog::Card> {
         views: None,
         owner_id,
         danmaku: None,
+        viewed_at: None,
         history_key: None,
     })
 }
@@ -625,6 +626,7 @@ fn post_card(post: Post, identity: Identity) -> crate::catalog::Card {
         views: None,
         owner_id: None,
         danmaku: None,
+        viewed_at: None,
         history_key: None,
     }
 }
@@ -822,6 +824,7 @@ mod tests {
             published: None,
             owner_id: None,
             danmaku: None,
+            viewed_at: None,
             history_key: None,
         };
         let encoded = serde_json::to_string(&card).unwrap();

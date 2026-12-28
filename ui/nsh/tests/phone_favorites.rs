@@ -8,8 +8,7 @@ use ui_nsh::kit::sheet::{SheetConfig, adaptive_sheet};
 use ui_nsh::policy::{DeviceKind, InputMode, Inset, UiContext, WindowClass, reactive_context};
 
 #[test]
-fn phone_favorites_guest_uses_dedicated_header_and_keeps_library_bar_on_history_and_later()
--> Result<(), String> {
+fn phone_guest_separates_history_and_favorites_from_watch_later() -> Result<(), String> {
     let (_root, mut ui) = guest_with_device(false, false, true, true, Some(412))?;
     ui.set_viewport(Size {
         width: px(390.),
@@ -21,13 +20,12 @@ fn phone_favorites_guest_uses_dedicated_header_and_keeps_library_bar_on_history_
     expect(&mut ui, "id:mine-history")?;
 
     ui.press("id:mine-history")?;
-    expect(&mut ui, "id:library-sections")?;
+    assert!(ui.screen().id("id:library-sections").is_err());
     expect(&mut ui, "id:history-heading")?;
     expect(&mut ui, "id:history-find")?;
     expect(&mut ui, "id:grid-empty")?;
-    expect(&mut ui, "id:library-section-0")?;
-    expect(&mut ui, "id:library-section-1")?;
-    assert!(ui.shows("媒体库"));
+    assert!(ui.screen().id("id:history-source").is_err());
+    assert!(ui.shows("观看记录"));
     assert!(!ui.shows("本机历史"));
     assert!(ui.screen().id("id:history-edit").is_err());
     assert!(ui.screen().id("id:favorites-toggle").is_err());
@@ -44,7 +42,9 @@ fn phone_favorites_guest_uses_dedicated_header_and_keeps_library_bar_on_history_
     assert_eq!(empty_cta.border_colors[0] >> 8, ui_model::design::BORDER);
     assert!((empty_cta.border_colors[0] & 0xff) > 0);
 
-    ui.press("id:library-section-1")?;
+    ui.back()?;
+    ui.wait_for("id:mine-later")?;
+    ui.press("id:mine-later")?;
     expect(&mut ui, "id:library-filters")?;
     assert!(ui.shows("媒体库"));
     assert!(
@@ -53,9 +53,11 @@ fn phone_favorites_guest_uses_dedicated_header_and_keeps_library_bar_on_history_
             .selected
     );
 
-    ui.press("id:library-section-3")?;
-    expect(&mut ui, "id:library-sign-in")?;
-    assert!(ui.shows("媒体库"));
+    assert!(ui.screen().id("id:library-section-3").is_err());
+    assert_eq!(
+        ui.screen().id("label:观看记录")?,
+        ui.screen().id("id:library-section-0")?
+    );
 
     ui.press("id:library-section-2")?;
     expect(&mut ui, "id:favorites-heading")?;
@@ -127,6 +129,16 @@ fn adaptive_sheet_preserves_ime_bottom_padding_and_short_wide_right_drawer_safe_
     let mut ui = Headless::start(cfg).map_err(|e| e.to_string())?;
     ui.first_render()?;
     ui.wait_for("id:coexist-save")?;
+    ui.set_environment("asymmetric insets", |env| {
+        env.safe_area.left = px(32.);
+        env.safe_area.right = px(8.);
+    })?;
+    let handle = ui
+        .screen()
+        .layout("id:sheet-handle")?
+        .ok_or("sheet handle")?
+        .bounds;
+    assert!((handle.origin.x.0 + handle.size.width.0 / 2. - 195.).abs() < 1.);
     let before = ui
         .screen()
         .layout("id:coexist-save")?
@@ -163,6 +175,7 @@ fn adaptive_sheet_preserves_ime_bottom_padding_and_short_wide_right_drawer_safe_
             left: px(48.),
         };
     })?;
+    assert!(ui.screen().id("id:sheet-handle").is_err());
     let safe = Inset::new(24., 16., 16., 48.);
     let expected_ctx = UiContext::from_metrics(
         DeviceKind::Handheld,

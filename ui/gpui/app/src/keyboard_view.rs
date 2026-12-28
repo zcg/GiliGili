@@ -151,11 +151,7 @@ impl MainView {
         {
             input.update(cx, |input, cx| input.focus(window, cx));
         } else {
-            let entering_search = self.current_search().is_none();
             self.open_search(window, cx);
-            if entering_search && let Some(search) = self.current_search() {
-                search.update(cx, |search, _| search.enable_back_on_escape());
-            }
         }
     }
 
@@ -171,6 +167,7 @@ impl MainView {
                     .is_some_and(|kind| self.pgc_refreshing(kind, &pgc.borrow())),
                 PageContent::Search { view, .. } => view.read(cx).refreshing(),
                 PageContent::Messages { view, .. } => view.read(cx).navigation_state().1,
+                PageContent::Offline(_) => crate::downloads::global(cx).read(cx).checking_media(),
                 PageContent::Library { view, .. } => view.read(cx).refreshing(),
                 PageContent::Favorites { view, .. } => view.read(cx).refreshing(),
                 content => content.mine_account().is_some_and(|account| {
@@ -181,6 +178,7 @@ impl MainView {
             Route::Dynamics { view, .. } => view.read(cx).refresh_feedback(cx).1,
             Route::Detail { view, .. } => view.read(cx).refreshing(),
             Route::Live { view, .. } => view.read(cx).refreshing(),
+            Route::PgcReviews(view) => view.read(cx).refreshing(),
             _ => false,
         }
     }
@@ -195,6 +193,7 @@ impl MainView {
                 PageContent::Search { .. } | PageContent::Messages { .. } | PageContent::Media(_) => {
                     true
                 }
+                PageContent::Offline(_) => crate::downloads::global(cx).read(cx).has_cached_media(),
                 PageContent::Library { view, .. } => view.read(cx).can_refresh(),
                 PageContent::Favorites { view, .. } => view.read(cx).can_refresh(),
                 PageContent::MineAccount(account) => {
@@ -204,10 +203,8 @@ impl MainView {
             },
             Route::Favorites { view, .. } => view.read(cx).can_refresh(),
             Route::Dynamics { view, .. } => view.read(cx).can_refresh(),
-            Route::Detail { .. }
-            | Route::Live { .. }
-            | Route::Comments { .. }
-            | Route::PgcReviews(_) => true,
+            Route::PgcReviews(view) => view.read(cx).can_refresh(),
+            Route::Detail { .. } | Route::Live { .. } | Route::Comments { .. } => true,
             _ => false,
         }
     }
@@ -231,6 +228,9 @@ impl MainView {
             Route::List(_, page) => match &page.content {
                 PageContent::Search { view, .. } => view.update(cx, |view, cx| view.refresh(cx)),
                 PageContent::Messages { view, .. } => view.update(cx, |view, cx| view.refresh(cx)),
+                PageContent::Offline(_) => {
+                    crate::downloads::global(cx).update(cx, |queue, cx| queue.check_media(cx))
+                }
                 PageContent::Library { view, .. } => view.update(cx, |view, cx| view.refresh(cx)),
                 PageContent::Favorites { view, .. } => view.update(cx, |view, cx| view.refresh(cx)),
                 PageContent::MineAccount(_) | PageContent::Media(_) => {
@@ -516,14 +516,7 @@ impl PaletteCommand {
                 view.edit_settings(window, cx, |settings| settings.theme.set_mode(*mode))
             }
             Self::Open(target) => view.open_link_target(target, window, cx),
-            Self::Search(query) => {
-                view.open_search(window, cx);
-                if !query.is_empty()
-                    && let Some(search) = view.current_search()
-                {
-                    search.update(cx, |search, cx| search.search_text(query, window, cx));
-                }
-            }
+            Self::Search(query) => view.search_text(query, window, cx),
             Self::Quality(quality) => match view.history.current() {
                 Route::Detail { view, .. } => {
                     view.update(cx, |view, cx| view.select_keyboard_quality(*quality, window, cx))

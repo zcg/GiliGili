@@ -377,35 +377,6 @@ pub fn description_preview(preview: String, expand: impl Fn() + 'static) -> Opti
     })
 }
 
-pub fn sidebar_tab(title: String, selected: impl Fn() -> bool + Copy + 'static, font: f32) -> View {
-    view()
-        .items_center()
-        .justify_center()
-        .child(
-            text(title)
-                .text_size(px(font))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    (if selected() {
-                        tokens::ACCENT
-                    } else {
-                        tokens::INK
-                    })
-                    .rgba()
-                })
-                .number_of_lines(1),
-        )
-        .child(when(selected, move || {
-            view()
-                .absolute()
-                .bottom(px(font / 13.))
-                .w(px(22. * font / 13.))
-                .h(px(2. * font / 13.))
-                .rounded(px(1.))
-                .bg(tokens::ACCENT)
-        }))
-}
-
 pub fn episode_button(
     base: View,
     title: impl Fn() -> String + 'static,

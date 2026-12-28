@@ -138,6 +138,8 @@ type Departure = Stored<Box<dyn Fn() -> Option<Previous>>>;
 pub(crate) struct Navigation {
     departure: Stored<Option<Departure>>,
     pub route: Signal<DetailRoute>,
+    pub(super) audio: Signal<Option<strip::Strip>>,
+    pub audio_queue_open: Signal<bool>,
     path: Stored<ReturnPath>,
     pub(super) plain_collection: Signal<bool>,
     pub(super) playlist: player::Playlist,
@@ -148,6 +150,8 @@ impl Navigation {
         Self {
             route: signal_with(DetailRoute::Closed, SignalEquals::Never),
             departure: stored(None),
+            audio: signal_with(None, SignalEquals::Never),
+            audio_queue_open: signal(false),
             path: stored(ReturnPath::default()),
             plain_collection: signal(false),
             playlist: player::Playlist::new(),
@@ -155,11 +159,11 @@ impl Navigation {
     }
 
     pub fn is_open(self) -> bool {
-        self.route.with(DetailRoute::is_open)
+        self.audio.get().is_none() && self.route.with(DetailRoute::is_open)
     }
 
     pub fn is_open_untracked(self) -> bool {
-        self.route.with_untracked(DetailRoute::is_open)
+        self.audio.get_untracked().is_none() && self.route.with_untracked(DetailRoute::is_open)
     }
 
     pub fn current_target_untracked(self) -> Option<Target> {
@@ -167,6 +171,24 @@ impl Navigation {
     }
 
     fn set_route(self, next: DetailRoute) {
+        if let Some(strip) = self.audio.get_untracked() {
+            self.audio_queue_open.set(false);
+            self.departure.replace(None);
+            if matches!(
+                &next,
+                DetailRoute::Open {
+                    launch: LaunchMode::Transfer(_),
+                    ..
+                }
+            ) {
+                self.audio.set(Some(strip::Strip::Loading));
+            } else {
+                if let Some(d) = strip.details() {
+                    d.player.leave();
+                }
+                self.audio.set(None);
+            }
+        }
         if self
             .route
             .with_untracked(DetailRoute::unconsumed_fullscreen_transfer)
@@ -220,6 +242,14 @@ impl Navigation {
             self.path.with(|path| path.push(previous));
         }
         self.playlist.queue.replace(None);
+    }
+
+    pub fn close_audio(self) {
+        if self.audio.get_untracked().is_some() {
+            self.set_route(DetailRoute::Closed);
+            self.path.replace(ReturnPath::default());
+            self.playlist.queue.replace(None);
+        }
     }
 
     pub fn start(self, target: Target) {

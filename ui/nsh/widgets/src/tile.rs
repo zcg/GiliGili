@@ -76,6 +76,18 @@ pub struct RailStyle {
 }
 
 impl RailStyle {
+    fn title_line(self) -> f32 {
+        self.title_size + 6.
+    }
+
+    fn metadata_height(self) -> f32 {
+        (self.subtitle_size + 6.).max(22.)
+    }
+
+    pub fn caption_height(self) -> f32 {
+        self.title_line() * self.title_lines as f32 + self.metadata_height() + 2. * self.gap
+    }
+
     pub fn title(
         self,
         title: impl IntoReactive<SharedString>,
@@ -113,8 +125,11 @@ impl RailStyle {
         crate::MediaRail::tile(
             self.gap,
             cover,
-            self.title(title, ink),
+            self.title(title, ink)
+                .line_height(px(self.title_line()))
+                .h(px(self.title_line() * self.title_lines as f32)),
             view()
+                .h(px(self.metadata_height()))
                 .flex_row()
                 .gap(px(4.))
                 .items_center()

@@ -25,7 +25,7 @@ use gpui_kit::{
 };
 
 use ui_core::snapshot::Read;
-use ui_core::playback::ListPlayback;
+use ui_core::playback::{ListOrigin, ListPlayback};
 use ui_kit::ui::{
     self,
     grid::CardGrid,
@@ -424,16 +424,42 @@ impl DynamicsView {
         })
     }
 
+    fn playlist_entries(&self, listing: &Listing) -> Vec<Episode> {
+        let mut seen = std::collections::HashSet::new();
+        self.queued_videos(listing)
+            .filter(|episode| seen.insert((episode.link.id.clone(), episode.link.part)))
+            .collect()
+    }
+
+    fn video_listing(&self) -> Option<&Listing> {
+        match &self.body {
+            Body::User(_, listing) | Body::Topic { listing, .. } | Body::Folded(_, listing) => {
+                Some(listing)
+            }
+            _ => None,
+        }
+    }
+
+    fn play_video(&self, link: &app_core::links::VideoLink, cx: &mut Context<Self>) -> bool {
+        let Some(listing) = self.video_listing() else {
+            return false;
+        };
+        let Some(playback) =
+            ListPlayback::from_video(ListOrigin::Dynamics, self.playlist_entries(listing), link)
+        else {
+            return false;
+        };
+        cx.emit(DynamicsEvent::Playlist(playback));
+        true
+    }
+
     fn play_loaded(&mut self, action: ListAction, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(listing) = self.body.listing() else {
+        let Some(listing) = self.video_listing() else {
             return;
         };
-        let mut seen = std::collections::HashSet::new();
-        let entries = self
-            .queued_videos(listing)
-            .filter(|episode| seen.insert((episode.link.id.clone(), episode.link.part)))
-            .collect();
-        if let Some(playback) = ListPlayback::new(entries, action, cx) {
+        if let Some(playback) =
+            ListPlayback::new(ListOrigin::Dynamics, self.playlist_entries(listing), action, cx)
+        {
             cx.emit(DynamicsEvent::Playlist(playback));
         }
     }

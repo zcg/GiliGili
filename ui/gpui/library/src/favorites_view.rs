@@ -46,6 +46,7 @@ use http::HeaderValue;
 use reorder::OrderList;
 
 use ui_core::accounts::VideoIdentity;
+use ui_core::playback::{EpisodePage, ListOrigin, ListPlayback};
 
 use ui_core::snapshot::{LoadMode, publish_follow_change};
 use ui_core::accounts::AccountChanges;
@@ -102,7 +103,11 @@ impl Location {
 pub enum FavoritesEvent {
     RefreshFailed(&'static str),
     Open(LinkTarget),
-    Video { link: VideoLink, card: VideoCard, play_now: bool },
+    Video {
+        link: VideoLink,
+        card: Option<VideoCard>,
+        play_now: bool,
+    },
     Show(Location),
     Playlist(ui_core::playback::ListPlayback),
     SignIn,
@@ -178,6 +183,14 @@ enum Source {
 }
 
 impl Source {
+    fn origin(&self) -> ListOrigin {
+        match self {
+            Self::Favorites(..) => ListOrigin::Favorites,
+            Self::SubscribedSeason(..) => ListOrigin::Subscription,
+            Self::MemberSeason { .. } => ListOrigin::Collection,
+        }
+    }
+
     fn fetch(
         &self,
         api: &Application,
@@ -564,7 +577,7 @@ impl FavoritesView {
         }
         let settings = &cx.global::<ui_core::services::CurrentSettings>().0;
         let width = content_width.unwrap_or_else(|| (width - self.directory_width(width, cx)).max(1.));
-        self.layout.row_grid_with_metadata(width, settings, false).0
+        self.layout.row_grid(width, settings)
     }
 
     pub fn activate(&mut self, cx: &mut Context<Self>) {
@@ -773,11 +786,7 @@ impl FavoritesView {
 
     pub fn dismiss_panel(&mut self, cx: &mut Context<Self>) -> bool {
         if self.panel.is_none() {
-            let managing = self.batch_selection.is_some();
-            if managing && self.work.is_none() {
-                self.finish_batch(cx);
-            }
-            return managing;
+            return self.dismiss_management(cx);
         }
         if !self.busy() {
             self.panel = None;
@@ -891,9 +900,15 @@ impl FavoritesView {
             && self.details.info.as_ref().is_some_and(|info| info.owner.is_some())
     }
 
-    fn finish_batch(&mut self, cx: &mut Context<Self>) {
-        self.batch_selection = None;
-        cx.notify();
+    pub fn dismiss_management(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.panel.is_some() || self.batch_selection.is_none() {
+            return false;
+        }
+        if self.work.is_none() {
+            self.batch_selection = None;
+            cx.notify();
+        }
+        true
     }
 
     fn source(&self) -> Option<Source> {
@@ -1369,11 +1384,23 @@ impl FavoritesView {
         );
     }
 
+    pub fn playback_for(&self, link: &VideoLink, cx: &App) -> Option<ListPlayback> {
+        if self.batch_selection.is_some() || self.revision != AccountChanges::revision(cx, Purpose::Main)
+        {
+            return None;
+        }
+        let Page::Resources(resources) = self.data.page()? else {
+            return None;
+        };
+        resources.playback_for(link, self.source()?, self.reversed(), self.uid)
+    }
+
     fn play_list(&mut self, action: ListAction, window: &mut Window, cx: &mut Context<Self>) {
         let Some(source) = self.source() else {
             return;
         };
         let tab = self.tab;
+        let origin = source.origin();
         let reverse = self.reversed();
         let scope = ui_core::playback::ResumeScope::read(cx);
         let continuation = action == ListAction::Continue
@@ -1405,8 +1432,8 @@ impl FavoritesView {
                     return;
                 }
                 let playback = match target {
-                    Some(target) => ui_core::playback::ListPlayback::continuing(episodes, target),
-                    None => ui_core::playback::ListPlayback::new(episodes, action, cx),
+                    Some(target) => ListPlayback::continuing(origin, episodes, target),
+                    None => ListPlayback::new(origin, episodes, action, cx),
                 };
                 match playback {
                     Some(playback) => cx.emit(FavoritesEvent::Playlist(playback)),
@@ -2096,7 +2123,7 @@ impl FavoritesView {
             window,
             cx,
             "清除当前收藏夹中的所有失效内容？",
-            None,
+            Some("包括未加载和被搜索条件隐藏的失效内容。"),
             "清除",
             move |view, window, cx| {
                 view.change(

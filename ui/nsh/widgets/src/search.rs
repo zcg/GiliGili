@@ -89,8 +89,8 @@ impl Word {
                 let style = ctx.get().controls();
                 px(match style.layout {
                     ControlLayout::Tv => 38.,
-                    ControlLayout::Desktop if self.chip => style.scale.pill_height,
-                    _ => 32.,
+                    _ if self.chip => 36.,
+                    _ => 39.,
                 })
             })
             .when(self.chip, |v| {

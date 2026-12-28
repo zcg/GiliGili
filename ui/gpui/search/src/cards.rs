@@ -5,7 +5,7 @@ use app_core::{
     search::{Category, SearchItem, SearchKind, SearchSeason, SearchUser},
 };
 use gpui_kit::{
-    Animation, AnimationExt, AnyElement, Context, Div, FocusHandle, FontWeight, HighlightStyle,
+    Animation, AnimationExt, AnyElement, App, Context, Div, FocusHandle, FontWeight, HighlightStyle,
     IntoElement, Stateful, StyledText, Window, accesskit::Role, div, prelude::*, px, rems, rgb,
 };
 
@@ -13,7 +13,7 @@ use ui_kit::{
     gallery::{CardMenu, CardOpen, CardOverlay, SeasonAction, VideoTile},
     ui::{
         self,
-        grid::{CardGrid, selection_outline},
+        grid::{CardGrid, VisibleRows, selection_outline},
         page::{MediaRail, section_more_link},
         theme::StatusColor,
     },
@@ -23,6 +23,11 @@ use super::{Results, SearchView};
 use ui_core::card_follow::FollowTarget;
 
 const TILE_DENSITY: f32 = 0.875;
+pub(super) const CARD_LINE_HEIGHT: f32 = 22.;
+
+pub(super) fn stacked_article_cover(width: f32, scale: f32) -> Option<f32> {
+    (width < 320. * scale).then(|| (width * 9. / 16.).min(160. * scale))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum CardKind {
@@ -181,8 +186,9 @@ impl SearchView {
                     usize::from(grid.columns)
                 };
                 let width = rail.as_ref().map_or(grid.width, MediaRail::width);
-                let section = if group.kind == CardKind::Video {
-                    self.video_grid(group.items, first, results, interactive, window, cx)
+                let ResultGroup { heading, more, .. } = group;
+                let section = if !combined || matches!(group.kind, CardKind::Video | CardKind::Article) {
+                    self.virtual_grid(group, first, results, interactive, window, cx)
                 } else {
                     let section = if let Some(rail) = &rail {
                         let selected = group.items.iter().position(|(index, _)| Some(*index) == active);
@@ -214,18 +220,13 @@ impl SearchView {
                             focus: interactive.then(|| keyboard.borrow_mut().card_focus(&index, cx)),
                             selected: active == Some(index),
                         };
-                        let card = match &item.kind {
-                            SearchKind::Article { subtitle } => {
-                                self.result_row(result, subtitle, scale, cx)
-                            }
-                            _ => self.distinct_card(
-                                result,
-                                VideoTile::new(width, scale * TILE_DENSITY, window),
-                                combined,
-                                window,
-                                cx,
-                            ),
-                        };
+                        let card = self.distinct_card(
+                            result,
+                            VideoTile::new(width, scale * TILE_DENSITY, window),
+                            combined,
+                            window,
+                            cx,
+                        );
                         if rail.is_some() {
                             div().flex_none().w(px(width)).child(card).into_any_element()
                         } else {
@@ -237,7 +238,7 @@ impl SearchView {
                         None => section.into_any_element(),
                     }
                 };
-                let more = group.more.map(|category| {
+                let more = more.map(|category| {
                     section_more_link(
                         format!("more-search-results-{}", category.label()),
                         "查看更多",
@@ -247,7 +248,7 @@ impl SearchView {
                     .tooltip(format!("查看更多{}", category.label()))
                     .on_click(cx.listener(move |view, _, _, cx| view.select_category(category, cx)))
                 });
-                let heading = (group.heading.is_some() || more.is_some()).then(|| {
+                let heading = (heading.is_some() || more.is_some()).then(|| {
                     div()
                         .flex()
                         .items_center()
@@ -258,7 +259,7 @@ impl SearchView {
                                 .text_sm()
                                 .text_color(rgb(self.palette.muted))
                                 .font_weight(FontWeight::MEDIUM)
-                                .children(group.heading),
+                                .children(heading),
                         )
                         .child(
                             rail.as_ref()
@@ -270,27 +271,31 @@ impl SearchView {
             }))
     }
 
-    fn video_grid(
+    fn virtual_grid(
         &self,
-        videos: Vec<(usize, &SearchItem)>,
+        group: ResultGroup<'_>,
         first: usize,
         results: &Results,
         interactive: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let grid = self.layout.grid;
+        let grid = group.grid;
         let scale = ui::scale(window);
-        let positions = videos.into_iter().map(|(index, _)| index).collect::<Vec<_>>();
-        let tile = VideoTile::feed(grid.width, scale, window);
-        let gap = window.pixel_snap(px(tile.row_gap()));
-        let height = tile.height_without_title() + tile.title_line * 2.;
+        let positions = group.items.iter().map(|(index, _)| *index).collect::<Vec<_>>();
+        let count = positions.len();
+        let is_video = group.kind == CardKind::Video;
+        let tile = if is_video {
+            VideoTile::feed(grid.width, scale, window)
+        } else {
+            VideoTile::new(grid.width, scale * TILE_DENSITY, window)
+        };
         let owner = cx.weak_entity();
         let keys = results.ready.keyboard.clone();
         let active = keys.borrow().active().copied();
         let items = results.ready.items.clone();
         let keyword = results.key.keyword.clone();
-        grid.uniform_rows(positions.len(), height, gap, move |rows, window, cx| {
+        let build = move |rows: &VisibleRows, window: &mut Window, cx: &mut App| {
             let visible = rows.card_range();
             keys.borrow_mut().retain_segment_focus(
                 first..first + positions.len(),
@@ -302,21 +307,20 @@ impl SearchView {
             }
             owner
                 .update(cx, |view, cx| {
-                    let size = gpui_kit::size(px(tile.width), tile.cover_height);
-                    rows.preload_covers(
-                        tile.cover_height,
-                        ui::reveal::CoverStyle::Feed(size),
-                        |position| items[positions[position]].cover.as_ref(),
-                        window,
-                        cx,
-                    );
-                    let background = ui::wallpaper::card_backgrounds(view.palette);
+                    let background = is_video.then(|| {
+                        let size = gpui_kit::size(px(tile.width), tile.cover_height);
+                        rows.preload_covers(
+                            tile.cover_height,
+                            ui::reveal::CoverStyle::Feed(size),
+                            |position| items[positions[position]].cover.as_ref(),
+                            window,
+                            cx,
+                        );
+                        ui::wallpaper::card_backgrounds(view.palette)
+                    });
                     rows.render(|position| {
                         let index = positions[position];
                         let item = &items[index];
-                        let Some(video) = item.video() else {
-                            return div().into_any_element();
-                        };
                         let result = ResultCard {
                             index,
                             item,
@@ -324,11 +328,52 @@ impl SearchView {
                             focus: interactive.then(|| keys.borrow_mut().card_focus(&index, cx)),
                             selected: active == Some(index),
                         };
-                        view.video_result(result, video, tile, background(), cx)
+                        if let (Some(video), Some(background)) = (item.video(), &background) {
+                            view.video_result(result, video, tile, background(), cx)
+                        } else if let SearchKind::Article { subtitle } = &item.kind {
+                            view.result_row(result, subtitle, scale, cx)
+                        } else {
+                            view.distinct_card(result, tile, false, window, cx)
+                        }
                     })
                 })
                 .unwrap_or_default()
-        })
+        };
+        let gap = px(grid.gap);
+        let scaled = |value| window.pixel_snap(ui::rem(value).to_pixels(window.rem_size()));
+        let line = CARD_LINE_HEIGHT;
+        match group.kind {
+            CardKind::Video => grid.uniform_rows(
+                count,
+                tile.height_without_title() + tile.title_line * 2.,
+                window.pixel_snap(px(tile.row_gap())),
+                build,
+            ),
+            CardKind::User => grid.uniform_rows(count, scaled(line * 4. + 28.), gap, build),
+            CardKind::Live => {
+                grid.uniform_rows(count, tile.cover_height + scaled(line * 3. + 7.), gap, build)
+            }
+            CardKind::Season => {
+                let cover = window.pixel_snap(px(grid.width * 4. / 3.));
+                grid.uniform_rows(count, cover + scaled(line * 3. + 18. + 14.), gap, build)
+            }
+            CardKind::Article => {
+                let base = scaled(line * 3. + 17.5) + px(2.);
+                if let Some(cover) = stacked_article_cover(grid.width, scale) {
+                    let extra = window.pixel_snap(px(cover)) + scaled(10.5);
+                    let rows = group.items.chunks(usize::from(grid.columns)).map(|row| {
+                        if row.iter().any(|(_, item)| item.cover.is_some()) {
+                            base + extra
+                        } else {
+                            base
+                        }
+                    });
+                    grid.visible_rows_with_row_gap(count, rows, gap, build)
+                } else {
+                    grid.uniform_rows(count, base, gap, build)
+                }
+            }
+        }
         .keyboard(first, &self.scroll, &mut results.ready.keyboard.borrow_mut())
         .into_any_element()
     }
@@ -441,13 +486,13 @@ impl SearchView {
                             .flex_col()
                             .gap_1()
                             .items_start()
-                            .child(title().line_clamp(1))
+                            .child(title().max_w_full().truncate())
                             .child(self.card_metadata(user_metadata(user)))
                             .children(user.bio.as_ref().map(|bio| self.card_description(bio, 2))),
                     );
                 div()
                     .flex()
-                    .items_start()
+                    .items_center()
                     .gap_2()
                     .p_3()
                     .rounded_md()
@@ -457,7 +502,6 @@ impl SearchView {
                     .children(focus.as_ref().and(item.uid).map(|uid| {
                         card_action("search-user-follow-action", self.follow_control(uid, "关注", cx))
                             .flex_none()
-                            .self_center()
                     }))
             }
             SearchKind::Season(season) => {
@@ -547,8 +591,8 @@ impl SearchView {
                             .flex_col()
                             .gap_1()
                             .items_start()
-                            .child(badge)
-                            .child(title())
+                            .child(badge.max_w_full().truncate())
+                            .child(title().max_w_full())
                             .child(metadata.pr(ui::rem(22.))),
                     )
                 }
@@ -586,6 +630,7 @@ impl SearchView {
         };
         let card = card
             .id(("search-card", index))
+            .when(!combined, |card| card.line_height(ui::rem(CARD_LINE_HEIGHT)))
             .relative()
             .min_w_0()
             .w_full()

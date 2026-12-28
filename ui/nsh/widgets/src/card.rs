@@ -44,8 +44,7 @@ impl VideoCard {
             .active(|v| v.opacity(0.8))
             .accessibility_state(move || selection(focused()))
             .on_press(open)
-            .on_long_press(options)
-            .on_context_menu(move |_: &ContextMenuEvent| options())
+            .map(move |card| crate::controls::with_card_menu(card, options))
     }
 
     pub fn cover(art: impl IntoElement, radius: f32) -> View {

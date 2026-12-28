@@ -298,6 +298,7 @@ pub enum MediaAvailability {
 
 #[derive(Default)]
 pub struct DownloadBandwidth {
+    transfers: AtomicUsize,
     playing: AtomicUsize,
     buffering: AtomicUsize,
 }
@@ -351,7 +352,20 @@ impl Drop for OnlinePlayback {
     }
 }
 
+struct BandwidthShare<'a>(&'a AtomicUsize);
+
+impl Drop for BandwidthShare<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl DownloadBandwidth {
+    fn share(&self) -> BandwidthShare<'_> {
+        self.transfers.fetch_add(1, Ordering::Relaxed);
+        BandwidthShare(&self.transfers)
+    }
+
     fn target_time(&self, bytes: usize) -> Duration {
         let bytes_per_second = if self.buffering.load(Ordering::Relaxed) > 0 {
             64 * 1024
@@ -360,7 +374,8 @@ impl DownloadBandwidth {
         } else {
             return Duration::ZERO;
         };
-        Duration::from_secs_f64(bytes as f64 / f64::from(bytes_per_second))
+        let transfers = self.transfers.load(Ordering::Relaxed).max(1);
+        Duration::from_secs_f64(bytes as f64 * transfers as f64 / f64::from(bytes_per_second))
     }
 
     pub fn pace(&self, start: Instant, bytes: usize, cancelled: &AtomicBool) {
@@ -440,6 +455,7 @@ impl Application {
         let accounts = self.accounts()?;
         let cookie = download_cookie(accounts.as_ref(), entry.account)?;
         crate::network::ReadContext::background(|| {
+            let _share = self.bandwidth.share();
             self.offline.download(
                 self.remote.as_ref(),
                 entry,
@@ -503,69 +519,15 @@ pub trait QueueStore: Send {
     fn finish_removal(&mut self, key: &Key) -> Result<(), String>;
 }
 
-#[derive(Default)]
 pub struct Scheduler {
-    active: ActiveTransfer,
+    limit: usize,
+    active: Vec<Running>,
     next: Option<Key>,
 }
 
-#[derive(Default)]
-enum ActiveTransfer {
-    #[default]
-    Idle,
-    Running(Running),
-    Stopping(Running),
-}
-
-impl ActiveTransfer {
-    fn is_idle(&self) -> bool {
-        match self {
-            Self::Idle => true,
-            Self::Running(_) | Self::Stopping(_) => false,
-        }
-    }
-
-    fn matches(&self, key: &Key) -> bool {
-        match self {
-            Self::Idle => false,
-            Self::Running(running) | Self::Stopping(running) => running.key == *key,
-        }
-    }
-
-    fn stop_any(&mut self) {
-        match std::mem::take(self) {
-            Self::Idle => {}
-            Self::Running(running) | Self::Stopping(running) => {
-                running.stop.store(true, Ordering::Relaxed);
-                *self = Self::Stopping(running);
-            }
-        }
-    }
-
-    fn stop_matching(&mut self, key: &Key) -> bool {
-        match std::mem::take(self) {
-            Self::Idle => false,
-            Self::Running(running) | Self::Stopping(running) if running.key == *key => {
-                running.stop.store(true, Ordering::Relaxed);
-                *self = Self::Stopping(running);
-                true
-            }
-            other @ (Self::Running(_) | Self::Stopping(_)) => {
-                *self = other;
-                false
-            }
-        }
-    }
-
-    fn take_matching(&mut self, key: &Key) -> Option<Running> {
-        match std::mem::take(self) {
-            Self::Idle => None,
-            Self::Running(running) | Self::Stopping(running) if running.key == *key => Some(running),
-            other @ (Self::Running(_) | Self::Stopping(_)) => {
-                *self = other;
-                None
-            }
-        }
+impl Default for Scheduler {
+    fn default() -> Self {
+        Self::with_limit(1)
     }
 }
 
@@ -581,11 +543,47 @@ impl Drop for Running {
 }
 
 impl Scheduler {
+    pub fn with_limit(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            active: Vec::new(),
+            next: None,
+        }
+    }
+
+    pub fn priority(&self) -> Option<&Key> {
+        self.next.as_ref()
+    }
+
+    fn stop(&self, key: &Key) -> bool {
+        let Some(running) = self.active.iter().find(|running| running.key == *key) else {
+            return false;
+        };
+        running.stop.store(true, Ordering::Relaxed);
+        true
+    }
+
+    fn stop_all(&self) {
+        for running in &self.active {
+            running.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn hold_active(&mut self, queue: &mut dyn QueueStore) -> Result<(), String> {
+        self.stop_all();
+        if let Some(entry) = queue.entries().iter().find(|entry| entry.state == State::Downloading) {
+            self.next = Some(entry.key());
+        }
+        queue.update_entries(|entry| {
+            (entry.state == State::Downloading).then(|| Entry { state: State::Queued, ..entry.clone() })
+        })
+    }
+
     /// Pausing is also a lifecycle boundary. Cancel active I/O even when
     /// the disk is full. Resuming never retries failed or removed entries.
     pub fn set_paused(&mut self, queue: &mut dyn QueueStore, paused: bool) -> Result<(), String> {
         if paused {
-            self.active.stop_any();
+            self.stop_all();
             self.next = None;
             queue.update_entries(|e| {
                 matches!(e.state, State::Queued | State::Downloading)
@@ -606,15 +604,19 @@ impl Scheduler {
         &mut self,
         queue: &mut dyn QueueStore,
     ) -> Result<Option<(Entry, Arc<AtomicBool>)>, String> {
-        if !self.active.is_idle() {
+        if self.active.len() >= self.limit {
             return Ok(None);
         }
-        let next = self.next.take();
-        let Some(entry) = next
+        let ready = |entry: &Entry| {
+            entry.state == State::Queued
+                && !self.active.iter().any(|running| entry.has_key(&running.key))
+        };
+        let Some(entry) = self
+            .next
             .as_ref()
             .and_then(|key| queue.get(key))
-            .filter(|entry| entry.state == State::Queued)
-            .or_else(|| queue.entries().iter().find(|entry| entry.state == State::Queued))
+            .filter(|entry| ready(entry))
+            .or_else(|| queue.entries().iter().find(|entry| ready(entry)))
             .cloned()
         else {
             return Ok(None);
@@ -622,8 +624,11 @@ impl Scheduler {
 
         let key = entry.key();
         edit(queue, &key, |entry| entry.state = State::Downloading)?;
+        if self.next.as_ref() == Some(&key) {
+            self.next = None;
+        }
         let stop = Arc::new(AtomicBool::new(false));
-        self.active = ActiveTransfer::Running(Running { key, stop: stop.clone() });
+        self.active.push(Running { key, stop: stop.clone() });
         Ok(Some((entry, stop)))
     }
 
@@ -634,7 +639,7 @@ impl Scheduler {
         match entry.state {
             State::Downloading => {
                 edit(queue, key, |entry| entry.state = State::Paused)?;
-                self.active.stop_matching(key);
+                self.stop(key);
                 Ok(true)
             }
             State::Queued | State::Paused | State::Failed(_) => self.prioritize(queue, key),
@@ -660,7 +665,7 @@ impl Scheduler {
         if self.next.as_ref() == Some(key) {
             self.next = None;
         }
-        if !self.active.stop_matching(key) {
+        if !self.stop(key) {
             queue.finish_removal(key)?;
         }
         Ok(())
@@ -687,10 +692,10 @@ impl Scheduler {
         key: &Key,
         result: Result<u64, String>,
     ) -> Result<(), String> {
-        let Some(finished) = self.active.take_matching(key) else {
+        let Some(index) = self.active.iter().position(|running| running.key == *key) else {
             return Ok(());
         };
-        drop(finished);
+        self.active.swap_remove(index);
         queue.refresh_progress(key);
         if matches!(queue.get(key).map(|entry| &entry.state), Some(State::Removing)) {
             queue.finish_removal(key)
@@ -708,6 +713,16 @@ impl Scheduler {
         }
     }
 
+    pub fn report_progress(&self, queue: &mut dyn QueueStore, key: &Key, progress: Progress) {
+        if self
+            .active
+            .iter()
+            .any(|running| running.key == *key && !running.stop.load(Ordering::Relaxed))
+        {
+            queue.progress(key, progress);
+        }
+    }
+
     pub fn transfer_event(
         &mut self,
         queue: &mut dyn QueueStore,
@@ -716,9 +731,7 @@ impl Scheduler {
     ) -> Result<(), String> {
         match event {
             TransferEvent::Progress(progress) => {
-                if self.active.matches(key) {
-                    queue.progress(key, progress);
-                }
+                self.report_progress(queue, key, progress);
                 Ok(())
             }
             TransferEvent::Finished(result) => self.finish(queue, key, result),
@@ -803,8 +816,13 @@ mod tests {
         let mut vod = player();
         assert_eq!(delay(), Duration::ZERO);
         vod.update(&Phase::Playing);
+        let _first = bandwidth.share();
         let playing = delay();
         assert!(playing > Duration::ZERO);
+        let second = bandwidth.share();
+        assert_eq!(delay(), playing * 2);
+        drop(second);
+        assert_eq!(delay(), playing);
         let mut live = player();
         live.update(&Phase::Loading);
         assert!(delay() > playing);
@@ -980,6 +998,82 @@ mod tests {
             self.entries.retain(|item| !item.has_key(key));
             Ok(())
         }
+    }
+
+    #[test]
+    fn parallel_transfers_fill_free_slots_without_preempting_running_entries() {
+        let mut queue = MemoryQueue::with_cids(&[1, 2, 3, 4]);
+        let mut scheduler = Scheduler::with_limit(2);
+        let (first, first_stop) = scheduler.start(&mut queue).unwrap().unwrap();
+        let (second, second_stop) = scheduler.start(&mut queue).unwrap().unwrap();
+        assert_ne!(first.key(), second.key());
+        let fourth = queue.entries()[3].key();
+        scheduler.activate(&mut queue, &fourth).unwrap();
+        assert!(scheduler.start(&mut queue).unwrap().is_none());
+        assert!(!first_stop.load(Ordering::Relaxed));
+        assert!(!second_stop.load(Ordering::Relaxed));
+        scheduler.finish(&mut queue, &second.key(), Ok(123)).unwrap();
+        let (next, _) = scheduler.start(&mut queue).unwrap().unwrap();
+        assert_eq!(next.key(), fourth);
+        let progress = Progress { bytes: 128, total: Some(1024) };
+        scheduler
+            .transfer_event(&mut queue, &first.key(), TransferEvent::Progress(progress))
+            .unwrap();
+        assert_eq!(queue.entries()[0].progress, progress);
+        assert_eq!(queue.entries()[1].state, State::Complete);
+        assert_eq!(queue.entries()[2].state, State::Queued);
+        scheduler.finish(&mut queue, &fourth, Err("failed".into())).unwrap();
+        assert_eq!(
+            scheduler.start(&mut queue).unwrap().unwrap().0.key(),
+            queue.entries()[2].key()
+        );
+    }
+
+    #[test]
+    fn network_hold_keeps_the_interrupted_transfer_first_and_ignores_late_progress() {
+        let mut queue = MemoryQueue::with_cids(&[1, 2]);
+        let mut scheduler = Scheduler::default();
+        let second = queue.entries()[1].key();
+        scheduler.activate(&mut queue, &second).unwrap();
+        let (entry, stop) = scheduler.start(&mut queue).unwrap().unwrap();
+        assert_eq!(entry.key(), second);
+        scheduler.hold_active(&mut queue).unwrap();
+        assert!(stop.load(Ordering::Relaxed));
+        scheduler.report_progress(&mut queue, &second, Progress { bytes: 12, total: None });
+        assert_eq!(queue.entries()[1].progress, Progress::default());
+        assert!(scheduler.start(&mut queue).unwrap().is_none());
+        scheduler.finish(&mut queue, &second, Err("stopped".into())).unwrap();
+        assert_eq!(scheduler.start(&mut queue).unwrap().unwrap().0.key(), second);
+    }
+
+    #[test]
+    fn stopping_transfers_keep_their_slots_and_cannot_restart_over_the_same_file() {
+        let mut queue = MemoryQueue::with_cids(&[1, 2, 3]);
+        let mut scheduler = Scheduler::with_limit(2);
+        let (first, stop) = scheduler.start(&mut queue).unwrap().unwrap();
+        let (second, other) = scheduler.start(&mut queue).unwrap().unwrap();
+        scheduler.activate(&mut queue, &first.key()).unwrap();
+        scheduler.activate(&mut queue, &first.key()).unwrap();
+        assert!(stop.load(Ordering::Relaxed));
+        assert!(!other.load(Ordering::Relaxed));
+        assert!(scheduler.start(&mut queue).unwrap().is_none());
+        scheduler.remove(&mut queue, &second.key()).unwrap();
+        assert!(other.load(Ordering::Relaxed));
+        scheduler
+            .finish(&mut queue, &second.key(), Err("cancelled".into()))
+            .unwrap();
+        assert_eq!(queue.removed, [second.key()]);
+        let (third, third_stop) = scheduler.start(&mut queue).unwrap().unwrap();
+        assert_eq!(third.episode.cid.get(), 3);
+        scheduler
+            .finish(&mut queue, &first.key(), Err("cancelled".into()))
+            .unwrap();
+        let (resumed, resumed_stop) = scheduler.start(&mut queue).unwrap().unwrap();
+        assert_eq!(resumed.key(), first.key());
+        scheduler.set_paused(&mut queue, true).unwrap();
+        assert!(resumed_stop.load(Ordering::Relaxed));
+        assert!(third_stop.load(Ordering::Relaxed));
+        assert!(queue.entries().iter().all(|entry| entry.state == State::Paused));
     }
 
     #[test]

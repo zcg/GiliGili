@@ -267,8 +267,16 @@ impl PgcReviews {
         self.viewer.as_ref().ok()?.as_ref().map(VideoIdentity::mid)
     }
 
+    pub fn refreshing(&self) -> bool {
+        matches!(self.list, Load::Loading)
+    }
+
+    pub fn can_refresh(&self) -> bool {
+        self.write.is_none() && (self.list_request.is_none() || self.refreshing())
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.list_request.is_none() && self.write.is_none() {
+        if self.can_refresh() && !self.refreshing() {
             self.load_list(false, cx);
             self.load_own(cx);
         }
@@ -647,28 +655,18 @@ impl PgcReviews {
                         }),
                     ))
                     .child(
-                        flow()
-                            .child(
-                                ui::page::segmented_filter("pgc-review-sort")
-                                    .last_empty_space(div())
-                                    .child(Tab::from("默认"))
-                                    .child(Tab::from("最新"))
-                                    .selected_index(usize::from(self.sort == ReviewSort::Newest))
-                                    .on_click(cx.listener(|view, &index: &usize, _, cx| {
-                                        let sort = [ReviewSort::Default, ReviewSort::Newest][index];
-                                        if view.sort != sort {
-                                            view.sort = sort;
-
-                                            view.load_list(false, cx);
-                                        }
-                                    })),
-                            )
-                            .child(div().w(px(1.)).h(ui::rem(14.)).bg(palette.panel_border()))
-                            .child(
-                                ui::page::icon_button("pgc-review-refresh", IconName::RefreshCw, "刷新")
-                                    .disabled(self.list_request.is_some() || self.write.is_some())
-                                    .on_click(cx.listener(|view, _, _, cx| view.refresh(cx))),
-                            ),
+                        ui::page::segmented_filter("pgc-review-sort")
+                            .last_empty_space(div())
+                            .child(Tab::from("默认"))
+                            .child(Tab::from("最新"))
+                            .selected_index(usize::from(self.sort == ReviewSort::Newest))
+                            .on_click(cx.listener(|view, &index: &usize, _, cx| {
+                                let sort = [ReviewSort::Default, ReviewSort::Newest][index];
+                                if view.sort != sort {
+                                    view.sort = sort;
+                                    view.load_list(false, cx);
+                                }
+                            })),
                     ),
             )
             .children(

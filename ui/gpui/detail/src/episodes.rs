@@ -1,4 +1,8 @@
 use ui_core::network::{Priority, ReadExecutor};
+use ui_core::{
+    accounts::AccountChanges,
+    playback::{ListOrigin, PlaylistPages},
+};
 use ui_core::playlist::{AUDIO_POLICIES, ORDERS, playback_positions};
 pub(super) use ui_core::playlist::playback_position;
 use app_core::list::{EpisodeHistory, EpisodeKey, ListAction, PlaylistStart, Progress};
@@ -27,7 +31,7 @@ use gpui_kit::{
 
 use app_core::{
     Episode, VideoCard, VideoDetail,
-    accounts::Identity,
+    accounts::{Identity, Purpose},
     links::{Bvid, VideoId, VideoLink},
     pgc::SeasonKind,
 };
@@ -474,6 +478,8 @@ pub(super) struct EpisodeQueue {
     history: QueueHistory,
     pub(super) reveal_current: Cell<bool>,
     playlist_has_covers: bool,
+    list_origin: Option<ListOrigin>,
+    page_request: Option<Task<()>>,
     parts: Option<Playlist<Episode>>,
     collection: Option<CollectionQueue>,
     playlist: Option<Playlist<Episode>>,
@@ -488,6 +494,8 @@ pub(super) struct EpisodeQueue {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct EpisodeQueueVisit {
     playlist: Option<SavedPlaylist>,
+    #[serde(default)]
+    list_origin: Option<ListOrigin>,
     source: Option<EpisodeList>,
     autoplay: bool,
     order: GeneratedQueueOrder,
@@ -515,6 +523,7 @@ impl EpisodeQueue {
     pub(super) fn visit(&self) -> EpisodeQueueVisit {
         EpisodeQueueVisit {
             playlist: None,
+            list_origin: self.list_origin,
             source: self.source,
             autoplay: self.autoplay,
             order: self.restored_order.unwrap_or_else(|| GeneratedQueueOrder {
@@ -550,6 +559,7 @@ impl EpisodeQueue {
         Self {
             reveal_current: Cell::new(false),
             source: visit.source,
+            list_origin: visit.list_origin,
             autoplay: visit.autoplay,
             restored_order: Some(visit.order),
             related_seen: snapshot.map_or_else(HashSet::new, |snapshot| snapshot.related_seen.clone()),
@@ -570,6 +580,8 @@ impl EpisodeQueue {
             parts: None,
             collection: None,
             reveal_current: Cell::new(true),
+            list_origin: None,
+            page_request: None,
             playlist_has_covers: playlist.as_ref().is_some_and(has_independent_covers),
             playlist,
             source,
@@ -584,6 +596,10 @@ impl EpisodeQueue {
     pub(super) fn cancel_related(&mut self) {
         self.related_request.take();
         self.related_notice = None;
+    }
+
+    fn playlist_label(&self) -> &'static str {
+        self.list_origin.map_or("播放列表", ListOrigin::label)
     }
 
     fn has_covers(&self, source: EpisodeList) -> bool {
@@ -668,6 +684,61 @@ impl EpisodeQueue {
 }
 
 impl DetailView {
+    pub(super) fn open_playlist(
+        &mut self,
+        origin: ListOrigin,
+        pages: Option<PlaylistPages>,
+        cx: &mut Context<Self>,
+    ) {
+        self.episode_queue.list_origin = Some(origin);
+        let Some(pages) = pages else { return };
+        let revision = AccountChanges::revision(cx, Purpose::Main);
+        let api = self.api.clone();
+        self.episode_queue.page_request = Some(cx.spawn(async move |view, cx| {
+            let mut read = pages.reader();
+            loop {
+                let api = api.clone();
+                let (next, result) = cx
+                    .background_executor()
+                    .spawn_read(Priority::Background, async move {
+                        let result = read(&api);
+                        (read, result)
+                    })
+                    .await;
+                read = next;
+                let more = view.update(cx, |view, cx| {
+                    if revision != AccountChanges::revision(cx, Purpose::Main) {
+                        return false;
+                    }
+                    let state = &mut view.episode_queue;
+                    let Some(list) = state.playlist.as_mut() else {
+                        return false;
+                    };
+                    let Ok(page) = result else {
+                        state.related_notice =
+                            Some(format!("{}加载失败，仅播放已加载的视频。", origin.label()));
+                        view.refresh_episode_history(cx);
+                        cx.notify();
+                        return false;
+                    };
+                    if !page.entries.is_empty() {
+                        list.extend(page.entries);
+                        state.playlist_has_covers = has_independent_covers(list);
+                        view.sync_media_episode_neighbors();
+                        cx.notify();
+                    }
+                    if !page.has_more {
+                        view.refresh_episode_history(cx);
+                    }
+                    page.has_more
+                });
+                if !matches!(more, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
     pub(super) fn resume_target(&self) -> bool {
         self.episode_queue.source.is_some()
             || self
@@ -1335,6 +1406,8 @@ impl DetailView {
                     queue.source = None;
                     queue.autoplay = false;
                     queue.playlist = None;
+                    queue.list_origin = None;
+                    queue.page_request = None;
                     queue.collection = None;
                     view.open_episode(link, window, cx);
                     return;
@@ -1418,7 +1491,7 @@ impl DetailView {
                 .as_ref()
                 .map(|collection| collection.title.as_str()),
             EpisodeList::Parts => Some("分 P 选集"),
-            EpisodeList::Playlist => Some("播放列表"),
+            EpisodeList::Playlist => Some(self.episode_queue.playlist_label()),
         }
         .filter(|title| !title.is_empty())
         .unwrap_or(label);
@@ -1556,7 +1629,7 @@ impl DetailView {
     pub(super) fn audio_episode_label(&self) -> Option<&'static str> {
         let (tab, label) = self.player_sidebar_episode_tab()?;
         Some(match tab {
-            SidebarTab::Episodes(EpisodeList::Playlist) => "播放列表",
+            SidebarTab::Episodes(EpisodeList::Playlist) => self.episode_queue.playlist_label(),
             SidebarTab::Episodes(EpisodeList::Parts) => "分 P",
             SidebarTab::Season => "分集",
             _ => label,
@@ -1653,9 +1726,12 @@ impl DetailView {
             .episode_queue
             .playlist
             .as_ref()
-            .is_some_and(|list| list.entries().len() > 1)
+            .is_some_and(|list| self.episode_queue.list_origin.is_some() || list.entries().len() > 1)
         {
-            tabs.push((SidebarTab::Episodes(EpisodeList::Playlist), "播放列表".into()));
+            tabs.push((
+                SidebarTab::Episodes(EpisodeList::Playlist),
+                self.episode_queue.playlist_label().into(),
+            ));
         }
         if kind.supports_danmaku_controls()
             && !self.media.audio_only
@@ -2095,6 +2171,8 @@ impl DetailView {
         };
         if source != EpisodeList::Playlist {
             queue.playlist = Some(list.clone());
+            queue.list_origin = None;
+            queue.page_request = None;
             queue.history.playlist = EpisodeHistory::default();
         }
         if let Some(playlist) = &mut queue.playlist {
@@ -3152,10 +3230,15 @@ mod tests {
                 duration: None,
             })
             .collect();
-        let queue = EpisodeQueue::new(Playlist::new(entries, 1, Order::Reverse), true);
+        let mut queue = EpisodeQueue::new(Playlist::new(entries, 1, Order::Reverse), true);
+        assert_eq!(queue.playlist_label(), "播放列表");
+        queue.list_origin = Some(ListOrigin::WatchLater);
         let mut visit = queue.visit();
         queue.save_playlist(&mut visit);
-        let restored = EpisodeQueue::restore(&visit, None).playlist.unwrap();
+        let queue = EpisodeQueue::restore(&visit, None);
+        assert_eq!(queue.playlist_label(), "稍后再看");
+        assert!(queue.autoplay);
+        let restored = queue.playlist.unwrap();
         assert_eq!(restored.current().title, "2");
         assert_eq!(restored.order(), Order::Reverse);
         assert_eq!(restored.entries().len(), 3);

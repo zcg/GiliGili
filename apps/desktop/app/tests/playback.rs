@@ -409,6 +409,10 @@ fn seed_screenshots(app: &app_core::Application) -> std::result::Result<(), Stri
         links::VideoId,
         snapshots,
     };
+    let history = app.history()?;
+    for term in ["极光延时摄影", "手绘地图", "日落观测", "三体读书笔记"] {
+        history.record_search(term).map_err(|error| error.to_string())?;
+    }
     let titles = [
         "潮汐与灯塔",
         "沿着北纬三十度，寻找隐没在群山之间的湖泊与古老村落",
