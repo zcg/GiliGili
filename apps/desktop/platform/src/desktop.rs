@@ -770,8 +770,10 @@ impl<T: DesktopView> Desktop<T> {
                 .collect::<Vec<_>>()
         };
         for handle in handles {
-            let _ = handle.update(cx, |_, window, _| {
-                Self::apply_window_material(window, material, dark);
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, _| {
+                    Self::apply_window_material(window, material, dark);
+                });
             });
         }
         cx.refresh_windows();
