@@ -99,8 +99,9 @@ impl Discussion {
         if let Some(ip) = &row.ip_location {
             card.meta.push_str(&format!(" · {ip}"));
         }
+        let desktop = ctx.get_untracked().is_tablet();
         if login.is_some() {
-            card = Self::actions(card, &row, true);
+            card = Self::actions(card, &row, true, desktop);
         } else {
             card.meta.push_str(&format!(" · {} 赞", number(row.likes)));
             if !self.shell.tv && self.has_thread(&row) {
@@ -143,6 +144,18 @@ impl Discussion {
                 }
             },
         )
+        .when(desktop, |v| {
+            v.child(
+                view()
+                    .absolute()
+                    .bottom_0()
+                    .left(px(58.))
+                    .right(px(14.))
+                    .h(move || px(1. / pixel_ratio().max(1.)))
+                    .bg(tokens::hairline)
+                    .pointer_events(PointerEvents::None),
+            )
+        })
         .test_id(&format!("comment-{index}"))
     }
 
@@ -169,7 +182,6 @@ impl Discussion {
                 None,
                 login,
             ),
-            Interaction::Reply if row.reply_count > 0 => self.open(index),
             Interaction::Reply => {
                 self.reply(None, row.id, row.author.name.clone(), login);
                 self.phone.panel.get().scroll_to_offset(px(0.), false);
@@ -315,12 +327,30 @@ mod tests {
         for id in [
             "id:comment-like-0",
             "id:comment-dislike-0",
+            "id:comment-reply-0",
             "id:comment-thread-0",
             "id:comment-more-0",
         ] {
             let layout = ui.screen().layout(id)?.ok_or(id)?;
             assert!(!layout.hidden && !layout.clipped, "{id}");
         }
+        let like = ui.screen().layout("id:comment-like-0")?.unwrap().bounds;
+        let dislike = ui.screen().layout("id:comment-dislike-0")?.unwrap().bounds;
+        let reply = ui.screen().layout("id:comment-reply-0")?.unwrap().bounds;
+        let thread = ui.screen().layout("id:comment-thread-0")?.unwrap().bounds;
+        let more = ui.screen().layout("id:comment-more-0")?.unwrap().bounds;
+        assert!(
+            more.origin.y.0 < like.origin.y.0 && more.origin.x.0 > reply.origin.x.0,
+            "more menu button should sit at top-right of author row: more={more:?}, like={like:?}"
+        );
+        assert!(
+            like.origin.x.0 < dislike.origin.x.0 && dislike.origin.x.0 < reply.origin.x.0,
+            "operations row should order Like -> Dislike -> Reply: like={like:?}, dislike={dislike:?}, reply={reply:?}"
+        );
+        assert!(
+            thread.origin.y.0 > like.origin.y.0,
+            "view replies button should sit below operations row: thread={thread:?}, like={like:?}"
+        );
         assert!(
             !ui.screen()
                 .accessibility_state("id:comment-dislike-0")?

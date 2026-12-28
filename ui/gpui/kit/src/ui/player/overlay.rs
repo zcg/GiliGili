@@ -86,6 +86,8 @@ impl ControlsOverlay {
         self.wake.take();
         self.cancel_pan();
         self.clear_stage_press();
+        self.strip_hovered = false;
+        self.header_hovered = false;
         self.visibility = Visibility::Held;
     }
 
@@ -297,6 +299,79 @@ mod tests {
         let grace = held.update(false, false, release);
         assert!(grace.update(false, false, release + Duration::from_secs(1)).shown());
         assert!(!grace.update(false, false, release + delay).shown());
+    }
+
+    struct ToggleHarness {
+        overlay: ControlsOverlay,
+        hint: super::super::Hint,
+    }
+
+    impl PlayerControls for ToggleHarness {
+        fn controls_overlay(&mut self) -> &mut ControlsOverlay {
+            &mut self.overlay
+        }
+
+        fn control_policy(&self, _: &Window, _: &App) -> Option<ControlPolicy> {
+            Some(ControlPolicy { held: false, hide_cursor: false })
+        }
+
+        fn toggle_playback(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+
+        fn step_volume(
+            &mut self,
+            _: f32,
+            _: &mut Window,
+            _: &mut Context<Self>,
+        ) -> super::super::VolumeHint {
+            super::super::VolumeHint { level: 0, limit: 100, muted: false }
+        }
+
+        fn hint(&mut self) -> &mut super::super::Hint {
+            &mut self.hint
+        }
+    }
+
+    impl Render for ToggleHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    #[test]
+    fn suspending_on_a_layout_switch_drops_a_hover_the_new_controls_will_not_report() {
+        use gpui_kit::component::Root;
+
+        let clock = TestDispatcher::new(0);
+        let mut app = TestAppContext::build(clock.clone(), None);
+        app.update(gpui_kit::init);
+        let (root, cx) = app.add_window_view(|window, cx| {
+            Root::new(
+                cx.new(|_| ToggleHarness {
+                    overlay: ControlsOverlay::default(),
+                    hint: super::super::Hint::default(),
+                }),
+                window,
+                cx,
+            )
+        });
+        let view =
+            root.read_with(cx, |root, _| root.view().clone().downcast::<ToggleHarness>().unwrap());
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+
+        view.update_in(cx, |view, window, cx| {
+            view.overlay.strip_hovered = true;
+            view.update_controls(false, window, cx);
+        });
+        assert!(view.read_with(cx, |view, _| view.overlay.shown()));
+
+        view.update_in(cx, |view, window, cx| {
+            view.overlay.suspend(cx);
+            view.update_controls(true, window, cx);
+        });
+        clock.advance_clock(Duration::from_secs(3));
+        clock.run_until_parked();
+        assert!(!view.read_with(cx, |view, _| view.overlay.shown()));
     }
 
     #[test]

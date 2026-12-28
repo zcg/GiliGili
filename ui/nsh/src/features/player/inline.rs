@@ -67,7 +67,6 @@ impl Player {
     fn adjust(self, c: Control, name: &'static str) -> View {
         let (lo, hi) = c.slider_range();
         let speed = c == Control::Duration;
-        let normal = Control::Duration.slider_value(&Comments::default());
         let current = move || self.danmaku.with(|p| c.slider_value(p).clamp(lo, hi));
         named(name).child(
             step_slider(
@@ -81,13 +80,7 @@ impl Player {
                         current() - lo
                     }
                 },
-                move || {
-                    if speed {
-                        format!("{:.2}×", f32::from(normal) / f32::from(current()))
-                    } else {
-                        self.danmaku.with(|p| c.value(p))
-                    }
-                },
+                move || self.danmaku.with(|p| c.value(p)),
                 || false,
                 move |v| {
                     self.shell.note_touch_input();

@@ -10,6 +10,17 @@ struct Hit {
     setting: Setting,
 }
 
+fn hit_title(setting: Setting, tablet: bool) -> &'static str {
+    if tablet {
+        match setting {
+            Setting::Remember => return "启动时开启无痕模式",
+            Setting::Space(mobile_client::creator::Section::Privacy) => return "个人空间隐私",
+            _ => {}
+        }
+    }
+    setting.title()
+}
+
 impl Hit {
     fn location(self) -> String {
         let section = self.page.page().category().label();
@@ -20,10 +31,11 @@ impl Hit {
         }
     }
 
-    fn matches(self, query: &str, input: InputMode, keyboard_navigation: bool) -> bool {
+    fn matches(self, query: &str, input: InputMode, keyboard_navigation: bool, tv: bool) -> bool {
         let aliases = match self.setting {
-            Setting::More(Detail::Navigation) => "启动页 首页 导航栏 侧栏宽度",
+            Setting::More(Detail::Navigation) => "启动页 首页 导航栏 底部栏 侧栏宽度",
             Setting::More(Detail::Sponsor) => "社区 片段 空降助手 赞助 推广 跳过 标记",
+            Setting::SponsorEnabled => "社区 片段 空降助手 SponsorBlock 赞助 推广 跳过 标记 WebDAV",
             Setting::SponsorUserId
             | Setting::SponsorCopyUserId
             | Setting::SponsorRegenerateUserId => "空降助手 SponsorBlock 私人用户 ID 提交 投票",
@@ -48,9 +60,11 @@ impl Hit {
             Setting::LocalHistory => "管理 清空观看记录 历史 续播进度",
             Setting::ClearSearch => "清空搜索历史 删除记录",
             Setting::Remember => "启动 开启 无痕模式 隐私 暂停 不记 本次不记 始终不记",
-            Setting::WatchSync => "历史 跨端 云端 续播 记录",
+            Setting::WatchSync => "历史 跨端 云端 续播 记录 暂停 B 站观看记录",
             Setting::WatchLaterAutoRemove => "稍后再看 待看 自动移出 播完 列表",
-            Setting::More(Detail::Badges) | Setting::Badge(_) => "消息 未读 红点 标记 计数",
+            Setting::More(Detail::Badges) | Setting::Badge(_) => {
+                "消息 未读 红点 标记 计数 私信 回复 @我 点赞 通知"
+            }
             Setting::ManageAccounts => "登录 家庭成员 切换 游客",
             Setting::More(Detail::Video) => "视频过滤规则 屏蔽 用户名 UP主 作者 正则",
             Setting::Filter(mobile_client::preferences::feed::TextField::Owners)
@@ -65,10 +79,13 @@ impl Hit {
             Setting::SuperResolution => "超分 Anime4K 番剧 通用增强 画质 FSRCNNX ArtCNN",
             Setting::CheckVisibility => "评论 回复 发布后防吞检测",
             Setting::VolumeBalance => "响度 音量增益",
-            Setting::AudioDelay => "音频延迟 唇音同步 回音壁 蓝牙 音响 毫秒 audio delay sync ms",
+            Setting::AudioDelay => {
+                "音频延迟 唇音同步 回音壁 蓝牙 音响 耳机 毫秒 audio delay sync ms"
+            }
             Setting::DragCaptions => "拖拽字幕 字幕位置",
             Setting::ProgressStyle => "底部进度条 细线 隐藏",
             Setting::EnterFullscreen => "默认全屏 自动全屏",
+            Setting::Comment(Control::Duration) => "滚动弹幕时长 倍速 秒",
             Setting::VodDuration | Setting::LiveDuration => "预读时间 网络卡顿",
             Setting::VodSize | Setting::LiveSize => "缓冲区 内存",
             Setting::ResetBuffers => "恢复默认 重置 缓冲",
@@ -98,7 +115,7 @@ impl Hit {
             self.location(),
             self.page.title(),
             self.setting.title(),
-            self.setting.description(input, keyboard_navigation)
+            self.setting.description(input, keyboard_navigation, tv)
         )
         .to_lowercase();
         query.split_whitespace().all(|word| keys.contains(word))
@@ -160,8 +177,19 @@ impl Editor {
                     if !matches!(setting, Setting::Message(_)) && !self.available(setting) {
                         continue;
                     }
+                    if ctx.is_tablet()
+                        && matches!(
+                            setting,
+                            Setting::Space(
+                                mobile_client::creator::Section::Profile
+                                    | mobile_client::creator::Section::Security
+                            )
+                        )
+                    {
+                        continue;
+                    }
                     if let Setting::More(detail) = setting
-                        && !(detail == Detail::Navigation && self.shell.family == UiFamily::Phone)
+                        && !(detail == Detail::Badges && ctx.is_tablet())
                     {
                         pages.push(Category::Detail(detail));
                     }
@@ -171,7 +199,12 @@ impl Editor {
                         setting,
                     };
                     if (q.is_empty()
-                        || hit.matches(&q, ctx.input, ctx.supports_keyboard_navigation()))
+                        || hit.matches(
+                            &q,
+                            ctx.input,
+                            ctx.supports_keyboard_navigation(),
+                            self.shell.tv,
+                        ))
                         && seen.insert(setting.id())
                     {
                         hits.push(hit);
@@ -180,7 +213,8 @@ impl Editor {
             }
         }
         if !q.is_empty() {
-            hits.sort_by_key(|h| !h.setting.title().to_lowercase().contains(&q));
+            let tablet = ctx.is_tablet();
+            hits.sort_by_key(|h| !hit_title(h.setting, tablet).to_lowercase().contains(&q));
         }
         self.search.query.set(term.to_owned());
         self.search.results.set(hits);
@@ -294,7 +328,7 @@ impl Editor {
             option_row(
                 ctx,
                 None,
-                move || item().map_or("", |v| v.setting.title()),
+                move || item().map_or("", |v| hit_title(v.setting, ctx.get().is_tablet())),
                 move || item().map_or_else(String::new, Hit::location),
                 move || search.selected.get() == Some(at.index()),
                 || false,

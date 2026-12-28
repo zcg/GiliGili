@@ -1,7 +1,6 @@
 use crate::{
     UserCard,
     controls::selection,
-    dynamics::COMMENT,
     icons::*,
     rich_text::{self, Run},
     tokens::*,
@@ -168,34 +167,63 @@ impl Action {
             Self::Share => (SHARE, "复制链接"),
             Self::Comments => (COMMENT, "评论"),
         };
-        let label = count.map_or_else(|| name.to_owned(), |n| format!("{name} {n}"));
+        let label = count.unwrap_or_else(|| name.to_owned());
         crate::dynamics::Tool::new(label, command).icon(glyph, active)
     }
 }
 pub fn actions<A: Clone + 'static>(
     items: &[crate::dynamics::Tool<A>],
     send: impl Fn(A) + Copy + 'static,
+    more: Option<impl Fn() + 'static>,
 ) -> View {
-    crate::dynamics::tool_row(items, send, |glyph| match glyph {
+    let row = crate::dynamics::tool_row(items, send, |glyph| match glyph {
         Some(g) if g == THUMB => "article-like",
+        Some(g) if g == REPOST => "article-repost",
         Some(g) if g == STAR => "article-favorite",
         Some(g) if g == COMMENT => "article-comments",
         Some(g) if g == SHARE => "article-share",
         _ => "",
-    })
-    .test_id("article-interactions")
-    .border_t_1()
-    .border_color(BORDER)
-    .pt(px(8.))
+    });
+    view()
+        .test_id("article-interactions")
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap(px(4.))
+        .border_t_1()
+        .border_color(hairline)
+        .pt(px(8.))
+        .child(row)
+        .child(view().flex_1().min_w_0())
+        .child(more.map(|open| {
+            view()
+                .test_id("article-interactions-more")
+                .flex_none()
+                .size(px(32.))
+                .rounded(px(radius::SM))
+                .items_center()
+                .justify_center()
+                .hover(|v| v.bg(HOVER))
+                .active(|v| v.bg(PRESSED))
+                .role(AccessibilityRole::Button)
+                .label("更多操作")
+                .tooltip(crate::controls::icon_hint("更多操作"))
+                .on_press(open)
+                .child(icon(MORE_HORIZ, 16., || MUTED.rgba()))
+        }))
 }
 pub fn discussion<E: IntoElement>(
     tv: bool,
     body_fraction: f32,
+    comments_width: impl Fn() -> f32 + Copy + 'static,
     wide: impl Fn() -> bool + Copy + 'static,
     shown: Signal<bool>,
     body: impl Fn() -> E + 'static,
     comments: impl Fn() -> View + 'static,
+    divider: impl Fn() -> Option<View> + 'static,
 ) -> View {
+    let comments = std::rc::Rc::new(comments);
+    let divider = std::rc::Rc::new(divider);
     view()
         .flex_1()
         .min_h_0()
@@ -204,15 +232,19 @@ pub fn discussion<E: IntoElement>(
             move || tv || !shown.get() || wide(),
             move || {
                 view()
-                    .w(move || {
-                        relative(if shown.get() && wide() {
-                            body_fraction
-                        } else {
-                            1.
+                    .test_id("article-reading-pane")
+                    .when(tv, |v| {
+                        v.w(move || {
+                            relative(if shown.get() && wide() {
+                                body_fraction
+                            } else {
+                                1.
+                            })
                         })
+                        .flex_none()
                     })
+                    .when(!tv, |v| v.flex_1().min_w_0())
                     .h_full()
-                    .flex_none()
                     .items_center()
                     .accessibility_elements_hidden(move || shown.get() && !wide())
                     .child(body())
@@ -220,16 +252,29 @@ pub fn discussion<E: IntoElement>(
         ))
         .child(when(shown, move || {
             if tv {
-                return comments();
+                return comments().into_element();
             }
-            view()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .bg(BG)
-                .border_l(move || px(if wide() { 1. } else { 0. }))
-                .border_color(BORDER)
-                .child(comments())
+            let comments = comments.clone();
+            let divider = divider.clone();
+            dynamic(move || {
+                let is_wide = wide();
+                let comments = comments.clone();
+                let divider = divider.clone();
+                untracked(move || {
+                    view()
+                        .test_id("article-comments-pane")
+                        .relative()
+                        .when(is_wide, |v| v.w(move || px(comments_width())).flex_none())
+                        .when(!is_wide, |v| v.flex_1().min_w_0())
+                        .h_full()
+                        .bg(BG)
+                        .border_l(px(if is_wide { 1. } else { 0. }))
+                        .border_color(hairline)
+                        .child(comments())
+                        .child(is_wide.then(move || divider()).flatten())
+                })
+            })
+            .into_element()
         }))
 }
 pub fn media(
@@ -242,28 +287,40 @@ pub fn media(
 ) -> View {
     view()
         .test_id(&format!("post-media-{idx}"))
-        .border_2()
+        .border_1()
         .border_color(move || {
             if selected() {
                 ACCENT.rgba()
             } else {
-                transparent()
+                hairline_strong()
             }
         })
         .accessibility_state(move || selection(selected()))
         .w_full()
         .flex_row()
-        .p(px(9.))
+        .p(px(if tv { 9. } else { 8. }))
         .items_center()
-        .rounded(px(8.))
-        .bg(RAISED)
-        .gap(px(10.))
+        .rounded(px(radius::SM))
+        .bg(move || {
+            if tv {
+                RAISED.rgba()
+            } else {
+                SURFACE.rgba().opacity(0.48)
+            }
+        })
+        .gap(px(12.))
         .role(AccessibilityRole::Button)
         .label(format!("打开{label}"))
         .on_press(open)
         .child(cover.map(|source| {
             image(ImageSrc::from(source))
-                .w(move || px((window().width.0 * 0.32).min(if tv { 240. } else { 195. })))
+                .w(move || {
+                    px(if tv {
+                        (window().width.0 * 0.32).min(240.)
+                    } else {
+                        120.
+                    })
+                })
                 .aspect_ratio(16_f32 / 9.)
                 .object_fit(ResizeMode::Cover)
                 .rounded(px(5.))
@@ -273,10 +330,15 @@ pub fn media(
                 .flex_1()
                 .min_w_0()
                 .text_color(INK)
-                .text_size(px(if tv { 20. } else { 16. }))
-                .number_of_lines(3),
+                .text_size(px(if tv { 20. } else { 14. }))
+                .font_weight(if tv {
+                    FontWeight::NORMAL
+                } else {
+                    FontWeight::SEMIBOLD
+                })
+                .number_of_lines(2),
         )
-        .child(icon(CHEVRON_RIGHT, if tv { 22. } else { 18. }, || {
+        .child(icon(CHEVRON_RIGHT, if tv { 22. } else { 15. }, || {
             MUTED.rgba()
         }))
 }
@@ -300,7 +362,13 @@ pub fn picture(
         .w_full()
         .self_center()
         .max_w(move || {
-            px((400. * ratio()).min(
+            let r = ratio();
+            let max_h = if r > 1. {
+                (window().height.0 * 0.44).clamp(240., 360.)
+            } else {
+                400.
+            };
+            px((max_h * r).min(
                 pixels
                     .get()
                     .map_or(400., |(w, _)| w as f32 / pixel_ratio().max(0.5)),

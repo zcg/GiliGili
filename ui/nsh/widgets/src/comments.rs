@@ -11,9 +11,7 @@ use crate::{
 use nsh_core::{ResizeMode, element::ImageSrc, prelude::*};
 use std::rc::Rc;
 
-const BUBBLE: &str = include_str!("../../../../assets/icons/iconoir/chat-bubble.svg");
 const DOWN: &str = include_str!("../../../../assets/icons/iconoir/thumbs-down.svg");
-const LIKED: &str = include_str!("../../../../assets/icons/iconoir/thumbs-up-solid.svg");
 
 fn label(s: impl IntoReactive<SharedString>, size: f32, color: Tone) -> Text {
     text(s).text_size(px(size)).text_color(color)
@@ -131,31 +129,104 @@ pub fn toolbar(
     let inline = count.is_none() && style.layout == ControlLayout::Phone;
     let sort_control = dynamic(move || {
         let mut items = vec![
-            SegmentedItem::new(if inline { "最热" } else { "热门" })
-                .with_test_id("comment-sort-hot"),
-            SegmentedItem::new("最新").with_test_id("comment-sort-new"),
+            (
+                Tool::Hot,
+                if inline { "最热" } else { "热门" },
+                "comment-sort-hot",
+            ),
+            (Tool::Latest, "最新", "comment-sort-new"),
         ];
         if mine() {
-            items.push(SegmentedItem::new("我的").with_test_id("comment-mine"));
+            items.push((Tool::Mine, "我的", "comment-mine"));
         }
+        if desktop {
+            return view()
+                .flex_row()
+                .items_center()
+                .gap(px(2.))
+                .children(items.into_iter().map(|(tool, title, id)| {
+                    let is_selected = move || selected() == tool;
+                    let button = view()
+                        .test_id(id)
+                        .h(px(24. * scale))
+                        .px(px(8. * scale))
+                        .rounded(px(radius::SM))
+                        .items_center()
+                        .justify_center()
+                        .role(AccessibilityRole::Tab)
+                        .label(title)
+                        .accessibility_state(move || AccessibilityState {
+                            disabled: busy(),
+                            ..selection(is_selected())
+                        })
+                        .bg(move || {
+                            if is_selected() {
+                                SELECTION.rgba()
+                            } else {
+                                transparent()
+                            }
+                        })
+                        .hover(move |v| {
+                            v.bg(move || {
+                                if is_selected() {
+                                    SELECTION.rgba()
+                                } else {
+                                    HOVER.rgba()
+                                }
+                            })
+                        })
+                        .active(|v| v.opacity(0.76))
+                        .on_press(move || {
+                            if !busy() {
+                                tap(tool);
+                            }
+                        })
+                        .child(
+                            text(title)
+                                .text_size(px(12. * scale))
+                                .font_weight(if is_selected() {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(move || {
+                                    if is_selected() {
+                                        ACCENT.rgba()
+                                    } else {
+                                        MUTED.rgba()
+                                    }
+                                })
+                                .number_of_lines(1),
+                        );
+                    focus::focus_ring_only(button, ctx, move || focus() == Some(tool), radius::SM)
+                }))
+                .into_element();
+        }
+        let seg_items = items
+            .into_iter()
+            .map(|(_, title, id)| SegmentedItem::new(title).with_test_id(id))
+            .collect();
         let tool_for = |index| match index {
             0 => Tool::Hot,
             1 => Tool::Latest,
             _ => Tool::Mine,
         };
-        SegmentedControl::new().compact(true).view(
-            ctx,
-            items,
-            move || match selected() {
-                Tool::Hot => Some(0),
-                Tool::Latest => Some(1),
-                Tool::Mine => Some(2),
-                Tool::Refresh => None,
-            },
-            move |index| focus() == Some(tool_for(index)),
-            move || !busy(),
-            move |index| tap(tool_for(index)),
-        )
+        SegmentedControl::new()
+            .compact(true)
+            .view(
+                ctx,
+                seg_items,
+                move || match selected() {
+                    Tool::Hot => Some(0),
+                    Tool::Latest => Some(1),
+                    Tool::Mine => Some(2),
+                    Tool::Refresh => None,
+                },
+                move |index| focus() == Some(tool_for(index)),
+                move || !busy(),
+                move |index| tap(tool_for(index)),
+            )
+            .into_element()
     });
     let count = count.map(IntoReactive::into_reactive);
     view()
@@ -226,15 +297,11 @@ pub enum Action {
 impl Action {
     fn button(self, selected: bool) -> (&'static str, &'static str, &'static str) {
         match self {
-            Self::Like => (
-                "like",
-                if selected { LIKED } else { THUMB },
-                if selected { "取消点赞" } else { "点赞" },
-            ),
+            Self::Like => ("like", THUMB, if selected { "取消点赞" } else { "点赞" }),
             Self::Dislike => ("dislike", DOWN, if selected { "取消点踩" } else { "点踩" }),
-            Self::Reply => ("reply", BUBBLE, "回复"),
+            Self::Reply => ("reply", UNDO, "回复"),
             Self::More => ("more", MORE_HORIZ, "更多操作"),
-            Self::Thread => ("thread", BUBBLE, "查看回复"),
+            Self::Thread => ("thread", COMMENT, "查看回复"),
             Self::Author => ("author", PROFILE, "作者主页"),
             Self::Open => ("open", CHEVRON_RIGHT, "打开"),
         }
@@ -246,6 +313,7 @@ pub struct Card {
     pub author: String,
     pub avatar: Option<String>,
     pub badges: Vec<String>,
+    pub author_liked: bool,
     pub meta: String,
     pub quote: Option<View>,
     pub media: Option<View>,
@@ -263,6 +331,7 @@ impl Card {
             body: body.into_element(),
             avatar: None,
             badges: vec![],
+            author_liked: false,
             meta: String::new(),
             quote: None,
             media: None,
@@ -283,6 +352,7 @@ impl Card {
         activate: impl Fn(Action) + 'static,
     ) -> View {
         let style = ctx.get_untracked().controls();
+        let desktop = style.layout == ControlLayout::Desktop;
         let phone = style.layout == ControlLayout::Phone;
         let tv = style.layout == ControlLayout::Tv;
         let scale = style.typography;
@@ -295,11 +365,11 @@ impl Card {
                 move || act(kind)
             }
         };
-        let more = self.actions.iter().any(|a| a.0 == Action::More);
+        let has_more = self.actions.iter().any(|a| a.0 == Action::More);
         let action_size = if phone || tv {
             Some(40.)
         } else {
-            more.then_some(style.scale.button)
+            has_more.then_some(style.scale.button)
         };
         let avatar = view()
             .size(px(size))
@@ -318,6 +388,201 @@ impl Card {
                     .size_full()
                     .object_fit(ResizeMode::Cover)
             }));
+        if desktop {
+            let mut row_actions = Vec::new();
+            let mut more_action = false;
+            let mut thread_action: Option<String> = None;
+            for (kind, caption, selected) in self.actions {
+                match kind {
+                    Action::More => more_action = true,
+                    Action::Thread => thread_action = Some(caption),
+                    _ => row_actions.push((kind, caption, selected)),
+                }
+            }
+            let has_thread = thread_action.is_some();
+            let author_badges = view()
+                .flex_1()
+                .min_w_0()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    label(self.author.clone(), 13.5, INK)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .min_w_0()
+                        .flex_shrink(1.)
+                        .number_of_lines(1)
+                        .on_press(on(Action::Author)),
+                )
+                .children(self.badges.into_iter().map(|badge| {
+                    let prominent =
+                        matches!(badge.as_str(), "UP" | "置顶" | "指定评论" | "指定回复");
+                    view()
+                        .rounded(px(3.))
+                        .when(prominent, |v| v.px(px(4.)).py(px(1.)).bg(SELECTION))
+                        .child(label(badge, 11.5, if prominent { ACCENT } else { MUTED }))
+                }));
+            let more_button = more_action.then(|| {
+                let button = view()
+                    .test_id(&format!("comment-more-{}", self.id))
+                    .absolute()
+                    .right(px(-6.))
+                    .top(px(-6.))
+                    .size(px(style.scale.button))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(radius::SM))
+                    .role(AccessibilityRole::Button)
+                    .label("更多操作")
+                    .tooltip(crate::controls::icon_hint("更多操作"))
+                    .on_press(on(Action::More))
+                    .child(icon(MORE_HORIZ, 15., || MUTED.rgba()));
+                focus::focus_chrome(
+                    button,
+                    ctx,
+                    move || action_focus(Action::More),
+                    || false,
+                    radius::SM,
+                )
+            });
+            let author_row = view()
+                .relative()
+                .w_full()
+                .min_h(px(20.))
+                .flex_row()
+                .items_center()
+                .when(more_action, |v| v.pr(px(28.)))
+                .child(author_badges)
+                .child(more_button);
+            let mut content = view()
+                .flex_1()
+                .min_w_0()
+                .gap(px(4.))
+                .child(author_row)
+                .child(self.quote)
+                .child(self.body)
+                .child(self.media);
+            if !row_actions.is_empty() || !self.meta.is_empty() || self.author_liked {
+                let author_name = self.author.clone();
+                let ops = view()
+                    .w_full()
+                    .pt(px(2.))
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(2.))
+                    .children(row_actions.into_iter().map(|(kind, caption, selected)| {
+                        let (key, glyph, title) = kind.button(selected);
+                        let title = match kind {
+                            Action::Reply => format!("回复 {author_name}"),
+                            _ => title.to_owned(),
+                        };
+                        let tint = if selected { ACCENT } else { MUTED };
+                        let first_like = kind == Action::Like;
+                        let button = view()
+                            .test_id(&format!("comment-{key}-{}", self.id))
+                            .role(AccessibilityRole::Button)
+                            .tooltip(crate::controls::icon_hint(title.clone()))
+                            .label(title)
+                            .accessibility_state(move || selection(selected))
+                            .flex_row()
+                            .items_center()
+                            .when(first_like, |v| v.justify_start().pl_0().pr(px(6.)))
+                            .when(!first_like, |v| v.justify_center().w(px(26.)).px_0())
+                            .gap(px(4.))
+                            .h(px(24.))
+                            .hit_slop(EdgeInsets {
+                                top: px(5.),
+                                bottom: px(5.),
+                                left: px(if first_like { 4. } else { 2. }),
+                                right: px(2.),
+                            })
+                            .on_press(on(kind))
+                            .child(icon(glyph, 14.5, move || tint.rgba()))
+                            .child((!caption.is_empty()).then(|| label(caption, 12., tint)));
+                        focus::focus_chrome(
+                            button,
+                            ctx,
+                            move || action_focus(kind),
+                            move || selected,
+                            radius::SM,
+                        )
+                    }))
+                    .child(self.author_liked.then(|| {
+                        view()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(radius::XS))
+                            .bg(HOVER)
+                            .child(label("UP 主点赞", 11., MUTED))
+                    }))
+                    .child(view().flex_1().min_w_0())
+                    .child(
+                        (!self.meta.is_empty())
+                            .then(|| label(self.meta, 11.5, MUTED).flex_none().number_of_lines(1)),
+                    );
+                content = content.child(ops);
+            }
+            if let Some(caption) = thread_action {
+                let text_label = if caption.is_empty() {
+                    "查看回复".to_owned()
+                } else {
+                    format!("查看 {caption} 条回复")
+                };
+                let thread_btn = view()
+                    .test_id(&format!("comment-thread-{}", self.id))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(3.))
+                    .h(px(22.))
+                    .hit_slop(EdgeInsets {
+                        top: px(4.),
+                        bottom: px(4.),
+                        left: px(4.),
+                        right: px(6.),
+                    })
+                    .pl_0()
+                    .pr(px(6.))
+                    .rounded(px(radius::SM))
+                    .role(AccessibilityRole::Button)
+                    .label(text_label.clone())
+                    .on_press(on(Action::Thread))
+                    .child(label(text_label, 12.5, ACCENT).number_of_lines(1))
+                    .child(icon(CHEVRON_DOWN, 12., || ACCENT.rgba()));
+                content =
+                    content.child(view().flex_row().items_center().child(focus::focus_chrome(
+                        thread_btn,
+                        ctx,
+                        move || action_focus(Action::Thread),
+                        || false,
+                        radius::SM,
+                    )));
+            }
+            let item = view()
+                .w_full()
+                .px(px(14.))
+                .pt(px(if self.reply { 8. } else { 12. }))
+                .pb(px(if self.reply {
+                    8.
+                } else if has_thread {
+                    9.
+                } else {
+                    11.
+                }))
+                .flex_row()
+                .gap(px(12.))
+                .role(AccessibilityRole::Button)
+                .label(self.accessible_label.unwrap_or(self.author))
+                .on_press(on(Action::Open))
+                .accessibility_state(move || selection(focused()))
+                .when(more_action, |v| {
+                    v.on_context_menu(move |_: &ContextMenuEvent| act(Action::More))
+                })
+                .child(avatar)
+                .child(content);
+            return focus::focus_ring_only(item, ctx, focused, radius::SM);
+        }
         let author = view()
             .flex_row()
             .flex_wrap()
@@ -356,6 +621,7 @@ impl Card {
             .gap(px(4.))
             .child(head)
             .child(self.media);
+        let avatar_gap = px(10.);
         if !self.actions.is_empty() {
             content = content.child(
                 view()
@@ -381,11 +647,16 @@ impl Card {
                             .accessibility_state(move || selection(selected))
                             .flex_row()
                             .items_center()
-                            .justify_center()
                             .gap(px(4.))
                             .min_w(px(action_size.unwrap_or(28.)))
                             .h(px(action_size.unwrap_or(22.)))
+                            .justify_center()
                             .px(px(3.))
+                            .when(phone && kind == Action::Like, |v| {
+                                v.justify_start()
+                                    .ml(-avatar_gap)
+                                    .pl(avatar_gap - px(style.scale.focus_border))
+                            })
                             .on_press(on(kind))
                             .child(icon(
                                 glyph,
@@ -411,7 +682,7 @@ impl Card {
             .w_full()
             .px(px(if phone { 12. } else { 2. }))
             .pt(px(if self.reply { 7. } else { 11. }))
-            .pb(px(if phone && more {
+            .pb(px(if phone && has_more {
                 4.
             } else if self.reply {
                 7.
@@ -419,12 +690,12 @@ impl Card {
                 11.
             }))
             .flex_row()
-            .gap(px(10.))
+            .gap(avatar_gap)
             .role(AccessibilityRole::Button)
             .label(self.accessible_label.unwrap_or(self.author))
             .on_press(on(Action::Open))
             .accessibility_state(move || selection(focused()))
-            .when(more, |v| {
+            .when(has_more, |v| {
                 v.on_context_menu(move |_: &ContextMenuEvent| act(Action::More))
             })
             .child(avatar)

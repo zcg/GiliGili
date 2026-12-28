@@ -159,49 +159,64 @@ impl Browser {
     pub(super) fn media_library(self) -> View {
         let state = self.mine_state;
         let ctx = self.shell.ui_ctx;
-        view().flex_1().min_h_0().test_id("mine-page").child(
-            scroll()
-                .test_id("media-library")
-                .when(ctx.get_untracked().is_tablet(), |v| {
-                    let pulling = signal(false);
-                    effect(move || {
-                        if state.pending.get() == 0 {
-                            pulling.set(false);
-                        }
-                    });
-                    v.refreshing(pulling).on_refresh(move || {
-                        pulling.set(true);
-                        self.refresh_mine();
-                    })
-                })
-                .element_ref(&state.scroll)
-                .flex_1()
-                .content_offset(point(px(0.), px(state.offsets.get()[5])))
-                .on_scroll(move |event: &ScrollEvent| {
-                    state.offsets.with(|all| all[5] = event.offset.y.0.max(0.))
-                })
-                .on_scroll_drag_start(move |_: &Point<Points>| self.shell.note_touch_input())
-                .child(
-                    view()
-                        .w_full()
-                        .items_center()
-                        .px(move || {
-                            px(if ctx.get().safe_width() < 640. {
-                                design::ITEM_GAP
-                            } else {
-                                design::PAGE_INSET
+        let tablet = ctx.get_untracked().is_tablet();
+        let pull = animated_value(0.0);
+        let pulling = signal(false);
+        if tablet {
+            effect(move || {
+                if state.pending.get() == 0 {
+                    pulling.set(false);
+                }
+            });
+        }
+        view()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .test_id("mine-page")
+            .child(
+                scroll()
+                    .test_id("media-library")
+                    .when(tablet, |v| {
+                        v.refreshing(pulling)
+                            .pull_value(&pull)
+                            .refresh_indicator(Some(px(
+                                ui_nsh_widgets::status::PULL_REFRESH_HEIGHT,
+                            )))
+                            .on_refresh(move || {
+                                pulling.set(true);
+                                self.refresh_mine();
                             })
-                        })
-                        .py(px(16.))
-                        .child(
-                            view()
-                                .w_full()
-                                .gap(px(16.))
-                                .child(self.shell.secure_storage.then(|| self.account_strip()))
-                                .child(self.library_sections()),
-                        ),
-                ),
-        )
+                    })
+                    .element_ref(&state.scroll)
+                    .flex_1()
+                    .content_offset(point(px(0.), px(state.offsets.get()[5])))
+                    .on_scroll(move |event: &ScrollEvent| {
+                        state.offsets.with(|all| all[5] = event.offset.y.0.max(0.))
+                    })
+                    .on_scroll_drag_start(move |_: &Point<Points>| self.shell.note_touch_input())
+                    .child(
+                        view()
+                            .w_full()
+                            .items_center()
+                            .px(move || {
+                                px(if ctx.get().safe_width() < 640. {
+                                    design::ITEM_GAP
+                                } else {
+                                    design::PAGE_INSET
+                                })
+                            })
+                            .py(px(16.))
+                            .child(
+                                view()
+                                    .w_full()
+                                    .gap(px(16.))
+                                    .child(self.shell.secure_storage.then(|| self.account_strip()))
+                                    .child(self.library_sections()),
+                            ),
+                    ),
+            )
+            .child(tablet.then(|| ui_nsh_widgets::status::pull_refresh_indicator(pull, pulling)))
     }
 
     fn account_strip(self) -> View {

@@ -236,6 +236,7 @@ impl SettingsView {
                 slider: &self.screenshot_settings.quality,
                 label: "截图图片质量",
                 readout: format!("{quality}%"),
+                tooltip: None,
                 reset_id: "reset-screenshot-quality",
                 reset_label: "恢复默认质量",
                 is_default: quality == ScreenshotPrefs::DEFAULT_QUALITY,

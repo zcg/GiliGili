@@ -91,15 +91,22 @@ pub(super) fn valid_size(n: usize) -> bool {
 }
 
 pub(super) fn plan(values: &mut [f64]) -> bool {
-    if !valid_size(values.len()) || values[0] != VERSION {
+    if !valid_size(values.len()) {
         return false;
     }
-    let now_ms = values[1];
-    let viewport_w = values[2];
-    let viewport_h = values[3];
-    let global_opacity = values[4];
-    let count_raw = values[5];
-    if !now_ms.is_finite()
+    let Some((header, body)) = values.split_first_chunk_mut::<HEADER>() else {
+        return false;
+    };
+    let [
+        version,
+        now_ms,
+        viewport_w,
+        viewport_h,
+        global_opacity,
+        count_raw,
+    ] = *header;
+    if version != VERSION
+        || !now_ms.is_finite()
         || now_ms < 0.
         || !viewport_w.is_finite()
         || viewport_w <= 0.
@@ -115,14 +122,18 @@ pub(super) fn plan(values: &mut [f64]) -> bool {
         return false;
     }
     let count = count_raw as usize;
-    let items_end = HEADER + count * STRIDE;
-    if values.len() < items_end || !(values.len() - items_end).is_multiple_of(2) {
+    let Some(items_len) = count.checked_mul(STRIDE) else {
+        return false;
+    };
+    let Some((items_slice, path_data)) = body.split_at_mut_checked(items_len) else {
+        return false;
+    };
+    if !path_data.len().is_multiple_of(2) {
         return false;
     }
-    let (items_and_header, path_data) = values.split_at_mut(items_end);
     let viewport = [viewport_w as f32, viewport_h as f32];
     let opacity = global_opacity as f32;
-    for row in items_and_header[HEADER..].as_chunks_mut::<STRIDE>().0 {
+    for row in items_slice.as_chunks_mut::<STRIDE>().0 {
         if !eval_row(row, path_data, now_ms, viewport, opacity) {
             return false;
         }
@@ -137,18 +148,29 @@ fn eval_row(
     viewport: [f32; 2],
     global_opacity: f32,
 ) -> bool {
-    let start_ms = row[0];
-    let duration_ms = row[1];
-    let delay_ms = row[2];
-    let travel_ms = row[3];
-    let alpha_start = row[4];
-    let alpha_end = row[5];
-    let ease_in = row[6];
-    let text_w = row[7];
-    let text_h = row[8];
-    let rotate_z = row[9];
-    let horizontal_scale = row[10];
-    let kind = row[11];
+    let [
+        start_ms,
+        duration_ms,
+        delay_ms,
+        travel_ms,
+        alpha_start,
+        alpha_end,
+        ease_in,
+        text_w,
+        text_h,
+        rotate_z,
+        horizontal_scale,
+        kind,
+        p0,
+        p1,
+        p2,
+        p3,
+        p4,
+        p5,
+        p6,
+        p7,
+        ..,
+    ] = *row;
 
     if !(0. ..=9_000_000_000_000.).contains(&start_ms)
         || !(1. ..=60_000.).contains(&duration_ms)
@@ -179,12 +201,9 @@ fn eval_row(
                     Coordinate::Absolute(val as f32)
                 })
             };
-            let (Some(fx), Some(fy), Some(tx), Some(ty)) = (
-                coord(row[12], row[13]),
-                coord(row[14], row[15]),
-                coord(row[16], row[17]),
-                coord(row[18], row[19]),
-            ) else {
+            let (Some(fx), Some(fy), Some(tx), Some(ty)) =
+                (coord(p0, p1), coord(p2, p3), coord(p4, p5), coord(p6, p7))
+            else {
                 return false;
             };
             Trajectory::Line {
@@ -193,8 +212,8 @@ fn eval_row(
             }
         }
         1. => {
-            let offset_raw = row[12];
-            let points_raw = row[13];
+            let offset_raw = p0;
+            let points_raw = p1;
             if !offset_raw.is_finite()
                 || offset_raw < 0.
                 || offset_raw.fract() != 0.
@@ -207,13 +226,15 @@ fn eval_row(
             }
             let offset = offset_raw as usize;
             let point_count = points_raw as usize;
-            let Some(end) = offset.checked_add(point_count * 2) else {
+            let Some(end) = point_count
+                .checked_mul(2)
+                .and_then(|span| offset.checked_add(span))
+            else {
                 return false;
             };
-            if end > path_data.len() {
+            let Some(coords) = path_data.get(offset..end) else {
                 return false;
-            }
-            let coords = &path_data[offset..end];
+            };
             if !coords.iter().all(|v| v.is_finite()) {
                 return false;
             }
@@ -222,7 +243,7 @@ fn eval_row(
                     .as_chunks::<2>()
                     .0
                     .iter()
-                    .map(|pair| [pair[0] as f32, pair[1] as f32]),
+                    .map(|&[px, py]| [px as f32, py as f32]),
             ) else {
                 return false;
             };
@@ -249,23 +270,16 @@ fn eval_row(
         horizontal_scale: horizontal_scale as f32,
     };
 
+    let Some(output) = row.get_mut(20..26) else {
+        return false;
+    };
     let end_ms = start_ms + duration_ms;
     if now_ms < start_ms {
-        row[20] = 0.;
-        row[21] = 0.;
-        row[22] = 0.;
-        row[23] = 0.;
-        row[24] = 0.;
-        row[25] = start_ms;
+        output.copy_from_slice(&[0., 0., 0., 0., 0., start_ms]);
         return true;
     }
     if now_ms >= end_ms || motion.horizontal_scale.abs() < f32::EPSILON {
-        row[20] = 0.;
-        row[21] = 0.;
-        row[22] = 0.;
-        row[23] = 0.;
-        row[24] = 0.;
-        row[25] = -1.;
+        output.copy_from_slice(&[0., 0., 0., 0., 0., -1.]);
         return true;
     }
 
@@ -278,12 +292,14 @@ fn eval_row(
         .filter(|start| *start > elapsed)
         .unwrap_or(motion.duration);
 
-    row[20] = 1.;
-    row[21] = f64::from(x);
-    row[22] = f64::from(y);
-    row[23] = f64::from(effective_alpha);
-    row[24] = if animating { 1. } else { 0. };
-    row[25] = start_ms + next * 1000.;
+    output.copy_from_slice(&[
+        1.,
+        f64::from(x),
+        f64::from(y),
+        f64::from(effective_alpha),
+        if animating { 1. } else { 0. },
+        start_ms + next * 1000.,
+    ]);
     true
 }
 

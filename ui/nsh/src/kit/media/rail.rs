@@ -157,11 +157,7 @@ impl MediaRail {
         let base = style
             .tile(
                 cover
-                    .render(
-                        Format::Rail,
-                        move || if large { scale.badge } else { 11. },
-                        || false,
-                    )
+                    .render(Format::Rail(if large { scale.badge } else { 11. }))
                     .w_full(),
                 title,
                 owner,

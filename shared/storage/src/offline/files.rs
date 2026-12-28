@@ -615,7 +615,10 @@ impl Transfer<'_> {
             if start != *offset {
                 return Err(TransferError::Remote("服务器返回的媒体起始位置有误。".into()));
             }
-            Some(end + 1)
+            let Some(next_end) = end.checked_add(1) else {
+                return Err(TransferError::Remote("服务器返回的媒体范围无效。".into()));
+            };
+            Some(next_end)
         } else {
             if *offset > 0 {
                 file.set_len(0)?;
@@ -643,7 +646,10 @@ impl Transfer<'_> {
             if target.is_some_and(|target| next > target) {
                 return Err(TransferError::Remote("服务器返回了超出范围的媒体数据。".into()));
             }
-            file.write_all(&buffer[..len])?;
+            let Some(chunk) = buffer.get(..len) else {
+                return Err(TransferError::Remote("媒体读取长度异常。".into()));
+            };
+            file.write_all(chunk)?;
             *offset = next;
             report(len as i128);
             self.bandwidth.pace(start, len, self.cancelled);

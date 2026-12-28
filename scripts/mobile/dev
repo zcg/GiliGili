@@ -22,6 +22,13 @@ export ANDROID_HOME="$TOOLCHAINS/sdk" ANDROID_USER_HOME="$MOBILE/runtime/android
 export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK"
 export ANDROID_AVD_HOME="${GILIGILI_AVD_HOME:-$ANDROID_USER_HOME/avd}" ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
 export ANDROID_ADB_SERVER_PORT="${GILIGILI_ADB_PORT:-5097}" ADB_SERVER_SOCKET="tcp:localhost:${GILIGILI_ADB_PORT:-5097}"
+if [[ -z ${GILIGILI_SOURCE_CACHE:-} ]]; then
+    if [[ -n ${XDG_CACHE_HOME:-} ]]; then
+        export GILIGILI_SOURCE_CACHE="$XDG_CACHE_HOME/GiliGili/sources"
+    elif [[ -n ${HOME:-} ]]; then
+        export GILIGILI_SOURCE_CACHE="$HOME/.cache/GiliGili/sources"
+    fi
+fi
 export HOME="$MOBILE/runtime/home"
 export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" XDG_DATA_HOME="$HOME/.local/share"
 export XDG_STATE_HOME="$HOME/.local/state"
@@ -132,7 +139,10 @@ stage_runtime() {
     [[ -z "${runtime_key:-}" ]] || return 0
     verify_nsh
     local staged link
-    local -a patches=("$ROOT/patches/nsh/core-test-id.patch")
+    local -a patches=(
+        "$ROOT/patches/nsh/core-test-id.patch"
+        "$ROOT/patches/nsh/android-bridge-diagnostics.patch"
+    )
     case "${GILIGILI_WHEEL:-enabled}" in
         upstream) ;;
         enabled) patches+=("$ROOT/patches/nsh/android-wheel.patch");;
@@ -174,20 +184,21 @@ stage_java() {
     local regions="$ROOT/patches/nsh/android-regions.patch"
     local refresh="$ROOT/patches/nsh/android-refresh.patch"
     local modal_scroll="$ROOT/patches/nsh/android-modal-scroll.patch"
+    local visual_perf="$ROOT/patches/nsh/android-visual-perf.patch"
     local key staged
     case "${GILIGILI_IMAGES:-bounded}" in
         upstream) export GILIGILI_NSH_JAVA="$RUNTIME/$java" GILIGILI_IMAGES=upstream; return;;
         bounded) export GILIGILI_IMAGES=bounded;;
         *) fail 'GILIGILI_IMAGES must be upstream or bounded';;
     esac
-    key=$({ echo "$runtime_key"; cat "$patch" "$regions" "$refresh" "$modal_scroll"; } | sha256sum | cut -d' ' -f1)
+    key=$({ echo "$runtime_key"; cat "$patch" "$regions" "$refresh" "$modal_scroll" "$visual_perf"; } | sha256sum | cut -d' ' -f1)
     if [[ ! -d "$MOBILE/build/java/$key" ]]; then
         mkdir -p "$MOBILE/build/java"
         staged=$(mktemp -d "$MOBILE/tmp/java.XXXXXX")
         mkdir -p "$staged/${java%/*}"
         cp -R "$RUNTIME/$java" "$staged/$java"
         (cd "$staged" && GIT_CEILING_DIRECTORIES="$MOBILE" git apply --no-index "$patch")
-        (cd "$staged" && GIT_CEILING_DIRECTORIES="$MOBILE" git apply --no-index "$regions" "$refresh" "$modal_scroll")
+        (cd "$staged" && GIT_CEILING_DIRECTORIES="$MOBILE" git apply --no-index "$regions" "$refresh" "$modal_scroll" "$visual_perf")
         mv "$staged/$java" "$MOBILE/build/java/$key"
         rmdir "$staged/crates/nsh-platform-android" "$staged/crates" "$staged"
     fi
@@ -285,20 +296,40 @@ publish_apk() (
     mv -fT "$tmp" "$output"
 )
 
-build_mpv() {
-    local abi=$1 triple=$2 variant=$3 digest
-    shift 3
+mpv_cache_key() {
+    local abi=$1
+    {
+        printf 'ndk=%s\napi=31\nabi=%s\n' "$NDK" "$abi"
+        cat "$ROOT/scripts/mobile/build-libmpv" "$ROOT/scripts/libmpv-sources" "$ROOT/scripts/desktop/fetch-source"
+    } | sha256sum | cut -d' ' -f1
+}
+
+ensure_libmpv() {
+    local abi=$1 key cache_root dest
     case "$abi" in
-        arm64-v8a) digest=0b0e0a534dd6b8d2b117f06952e0600064ad97702e48bff02543e3e32107803d;;
-        x86_64) digest=347cef5d0c2fe76ec95e19685597ad5d208e5309cc0642d51ae656b125ce1d07;;
+        arm64-v8a|x86_64) ;;
         *) fail "Unsupported mpv ABI: $abi";;
     esac
-    local version=2026-09-17
-    local apk="$MOBILE/tmp/downloads/mpv-$version-$abi.apk"
-    download "https://github.com/mpv-android/mpv-android/releases/download/$version/app-default-$abi-release.apk" "$apk" "$digest"
-    unzip -oqj "$apk" "lib/$abi/*.so" -x "lib/$abi/libplayer.so" -d "$GILIGILI_NATIVE_LIBS/$abi"
-    mkdir -p "$GILIGILI_MPV_ASSETS"
-    unzip -p "$apk" assets/cacert.pem > "$GILIGILI_MPV_ASSETS/cacert.pem"
+    key=$(mpv_cache_key "$abi")
+    cache_root="${GILIGILI_ANDROID_LIBMPV_DIR:-$MOBILE/build/libmpv}"
+    dest="$cache_root/$abi-$key"
+    mkdir -p "$cache_root"
+    if [[ ! -f "$dest/libmpv.so" ]]; then
+        exec 4>"$dest.lock"
+        flock 4
+        if [[ ! -f "$dest/libmpv.so" ]]; then
+            "$ROOT/scripts/mobile/build-libmpv" "$abi" "$dest" >&2
+        fi
+        exec 4>&-
+    fi
+    printf '%s/libmpv.so\n' "$dest"
+}
+
+build_mpv() {
+    local abi=$1 triple=$2 variant=$3 libmpv
+    shift 3
+    libmpv=$(ensure_libmpv "$abi")
+    install -m 755 "$libmpv" "$GILIGILI_NATIVE_LIBS/$abi/libmpv.so"
     cargo build --manifest-path apps/mobile/mpv/Cargo.toml --locked --target "$triple" "$@"
     llvm-strip --strip-unneeded -o "$GILIGILI_NATIVE_LIBS/$abi/libgili_mpv.so" "$CARGO_TARGET_DIR/$triple/$variant/libgili_mpv.so"
 }
@@ -319,7 +350,7 @@ build_apk() {
             app_flags+=(--features "$variant")
             variant=debug
             ;;
-        release) flags+=(--release); export CARGO_PROFILE_RELEASE_OPT_LEVEL=s;;
+        release) flags+=(--release);;
         *) fail 'Variant must be debug, release or screenshots';;
     esac
     case "$arch" in
@@ -328,7 +359,7 @@ build_apk() {
         *) fail 'ABI must be arm64-v8a, x86_64 or universal';;
     esac
     export GILIGILI_NATIVE_LIBS="$build_dir/native/$variant/$arch"
-    export GILIGILI_MPV_ASSETS="$build_dir/mpv-assets"
+    rm -rf "$GILIGILI_NATIVE_LIBS"
     for abi in "${abis[@]}"; do
         case "$abi" in
             arm64-v8a) triple=aarch64-linux-android;;
@@ -516,6 +547,13 @@ case "${1:-help}" in
         install -Dm700 "$MOBILE/tmp/downloads/trace_processor_shell" "$MOBILE/toolchains/tools/trace_processor_shell"
         "$MOBILE/toolchains/tools/trace_processor_shell" --version
         ;;
+    libmpv)
+        case "${2:-arm64-v8a}" in
+            arm64-v8a|x86_64) ensure_libmpv "${2:-arm64-v8a}";;
+            universal) ensure_libmpv arm64-v8a; ensure_libmpv x86_64;;
+            *) fail 'ABI must be arm64-v8a, x86_64 or universal';;
+        esac
+        ;;
     build) reserve_slot mobile; build_apk "${2:-debug}" "${3:-x86_64}";;
     instrument) shift; instrument "$@";;
     avd) avd "${2:-tablet}" "${3:-}";;
@@ -545,7 +583,7 @@ case "${1:-help}" in
         exec "$@"
         ;;
     *)
-        printf '%s\n' 'scripts/mobile/dev host-setup | host-test | setup | perfetto | test | build [debug|release|screenshots] [x86_64|arm64-v8a|universal]' \
+        printf '%s\n' 'scripts/mobile/dev host-setup | host-test | setup | perfetto | test | libmpv [x86_64|arm64-v8a|universal] | build [debug|release|screenshots] [x86_64|arm64-v8a|universal]' \
             'scripts/mobile/dev avd [tablet|tv|phone] | wait SERIAL [TIMEOUT] | orient SERIAL landscape|portrait|auto | screenshot SERIAL PATH' \
             'scripts/mobile/screenshots [--list] [--signed-in] [--device phone|tablet|all] [GROUP|ID ...]' \
             'scripts/mobile/dev install SERIAL [APK] | instrument SERIAL... | run COMMAND [ARGS...]' \

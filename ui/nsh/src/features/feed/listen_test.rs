@@ -121,6 +121,11 @@ fn unsupported_entry_only_switches_to_video_after_explicit_play() -> Result<(), 
         assert!(source(ui.screen()).is_none());
         Ok::<_, &'static str>(())
     };
+    ui.wait_for_within("id:audio-strip-toggle", Duration::from_secs(15))
+        .map_err(|_| "initial audio strip")?;
+    assert!(ui.screen().id("id:native-player").is_err());
+    ui.press("id:audio-strip-resume")
+        .map_err(|_| "expand initial audio")?;
     let first = next(&mut ui, 0, true)?;
     report(&mut ui, first, 52341, true)?;
     ui.back().map_err(|_| "fold audio")?;

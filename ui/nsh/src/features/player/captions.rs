@@ -47,6 +47,7 @@ pub(super) struct State {
     actions: Stored<Vec<Action>>,
     catalog: Signal<Option<Result<Arc<Catalog>, ()>>>,
     local: Stored<Vec<(Track, Arc<Transcript>)>>,
+    local_count: Signal<usize>,
     lookup: Task,
     load: Task,
     import: Task,
@@ -72,6 +73,7 @@ impl State {
             actions: stored(Vec::new()),
             catalog: signal_with(None, SignalEquals::Never),
             local: stored(Vec::new()),
+            local_count: signal(0),
             lookup: Task::new(),
             load: Task::new(),
             import: Task::new(),
@@ -90,11 +92,12 @@ impl State {
         self.import.cancel();
         self.catalog.set(None);
         self.local.replace(Vec::new());
+        self.local_count.set(0);
         self.active.set(None);
         self.content.set(None);
     }
 
-    fn ready(self) -> Option<Arc<Catalog>> {
+    pub(super) fn ready(self) -> Option<Arc<Catalog>> {
         self.catalog.get_untracked()?.ok()
     }
 
@@ -108,7 +111,7 @@ impl State {
         tracks
     }
 
-    fn local_transcript(self, index: usize) -> Option<Arc<Transcript>> {
+    pub(super) fn local_transcript(self, index: usize) -> Option<Arc<Transcript>> {
         let remote_len = self.ready().map_or(0, |catalog| catalog.tracks().len());
         let local_index = index.checked_sub(remote_len)?;
         self.local
@@ -326,7 +329,30 @@ impl Player {
         }
     }
 
+    pub(in crate::features) fn captions_available(self) -> bool {
+        if self.captions.local_count.get() > 0 {
+            return true;
+        }
+        self.captions
+            .catalog
+            .with(|cat| matches!(cat, Some(Ok(c)) if !c.tracks().is_empty()))
+    }
+
+    pub(in crate::features) fn captions_loading(self) -> bool {
+        self.captions.catalog.with(Option::is_none)
+    }
+
+    pub(in crate::features) fn open_subtitle_menu(self) {
+        self.subtitle_menu();
+    }
+
     pub(in crate::features) fn show_transcript(self) {
+        if let Some(open) = self.open_subtitles.get()
+            && open()
+        {
+            self.ensure_sidebar_transcript();
+            return;
+        }
         let state = self.captions;
         if let Some(doc) = state
             .content
@@ -376,6 +402,7 @@ impl Player {
                     state.local.with(|local| {
                         local.retain(|(existing, _)| existing != &track);
                         local.push((track.clone(), doc));
+                        state.local_count.set(local.len());
                     });
                     let mut choice = state.choice.get();
                     choice.primary = Choice::Named(track.clone());
@@ -396,6 +423,7 @@ impl Player {
             return;
         }
         state.local.replace(Vec::new());
+        state.local_count.set(0);
         let mut choice = state.choice.get();
         if matches!(&choice.primary, Choice::Named(track) if track.local) {
             choice.primary = Choice::Default;

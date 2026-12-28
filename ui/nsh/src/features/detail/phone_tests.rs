@@ -1135,7 +1135,13 @@ fn AudioBrowser() -> impl IntoElement {
             title: "第二话".into(),
             duration: Some(Duration::from_secs(300)),
         });
-        nav.listen(Target::Online(data.requested.clone()));
+        nav.listen(
+            Target::Online(data.requested.clone()),
+            Some(AudioPreview {
+                title: data.video.title.clone(),
+                cover: None,
+            }),
+        );
         view()
             .size_full()
             .child(
@@ -1181,10 +1187,8 @@ fn AudioBrowser() -> impl IntoElement {
 #[test]
 fn audio_strip_switches_parts_without_replacing_the_browse_list() -> Result<(), String> {
     let (_dir, mut ui) = start_fixture::<AudioBrowser>(390., 844., 390)?;
-    ui.wait_for("id:native-player")?;
-    let player = ui.screen().id("id:native-player")?;
-    ui.back()?;
     ui.wait_for("id:audio-strip")?;
+    assert!(ui.screen().id("id:native-player").is_err());
     ui.scroll("id:browse-rows", px(1500.))?;
     let anchor = "id:browse-row-26";
     ui.wait_for(anchor)?;
@@ -1209,10 +1213,140 @@ fn audio_strip_switches_parts_without_replacing_the_browse_list() -> Result<(), 
     );
     ui.press("id:audio-strip-resume")?;
     assert!(ui.screen().id("id:audio-strip").is_err());
+    ui.wait_for("id:native-player")?;
+    let player = ui.screen().id("id:native-player")?;
+    ui.back()?;
+    ui.wait_for("id:audio-strip")?;
+    ui.press("id:audio-strip-resume")?;
+    assert!(ui.screen().id("id:audio-strip").is_err());
     assert_eq!(ui.screen().id("id:native-player")?, player);
     ui.back()?;
     ui.press("id:audio-strip-close")?;
     assert!(ui.screen().id("id:audio-strip").is_err());
     assert!(ui.screen().id("id:native-player").is_err());
+    Ok(())
+}
+
+#[component]
+fn PendingAudioStrip() -> impl IntoElement {
+    crate::with_shell(|shell| {
+        let nav = Navigation::new();
+        let target = Target::Online(sample_upload(false).requested.clone());
+        let first = target.clone();
+        let second = target.clone();
+        view()
+            .size_full()
+            .child(
+                view()
+                    .test_id("start-audio")
+                    .role(AccessibilityRole::Button)
+                    .on_press(move || {
+                        nav.listen(
+                            first.clone(),
+                            Some(AudioPreview {
+                                title: "第一条视频".into(),
+                                cover: None,
+                            }),
+                        );
+                    })
+                    .child(text("开始听视频")),
+            )
+            .child(
+                view()
+                    .test_id("fail-audio")
+                    .role(AccessibilityRole::Button)
+                    .on_press(move || {
+                        if let Some(strip) = nav.audio.get_untracked() {
+                            nav.audio.set(Some(strip::Strip::Failed {
+                                preview: strip.preview().cloned(),
+                            }));
+                        }
+                    })
+                    .child(text("触发失败")),
+            )
+            .child(
+                view()
+                    .test_id("replace-audio")
+                    .role(AccessibilityRole::Button)
+                    .on_press(move || {
+                        nav.listen(
+                            second.clone(),
+                            Some(AudioPreview {
+                                title: "第二条视频".into(),
+                                cover: None,
+                            }),
+                        );
+                    })
+                    .child(text("切另一条")),
+            )
+            .child(nav.audio_strip(shell))
+            .child(dynamic(move || {
+                if !nav.is_open() {
+                    return None;
+                }
+                Some(view().test_id("expanded-detail").child(text("详情页")))
+            }))
+    })
+}
+
+#[test]
+fn listen_starts_in_audio_strip_with_loading_preview_and_failure_fallback() -> Result<(), String> {
+    let (_dir, mut ui) = start_fixture::<PendingAudioStrip>(390., 844., 390)?;
+    ui.wait_for("id:start-audio")?;
+    assert!(ui.screen().id("id:audio-strip").is_err());
+    assert!(ui.screen().id("id:expanded-detail").is_err());
+    ui.press("id:start-audio")?;
+    ui.wait_for("id:audio-strip")?;
+    assert!(ui.screen().id("id:expanded-detail").is_err());
+    assert!(ui.shows("第一条视频"));
+    assert!(ui.shows("正在加载音频…"));
+    ui.press("id:fail-audio")?;
+    ui.wait_for("text:加载失败，点此查看")?;
+    assert!(ui.shows("第一条视频"));
+    assert!(ui.screen().id("id:expanded-detail").is_err());
+    ui.press("id:replace-audio")?;
+    ui.wait_for("text:第二条视频")?;
+    assert!(ui.shows("正在加载音频…"));
+    assert!(ui.screen().id("id:expanded-detail").is_err());
+    ui.press("id:audio-strip-resume")?;
+    ui.wait_for("id:expanded-detail")?;
+    assert!(ui.screen().id("id:audio-strip").is_err());
+    Ok(())
+}
+
+#[test]
+fn tablet_sidebar_shows_current_parts_and_expands_the_description() -> Result<(), String> {
+    let (_dir, mut ui) = start_fixture::<PhoneWithSectionsAndWarning>(1280., 800., 800)?;
+    ui.wait_for("id:detail-action-bar")?;
+    assert!(ui.shows("展开"));
+    assert!(!ui.shows("视频简介"));
+    assert!(ui.shows("含AI生成内容"));
+    assert!(
+        ui.screen()
+            .matches("id:detail-stats-line >> text:1.2万 播放 · 88 弹幕 · 第 1 P")?
+    );
+    let first = "id:detail-preview-0";
+    let second = "id:detail-preview-1";
+    assert!(ui.screen().accessibility_state(first)?.selected);
+    assert!(!ui.screen().accessibility_state(second)?.selected);
+    assert!(ui.screen().matches("id:detail-preview-1 >> text:第二话")?);
+    assert!(ui.screen().matches("id:detail-preview-1 >> text:05:20")?);
+    ui.press("id:detail-intro-toggle")?;
+    ui.wait_for("id:detail-inline-description")?;
+    assert!(ui.shows("收起"));
+    assert!(ui.shows("视频简介"));
+    ui.press("id:detail-intro-toggle")?;
+    ui.press(second)?;
+    ui.wait_until("selected part", Duration::from_secs(2), |s| {
+        s.accessibility_state(second).is_ok_and(|row| row.selected)
+    })?;
+    assert!(ui.shows("2/2"));
+    ui.set_viewport(Size::new(px(740.), px(1060.)))?;
+    assert!(ui.screen().id(second).is_err());
+    ui.set_viewport(Size::new(px(1060.), px(740.)))?;
+    ui.wait_for(second)?;
+    assert!(ui.screen().accessibility_state(second)?.selected);
+    ui.press("id:detail-overview-parts")?;
+    assert!(ui.screen().accessibility_state("id:detail-parts")?.selected);
     Ok(())
 }

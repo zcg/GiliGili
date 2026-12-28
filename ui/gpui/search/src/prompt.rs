@@ -671,42 +671,37 @@ impl SearchPrompt {
                     &words[..words.len().min(RANKED)]
                 };
                 let columns = if narrow { 1 } else { 2 };
-                let rows = visible.len().div_ceil(columns);
                 let mut grid = div().grid().grid_cols(columns as u16).gap_x_2();
-                for (column, words) in visible.chunks(rows).enumerate() {
-                    let mut list = div().flex().flex_col().min_w_0();
-                    for (row, word) in words.iter().enumerate() {
-                        let rank = column * rows + row + 1;
-                        let number = div()
-                            .flex_none()
-                            .size(ui::rem(20.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .font_features(ui::tabular_numbers())
-                            .text_size(ui::rem(12.))
-                            .text_color(rgb(self.palette.muted))
-                            .when(rank <= 3, |number| {
-                                number
-                                    .text_color(rgb(self.palette.accent))
-                                    .text_size(ui::rem(14.))
-                                    .font_weight(FontWeight::BOLD)
-                            })
-                            .child(rank.to_string());
-                        list = list.child(
-                            self.row(
-                                Pick::Search(word.clone()),
-                                format!("第 {rank} 名，{word}"),
-                                number,
-                                word.clone(),
-                                cx,
-                            )
-                            .w_full()
-                            .h(ui::rem(38.))
-                            .px_1(),
-                        );
-                    }
-                    grid = grid.child(list);
+                for (index, word) in visible.iter().enumerate() {
+                    let rank = index + 1;
+                    let number = div()
+                        .flex_none()
+                        .size(ui::rem(20.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .font_features(ui::tabular_numbers())
+                        .text_size(ui::rem(12.))
+                        .text_color(rgb(self.palette.muted))
+                        .when(rank <= 3, |number| {
+                            number
+                                .text_color(rgb(self.palette.accent))
+                                .text_size(ui::rem(14.))
+                                .font_weight(FontWeight::BOLD)
+                        })
+                        .child(rank.to_string());
+                    grid = grid.child(
+                        self.row(
+                            Pick::Search(word.clone()),
+                            format!("第 {rank} 名，{word}"),
+                            number,
+                            word.clone(),
+                            cx,
+                        )
+                        .w_full()
+                        .h(ui::rem(38.))
+                        .px_1(),
+                    );
                 }
                 grid
             };
@@ -775,15 +770,9 @@ impl SearchPrompt {
         for (word, history) in words {
             let index = self.choices.len();
             let color = rgb(self.palette.accent).into();
-            let highlights = word
-                .to_ascii_lowercase()
-                .match_indices(&term.to_ascii_lowercase())
-                .map(|(start, text)| {
-                    (
-                        start..start + text.len(),
-                        HighlightStyle { color: Some(color), ..Default::default() },
-                    )
-                })
+            let highlights = ui_core::format::search_matches(&word, term)
+                .into_iter()
+                .map(|range| (range, HighlightStyle { color: Some(color), ..Default::default() }))
                 .collect();
             let title = ui::inline_text(word.clone(), highlights, Vec::new());
             let glyph = if history { "clock-rotate-right" } else { "search" };

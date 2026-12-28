@@ -119,3 +119,124 @@ pub(crate) fn notice_panel<I: IntoElement>(
         .on_layout(move |bounds: &Bounds<Points>| roomy.set(bounds.size.height.0 >= 128.))
         .px(px(16.))
 }
+
+pub const PULL_REFRESH_HEIGHT: f32 = 44.;
+
+const PULL_REFRESH_WIDTH: f32 = 144.;
+const PULL_REFRESH_CURVE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 144 44" fill="none"><path d="M3 0C21 0 24 43 48 43H96C120 43 123 0 141 0" stroke="currentColor" stroke-width="1" stroke-linecap="round"/></svg>"#;
+
+pub fn pull_refresh_indicator(pull: AnimatedValue, refreshing: impl IntoReactive<bool>) -> View {
+    let refreshing = refreshing.into_reactive();
+    let is_refreshing = computed(move || refreshing.get());
+    let turn = animated_value(0.0);
+    let spin = Animation::timing(&turn, 360.0, Timing::new(800.0, Easing::Linear)).looped(None);
+    let running = spin.clone();
+    effect(move || {
+        if is_refreshing.get() && !reduce_motion() {
+            turn.set(0.0);
+            let _ = running.start();
+        } else {
+            running.stop();
+        }
+    });
+    cleanup(move || spin.stop());
+
+    let h = PULL_REFRESH_HEIGHT;
+    let fade = pull.interpolate(&[0.0, h * 0.25, h * 0.5, h], &[0.0, 0.5, 0.71, 1.0]);
+    let curve_scale = pull.interpolate(&[0.0, h], &[0.0, 1.0]);
+    let icon_y = pull.interpolate(&[0.0, h], &[-h * 0.5, 0.0]);
+    let pull_rotate = pull.interpolate(&[0.0, h], &[0.0, 360.0]);
+    let muted_alpha = pull.interpolate(&[0.0, h - 2.0, h], &[1.0, 1.0, 0.0]);
+    let armed_alpha = pull.interpolate(&[0.0, h - 2.0, h], &[0.0, 0.0, 1.0]);
+
+    let curve_layer = |tint: tokens::Tone| {
+        svg(nsh_core::element::ImageSrc::svg_markup(PULL_REFRESH_CURVE))
+            .w(px(PULL_REFRESH_WIDTH))
+            .h(px(h))
+            .text_color(move || tint.rgba().opacity(0.68))
+    };
+
+    view()
+        .test_id("pull-refresh-indicator")
+        .pointer_events(PointerEvents::None)
+        .accessibility_elements_hidden(true)
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(px(h))
+        .overflow_hidden()
+        .items_center()
+        .justify_center()
+        .bind_opacity(&fade)
+        .child(
+            view()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(h))
+                .items_center()
+                .origin_top()
+                .bind_transform(nsh_core::TransformKind::ScaleY, &curve_scale)
+                .child(
+                    view()
+                        .absolute()
+                        .top_0()
+                        .opacity(move || if is_refreshing.get() { 0.0_f32 } else { 1.0 })
+                        .child(
+                            view()
+                                .bind_opacity(&muted_alpha)
+                                .child(curve_layer(tokens::MUTED)),
+                        ),
+                )
+                .child(
+                    view()
+                        .absolute()
+                        .top_0()
+                        .opacity(move || if is_refreshing.get() { 0.0_f32 } else { 1.0 })
+                        .child(
+                            view()
+                                .bind_opacity(&armed_alpha)
+                                .child(curve_layer(tokens::ACCENT)),
+                        ),
+                )
+                .child(
+                    view()
+                        .absolute()
+                        .top_0()
+                        .opacity(move || if is_refreshing.get() { 1.0_f32 } else { 0.0 })
+                        .child(curve_layer(tokens::ACCENT)),
+                ),
+        )
+        .child(
+            view()
+                .size(px(17.))
+                .items_center()
+                .justify_center()
+                .bind_translate_y(&icon_y)
+                .child(
+                    view()
+                        .absolute()
+                        .opacity(move || if is_refreshing.get() { 0.0_f32 } else { 1.0 })
+                        .when(!reduce_motion(), |v| v.bind_rotate(&pull_rotate))
+                        .child(view().absolute().bind_opacity(&muted_alpha).child(icon(
+                            REFRESH,
+                            17.,
+                            || tokens::MUTED.rgba(),
+                        )))
+                        .child(
+                            view()
+                                .bind_opacity(&armed_alpha)
+                                .child(icon(REFRESH, 17., || tokens::ACCENT.rgba())),
+                        ),
+                )
+                .child(
+                    view()
+                        .absolute()
+                        .opacity(move || if is_refreshing.get() { 1.0_f32 } else { 0.0 })
+                        .bind_rotate(&turn)
+                        .child(icon(REFRESH, 17., || tokens::ACCENT.rgba())),
+                ),
+        )
+}

@@ -2225,6 +2225,7 @@ impl DetailView {
         if self.layout.is_theater() {
             self.player_sidebar.request_theater_restore();
         }
+        self.overlay.suspend(cx);
         self.show_controls(window, cx);
         player::overlay::restore_after_shortcut(window, cx);
         self.scroll.set_offset(Default::default());

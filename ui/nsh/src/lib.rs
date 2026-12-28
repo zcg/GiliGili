@@ -10,7 +10,7 @@ use features::{library, sleep_timer};
 use kit::{picker, status::Notice, style};
 pub use theme::tokens;
 
-use std::{future::Future, path::PathBuf};
+use std::{any::Any, future::Future, path::PathBuf, pin::Pin};
 
 use app_core::{RequestError, network::Priority, streams::Codec};
 use mobile_client::{Client, preferences::navigation::Primary};
@@ -194,6 +194,10 @@ impl Task {
 
     fn start(self, job: impl Future<Output = ()> + 'static) {
         self.cancel();
+        self.start_inner(Box::pin(job));
+    }
+
+    fn start_inner(self, job: Pin<Box<dyn Future<Output = ()>>>) {
         let running = self.owner.run(|| spawn(job));
         self.current.replace(Some(running));
     }
@@ -208,6 +212,9 @@ impl From<Shell> for kit::InputContext {
         }
     }
 }
+
+type LoadResult = Result<Box<dyn Any + Send>, RequestError>;
+type Load = Box<dyn FnOnce(&app_core::Application) -> LoadResult + Send>;
 
 impl Shell {
     fn policy(self) -> policy::UiContext {
@@ -325,6 +332,14 @@ impl Shell {
         }
     }
 
+    fn supports_phone(self, item: Primary) -> bool {
+        match item {
+            Primary::Downloads => self.offline,
+            Primary::WatchLater | Primary::Favorites => self.secure_storage,
+            _ => true,
+        }
+    }
+
     fn picture_in_picture(self, denied: impl FnOnce() + 'static) {
         if !self.pip || self.in_pip.get_untracked() {
             return;
@@ -435,6 +450,28 @@ impl Shell {
         priority: Priority,
         load: impl FnOnce(&app_core::Application) -> Result<T, RequestError> + Send + 'static,
         done: impl FnOnce(Result<T, RequestError>) + 'static,
+    ) {
+        self.load_any(
+            task,
+            priority,
+            Box::new(move |app| load(app).map(|value| Box::new(value) as Box<dyn Any + Send>)),
+            Box::new(move |result| {
+                done(result.and_then(|value| {
+                    value
+                        .downcast::<T>()
+                        .map(|value| *value)
+                        .map_err(|_| RequestError::InvalidResponse("加载结果类型不匹配".into()))
+                }))
+            }),
+        );
+    }
+
+    fn load_any(
+        self,
+        task: Task,
+        priority: Priority,
+        load: Load,
+        done: Box<dyn FnOnce(LoadResult)>,
     ) {
         let client = self.client.get();
         task.start(async move {

@@ -42,6 +42,7 @@ impl Focus {
 #[derive(Clone, Copy)]
 pub(super) struct Reader {
     surface: Signal<PlayerSurface>,
+    sidebar_open: Signal<bool>,
     focus: Signal<Focus>,
     pub(super) input: ElementRef,
     list: ElementRef,
@@ -56,9 +57,10 @@ pub(super) struct Reader {
 }
 
 impl Reader {
-    pub(super) fn new(surface: Signal<PlayerSurface>) -> Self {
+    pub(super) fn new(surface: Signal<PlayerSurface>, sidebar_open: Signal<bool>) -> Self {
         Self {
             surface,
+            sidebar_open,
             focus: signal(Focus::Close),
             input: element_ref(),
             list: element_ref(),
@@ -110,10 +112,14 @@ impl Reader {
         }
     }
 
+    fn is_visible_untracked(self) -> bool {
+        self.is_open_untracked() || self.sidebar_open.get_untracked()
+    }
+
     fn reveal(self, row: usize) {
         self.scroll.start(async move {
             next_frame().await;
-            if self.is_open_untracked() {
+            if self.is_visible_untracked() {
                 self.list
                     .scroll_to_index(row as u32, Percentage(0.37), px(0.), false);
             }
@@ -123,11 +129,50 @@ impl Reader {
 
 impl Player {
     fn transcript(self) -> Option<Arc<Transcript>> {
-        self.reader.document.get().or_else(|| {
-            self.captions
-                .content
-                .with(|s| s.as_ref().map(|s| s.primary.clone()))
-        })
+        self.captions
+            .content
+            .with(|s| s.as_ref().map(|s| s.primary.clone()))
+            .or_else(|| self.reader.document.get())
+    }
+
+    pub(in crate::features) fn ensure_sidebar_transcript(self) {
+        if self.transcript().is_some() {
+            return;
+        }
+        let state = self.captions;
+        let active = state.active.get_untracked().map_or(0, |s| s.primary);
+        if let Some(doc) = state
+            .local_transcript(active)
+            .or_else(|| state.local_transcript(0))
+        {
+            self.reader.document.set(Some(doc));
+            return;
+        }
+        if let Some(catalog) = state.ready().filter(|c| !c.tracks().is_empty()) {
+            let index = active.min(catalog.tracks().len().saturating_sub(1));
+            self.shell.load(
+                self.reader.load,
+                Priority::Interactive,
+                move |app| catalog.fetch(app, index),
+                move |result| {
+                    if let Ok(doc) = result {
+                        self.reader.document.set(Some(doc));
+                    }
+                },
+            );
+        }
+    }
+
+    pub(in crate::features) fn subtitle_preview(self) -> Option<String> {
+        let doc = self.transcript()?;
+        let index = doc.active(
+            self.session.with(SessionState::position_ms),
+            self.captions.delay.get(),
+        )?;
+        doc.lines()
+            .get(index)
+            .map(|line| line.text.trim().to_owned())
+            .filter(|text| !text.is_empty())
     }
 
     pub(super) fn find_caption(self) {
@@ -337,6 +382,288 @@ impl Player {
         reader.following.set(false);
         reader.focus(next);
         true
+    }
+
+    pub(in crate::features) fn sidebar_reader_view(self, overlay_mode: bool) -> View {
+        let ctx = self.shell.ui_ctx;
+        let shareable = self.can_link_line();
+        let reader = self.reader;
+        let size = 34.;
+        let active = computed(move || {
+            let doc = self.transcript()?;
+            doc.active(
+                self.session.with(SessionState::position_ms),
+                self.captions.delay.get(),
+            )
+        });
+        effect(move || {
+            if reader.following.get()
+                && let Some(index) = active.get()
+            {
+                reader.focus.set(Focus::Row(index));
+                reader.reveal(index);
+            }
+        });
+        let ink_color = move || {
+            if overlay_mode {
+                rgb(tokens::player::INK)
+            } else {
+                tokens::INK.rgba()
+            }
+        };
+        let muted_color = move || {
+            if overlay_mode {
+                rgb(0x9ca3af)
+            } else {
+                tokens::MUTED.rgba()
+            }
+        };
+        let input_bg = move || {
+            if overlay_mode {
+                rgb(0xffffff).opacity(0.08)
+            } else {
+                tokens::SURFACE.rgba()
+            }
+        };
+        view()
+            .flex_1()
+            .min_h_0()
+            .flex_col()
+            .test_id("sidebar-transcript")
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
+                    .px(px(2.))
+                    .pb(px(6.))
+                    .flex_none()
+                    .child(
+                        nsh_core::element::input()
+                            .element_ref(&reader.input)
+                            .test_id("caption-filter")
+                            .flex_1()
+                            .h(px(size))
+                            .px(px(9.))
+                            .rounded(px(6.))
+                            .bg(input_bg)
+                            .border_1()
+                            .border_color(move || {
+                                if overlay_mode {
+                                    rgb(0xffffff).opacity(0.14)
+                                } else {
+                                    tokens::BORDER.rgba()
+                                }
+                            })
+                            .placeholder("搜索字幕")
+                            .placeholder_color(Hsla::from(muted_color()))
+                            .text_size(px(13.))
+                            .text_color(ink_color)
+                            .max_length(96u32)
+                            .value(move || reader.query.get())
+                            .return_key_type(ReturnKeyType::Search)
+                            .on_focus(move || {
+                                reader.focus.set(Focus::Search);
+                                reader.following.set(false);
+                            })
+                            .on_change(move |term: &str| self.filter_text(term, false))
+                            .on_submit(move |term: &str| self.filter_text(term, true)),
+                    )
+                    .child(self.shell.clipboard.then(|| {
+                        crate::kit::controls::sized_icon_button(
+                            ctx,
+                            COPY,
+                            "复制全部字幕",
+                            size,
+                            || false,
+                            || false,
+                            move || {
+                                if let Some(doc) = self.transcript() {
+                                    let body = doc
+                                        .lines()
+                                        .iter()
+                                        .map(|line| line.text.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    self.copy_text(body, false, "已复制全部字幕");
+                                }
+                            },
+                        )
+                        .test_id("caption-copy-all")
+                    }))
+                    .child(
+                        crate::kit::controls::sized_icon_button(
+                            ctx,
+                            HISTORY,
+                            "清除筛选并跟随播放",
+                            size,
+                            || false,
+                            move || reader.following.get(),
+                            move || self.follow_playback(),
+                        )
+                        .test_id("caption-follow"),
+                    )
+                    .child(
+                        crate::kit::controls::sized_icon_button(
+                            ctx,
+                            SUBTITLE,
+                            "字幕轨道与设置",
+                            size,
+                            || false,
+                            || false,
+                            move || {
+                                self.shell.note_touch_input();
+                                self.open_subtitle_menu();
+                            },
+                        )
+                        .test_id("caption-settings"),
+                    ),
+            )
+            .child(
+                view().px(px(4.)).pb(px(6.)).flex_none().child(
+                    text(move || {
+                        if self.transcript().is_none() {
+                            if self.captions_available() || self.captions_loading() {
+                                "正在加载字幕…".to_string()
+                            } else {
+                                "暂无字幕".to_string()
+                            }
+                        } else if reader.pending.get() {
+                            "正在搜索…".to_string()
+                        } else if reader
+                            .results
+                            .with(|v| v.as_ref().is_some_and(|v| v.is_empty()))
+                        {
+                            "没有匹配的字幕".to_string()
+                        } else if reader.results.with(Option::is_some) {
+                            format!("匹配 {} 条", self.count_lines())
+                        } else if reader.following.get() {
+                            format!("{} 条字幕 · 跟随播放", self.count_lines())
+                        } else {
+                            format!("{} 条字幕", self.count_lines())
+                        }
+                    })
+                    .text_size(px(12.))
+                    .text_color(muted_color)
+                    .number_of_lines(1),
+                ),
+            )
+            .child(
+                list(
+                    move || self.count_lines(),
+                    move |at| {
+                        let index = move || reader.resolve(at.index());
+                        let stamp = move || {
+                            self.transcript()?
+                                .start(index()?, self.captions.delay.get())
+                        };
+                        let value = move || {
+                            self.transcript()?
+                                .lines()
+                                .get(index()?)
+                                .map(|l| l.text.clone())
+                        };
+                        let current = move || active.get().is_some_and(|i| index() == Some(i));
+                        let line = view()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(8.))
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(tokens::radius::SM))
+                            .bg(move || {
+                                if current() {
+                                    if overlay_mode {
+                                        tokens::PLAYER_ACCENT.rgba().opacity(0.18)
+                                    } else {
+                                        tokens::SELECTION.rgba()
+                                    }
+                                } else {
+                                    transparent()
+                                }
+                            })
+                            .hover(move |s| {
+                                s.bg(if overlay_mode {
+                                    rgb(0xffffff).opacity(0.08)
+                                } else {
+                                    tokens::HOVER.rgba()
+                                })
+                            })
+                            .role(AccessibilityRole::Button)
+                            .label(move || value().unwrap_or_default())
+                            .on_press(move || {
+                                self.shell.note_touch_input();
+                                self.jump_to_line(at.index());
+                            })
+                            .when(self.shell.clipboard, |v| {
+                                v.on_long_press(move || {
+                                    if let Some(line) = value() {
+                                        self.copy_text(line, false, "已复制本行字幕");
+                                    }
+                                })
+                            })
+                            .child(
+                                text(move || clock(stamp().unwrap_or_default() / 1000))
+                                    .flex_none()
+                                    .font_family("monospace")
+                                    .text_size(px(12.))
+                                    .text_color(move || {
+                                        if current() {
+                                            if overlay_mode {
+                                                tokens::PLAYER_ACCENT.rgba()
+                                            } else {
+                                                tokens::ACCENT.rgba()
+                                            }
+                                        } else {
+                                            muted_color()
+                                        }
+                                    })
+                                    .number_of_lines(1),
+                            )
+                            .child(
+                                text(move || value().unwrap_or_default())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(13.5))
+                                    .line_height(px(19.))
+                                    .text_color(move || {
+                                        if current() {
+                                            if overlay_mode {
+                                                tokens::PLAYER_ACCENT.rgba()
+                                            } else {
+                                                tokens::ACCENT.rgba()
+                                            }
+                                        } else {
+                                            ink_color()
+                                        }
+                                    }),
+                            );
+                        kit::player_chrome::transcript_row(
+                            ctx,
+                            at,
+                            line,
+                            shareable,
+                            |_| false,
+                            move |i| {
+                                self.shell.note_touch_input();
+                                self.copy_line_link(i);
+                            },
+                        )
+                    },
+                )
+                .flex_1()
+                .element_ref(&reader.list)
+                .keyboard_taps(KeyboardTaps::Handled)
+                .content_padding(px(2.))
+                .estimated_item_size(px(52.))
+                .key_at(move |i| reader.resolve(i))
+                .on_scroll_drag_start(move |_: &Point<Points>| {
+                    reader.following.set(false);
+                    self.shell.note_touch_input();
+                }),
+            )
     }
 
     pub(in crate::features) fn reader_view(self) -> View {

@@ -80,7 +80,7 @@ pub fn search_surface(
         rows,
         tabs,
         dismiss,
-        content,
+        content.map(crate::kit::transition::dialog(ctx)),
     )
 }
 

@@ -82,7 +82,13 @@ impl From<io::Error> for DownloadError {
 }
 
 fn matches_range(response: &Response, range: Range<u64>, total: u64) -> bool {
-    let expected = format!("bytes {}-{}/{total}", range.start, range.end - 1);
+    let Some(last) = range.end.checked_sub(1) else {
+        return false;
+    };
+    let Some(expected_len) = range.end.checked_sub(range.start) else {
+        return false;
+    };
+    let expected = format!("bytes {}-{last}/{total}", range.start);
     response.status() == StatusCode::PARTIAL_CONTENT
         && is_identity(response.headers())
         && response
@@ -90,9 +96,7 @@ fn matches_range(response: &Response, range: Range<u64>, total: u64) -> bool {
             .get(header::CONTENT_RANGE)
             .map(|value| value.as_bytes())
             == Some(expected.as_bytes())
-        && response
-            .content_length()
-            .is_none_or(|size| size == range.end - range.start)
+        && response.content_length().is_none_or(|size| size == expected_len)
 }
 
 enum PartState {
@@ -166,8 +170,16 @@ struct Part {
 
 impl Part {
     fn append(&mut self, offset: u64, bytes: &[u8]) -> io::Result<u64> {
-        let skip = (self.range.start - offset) as usize;
-        if skip >= bytes.len() {
+        let Some(delta) = self.range.start.checked_sub(offset) else {
+            return Ok(0);
+        };
+        let Ok(skip) = usize::try_from(delta) else {
+            return Ok(0);
+        };
+        let Some(bytes) = bytes.get(skip..) else {
+            return Ok(0);
+        };
+        if bytes.is_empty() {
             return Ok(0);
         }
         let file = match &mut self.file {
@@ -176,9 +188,8 @@ impl Part {
                 .file
                 .insert(File::options().create(true).append(true).open(&self.path)?),
         };
-        let bytes = &bytes[skip..];
         file.write_all(bytes)?;
-        self.range.start += bytes.len() as u64;
+        self.range.start = self.range.start.saturating_add(bytes.len() as u64);
         if self.range.is_empty() {
             self.file = None;
             self.state = PartState::Complete;
@@ -333,7 +344,8 @@ impl Lane {
                 if *failures >= ATTEMPTS || delay.is_some_and(|d| d > Duration::from_secs(30)) {
                     self.state = LaneState::Failed(format!("{source_name}：下载中断，请稍后重试。"));
                 } else {
-                    let backoff = Duration::from_millis(500 << (*failures - 1));
+                    let shift = u32::try_from(failures.saturating_sub(1)).unwrap_or(u32::MAX).min(16);
+                    let backoff = Duration::from_millis(500u64.saturating_mul(1u64 << shift));
                     *ready_at = (*ready_at).max(now + backoff.max(delay.unwrap_or_default()));
                 }
             }
@@ -353,7 +365,7 @@ fn assignment(lanes: &[Lane], parts: &[Part], now: Instant) -> Option<(usize, us
                 pending.or_else(|| parts.iter().position(|part| part.state.can_race(source, now)))?;
             Some((source, index))
         })
-        .min_by_key(|&(source, _)| lanes[source].active)
+        .min_by_key(|&(source, _)| lanes.get(source).map_or(usize::MAX, |lane| lane.active))
 }
 
 fn transfer(
@@ -383,30 +395,42 @@ fn transfer(
                 schedule = now + CANCEL_INTERVAL;
                 break;
             };
-            let part = &mut parts[j];
+            let Some(part) = parts.get_mut(j) else {
+                break;
+            };
+            let Some(lane) = lanes.get_mut(i) else {
+                break;
+            };
+            let Some(source) = sources.get(i).cloned() else {
+                break;
+            };
             part.state.assign(i, now);
-            lanes[i].active += 1;
+            lane.active += 1;
             running += 1;
             let range = part.range.clone();
-            let source = sources[i].clone();
             let open = open.clone();
             let tx = tx.clone();
             let complete = part.complete.clone();
-            thread::Builder::new().spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    fetch_part(
-                        range,
-                        size,
-                        |header| open(&source, header, PART_TIMEOUT),
-                        |offset, bytes| {
-                            !complete.load(Ordering::Relaxed)
-                                && tx.send((i, j, Event::Bytes(offset, bytes))).is_ok()
-                        },
-                    )
-                }))
-                .unwrap_or_else(|_| Attempt::Failed("下载线程已停止。".into()));
-                let _ = tx.send((i, j, Event::Done(result)));
-            })?;
+            thread::Builder::new()
+                .name("giligili-update-part".into())
+                .spawn(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        fetch_part(
+                            range,
+                            size,
+                            |header| open(&source, header, PART_TIMEOUT),
+                            |offset, bytes| {
+                                !complete.load(Ordering::Relaxed)
+                                    && tx.send((i, j, Event::Bytes(offset, bytes))).is_ok()
+                            },
+                        )
+                    }))
+                    .unwrap_or_else(|_| {
+                        eprintln!("[giligili] update parallel worker panicked");
+                        Attempt::Failed("下载线程已停止。".into())
+                    });
+                    let _ = tx.send((i, j, Event::Done(result)));
+                })?;
         }
         if running == 0 && lanes.iter().all(|lane| !lane.is_available()) {
             let mut single = Vec::new();
@@ -426,7 +450,9 @@ fn transfer(
         let Ok((i, j, event)) = rx.recv_timeout(CANCEL_INTERVAL) else {
             continue;
         };
-        let part = &mut parts[j];
+        let Some(part) = parts.get_mut(j) else {
+            continue;
+        };
         let result = match event {
             Event::Bytes(offset, bytes) => {
                 let written = part.append(offset, &bytes)?;
@@ -441,14 +467,17 @@ fn transfer(
         let now = Instant::now();
         schedule = now;
         part.state.release(i, now);
-        let lane = &mut lanes[i];
-        lane.active -= 1;
+        let Some(lane) = lanes.get_mut(i) else {
+            continue;
+        };
+        lane.active = lane.active.saturating_sub(1);
+        let source_name = sources.get(i).map_or("", Source::name);
         match result {
             Attempt::Complete => lane.record_complete(),
             Attempt::Superseded => {}
             Attempt::Unsupported => lane.mark_unsupported(),
-            Attempt::Failed(message) => lane.mark_failed(sources[i].name(), &message),
-            Attempt::Retry(delay) => lane.retry(sources[i].name(), delay, now),
+            Attempt::Failed(message) => lane.mark_failed(source_name, &message),
+            Attempt::Retry(delay) => lane.retry(source_name, delay, now),
         }
     }
 }
@@ -472,8 +501,11 @@ fn assemble(
             if n == 0 {
                 break;
             }
-            output.write_all(&buffer[..n])?;
-            hash.update(&buffer[..n]);
+            let Some(chunk) = buffer.get(..n) else {
+                break;
+            };
+            output.write_all(chunk)?;
+            hash.update(chunk);
         }
     }
     let verified = verify_digest(hash, package);
@@ -490,7 +522,13 @@ fn fetch_part(
     open: impl FnOnce(&str) -> Result<Response, String>,
     send: impl Fn(u64, Vec<u8>) -> bool,
 ) -> Attempt {
-    let header = format!("bytes={}-{}", range.start, range.end - 1);
+    if range.is_empty() {
+        return Attempt::Complete;
+    }
+    let Some(last) = range.end.checked_sub(1) else {
+        return Attempt::Failed("分片范围无效。".into());
+    };
+    let header = format!("bytes={}-{last}", range.start);
     let Ok(mut response) = open(&header) else {
         return Attempt::Retry(None);
     };
@@ -514,13 +552,19 @@ fn fetch_part(
         if n == 0 {
             return Attempt::Retry(None);
         }
-        if n as u64 > range.end - range.start {
+        let Some(remaining) = range.end.checked_sub(range.start) else {
+            return Attempt::Failed("分片大小无效。".into());
+        };
+        if n as u64 > remaining {
             return Attempt::Failed("分片大小无效。".into());
         }
-        if !send(range.start, buffer[..n].to_vec()) {
+        let Some(chunk) = buffer.get(..n) else {
+            return Attempt::Failed("分片读取异常。".into());
+        };
+        if !send(range.start, chunk.to_vec()) {
             return Attempt::Superseded;
         }
-        range.start += n as u64;
+        range.start = range.start.saturating_add(n as u64);
     }
     Attempt::Complete
 }

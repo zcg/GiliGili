@@ -80,7 +80,7 @@ impl Authorize {
     }
 }
 
-impl<C: Fn() + Copy + 'static> AccountPage<C> {
+impl AccountPage {
     pub(super) fn can_authorize_device(self) -> bool {
         !self.shell.tv && (self.shell.qr_scan || self.shell.clipboard)
     }
@@ -126,6 +126,10 @@ impl<C: Fn() + Copy + 'static> AccountPage<C> {
         }
         self.authorize.reset();
         self.mode.set(AccountMode::Directory { remove: None });
+        if self.from_prompt.replace(false) {
+            (self.close.get())();
+            return;
+        }
         self.focus.set(2);
     }
 

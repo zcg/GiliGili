@@ -211,7 +211,10 @@ impl Editor {
                 | Overlay::Folders
                 | Overlay::Cloud
                 | Overlay::Shortcuts
-                | Overlay::Account
+                | Overlay::Account(_)
+                | Overlay::AccountAction
+                | Overlay::AccountPurpose
+                | Overlay::AccountRemove
                 | Overlay::Text(_)
                 | Overlay::Search
                 | Overlay::Rules
@@ -302,7 +305,7 @@ impl Editor {
                 .data
                 .with_untracked(|data| matches!(data, Some(Err(e)) if e.needs_sign_in()))
             {
-                self.open_overlay(Overlay::Account);
+                self.open_overlay(Overlay::Account(account::Entry::Directory));
             } else {
                 self.message.set(String::new());
                 self.load_messages(self.category.get_untracked());

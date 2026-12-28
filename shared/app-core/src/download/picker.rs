@@ -32,7 +32,10 @@ impl Picker {
         let scope = match group {
             Some(group)
                 if catalog.parts.len() <= 1
-                    || catalog.groups[group].episodes.len() < catalog.parts.len() =>
+                    || catalog
+                        .groups
+                        .get(group)
+                        .is_some_and(|item| item.episodes.len() < catalog.parts.len()) =>
             {
                 Scope::Group(group)
             }
@@ -143,12 +146,10 @@ impl Picker {
             let start = anchor.min(position);
             let end = anchor.max(position);
             let before = self.selected.len();
-            self.selected.extend(
-                self.visible[start..=end]
-                    .iter()
-                    .copied()
-                    .filter(|id| available.contains(id)),
-            );
+            if let Some(range) = self.visible.get(start..=end) {
+                self.selected
+                    .extend(range.iter().copied().filter(|id| available.contains(id)));
+            }
             return self.selected.len() != before;
         }
 

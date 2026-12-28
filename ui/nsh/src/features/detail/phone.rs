@@ -41,6 +41,7 @@ pub(super) enum Item {
     Title,
     Links,
     Section(Tab),
+    Episode(Tab, usize),
 }
 
 impl Details {
@@ -276,25 +277,33 @@ impl Details {
         if self.about_expanded.get() && !self.data.get().description.choices.is_empty() {
             items.push(Item::Links)
         }
-        if !self.tablet_upload() {
+        if self.split_available() {
+            if let Some((tab, range, _)) = self.preview() {
+                items.push(Item::Section(tab));
+                items.extend(range.map(|i| Item::Episode(tab, i)));
+            }
+        } else if !self.tablet_upload() {
             items.extend(self.sections().into_iter().map(Item::Section));
         }
         items
     }
 
-    fn phone_focused(self, item: Item) -> bool {
-        self.shell.keys.get()
-            && self.focus.get()
-                == if self.inline.get().two_pane {
-                    match item {
-                        Item::Author => Focus::Author,
-                        Item::Button(Button::Download) => Focus::Download,
-                        Item::Button(b) => Focus::Action(b),
-                        _ => Focus::Description,
-                    }
-                } else {
-                    Focus::Phone(item)
-                }
+    pub(super) fn phone_focused(self, item: Item) -> bool {
+        if !self.shell.keys.get() {
+            return false;
+        }
+        let focus = self.focus.get();
+        if let Focus::Phone(target) = focus {
+            return target == item;
+        }
+        self.inline.get().two_pane
+            && match item {
+                Item::Author => focus == Focus::Author,
+                Item::Button(Button::Download) => focus == Focus::Download,
+                Item::Button(b) => focus == Focus::Action(b),
+                Item::Title => focus == Focus::Description,
+                _ => false,
+            }
     }
 
     fn activate_phone(self, panel: Panel, item: Item) {
@@ -304,9 +313,16 @@ impl Details {
             Item::Button(button) => panel.tap(self, button),
             Item::Title => self.about_expanded.update(|v| *v = !*v),
             Item::Links => self.about_links(),
+            Item::Episode(tab, i) => self.choose_preview(tab, i),
             Item::Section(tab) => {
                 self.switch(tab);
-                self.focus.set(Focus::Tab(0));
+                self.focus.set(Focus::Tab(
+                    self.tabs
+                        .get_untracked()
+                        .iter()
+                        .position(|t| *t == tab)
+                        .unwrap_or_default(),
+                ));
             }
         }
     }
@@ -385,11 +401,13 @@ impl Details {
                 } else {
                     self.phone_related(panel, at)
                 })
+                .when(wide, |row| row.py(px(6.)))
                 .bind_test_id(move || format!("detail-related-{}", at.index()))
             },
         )
         .columns(self.related_columns(false) as u32)
         .test_id("detail-overview-feed")
+        .when(wide, |list| list.scrollbar(false))
         .scrollable(move || !self.modal_open())
         .element_ref(&self.panel)
         .flex_1()
@@ -419,7 +437,11 @@ impl Details {
         let ctx = self.shell.ui_ctx;
         let has_owner = self.author().is_some();
         let has_creator_row = data.series().is_none() && (has_owner || !v.owner.trim().is_empty());
-        let line = if let Some(series) = data.series() {
+        let tablet = self.tablet_upload();
+        let sidebar = tablet && self.inline.get().two_pane;
+        let line = if sidebar {
+            [None, None, None]
+        } else if let Some(series) = data.series() {
             [
                 series.info.stats.views.map(number),
                 series.info.stats.danmakus.map(number),
@@ -434,7 +456,7 @@ impl Details {
             .min_w_0()
             .flex_row()
             .items_center()
-            .gap(px(10.))
+            .gap(px(if sidebar { 8. } else { 10. }))
             .h(px(44.))
             .when(has_owner, |v| {
                 v.role(AccessibilityRole::Button)
@@ -444,35 +466,50 @@ impl Details {
                         self.open_author()
                     })
             })
-            .child(rich::avatar(v.owner_avatar.as_deref(), 36.))
+            .child(rich::avatar(
+                v.owner_avatar.as_deref(),
+                if sidebar { 28. } else { 36. },
+            ))
             .child(
                 view()
                     .flex_1()
                     .min_w_0()
                     .flex_col()
                     .gap(px(2.))
-                    .child(label(v.owner.clone(), 15., tokens::INK).font_weight(FontWeight::MEDIUM))
+                    .child(
+                        label(
+                            v.owner.clone(),
+                            if sidebar { 14. } else { 15. },
+                            tokens::INK,
+                        )
+                        .font_weight(FontWeight::MEDIUM),
+                    )
                     .child(dynamic(move || {
+                        if sidebar && !self.about_expanded.get() {
+                            return None;
+                        }
                         panel
                             .followers
                             .get()
                             .map(|n| label(format!("{} 粉丝", number(n)), 12., tokens::MUTED))
                     })),
             );
-        let tablet = self.tablet_upload();
-        let sidebar = tablet && self.inline.get_untracked().two_pane;
+
         let title = dynamic(move || {
             let title = if tablet {
                 self.player.display_title()
             } else {
                 self.data.get().video.title.clone()
             };
+            if sidebar {
+                return self.sidebar_title(title);
+            }
             title_row(&title, self.about_expanded, move || {
                 self.shell.note_touch_input();
                 self.activate_phone(panel, Item::Title)
             })
         });
-        let preview = intro_preview(&v.description);
+        let preview = (!sidebar).then(|| intro_preview(&v.description));
         let expanded = move || {
             let data = self.data.get();
             let v = &data.video;
@@ -524,8 +561,9 @@ impl Details {
             )
             .test_id("detail-more")
         };
+        let warning = if sidebar { None } else { v.warning.clone() };
         let mut description = Some(when(self.about_expanded, expanded).otherwise(move || {
-            widgets::description_preview(preview.clone(), move || {
+            widgets::description_preview(preview.clone()?, move || {
                 self.activate_phone(panel, Item::Title)
             })
         }));
@@ -536,9 +574,15 @@ impl Details {
                 view()
                     .w_full()
                     .flex_col()
-                    .px(px(14.))
+                    .px(px(if sidebar { 0. } else { 14. }))
                     .pt(px(if tablet { 4. } else { 8. }))
-                    .gap(px(if tablet { 2. } else { 4. }))
+                    .gap(px(if sidebar {
+                        6.
+                    } else if tablet {
+                        2.
+                    } else {
+                        4.
+                    }))
                     .children(data.series().filter(|_| !data.is_course()).map(|series| {
                         let verb = actions::season_verb(&data);
                         let has_reviews = series.info.media_id.is_some();
@@ -669,7 +713,7 @@ impl Details {
                         view()
                             .flex_row()
                             .items_center()
-                            .gap(px(10.))
+                            .gap(px(if sidebar { 2. } else { 10. }))
                             .child(focus_ring_only(
                                 owner,
                                 ctx,
@@ -679,16 +723,32 @@ impl Details {
                             .children(has_owner.then(|| {
                                 dynamic(move || {
                                     panel.following().map(|following| {
-                                        let base = ui_nsh_widgets::UserCard::follow_button(
-                                            ctx,
-                                            move || following,
-                                            || false,
-                                            || true,
-                                            move || {
-                                                self.shell.note_touch_input();
-                                                panel.tap(self, Button::Follow)
-                                            },
-                                        )
+                                        let press = move || {
+                                            self.shell.note_touch_input();
+                                            panel.tap(self, Button::Follow)
+                                        };
+                                        let base = if sidebar {
+                                            kit::controls::button(
+                                                ctx,
+                                                None,
+                                                if following { "已关注" } else { "关注" },
+                                                kit::controls::ButtonVariant::Quiet,
+                                                || false,
+                                                move || !following,
+                                                || true,
+                                                press,
+                                            )
+                                            .w(px(66.))
+                                            .h(px(30.))
+                                        } else {
+                                            ui_nsh_widgets::UserCard::follow_button(
+                                                ctx,
+                                                move || following,
+                                                || false,
+                                                || true,
+                                                press,
+                                            )
+                                        }
                                         .test_id("detail-follow")
                                         .accessibility_state(move || selection(following));
                                         focus_ring_only(
@@ -720,8 +780,20 @@ impl Details {
                             ))
                             .child((!has_creator_row && data.is_upload()).then(more_button)),
                     )
-                    .child(
-                        statistics_with_online(line, Some(self.online_viewers), v.warning.clone())
+                    .child(if sidebar {
+                        widgets::warning(v.warning.clone())
+                    } else {
+                        None
+                    })
+                    .child(when(
+                        move || !sidebar || self.about_expanded.get(),
+                        move || {
+                            statistics_with_online(
+                                line.clone(),
+                                Some(self.online_viewers),
+                                warning.clone(),
+                            )
+                            .when(sidebar, |row| row.test_id("detail-extra-stats"))
                             .child(dynamic(move || {
                                 let data = self.data.get();
                                 let seconds = if let Some(series) = data.series() {
@@ -742,8 +814,9 @@ impl Details {
                                         .child(icon(CLOCK, 13., || tokens::MUTED.rgba()))
                                         .child(label(clock(seconds), 12., tokens::MUTED))
                                 })
-                            })),
-                    )
+                            }))
+                        },
+                    ))
                     .child(if sidebar { description.take() } else { None })
                     .child(
                         view()
@@ -756,7 +829,7 @@ impl Details {
                                     .map(|button| self.action_button(panel, button)),
                             ),
                     )
-                    .child(hairline().mb(px(if sidebar { 0. } else { 8. })))
+                    .child((!sidebar).then(|| hairline().mb(px(8.))))
                     .child(description)
                     .child(dynamic(move || {
                         if tablet {

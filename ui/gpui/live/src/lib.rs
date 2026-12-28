@@ -130,6 +130,7 @@ impl MenuPanel for Panel {
 enum ToolPage {
     Menu,
     Picture,
+    AudioDelay,
     Timer,
     Info,
     Share,
@@ -362,9 +363,26 @@ impl LiveView {
                     .player
                     .send(Command::Video(VideoCommand::SetHdrOutput(prefs.hdr)));
             }
+            if self.prefs.audio_delay_ms != prefs.audio_delay_ms {
+                active.player.send(Command::SetAudioDelay(prefs.audio_delay_ms));
+            }
         }
         self.prefs.enhancement = prefs.enhancement;
         self.prefs.hdr = prefs.hdr;
+        self.prefs.audio_delay_ms = prefs.audio_delay_ms;
+    }
+
+    fn set_audio_delay(&mut self, ms: i32, cx: &mut Context<Self>) {
+        let next = media_core::playback::normalize_audio_delay_ms(ms);
+        if self.prefs.audio_delay_ms == next {
+            return;
+        }
+        self.prefs.audio_delay_ms = next;
+        if let Some(active) = self.active() {
+            active.player.send(Command::SetAudioDelay(next));
+        }
+        cx.emit(MediaChange::AudioDelay(next));
+        cx.notify();
     }
 
     pub fn activate(&mut self, prefs: MediaPrefs, window: &mut Window, cx: &mut Context<Self>) {

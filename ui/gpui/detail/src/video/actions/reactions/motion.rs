@@ -258,8 +258,8 @@ pub(super) fn reaction_count(
     muted: Hsla,
     accent: Hsla,
 ) -> gpui_kit::Div {
-    let current = ui::reaction_count(count);
-    let transition = frame.count_roll.map(|(before, t)| (ui::reaction_count(before), t));
+    let current = ui::abbreviated_count(count);
+    let transition = frame.count_roll.map(|(before, t)| (ui::abbreviated_count(before), t));
     let highlight = transition
         .as_ref()
         .filter(|(old, _)| old == &current)

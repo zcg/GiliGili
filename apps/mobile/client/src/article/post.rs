@@ -375,7 +375,7 @@ fn media_target(media: &Media) -> Option<Target> {
 }
 
 fn preview_media(media: &Media) -> PostMedia {
-    let (duration, views, danmaku) = match &media.kind {
+    let (duration, views, danmaku, detail) = match &media.kind {
         MediaKind::Video {
             duration,
             views,
@@ -386,9 +386,16 @@ fn preview_media(media: &Media) -> PostMedia {
                 *duration,
                 views.as_ref().map(count),
                 danmaku.as_ref().map(count),
+                None,
             )
         }
-        _ => (None, None, None),
+        MediaKind::GameShare | MediaKind::Attachment(app_core::dynamics::AttachmentKind::Game) => {
+            (None, None, None, Some("游戏"))
+        }
+        MediaKind::Attachment(app_core::dynamics::AttachmentKind::Product) => {
+            (None, None, None, Some("商品"))
+        }
+        _ => (None, None, None, None),
     };
     PostMedia {
         label: media.label.trim().chars().take(256).collect(),
@@ -397,6 +404,7 @@ fn preview_media(media: &Media) -> PostMedia {
         duration,
         views,
         danmaku,
+        detail,
     }
 }
 

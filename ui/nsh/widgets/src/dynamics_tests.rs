@@ -26,6 +26,8 @@ fn Family() -> impl IntoElement {
             cover: Some("video".into()),
             summary: String::new(),
             meta: String::new(),
+            views: None,
+            danmaku: None,
             badge: None,
             action: Some("video"),
         }],

@@ -963,12 +963,8 @@ impl DynamicsView {
         }
     }
 
-    pub fn has_overlay(&self, cx: &gpui_kit::App) -> bool {
-        self.composer.is_some()
-            || self.panel.is_some()
-            || self
-                .visible_comments()
-                .is_some_and(|comments| comments.view.read(cx).blocks_navigation())
+    pub fn has_overlay(&self) -> bool {
+        self.composer.is_some() || self.panel.is_some()
     }
 
     pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {

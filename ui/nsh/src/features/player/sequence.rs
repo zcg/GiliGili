@@ -142,7 +142,6 @@ impl Player {
     pub(super) fn maybe_auto_remove_watch_later(self, outcome: &Finish, show_hint: bool) {
         let detail = self.detail.get();
         let part = self.part.get_untracked();
-        let queued = self.playlist.queued();
         let has_next_part = detail.adjacent(part, true, true).is_some();
         let enabled = self
             .shell
@@ -153,8 +152,6 @@ impl Player {
             self.shell.secure_storage,
             enabled,
             detail.is_upload(),
-            detail.local().is_some(),
-            queued,
             has_next_part,
             self.watch_later_auto_removed.get(),
             outcome,
@@ -380,30 +377,24 @@ impl Player {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn should_auto_remove_watch_later(
     tv: bool,
     secure_storage: bool,
     enabled: bool,
     is_upload: bool,
-    is_local: bool,
-    queued: bool,
     has_next_part: bool,
     already_removed: bool,
     outcome: &Finish,
 ) -> bool {
-    if !tv || !secure_storage || !enabled || !is_upload || is_local || already_removed {
-        return false;
-    }
-    match outcome {
-        Finish::Replay | Finish::Local(Destination::Part(_)) => false,
-        Finish::Stop | Finish::NoRecommendation if !queued && has_next_part => false,
-        Finish::Stop
-        | Finish::NoRecommendation
-        | Finish::Queue(_)
-        | Finish::Related(_)
-        | Finish::Local(Destination::Episode(_)) => true,
-    }
+    tv && secure_storage
+        && enabled
+        && is_upload
+        && !has_next_part
+        && !already_removed
+        && !matches!(
+            outcome,
+            Finish::Replay | Finish::Local(Destination::Part(_))
+        )
 }
 
 #[cfg(test)]
@@ -421,61 +412,30 @@ mod tests {
         let next_part = Finish::Local(Destination::Part(NonZeroU32::new(2).unwrap()));
         let next_ep = Finish::Local(Destination::Episode(NonZeroU64::MIN));
 
-        assert!(should_auto_remove_watch_later(
-            true,
-            true,
-            true,
-            true,
-            false,
-            false,
-            false,
-            false,
-            &Finish::Stop
-        ));
-        assert!(should_auto_remove_watch_later(
-            true,
-            true,
-            true,
-            true,
-            false,
-            true,
-            true,
-            false,
-            &queue_finish
-        ));
-        assert!(should_auto_remove_watch_later(
-            true,
-            true,
-            true,
-            true,
-            false,
-            false,
-            false,
-            false,
-            &related_finish
-        ));
-        assert!(should_auto_remove_watch_later(
-            true,
-            true,
-            true,
-            true,
-            false,
-            true,
-            true,
-            false,
-            &Finish::Stop
-        ));
-        assert!(should_auto_remove_watch_later(
-            true, true, true, true, false, false, false, false, &next_ep
-        ));
-
+        for outcome in [
+            Finish::Stop,
+            Finish::NoRecommendation,
+            queue_finish,
+            related_finish,
+            next_ep,
+        ] {
+            assert!(should_auto_remove_watch_later(
+                true, true, true, true, false, false, &outcome
+            ));
+            assert!(!should_auto_remove_watch_later(
+                true, true, true, true, true, false, &outcome
+            ));
+        }
+        for outcome in [Finish::Replay, next_part] {
+            assert!(!should_auto_remove_watch_later(
+                true, true, true, true, false, false, &outcome
+            ));
+        }
         assert!(!should_auto_remove_watch_later(
             false,
             true,
             true,
             true,
-            false,
-            false,
             false,
             false,
             &Finish::Stop
@@ -487,8 +447,6 @@ mod tests {
             true,
             false,
             false,
-            false,
-            false,
             &Finish::Stop
         ));
         assert!(!should_auto_remove_watch_later(
@@ -498,24 +456,9 @@ mod tests {
             true,
             false,
             false,
-            false,
-            false,
             &Finish::Stop
         ));
         assert!(!should_auto_remove_watch_later(
-            true,
-            true,
-            true,
-            false,
-            false,
-            false,
-            false,
-            false,
-            &Finish::Stop
-        ));
-        assert!(!should_auto_remove_watch_later(
-            true,
-            true,
             true,
             true,
             true,
@@ -530,46 +473,8 @@ mod tests {
             true,
             true,
             false,
-            false,
-            false,
             true,
             &Finish::Stop
-        ));
-        assert!(!should_auto_remove_watch_later(
-            true,
-            true,
-            true,
-            true,
-            false,
-            false,
-            false,
-            false,
-            &Finish::Replay
-        ));
-        assert!(!should_auto_remove_watch_later(
-            true, true, true, true, false, false, true, false, &next_part
-        ));
-        assert!(!should_auto_remove_watch_later(
-            true,
-            true,
-            true,
-            true,
-            false,
-            false,
-            true,
-            false,
-            &Finish::Stop
-        ));
-        assert!(!should_auto_remove_watch_later(
-            true,
-            true,
-            true,
-            true,
-            false,
-            false,
-            true,
-            false,
-            &Finish::NoRecommendation
         ));
     }
 

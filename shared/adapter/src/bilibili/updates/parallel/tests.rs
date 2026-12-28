@@ -514,3 +514,20 @@ fn cancellation_during_retry_backoff_exits_promptly_without_deadlock() {
     assert_eq!(result.unwrap(), DownloadOutcome::Cancelled);
     assert!(started.elapsed() < Duration::from_secs(2));
 }
+
+#[test]
+fn anomalous_offsets_and_empty_ranges_do_not_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut part = Part {
+        path: dir.path().join("part"),
+        range: 10..20,
+        file: None,
+        state: PartState::Pending,
+        complete: Arc::default(),
+    };
+    assert_eq!(part.append(25, b"ahead").unwrap(), 0);
+    assert_eq!(part.range, 10..20);
+
+    let outcome = fetch_part(0..0, 0, |_| unreachable!(), |_, _| true);
+    assert!(matches!(outcome, Attempt::Complete));
+}

@@ -40,6 +40,7 @@ use self::geometry::{Aspect, ResizeGrip, keep_inside, snap};
 use super::input::{
     PressedKeys, ScrollAction, editing_input, focus_revealed_controls, playback_character, scroll_action,
 };
+use super::overlay::Visibility;
 
 const DRAG_THRESHOLD: Pixels = px(4.);
 #[cfg(target_os = "macos")]
@@ -554,7 +555,9 @@ struct MiniPlayer<T: PipSource> {
     #[cfg(any(target_os = "linux", windows))]
     transparent: bool,
     lifecycle: MiniLifecycle,
-    hovered: bool,
+    tools: Visibility,
+    tools_wake: Option<Task<()>>,
+    hovered_group: Option<&'static str>,
     keyboard_reveal: bool,
     timeline_hovered: bool,
     scrubbing: bool,
@@ -724,7 +727,9 @@ impl<T: PipSource> MiniPlayer<T> {
                     } else {
                         MiniLifecycle::Active
                     },
-                    hovered: false,
+                    tools: Visibility::Hidden,
+                    tools_wake: None,
+                    hovered_group: None,
                     keyboard_reveal: false,
                     timeline_hovered: false,
                     scrubbing: false,
@@ -1126,7 +1131,7 @@ impl<T: PipSource> MiniPlayer<T> {
         }
         let key = &event.keystroke;
         if key.key == "tab"
-            && !self.hovered
+            && !self.tools.shown()
             && self.focus.is_focused(window)
             && !self.keyboard_reveal
             && !key.modifiers.control
@@ -1572,9 +1577,34 @@ impl<T: PipSource> Render for MiniPlayer<T> {
         if descendant_focused {
             self.keyboard_reveal = false;
         }
-        let show_tools = window.last_input_was_touch()
-            || self.hovered
-            || self.scrubbing && !self.locked
+        if self.locked || content.timeline.is_none() {
+            self.scrubbing = false;
+            self.timeline_hovered = false;
+        }
+        if !self.has_playback_controls(&content) && self.hovered_group == Some(controls::PLAYBACK) {
+            self.hovered_group = None;
+        }
+        let held = self.scrubbing && !self.locked
+            || !window.last_input_was_touch()
+                && self.tools.shown()
+                && (self.hovered_group.is_some() || self.timeline_hovered);
+        let now = cx.background_executor().now();
+        self.tools = self.tools.update(held, false, now);
+        if let Visibility::Grace(deadline) = self.tools {
+            if self.tools_wake.is_none() {
+                let timer = cx.background_executor().timer(deadline.saturating_duration_since(now));
+                self.tools_wake = Some(cx.spawn(async move |view, cx| {
+                    timer.await;
+                    let _ = view.update(cx, |view, cx| {
+                        view.tools_wake.take();
+                        cx.notify();
+                    });
+                }));
+            }
+        } else {
+            self.tools_wake.take();
+        }
+        let show_tools = self.tools.shown()
             || window.is_window_active()
                 && (self.keyboard_reveal || window.last_input_was_keyboard() && descendant_focused);
         let presence = Presence::new("pip-tools", show_tools)
@@ -1610,11 +1640,16 @@ impl<T: PipSource> Render for MiniPlayer<T> {
                 let picture = view.clone();
                 track_picture_hover(window, rect, move |hovered, cx| {
                     let _ = picture.update(cx, |view, cx| {
-                        if view.hovered != hovered {
-                            view.hovered = hovered;
-                            if !hovered {
-                                view.timeline_hovered = false;
-                            }
+                        let previous = view.tools;
+                        if hovered {
+                            view.tools = view.tools.update(false, true, cx.background_executor().now());
+                        } else {
+                            view.tools = Visibility::Hidden;
+                            view.hovered_group = None;
+                            view.timeline_hovered = false;
+                        }
+                        if previous.shown() != view.tools.shown() || matches!(previous, Visibility::Held)
+                        {
                             cx.notify();
                         }
                     });
@@ -1654,8 +1689,10 @@ impl<T: PipSource> Render for MiniPlayer<T> {
             }))
             .child(stage(content.stage).on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|view, event: &MouseDownEvent, window, cx| {
-                    view.start_drag(event.position, Gesture::Press, window, cx);
+                cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                    if show_tools || !window.last_input_was_touch() {
+                        view.start_drag(event.position, Gesture::Press, window, cx);
+                    }
                 }),
             ))
             .children(
@@ -1769,6 +1806,7 @@ mod tests {
         volume: super::super::volume::VolumeControl,
         level: media_core::playback::Volume,
         skip: Option<f64>,
+        paused: bool,
     }
 
     impl StubPipSource {
@@ -1782,6 +1820,7 @@ mod tests {
                 volume,
                 level,
                 skip: None,
+                paused: false,
             }
         }
 
@@ -1844,6 +1883,7 @@ mod tests {
         fn pip_action(&mut self, action: PipAction, window: &mut Window, cx: &mut Context<Self>) {
             match action {
                 PipAction::Skip(seconds) => self.skip = Some(seconds),
+                PipAction::PlayPause => self.paused = !self.paused,
                 PipAction::VolumeStep(delta) => {
                     self.on_volume(super::super::volume::VolumeAction::Step(delta), window, cx)
                 }
@@ -1895,11 +1935,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn pip_controls_use_the_source_seek_step_and_show_volume_hints() {
-        use gpui_kit::{Keystroke, ScrollDelta, ScrollEvent, ScrollSource};
-
-        let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+    fn test_player(
+        app: &mut TestAppContext,
+    ) -> (
+        Entity<StubPipSource>,
+        Entity<MiniPlayer<StubPipSource>>,
+        &mut gpui_kit::VisualTestContext,
+    ) {
         app.update(|cx| {
             gpui_kit::init(cx);
             cx.set_global(ui_core::services::CurrentSettings(Default::default()));
@@ -1934,7 +1976,9 @@ mod tests {
                 #[cfg(any(target_os = "linux", windows))]
                 transparent: false,
                 lifecycle: MiniLifecycle::Active,
-                hovered: false,
+                tools: Visibility::Hidden,
+                tools_wake: None,
+                hovered_group: None,
                 keyboard_reveal: false,
                 timeline_hovered: false,
                 scrubbing: false,
@@ -1950,6 +1994,65 @@ mod tests {
         pip_cx.update(|window, _| window.activate_window());
         pip_cx.run_until_parked();
 
+        (source, pip, pip_cx)
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn pip_tools_hide_when_idle_but_stay_on_hover_and_reappear_on_motion() {
+        let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+        let (_source, pip, pip_cx) = test_player(&mut app);
+        let stage = point(px(100.), px(100.));
+        pip_cx.simulate_mouse_move(stage, None, Default::default());
+        let button = pip_cx.debug_bounds("pip-back").unwrap();
+        pip_cx.simulate_mouse_move(button.center(), None, Default::default());
+        pip_cx.dispatcher.advance_clock(Duration::from_secs(3));
+        pip_cx.run_until_parked();
+        assert!(pip_cx.debug_bounds("pip-back").is_some());
+        pip_cx.simulate_mouse_move(stage, None, Default::default());
+        pip_cx.dispatcher.advance_clock(Duration::from_millis(1500));
+        pip_cx.simulate_mouse_move(point(px(110.), px(100.)), None, Default::default());
+        pip_cx.dispatcher.advance_clock(Duration::from_secs(1));
+        pip_cx.run_until_parked();
+        assert!(pip_cx.update(|_, cx| pip.read(cx).tools.shown()));
+        pip_cx.dispatcher.advance_clock(Duration::from_secs(1));
+        pip_cx.run_until_parked();
+        assert!(!pip_cx.update(|_, cx| pip.read(cx).tools.shown()));
+        pip_cx.dispatcher.advance_clock(ui::motion::MENU);
+        pip_cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(pip_cx.debug_bounds("pip-back").is_none());
+        pip_cx.simulate_mouse_move(point(px(101.), px(100.)), None, Default::default());
+        assert!(pip_cx.debug_bounds("pip-back").is_some());
+    }
+
+    #[test]
+    fn tapping_hidden_pip_tools_reveals_them_without_pausing() {
+        use gpui_kit::{TouchEvent, TouchPhase};
+
+        let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+        let (source, pip, cx) = test_player(&mut app);
+        for paused in [false, true] {
+            for phase in [TouchPhase::Started, TouchPhase::Ended] {
+                cx.simulate_event(TouchEvent {
+                    phase,
+                    position: point(px(100.), px(100.)),
+                    ..Default::default()
+                });
+            }
+            assert!(cx.update(|_, cx| pip.read(cx).tools.shown()));
+            assert_eq!(cx.update(|_, cx| source.read(cx).paused), paused);
+        }
+        cx.dispatcher.advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+        assert!(!cx.update(|_, cx| pip.read(cx).tools.shown()));
+    }
+
+    #[test]
+    fn pip_controls_use_the_source_seek_step_and_show_volume_hints() {
+        use gpui_kit::{Keystroke, ScrollDelta, ScrollEvent, ScrollSource};
+
+        let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+        let (source, pip, pip_cx) = test_player(&mut app);
         #[cfg(debug_assertions)]
         {
             pip_cx.simulate_mouse_move(point(px(40.), px(40.)), None, Default::default());
@@ -2060,7 +2163,9 @@ mod tests {
                     #[cfg(any(target_os = "linux", windows))]
                     transparent: false,
                     lifecycle: MiniLifecycle::Active,
-                    hovered: false,
+                    tools: Visibility::Hidden,
+                    tools_wake: None,
+                    hovered_group: None,
                     keyboard_reveal: false,
                     timeline_hovered: false,
                     scrubbing: false,

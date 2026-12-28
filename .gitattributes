@@ -1,7 +1,11 @@
+* text=auto eol=lf
+
 patches/nsh/*.patch whitespace=-blank-at-eol,-blank-at-eof
-apps/desktop/media-mpv/src/playback/renderer/shaders/Anime4K_*.glsl linguist-vendored
-apps/desktop/media-mpv/src/playback/renderer/shaders/ArtCNN_*.glsl linguist-vendored
-apps/desktop/media-mpv/src/playback/renderer/shaders/CfL_Prediction.glsl linguist-vendored
-apps/desktop/media-mpv/src/playback/renderer/shaders/fsrcnnx/** linguist-vendored
+shared/media-mpv/shaders/Anime4K_*.glsl linguist-vendored
+shared/media-mpv/shaders/ArtCNN_*.glsl linguist-vendored
+shared/media-mpv/shaders/CAS.glsl linguist-vendored
+shared/media-mpv/shaders/CfL_Prediction.glsl linguist-vendored
+shared/media-mpv/shaders/fsr/** linguist-vendored
+shared/media-mpv/shaders/fsrcnnx/** linguist-vendored
 assets/icons/iconoir/** linguist-vendored
 scripts/desktop/windows/languages/zh-CN/ChineseSimplified.isl linguist-vendored

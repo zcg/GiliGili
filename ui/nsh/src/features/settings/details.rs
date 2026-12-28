@@ -70,9 +70,16 @@ impl Detail {
             Self::Blacklist => blocks::GROUPS,
             Self::Badges => {
                 use app_core::messages::NoticeKind::*;
+                use ui_model::messages::badge::BadgeSource::*;
                 &[(
                     "本机通知计数",
-                    &[Badge(Reply), Badge(Mention), Badge(Like), Badge(System)],
+                    &[
+                        Badge(Private),
+                        Badge(Notice(Reply)),
+                        Badge(Notice(Mention)),
+                        Badge(Notice(Like)),
+                        Badge(Notice(System)),
+                    ],
                 )]
             }
             Self::Inbox => messages::INBOX,
@@ -181,6 +188,7 @@ impl Detail {
                         Navigation,
                         Order(navigation::Group::Tabs),
                         Order(navigation::Group::Rail),
+                        Order(navigation::Group::PhoneBar),
                     ],
                 ),
                 (
@@ -236,13 +244,12 @@ impl Detail {
             Self::Network => network::proxy_name(&p.network.proxy).into(),
             Self::Cdn => "延迟与速率".into(),
             Self::Badges => {
-                use app_core::messages::NoticeKind;
                 use ui_model::messages::badge::BadgeSource;
-                let enabled = NoticeKind::ALL
+                let enabled = BadgeSource::ALL
                     .into_iter()
-                    .filter(|&kind| BadgeSource::Notice(kind).enabled(p.badges))
+                    .filter(|&source| source.enabled(p.badges))
                     .count();
-                if enabled == NoticeKind::ALL.len() {
+                if enabled == BadgeSource::ALL.len() {
                     "全部开启".into()
                 } else if enabled == 0 {
                     "全部关闭".into()

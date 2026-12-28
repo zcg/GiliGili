@@ -738,7 +738,7 @@ impl DynamicsView {
                     let owner = owner.clone();
                     ui::page::underline_tab(
                         id,
-                        format!("{label} {}", ui::reaction_count(count)),
+                        format!("{label} {}", ui::abbreviated_count(count)),
                         discussion.active == tab,
                         self.palette,
                     )

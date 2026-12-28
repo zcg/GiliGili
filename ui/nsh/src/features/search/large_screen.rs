@@ -6,6 +6,8 @@ use crate::kit::{
 };
 use ui_nsh_widgets::search::{self, Group};
 
+pub(super) const HOT_LIMIT: usize = 10;
+
 impl Search {
     pub(super) fn loading_directory(self, tab: Tab) -> bool {
         self.words.states[usize::from(tab == Tab::Discovery)].get_untracked()
@@ -53,16 +55,18 @@ impl Search {
     }
 
     pub(super) fn large_step(self, focus: Item, key: &str, tab: Tab, n: usize) -> Item {
+        let n = if tab == Tab::Hot { n.min(HOT_LIMIT) } else { n };
         if let Item::Row(i) = focus
             && tab == Tab::Hot
             && self.two_columns()
         {
-            let half = n.div_ceil(2);
             match key {
-                "left" if i >= half => return Item::Row(i - half),
-                "right" if i + half < n => return Item::Row(i + half),
-                "up" if i == half => return Item::Switch(Tab::Hot),
-                "down" if i + 1 == half => return focus,
+                "left" if i % 2 == 1 => return Item::Row(i - 1),
+                "right" if i % 2 == 0 && i + 1 < n => return Item::Row(i + 1),
+                "up" if i < 2 => return Item::Switch(Tab::Hot),
+                "up" => return Item::Row(i - 2),
+                "down" if i + 2 < n => return Item::Row(i + 2),
+                "down" => return focus,
                 _ => {}
             }
         }
@@ -242,18 +246,25 @@ impl Search {
                             })),
                     ),
             );
-        view().absolute().inset_0().bg(tokens::BG).child(bar).child(
-            rail.body(
-                ctx,
-                view()
-                    .flex_1()
-                    .min_h_0()
-                    .pr(move || px(ctx.get().overscan_padding().right))
-                    .pb(move || px(ctx.get().overscan_padding().bottom.max(keyboard_height().0)))
-                    .child(contents),
-                || false,
-            ),
-        )
+        crate::kit::transition::page(ctx)
+            .absolute()
+            .inset_0()
+            .bg(tokens::BG)
+            .child(bar)
+            .child(
+                rail.body(
+                    ctx,
+                    view()
+                        .flex_1()
+                        .min_h_0()
+                        .pr(move || px(ctx.get().overscan_padding().right))
+                        .pb(move || {
+                            px(ctx.get().overscan_padding().bottom.max(keyboard_height().0))
+                        })
+                        .child(contents),
+                    || false,
+                ),
+            )
     }
 
     fn switch(self, tab: Tab, title: &'static str) -> View {
@@ -355,6 +366,32 @@ impl Search {
                         },
                     ))
                     .child(view().flex_1())
+                    .child(
+                        (!self.shell.tv
+                            && (tab == Tab::Hot
+                                || (tab == Tab::Discovery && !self.visible(Tab::Hot))))
+                        .then(|| {
+                            crate::kit::controls::sized_icon_button(
+                                ctx,
+                                REFRESH,
+                                "刷新搜索推荐",
+                                32.,
+                                move || self.active(Item::Refresh),
+                                || false,
+                                move || {
+                                    self.shell.note_touch_input();
+                                    self.activate(Item::Refresh);
+                                },
+                            )
+                            .test_id("search-refresh")
+                        }),
+                    )
+                    .child(
+                        (!self.shell.tv
+                            && (tab == Tab::Discovery
+                                || (tab == Tab::Hot && !self.visible(Tab::Discovery))))
+                        .then(|| self.topics_link()),
+                    )
                     .child((tab == Tab::History).then(|| {
                         view()
                             .flex_row()
@@ -403,6 +440,9 @@ impl Search {
             )
             .child(dynamic(move || {
                 let mut words = rows.get();
+                if tab == Tab::Hot {
+                    words.truncate(HOT_LIMIT);
+                }
                 if tab == Tab::History && !self.shell.tv && !self.expanded.get() {
                     words.truncate(super::panel::RECENT);
                 }

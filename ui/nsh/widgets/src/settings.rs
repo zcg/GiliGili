@@ -114,12 +114,80 @@ pub fn tabs(
     focused: impl Fn(usize) -> bool + Copy + 'static,
     choose: impl Fn(usize) + Copy + 'static,
 ) -> View {
+    let layout = ctx.get_untracked().controls().layout;
+    if layout == ControlLayout::Desktop {
+        let items: Vec<_> = tabs.into_iter().collect();
+        return view()
+            .w_full()
+            .flex_none()
+            .pt(px(12.))
+            .border_b_1()
+            .border_color(tokens::hairline_strong)
+            .flex_row()
+            .items_center()
+            .gap(px(20.))
+            .children(items.into_iter().enumerate().map(move |(i, tab)| {
+                let is_selected = move || selected(i);
+                let is_focused = move || focused(i);
+                view()
+                    .test_id(tab.id)
+                    .relative()
+                    .h(px(36.))
+                    .hit_slop(EdgeInsets {
+                        top: px(4.),
+                        bottom: px(4.),
+                        left: px(6.),
+                        right: px(6.),
+                    })
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(tokens::radius::XS))
+                    .border(move || px(if is_focused() { 2. } else { 0. }))
+                    .border_color(move || {
+                        if is_focused() {
+                            tokens::FOCUS_RING.rgba()
+                        } else {
+                            tokens::transparent()
+                        }
+                    })
+                    .hover(|v| v.bg(tokens::HOVER))
+                    .active(|v| v.opacity(0.75))
+                    .role(AccessibilityRole::Tab)
+                    .label(tab.label)
+                    .accessibility_state(move || controls::selection(is_selected() || is_focused()))
+                    .on_press(move || choose(i))
+                    .child(
+                        text(tab.label)
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || {
+                                if is_selected() {
+                                    tokens::INK.rgba()
+                                } else {
+                                    tokens::MUTED.rgba()
+                                }
+                            })
+                            .number_of_lines(1),
+                    )
+                    .child(when(is_selected, || {
+                        view()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(px(2.))
+                            .rounded(px(1.))
+                            .bg(tokens::ACCENT)
+                            .pointer_events(PointerEvents::None)
+                    }))
+            }));
+    }
     let items: Vec<_> = tabs
         .into_iter()
         .map(|tab| controls::SegmentedItem::new(tab.label).with_test_id(tab.id))
         .collect();
     let count = items.len();
-    let phone = ctx.get_untracked().controls().layout == ControlLayout::Phone;
+    let phone = layout == ControlLayout::Phone;
     view()
         .flex_row()
         .w_full()
@@ -206,24 +274,21 @@ pub fn detail(
 }
 
 pub fn card(content: impl IntoElement + 'static, raised: impl Fn() -> bool + 'static) -> View {
+    let _ = raised;
     view()
         .w_full()
         .flex_col()
         .overflow_hidden()
         .max_w(px(WIDTH))
-        .rounded(px(tokens::radius::XL))
-        .bg(move || {
-            if raised() {
-                tokens::RAISED.rgba()
-            } else {
-                tokens::SURFACE.rgba()
-            }
-        })
+        .rounded(px(tokens::radius::MD))
+        .border_1()
+        .border_color(tokens::hairline_strong)
+        .bg(tokens::SURFACE)
         .child(content)
 }
 
 pub fn divider() -> View {
-    view().w_full().px(px(tokens::space::MD)).child(
+    view().w_full().child(
         view()
             .h(move || px(1. / pixel_ratio().max(1.)))
             .bg(tokens::hairline),
@@ -237,17 +302,46 @@ pub fn section(
     footer: Option<&'static str>,
     raised: impl Fn() -> bool + 'static,
 ) -> View {
+    section_with_aside(ctx, title, None::<View>, rows, footer, raised)
+}
+
+pub fn section_with_aside(
+    ctx: Memo<impl ControlContext>,
+    title: Option<&'static str>,
+    aside: Option<impl IntoElement>,
+    rows: impl IntoIterator<Item = View>,
+    footer: Option<&'static str>,
+    raised: impl Fn() -> bool + 'static,
+) -> View {
+    let desktop = ctx.get_untracked().controls().layout == ControlLayout::Desktop;
+    let header = title.map(|title| {
+        view()
+            .w_full()
+            .max_w(px(WIDTH))
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(tokens::space::SM))
+            .px(px(if desktop { tokens::space::XS } else { 0. }))
+            .pb(px(tokens::space::SM))
+            .child(
+                text(title)
+                    .text_size(move || px(ctx.get().controls().typography.meta))
+                    .text_color(tokens::MUTED)
+                    .font_weight(FontWeight::MEDIUM)
+                    .number_of_lines(1),
+            )
+            .children(aside)
+    });
     view()
         .w_full()
         .items_center()
-        .pt(px(tokens::space::XL))
-        .children(title.map(|title| {
-            controls::section_header(title, ctx)
-                .w_full()
-                .max_w(px(WIDTH))
-                .px(px(0.))
-                .pt(px(0.))
+        .pt(px(if desktop {
+            tokens::space::XXL
+        } else {
+            tokens::space::XL
         }))
+        .children(header)
         .child(card(view().w_full().flex_col().children(rows), raised))
         .children(footer.map(|note| {
             text(note)
@@ -266,6 +360,7 @@ pub fn row(
     show_divider: bool,
     content: View,
 ) -> View {
+    let desktop = ctx.get_untracked().controls().layout == ControlLayout::Desktop;
     view()
         .w_full()
         .flex_col()
@@ -290,7 +385,10 @@ pub fn row(
                 })
                 .test_id(id),
         )
-        .children(show_divider.then(|| divider().px(move || px(row_padding(ctx.get())))))
+        .children(
+            show_divider
+                .then(|| divider().when(!desktop, |d| d.px(move || px(row_padding(ctx.get()))))),
+        )
 }
 
 pub fn diagnostics(

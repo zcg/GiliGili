@@ -149,6 +149,7 @@ impl GridWidth {
 pub struct GridWidths {
     pub shared: GridWidth,
     pub posters: GridWidth,
+    pub dynamics: GridWidth,
 }
 
 impl GridWidths {
@@ -166,6 +167,14 @@ impl GridWidths {
         } else {
             self.shared = width;
         }
+    }
+
+    pub fn dynamics(self) -> GridWidth {
+        self.dynamics
+    }
+
+    pub fn set_dynamics(&mut self, width: GridWidth) {
+        self.dynamics = width;
     }
 }
 

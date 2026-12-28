@@ -83,7 +83,7 @@ build() {
         *) fail 'Use simulator or device';;
     esac
     case "$variant" in
-        release) release=--release; opts=(-Osize -whole-module-optimization); export CARGO_PROFILE_RELEASE_OPT_LEVEL=s;;
+        release) release=--release; opts=(-Osize -whole-module-optimization);;
         debug) opts=(-Onone -D GILIGILI_TESTS);;
         *) fail 'Use debug or release';;
     esac

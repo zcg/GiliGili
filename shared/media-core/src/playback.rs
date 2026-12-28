@@ -165,6 +165,7 @@ pub enum Command<C = std::convert::Infallible> {
     Rotate(u16),
     SetSubtitle {
         file: Option<SubtitleFile>,
+        secondary: Option<SubtitleFile>,
         delay: SubtitleDelay,
         revision: u64,
     },
@@ -252,6 +253,7 @@ pub struct Status {
     pub stats: PlaybackStats,
     pub subtitle_revision: u64,
     pub subtitle_text: Option<String>,
+    pub secondary_subtitle_text: Option<String>,
     pub subtitle_error: Option<String>,
     pub speed: f64,
     pub volume: Option<u16>,

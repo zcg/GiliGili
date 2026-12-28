@@ -93,6 +93,7 @@ extern "C" fn giligili_mpv_control(id: i64, command: i32, value: i64) {
 #[unsafe(no_mangle)]
 extern "C" fn giligili_mpv_poll(id: i64) -> *mut c_char {
     poll(id)
+        .and_then(|update| serde_json::to_string(&snapshot(&update.status, update.frame)).ok())
         .and_then(|value| CString::new(value).ok())
         .map(CString::into_raw)
         .unwrap_or(std::ptr::null_mut())

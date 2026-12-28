@@ -618,6 +618,20 @@ impl EpisodeQueue {
         }
     }
 
+    fn selection_source(&self, source: EpisodeList) -> EpisodeList {
+        if source == EpisodeList::Parts
+            && let Some(active) = self.source
+            && let Some(list) = self.list(active)
+            && list.current().is_whole_video()
+            && let Some(parts) = &self.parts
+            && let Some(id) = parts.current().link.id.bvid()
+            && list.current().link.id.bvid() == Some(id)
+        {
+            return active;
+        }
+        source
+    }
+
     fn history(&self, source: EpisodeList) -> &EpisodeHistory {
         match source {
             EpisodeList::Parts => &self.history.parts,
@@ -1038,6 +1052,7 @@ impl DetailView {
             link.start = Some(position);
         }
         let queue = &mut self.episode_queue;
+        let source = queue.selection_source(source);
         queue.autoplay &= queue.source == Some(source);
         queue.source = Some(source);
         queue.related_seen.clear();
@@ -1180,6 +1195,25 @@ impl DetailView {
         EndBehavior::resolve(behavior, self.episode_queue.autoplay)
     }
 
+    fn next_queued_part(&self, source: EpisodeList, behavior: EndBehavior) -> Option<&Episode> {
+        let list = self.episode_queue.list(source)?;
+        let Load::Ready(video) = &self.detail else {
+            return None;
+        };
+        let number = list.current().next_part(
+            &video.detail,
+            self.selected_part()?,
+            behavior,
+            list.entries().len(),
+        )?;
+        self.episode_queue
+            .parts
+            .as_ref()?
+            .entries()
+            .iter()
+            .find(|entry| entry.link.part == Some(number))
+    }
+
     fn next_target(&self) -> Option<(VideoLink, Option<EpisodeMedia>, Option<&str>)> {
         let behavior = self.queue_behavior(self.end_behavior());
         match &self.mode {
@@ -1203,8 +1237,16 @@ impl DetailView {
                 ))
             }
             PlaybackMode::Vod { .. } => {
-                let list = self.episode_queue.list(self.current_episode_list()?)?;
-                let Some(index) = list.finished_index(behavior) else {
+                let source = self.current_episode_list()?;
+                let list = self.episode_queue.list(source)?;
+                let episode = if let Some(part) = self.next_queued_part(source, behavior) {
+                    part
+                } else if let Some(index) = list.finished_index(behavior) {
+                    if index == list.current_index() {
+                        return None;
+                    }
+                    &list.entries()[index]
+                } else {
                     if behavior != EndBehavior::Related {
                         return None;
                     }
@@ -1222,10 +1264,6 @@ impl DetailView {
                     };
                     return Some((link, None, card.cover.as_deref()));
                 };
-                if index == list.current_index() {
-                    return None;
-                }
-                let episode = &list.entries()[index];
                 let media = if self.same_video(&episode.link) {
                     let Load::Ready(video) = &self.detail else {
                         return None;
@@ -1314,7 +1352,12 @@ impl DetailView {
         {
             self.episode_queue.related_seen.insert(video.detail.bvid.clone());
         }
-        if let Some(source) = self.current_episode_list()
+        let source = self.current_episode_list();
+        if let Some(part) = source.and_then(|source| self.next_queued_part(source, behavior)) {
+            self.open_episode(part.playback_link(true), window, cx);
+            return true;
+        }
+        if let Some(source) = source
             && let Some(list) = self.episode_queue.list_mut(source)
         {
             let previous = list.current_index();
@@ -2193,7 +2236,7 @@ impl DetailView {
                 .list(source)
                 .is_some_and(|list| self.is_current_episode(&list.current().link))
         {
-            self.episode_queue.source = Some(source);
+            self.episode_queue.source = Some(self.episode_queue.selection_source(source));
             self.sync_media_episode_neighbors();
         }
         self.sidebar_tab = tab;
@@ -3213,6 +3256,30 @@ mod tests {
         let wide = rows(true);
         assert_eq!(wide.current, 2);
         assert!(wide.jump_target(SidebarSection::Recommendations) == Some(related));
+    }
+
+    #[test]
+    fn choosing_a_part_keeps_the_outer_playlist_unless_it_targets_specific_clips() {
+        let episode = |part| Episode {
+            cover: None,
+            link: VideoLink {
+                id: VideoId::Av(NonZeroU64::new(170001).unwrap()),
+                part,
+                start: None,
+            },
+            cid: None,
+            title: String::new(),
+            duration: None,
+        };
+        let mut queue = EpisodeQueue::new(Some(Playlist::single(episode(None), Order::Forward)), true);
+        queue.parts = Playlist::new(
+            vec![episode(NonZeroU32::new(1)), episode(NonZeroU32::new(2))],
+            1,
+            Order::Forward,
+        );
+        assert!(queue.selection_source(EpisodeList::Parts) == EpisodeList::Playlist);
+        queue.playlist = Some(Playlist::single(episode(NonZeroU32::new(1)), Order::Forward));
+        assert!(queue.selection_source(EpisodeList::Parts) == EpisodeList::Parts);
     }
 
     #[test]

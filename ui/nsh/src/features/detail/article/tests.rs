@@ -370,18 +370,29 @@ fn dynamic_detail_exposes_vote_reservation_repost_reactions_and_author_actions()
     ui.wait_for("id:dynamic-vote-card-detail")?;
     ui.wait_for("id:dynamic-reservation-card-detail")?;
     assert!(ui.shows("预约直播"));
-    assert!(ui.shows("赞转名单"));
-    assert!(ui.shows("保存长图"));
+    assert!(!ui.shows("赞转名单"));
+    assert!(!ui.shows("保存长图"));
+    let bar = ui
+        .screen()
+        .layout("id:article-interactions")?
+        .ok_or("interactions bar")?
+        .bounds;
+    assert!(
+        bar.size.height.0 <= 48.,
+        "interactions bar should stay on a single row: {bar:?}"
+    );
 
     ui.press("id:dynamic-vote-card-detail")?;
     ui.wait_for("id:dynamic-vote-sheet")?;
     ui.back()?;
 
+    ui.press("id:article-interactions-more")?;
+    ui.wait_for("text:赞转名单")?;
     ui.press("text:赞转名单")?;
     ui.wait_for("id:dynamic-reactions-sheet")?;
     ui.back()?;
 
-    ui.press("text:转发 4")?;
+    ui.press("id:article-repost")?;
     ui.wait_for("id:dynamic-repost-sheet")?;
     ui.back()?;
 
@@ -403,5 +414,187 @@ fn dynamic_detail_exposes_vote_reservation_repost_reactions_and_author_actions()
 
     ui.press("id:article-topic-chip")?;
     ui.wait_for("id:topic-opened")?;
+    Ok(())
+}
+
+#[component]
+fn WideDynamicSplitFixture() -> impl IntoElement {
+    use app_core::dynamics::{DynamicId, Segment, Stats};
+    crate::with_shell(|shell| {
+        let post_id = DynamicId(NonZeroU64::new(99).unwrap());
+        let source = service::Source::post(post_id);
+        let nav = Navigation::new();
+        nav.start(Target::Reading(source));
+        let grid_link: GridLink = stored(Rc::new(|_, _| {}));
+        let post = Arc::new(app_core::dynamics::Post {
+            id: post_id,
+            author: Some(Person {
+                id: NonZeroU64::new(2).unwrap(),
+                name: "鸣潮".into(),
+                avatar: None,
+            }),
+            published: "1小时前".into(),
+            published_action: None,
+            title: String::new(),
+            body: vec![Segment::Text("#鸣潮#\n测试正文".into())],
+            caption: None,
+            commercial: false,
+            pictures: Vec::new(),
+            topic: None,
+            original: None,
+            media: None,
+            stats: Stats {
+                likes: 100,
+                liked: false,
+                comments: 981,
+                forwards: 20,
+            },
+            pinned: false,
+            private: false,
+            vote: None,
+            vote_title: None,
+            reservation: None,
+            comment_subject: None,
+            folded: None,
+            folded_ids: Vec::new(),
+            full_text_in_opus: false,
+            comments_closed: false,
+            comments_selected: false,
+        });
+        let doc = Arc::new(Document {
+            source,
+            title: String::new(),
+            author: post.author.clone(),
+            published: Some("1小时前".into()),
+            interactions: Default::default(),
+            comments: Some(981),
+            topic: mobile_client::replies::Topic::phone_video(&app_core::VideoDetail {
+                bvid: app_core::links::Bvid::parse("BV1B7411m7LV").unwrap(),
+                aid: Some(NonZeroU64::MIN),
+                title: String::new(),
+                owner: String::new(),
+                owner_id: Some(NonZeroU64::MIN),
+                owner_avatar: None,
+                published_at: None,
+                stats: None,
+                staff: vec![],
+                warning: None,
+                description: String::new(),
+                cover: None,
+                collection: None,
+                interactive: false,
+                redirected_episode: None,
+                parts: vec![],
+                playback: Ok(()),
+            }),
+            dynamic: Some(service::DynamicMeta {
+                id: post_id,
+                owned: false,
+                pinned: false,
+                private: false,
+                topic: None,
+                vote: None,
+                reservation: None,
+                comments_closed: false,
+                comments_selected: false,
+                forwards: 20,
+                post,
+            }),
+            share_card: None,
+            body: Body {
+                blocks: vec![
+                    Block::Paragraph(
+                        TextKind::Paragraph,
+                        vec![Run {
+                            span: ArticleSpan {
+                                text: "#鸣潮#\n测试正文".into(),
+                                ..Default::default()
+                            },
+                            reference: None,
+                        }],
+                    ),
+                    Block::Image(0),
+                ],
+                images: vec![Image {
+                    url: "https://i0.hdslb.com/bfs/new_dyn/demo.jpg".into(),
+                    size: Some((1920, 1080)),
+                }],
+                ..Body::default()
+            },
+        });
+        view().size_full().child(page(
+            shell,
+            source,
+            nav,
+            grid_link,
+            Some(Location::start(doc)),
+        ))
+    })
+}
+
+#[test]
+fn tablet_dynamic_detail_uses_balanced_resizable_split_with_comments_header() -> Result<(), String>
+{
+    let private = tempfile::tempdir().map_err(|_| "tempdir")?;
+    let root = windowed_root::<WideDynamicSplitFixture>()
+        .app_id("io.github.giligili.dynamic.split.test")
+        .capabilities_json(
+            r#"{"host":["giligili.environment","giligili.getEnvironment","giligili.key","giligili.codecs"]}"#,
+        );
+    let mut cfg = EngineConfig::new(root);
+    cfg.environment.os = Os::Android;
+    cfg.viewport = Size {
+        width: px(1280.),
+        height: px(800.),
+    };
+    let dir = private.path();
+    cfg.support_dir = Some(dir.join("runtime"));
+    cfg.data_dir = Some(dir.join("state"));
+    cfg.host.send(
+        "giligili.environment",
+        json!({
+            "tv": false,
+            "smallest_width_dp": 800,
+            "secure_storage": false,
+            "files": crate::fixture_storage().join("files"),
+            "cache": crate::fixture_storage().join("cache")
+        }),
+    )?;
+    cfg.host
+        .handle("giligili.codecs", |call| call.resolve(json!(["video/avc"])));
+    let mut ui = Headless::start(cfg).map_err(|e| e.to_string())?;
+    ui.first_render()?;
+    ui.wait_for("id:article-reading-pane")?;
+    ui.wait_for("id:article-comments-pane")?;
+    ui.wait_for("id:article-comments-header")?;
+    ui.wait_for("id:detail-divider")?;
+
+    let reading = ui
+        .screen()
+        .layout("id:article-reading-pane")?
+        .ok_or("reading pane")?
+        .bounds;
+    let comments = ui
+        .screen()
+        .layout("id:article-comments-pane")?
+        .ok_or("comments pane")?
+        .bounds;
+    assert!(
+        reading.size.width.0 > 820. && comments.size.width.0 <= 410.,
+        "tablet dynamic detail should keep ~69/31 split ratio: reading={:?}, comments={:?}",
+        reading,
+        comments
+    );
+
+    let img = ui
+        .screen()
+        .layout("id:article-image-0")?
+        .ok_or("article image")?
+        .bounds;
+    assert!(
+        img.size.height.0 <= 360.,
+        "landscape detail image height should stay balanced within viewport: {:?}",
+        img
+    );
     Ok(())
 }

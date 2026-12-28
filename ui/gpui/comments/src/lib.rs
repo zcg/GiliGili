@@ -268,13 +268,6 @@ impl PageState {
 enum Panel {
     Comments,
     Thread(Box<Thread>),
-    Blocked,
-}
-
-impl Panel {
-    fn blocks_navigation(&self) -> bool {
-        matches!(self, Self::Blocked)
-    }
 }
 
 struct ReturnToComments {
@@ -345,7 +338,6 @@ impl CommentScroll {
 struct ThreadButtons {
     opener: Option<Id>,
     open: FocusHandle,
-    back: FocusHandle,
 }
 
 type SectionHeading = Box<dyn Fn(Option<u64>, &Window, &App) -> Option<AnyElement>>;
@@ -539,7 +531,6 @@ impl CommentsView {
             thread_buttons: ThreadButtons {
                 opener: None,
                 open: cx.focus_handle().tab_stop(true),
-                back: cx.focus_handle(),
             },
             composers: Composers::new(window, cx),
             scroll: CommentScroll::new(scroll),
@@ -801,10 +792,7 @@ impl CommentsView {
         let PageState::Ready { page, append } = &self.page else {
             return None;
         };
-        if self.sent.active()
-            || matches!(self.panel, Panel::Blocked)
-            || matches!(append, AppendState::RefreshFailed)
-        {
+        if self.sent.active() || matches!(append, AppendState::RefreshFailed) {
             return None;
         }
         page.next.as_deref()
@@ -1053,10 +1041,6 @@ impl CommentsView {
         }
     }
 
-    pub fn blocks_navigation(&self) -> bool {
-        self.panel.blocks_navigation()
-    }
-
     fn dismiss_thread(&mut self, root: Id, window: &mut Window, cx: &mut Context<Self>) {
         if self.inline_thread().is_some_and(|thread| thread.root == root) {
             self.close_panel(window, cx);
@@ -1107,26 +1091,21 @@ impl CommentsView {
                 self.blocked = blocked;
                 self.invalidate_visibility();
             }
-            Err(error) => self.notice = Some(format!("无法读取已屏蔽作者。{error}")),
+            Err(error) => self.notice = Some(format!("无法读取本地黑名单。{error}")),
         }
     }
 
-    fn change_block(&mut self, uid: Id, name: Option<&str>, cx: &mut Context<Self>) -> bool {
+    fn block_user(&mut self, uid: Id, name: &str, cx: &mut Context<Self>) -> bool {
         self.notice = None;
-        let result = cx.global::<LocalHistory>().store().and_then(|store| {
-            match name {
-                Some(name) => store.block_author(uid, name),
-                None => store.unblock_author(uid),
-            }
-            .map_err(|error| error.to_string())
-        });
+        let result = cx
+            .global::<LocalHistory>()
+            .store()
+            .and_then(|store| store.block_author(uid, name).map_err(|error| error.to_string()));
         let saved = result.is_ok();
         match result {
             Ok(()) => {
                 self.load_blocked(cx);
-                if name.is_some() {
-                    self.clear_selection();
-                }
+                self.clear_selection();
             }
             Err(error) => self.notice = Some(format!("无法保存屏蔽设置。{error}")),
         }
@@ -1404,14 +1383,6 @@ fn scroll_to(anchor: &Anchor, window: &mut Window, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn inline_replies_leave_page_navigation_available() {
-        let thread = Panel::Thread(Box::new(Thread::new(Id::MIN, None)));
-        assert!(!Panel::Comments.blocks_navigation());
-        assert!(!thread.blocks_navigation());
-        assert!(Panel::Blocked.blocks_navigation());
-    }
 
     #[test]
     fn an_empty_append_pauses_prefetch_without_losing_the_next_cursor() {

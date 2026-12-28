@@ -190,3 +190,60 @@ fn selectable_description_searches_selected_text_and_online_viewers_toggle_clean
     assert!(!shows(&after_search, "搜索选中文字"));
     Ok(())
 }
+
+#[component]
+fn CoverFixture() -> impl IntoElement {
+    let url = signal("https://i0.hdslb.com/first.jpg");
+    view()
+        .size_full()
+        .child(crate::VideoCard::cover_image(
+            move || Some(url.get().to_owned()),
+            true,
+            || view().test_id("cover-placeholder"),
+        ))
+        .child(
+            view()
+                .test_id("next-cover")
+                .on_press(move || url.set("https://i0.hdslb.com/next.jpg")),
+        )
+}
+
+#[test]
+fn recycled_cover_shows_a_placeholder_until_each_image_loads() -> Result<(), &'static str> {
+    use nsh_core::MountItem;
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(160.), px(90.)));
+    core.mount_root(&Root::of::<CoverFixture>());
+    let batch = core.commit().ok_or("cover")?;
+    let load =
+        |update: &MountBatch, core: &mut Core<ApproxTextEngine>| -> Result<(), &'static str> {
+            let placeholder = node(update, "cover-placeholder").ok_or("loading placeholder")?;
+            let image = update
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    MountItem::Image {
+                        id,
+                        source: Some(_),
+                        ..
+                    } => Some(*id),
+                    _ => None,
+                })
+                .ok_or("cover source")?;
+            core.component_event(
+                image,
+                EventKind::Load,
+                &EventPayload::Image(Size::default()),
+            );
+            let loaded = core.commit().ok_or("image loaded")?;
+            assert!(
+                loaded
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, MountItem::Delete { id } if *id == placeholder))
+            );
+            Ok(())
+        };
+    load(&batch, &mut core)?;
+    let next = press(&mut core, &batch, "next-cover")?;
+    load(&next, &mut core)
+}

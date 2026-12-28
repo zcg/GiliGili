@@ -116,10 +116,10 @@ pub struct VideoCover {
     data: Memo<Rc<Video>>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Format {
-    Grid,
-    Rail,
+    Grid(Memo<TileMetrics>),
+    Rail(f32),
     Row,
     Compact,
     Playlist,
@@ -165,11 +165,7 @@ impl VideoCover {
             .flex_row()
             .items_center()
             .gap(px(10.))
-            .child(
-                self.render(Format::Playlist, || 0., || false)
-                    .w(px(width))
-                    .flex_none(),
-            )
+            .child(self.render(Format::Playlist).w(px(width)).flex_none())
             .child(
                 text(move || data.get().title.clone())
                     .flex_1()
@@ -197,36 +193,36 @@ impl VideoCover {
             ))
     }
     pub fn thumbnail(self) -> View {
-        self.render(
-            Format::Row,
-            move || TypeScale::for_distance(self.ctx.get().distance).badge,
-            || false,
-        )
+        self.render(Format::Row)
     }
 
-    fn render(
-        self,
-        format: Format,
-        size: impl Fn() -> f32 + Copy + 'static,
-        portrait: impl Fn() -> bool + 'static,
-    ) -> View {
+    fn render(self, format: Format) -> View {
         let Self { ctx, data } = self;
         let large = ctx.get_untracked().family() == UiFamily::LargeScreen;
-        let history_grid = format == Format::Grid && !ctx.get_untracked().is_tv();
-        let grid = format == Format::Grid;
-        let compact = format == Format::Compact;
+        let grid = matches!(format, Format::Grid(_));
+        let history_grid = grid && !ctx.get_untracked().is_tv();
+        let compact = matches!(format, Format::Compact);
+        let size = move || match format {
+            Format::Grid(geo) if large => 11. * geo.get().scale,
+            Format::Grid(_) | Format::Row => TypeScale::for_distance(ctx.get().distance).badge,
+            Format::Rail(size) => size,
+            Format::Compact => 11.,
+            Format::Playlist => 0.,
+        };
         let badge = computed(move || {
             data.with(|v| {
                 if history_grid && v.history {
                     None
-                } else if !ctx.get().is_tv() && v.history && format == Format::Row {
+                } else if !ctx.get().is_tv() && v.history && matches!(format, Format::Row) {
                     v.duration
                         .filter(|d| !d.is_zero())
                         .map(|d| clock(d.as_secs()))
                 } else if grid && large && v.history {
                     ui_model::format::history_duration(v.duration, v.progress)
                         .or_else(|| v.watched(false))
-                } else if format == Format::Playlist || (grid && large && v.duration.is_none()) {
+                } else if matches!(format, Format::Playlist)
+                    || (grid && large && v.duration.is_none())
+                {
                     None
                 } else {
                     v.badge(grid && !large)
@@ -234,8 +230,9 @@ impl VideoCover {
             })
         });
         let radius = TileMetrics::cover_radius(large);
-        let art = VideoCard::image(
+        let art = VideoCard::cover_image(
             move || data.with(|v| v.cover.clone()),
+            matches!(format, Format::Row) && ctx.get_untracked().is_tablet(),
             move || {
                 view()
                     .absolute()
@@ -278,7 +275,7 @@ impl VideoCover {
         VideoCard::cover(art, radius)
             .bg(tokens::RAISED)
             .aspect_ratio(move || {
-                let portrait = portrait();
+                let portrait = matches!(format, Format::Grid(geo) if geo.get().portrait);
                 if compact && !portrait {
                     1.6
                 } else {
@@ -628,6 +625,24 @@ impl VideoRow {
         active: impl Fn() -> bool + Copy + 'static,
         press: impl Fn() + 'static,
     ) -> View {
+        let ctx = self.cover.ctx;
+        let base = self
+            .content(compact)
+            .accessibility_state(move || selection(active() || shows_focus(ctx.get(), focused())))
+            .hover(|s| s.bg(tokens::HOVER))
+            .active(|s| s.opacity(0.80))
+            .bg(move || {
+                if active() {
+                    tokens::SELECTION.rgba()
+                } else {
+                    tokens::transparent()
+                }
+            })
+            .on_press(press);
+        focus_ring_only(base, ctx, focused, tokens::radius::SM)
+    }
+
+    fn content(self, compact: bool) -> View {
         let VideoCover { ctx, data } = self.cover;
         let scale = move || TypeScale::for_distance(ctx.get().distance);
         let format = if compact {
@@ -637,11 +652,7 @@ impl VideoRow {
         };
         let cover = self
             .cover
-            .render(
-                format,
-                move || if compact { 11. } else { scale().badge },
-                || false,
-            )
+            .render(format)
             .w(move || px(self.width.get()))
             .flex_none();
         let stats = compact.then(|| {
@@ -678,7 +689,7 @@ impl VideoRow {
                 .font_weight(FontWeight::MEDIUM);
             owner = owner.text_size(move || px(scale().meta));
         }
-        let base = ui_nsh_widgets::VideoRow::new(
+        ui_nsh_widgets::VideoRow::new(
             false,
             if compact { 10. } else { tokens::space::MD },
             if compact { 3. } else { 6. },
@@ -720,18 +731,6 @@ impl VideoRow {
         .px(px(if compact { 12. } else { 6. }))
         .py(px(6.))
         .label(move || data.get().summary())
-        .accessibility_state(move || selection(active() || shows_focus(ctx.get(), focused())))
-        .hover(|s| s.bg(tokens::HOVER))
-        .active(|s| s.opacity(0.80))
-        .bg(move || {
-            if active() {
-                tokens::SELECTION.rgba()
-            } else {
-                tokens::transparent()
-            }
-        })
-        .on_press(press);
-        focus_ring_only(base, ctx, focused, tokens::radius::SM)
     }
 }
 

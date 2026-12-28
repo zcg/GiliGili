@@ -248,20 +248,20 @@ fn android_grid_prioritizes_the_author_and_reflows_counts_on_rotation() -> Resul
         Ok(label.bounds.size.width.0)
     };
     assert!(author(&ui)? >= 55.);
-    assert!(!ui.shows("8500.0万") && !ui.shows("9500.0万"));
+    assert!(!ui.shows("8500万") && !ui.shows("9500万"));
     let card = ui
         .screen()
         .accessibility(Some("id:video-card-0"))?
         .ok_or("missing card")?;
-    assert!(card.name.contains("8500.0万") && card.name.contains("9500.0万"));
+    assert!(card.name.contains("8500万") && card.name.contains("9500万"));
     ui.long_press("id:video-card-0")?;
     assert!(ui.shows("已打开菜单"));
     ui.set_viewport(Size::new(px(320.), px(720.)))?;
     assert!(author(&ui)? >= 55.);
-    assert!(ui.shows("8500.0万") && !ui.shows("9500.0万"));
+    assert!(ui.shows("8500万") && !ui.shows("9500万"));
     ui.set_viewport(Size::new(px(640.), px(360.)))?;
     assert!(author(&ui)? >= 60.);
-    assert!(ui.shows("8500.0万") && ui.shows("9500.0万"));
+    assert!(ui.shows("8500万") && ui.shows("9500万"));
     Ok(())
 }
 

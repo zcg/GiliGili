@@ -5,7 +5,7 @@ use gpui_kit::{
     Anchor, Context, Div, MouseButton, Window,
     assets::IconName,
     component::{
-        Disableable, Icon,
+        Disableable, Icon, Selectable, Sizable,
         button::{Button, ButtonCustomVariant, ButtonVariants},
         menu::{DropdownMenu, PopupMenu, PopupMenuItem},
     },
@@ -17,7 +17,7 @@ use media_core::playback::{Direction, SubtitleDelay, SubtitlePolicy};
 use ui_kit::ui::{self, Palette, player};
 
 use crate::chrome::ControlPanel;
-use super::{CatalogState, DetailView, Selection, Subtitles, Track, TrackSource};
+use super::{CatalogState, DetailView, Selection, SubtitleSlot, Subtitles, Track, TrackSource};
 
 const MENU_WIDTH: f32 = 252.;
 
@@ -106,10 +106,18 @@ impl DetailView {
             });
         let show_list =
             self.playback_kind().is_local_file() && self.expanded_player_mode(window).is_none();
+        let primary_active = self.subtitle_target().is_some();
+        let import_secondary = self.subtitles.slot == SubtitleSlot::Secondary && primary_active;
         let import = Button::new("load-subtitle")
-            .label("载入本地字幕")
+            .label(if import_secondary {
+                "载入本地副字幕"
+            } else {
+                "载入本地字幕"
+            })
             .disabled(!self.local_subtitle_available() || self.subtitles.dialog.is_some())
-            .on_click(cx.listener(|view, _, _, cx| view.choose_local_subtitle(cx)));
+            .on_click(
+                cx.listener(move |view, _, _, cx| view.choose_local_subtitle(import_secondary, cx)),
+            );
         div()
             .flex()
             .flex_col()
@@ -263,6 +271,113 @@ impl DetailView {
 
     fn subtitle_choices(&self, cx: &Context<Self>) -> Div {
         let palette = self.palette.player();
+        let primary_target = self.subtitle_target();
+        let secondary_target = self.secondary_subtitle_target();
+        let active_slot = if primary_target.is_some() {
+            self.subtitles.slot
+        } else {
+            SubtitleSlot::Primary
+        };
+        let slot_bar = {
+            let tab = |id, label: &'static str, selected: bool, disabled: bool, slot: SubtitleSlot| {
+                let mut button = Button::new(id)
+                    .ghost()
+                    .small()
+                    .flex_1()
+                    .label(label)
+                    .selected(selected)
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.subtitles.slot = slot;
+                        cx.notify();
+                    }));
+                if disabled {
+                    button = button.tooltip("请先开启主字幕");
+                }
+                button
+            };
+            let secondary_label = if secondary_target.is_some() {
+                "副字幕 · 开"
+            } else {
+                "副字幕"
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .p(px(2.))
+                .rounded_md()
+                .bg(rgb(palette.surface))
+                .child(tab(
+                    "subtitle-slot-primary",
+                    "主字幕",
+                    active_slot == SubtitleSlot::Primary,
+                    false,
+                    SubtitleSlot::Primary,
+                ))
+                .child(tab(
+                    "subtitle-slot-secondary",
+                    secondary_label,
+                    active_slot == SubtitleSlot::Secondary,
+                    primary_target.is_none(),
+                    SubtitleSlot::Secondary,
+                ))
+        };
+
+        let mut languages = player::popover_scroll("subtitle-languages", MENU_WIDTH, 168.)
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_1();
+        let mut previous = None;
+        if active_slot == SubtitleSlot::Secondary {
+            let off = player::menu_choice(
+                "subtitle-secondary-off",
+                secondary_target.is_none(),
+                palette,
+                div().child("关闭副字幕"),
+            )
+            .accessibility_label("关闭副字幕")
+            .on_click(cx.listener(|view, _, _, cx| view.select_secondary_subtitle(None, cx)));
+            for track in self.subtitles.menu_tracks() {
+                let id = track.id;
+                let ai = track.automatic();
+                if previous == Some(false) && ai {
+                    languages = languages.child(div().flex_none().h(px(1.)).bg(palette.panel_border()));
+                }
+                previous = Some(ai);
+                let is_primary = primary_target == Some(id);
+                let selected = secondary_target == Some(id);
+                let title = div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(track.caption(palette).flex_1().justify_between())
+                    .when(is_primary, |row| row.child(ui::caption(palette).text_xs().child("主字幕")));
+                languages = languages.child(
+                    player::menu_choice(
+                        ("subtitle-secondary-track", id.0 as usize),
+                        selected,
+                        palette,
+                        title,
+                    )
+                    .disabled(is_primary)
+                    .accessibility_label(track.title())
+                    .when(matches!(track.source, TrackSource::Local), |row| row.tooltip(track.title()))
+                    .on_click(
+                        cx.listener(move |view, _, _, cx| view.select_secondary_subtitle(Some(id), cx)),
+                    ),
+                );
+            }
+            return div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(slot_bar)
+                .child(off)
+                .child(languages);
+        }
+
         let policy = self.options.subtitles.policy;
         let default_off = policy == SubtitlePolicy::Off;
         let selection = self.subtitles.selection;
@@ -279,7 +394,6 @@ impl DetailView {
                     cx,
                 );
             }));
-        let target = self.subtitle_target();
         let automatic = SubtitlePolicy::ALL
             .into_iter()
             .find(|(candidate, _)| !default_off && *candidate == policy)
@@ -294,12 +408,6 @@ impl DetailView {
                     .accessibility_label(format!("自动开启 · {label}"))
                     .on_click(cx.listener(|view, _, _, cx| view.select_subtitle(Selection::Default, cx)))
             });
-        let mut languages = player::popover_scroll("subtitle-languages", MENU_WIDTH, 168.)
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap_1();
-        let mut previous = None;
         for track in self.subtitles.menu_tracks() {
             let id = track.id;
             let ai = track.automatic();
@@ -308,14 +416,16 @@ impl DetailView {
             }
             previous = Some(ai);
             let selected = selection == Selection::Track(id);
+            let is_secondary = secondary_target == Some(id);
             let title = div()
                 .flex()
                 .items_center()
                 .gap_1()
                 .child(track.caption(palette).flex_1().justify_between())
-                .when(!selected && target == Some(id), |row| {
+                .when(!selected && primary_target == Some(id), |row| {
                     row.child(ui::caption(palette).text_xs().child("使用中"))
-                });
+                })
+                .when(is_secondary, |row| row.child(ui::caption(palette).text_xs().child("副字幕")));
             languages = languages.child(
                 player::menu_choice(("subtitle-track", id.0 as usize), selected, palette, title)
                     .accessibility_label(track.title())
@@ -331,6 +441,7 @@ impl DetailView {
             .flex()
             .flex_col()
             .gap_1()
+            .child(slot_bar)
             .child(close)
             .children(automatic)
             .child(languages)

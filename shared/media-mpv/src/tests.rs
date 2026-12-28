@@ -17,6 +17,9 @@ fn observed_properties_merge_without_invalidating_unrelated_groups() {
     assert!(status.seekable);
     changes.observe("sub-text", PropertyData::None);
     assert!(changes.subtitle && !changes.geometry && !changes.transport);
+    let mut secondary = PropertyChanges::default();
+    secondary.observe("secondary-sub-text", PropertyData::None);
+    assert!(secondary.subtitle && !secondary.geometry && !secondary.transport);
     changes.observe("video-out-params/rotate", PropertyData::Int64(90));
     assert!(changes.geometry && changes.subtitle && !changes.transport);
 }

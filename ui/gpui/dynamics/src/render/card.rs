@@ -882,9 +882,9 @@ impl DynamicsView {
         let comments = post.handle();
         let repost = post.handle();
         let muted = rgb(self.palette.muted);
-        let likes = ui::reaction_count(post.stats.likes);
-        let forwards = ui::reaction_count(post.stats.forwards);
-        let replies = ui::reaction_count(post.stats.comments);
+        let likes = ui::abbreviated_count(post.stats.likes);
+        let forwards = ui::abbreviated_count(post.stats.forwards);
+        let replies = ui::abbreviated_count(post.stats.comments);
         let comments_open = self.comments.as_ref().is_some_and(|comments| comments.post == id);
         let like_label = if liked { "已点赞" } else { "点赞" };
         let comment_label = if !detail && comments_open {

@@ -117,6 +117,22 @@ pub fn install_diagnostics() {
     storage::error_log::install_panic_hook();
 }
 
+pub fn enter_diagnostic_scope(scope: &'static str) -> storage::error_log::ScopeGuard {
+    storage::error_log::enter_scope(scope)
+}
+
+pub fn push_diagnostic_scope(scope: &'static str) -> bool {
+    storage::error_log::push_scope(scope)
+}
+
+pub fn pop_diagnostic_scope() {
+    storage::error_log::pop_scope();
+}
+
+pub fn record_caught_panic(scope: &str, payload: &(dyn std::any::Any + Send)) {
+    storage::error_log::record_caught_panic(scope, payload);
+}
+
 pub fn mark_logger_persisting() {
     storage::error_log::mark_logger_persisting();
 }

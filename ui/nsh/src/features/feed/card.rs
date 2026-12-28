@@ -117,6 +117,11 @@ impl Browser {
             let (width, portrait) = cover_size.get();
             let cover = catalog::cover_url(card.cover.as_deref(), width, portrait);
             let mut item = video_item(&card, cover);
+            if self.route.with(|r| matches!(r, Browse::Live(..)))
+                && item.badge.as_deref() == Some("直播中")
+            {
+                item.badge = None;
+            }
             if !ctx.get().is_tv() && self.route.with(library::history) {
                 item.history = true;
                 item.views = None;
@@ -306,6 +311,30 @@ impl Browser {
                 })
             }),
         );
+        let card = if self.shell.secure_storage && !self.shell.tv {
+            card.child(dynamic(move || {
+                if list_mode()
+                    || self
+                        .route
+                        .with(|route| library::watch_later(route) || library::history(route))
+                    || self.history.editing.get()
+                    || self.favorites.selecting.get()
+                    || is_dismissed()
+                {
+                    return None;
+                }
+                let card = read()?;
+                let Target::Online(link) = &card.target else {
+                    return None;
+                };
+                let index = index();
+                self.later
+                    .button(self, index, &link.id)
+                    .map(|button| button.test_id(&format!("watch-later-toggle-{index}")))
+            }))
+        } else {
+            card
+        };
         if position.is_none() {
             return card;
         }
@@ -329,11 +358,14 @@ impl Browser {
                         .absolute()
                         .top(px(8.))
                         .right(px(8.))
-                        .size(px(28.))
+                        .size(px(26.))
+                        .hit_slop(EdgeInsets::all(px(6.)))
                         .rounded_full()
                         .items_center()
                         .justify_center()
-                        .bg(move || rgb(tokens::player::COVER_BADGE).opacity(0.76))
+                        .bg(move || {
+                            rgb(tokens::player::SCRIM).opacity(tokens::player::COVER_ICON_BG_ALPHA)
+                        })
                         .hover(|s| s.bg(tokens::status::DANGER))
                         .active(|s| s.opacity(0.75))
                         .opacity(move || if pending() { 0.45_f32 } else { 1_f32 })
@@ -346,7 +378,9 @@ impl Browser {
                             self.shell.note_touch_input();
                             self.remove_watch_later(index());
                         })
-                        .child(icon(CLOSE, 15., || rgb(tokens::player::INK)))
+                        .child(icon(CLOSE, 13., || {
+                            rgb(tokens::player::INK).opacity(tokens::player::COVER_ICON_ALPHA)
+                        }))
                 },
             ))
             .child(when(
@@ -363,11 +397,14 @@ impl Browser {
                         .absolute()
                         .top(px(8.))
                         .right(px(8.))
-                        .size(px(28.))
+                        .size(px(26.))
+                        .hit_slop(EdgeInsets::all(px(6.)))
                         .rounded_full()
                         .items_center()
                         .justify_center()
-                        .bg(move || rgb(tokens::player::COVER_BADGE).opacity(0.76))
+                        .bg(move || {
+                            rgb(tokens::player::SCRIM).opacity(tokens::player::COVER_ICON_BG_ALPHA)
+                        })
                         .hover(|s| s.bg(tokens::status::DANGER))
                         .active(|s| s.opacity(0.75))
                         .role(AccessibilityRole::Button)
@@ -380,7 +417,9 @@ impl Browser {
                                 self.cloud_history.delete_single(self, key);
                             }
                         })
-                        .child(icon(CLOSE, 15., || rgb(tokens::player::INK)))
+                        .child(icon(CLOSE, 13., || {
+                            rgb(tokens::player::INK).opacity(tokens::player::COVER_ICON_ALPHA)
+                        }))
                 },
             ))
             .child(when(

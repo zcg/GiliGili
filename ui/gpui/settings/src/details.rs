@@ -256,7 +256,7 @@ impl SettingsView {
             SettingsDetail::DanmakuMotion => section(
                 "运动与交互",
                 None,
-                self.motion_rows(cx)
+                self.motion_rows(palette, cx)
                     .into_iter()
                     .map(|row| crate::watching::render_row(row, cx)),
                 cx,

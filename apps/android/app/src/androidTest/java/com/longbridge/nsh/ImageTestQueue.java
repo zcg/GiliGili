@@ -35,6 +35,9 @@ public final class ImageTestQueue {
         runCase(runner, "decode_cancel_latest", () -> cancelledDecode(runner, png, trace));
         runCase(runner, "encoded_cache_eviction", () -> encodedCache(runner, png));
         runCase(runner, "failure_retry", () -> failureRetry(runner, png));
+        if (ImageTestProbe.bounded()) {
+            runCase(runner, "visible_priority_preemption", () -> visiblePriorityPreemption(runner, png));
+        }
     }
 
     private interface Check { void run() throws Exception; }
@@ -230,6 +233,50 @@ public final class ImageTestQueue {
         }));
         await(ready);
         require(ok.get() == 1);
+    }
+
+    private static void visiblePriorityPreemption(Instrumentation runner, byte[] png) throws Exception {
+        Gate gate = new Gate();
+        ArrayList<String> order = new ArrayList<>();
+        Images images = loader(runner, source -> {
+            gate.enter();
+            synchronized (order) { order.add(source); }
+            return png;
+        });
+        ArrayList<Ticket> blockers = new ArrayList<>();
+        ArrayList<Ticket> offscreen = new ArrayList<>();
+        for (int i = 0; i < 6; i++) blockers.add(new Ticket(images, uri(), false, new CountDownLatch(1)));
+        for (int i = 0; i < 64; i++) offscreen.add(new Ticket(images, uri(), false, new CountDownLatch(1)));
+        String visibleUri = uri();
+        CountDownLatch visDone = new CountDownLatch(1);
+        Ticket visible = new Ticket(images, visibleUri, false, visDone);
+        try {
+            runner.runOnMainSync(() -> {
+                for (Ticket t : blockers) t.start();
+                for (Ticket t : offscreen) {
+                    Images.Image c = ImageTestProbe.requestPrioritized(images, t.uri, 128, 2, 1000, t);
+                    if (c != null) t.done(c, null);
+                }
+            });
+            await(gate.entered);
+            runner.runOnMainSync(() -> {
+                Images.Image c = ImageTestProbe.requestPrioritized(images, visible.uri, 128, 0, 0, visible);
+                if (c != null) visible.done(c, null);
+            });
+            gate.open();
+            visible.awaitSuccess();
+            synchronized (order) {
+                int idx = order.indexOf(visibleUri);
+                require(idx >= 0 && idx < 12);
+            }
+        } finally {
+            gate.open();
+            runner.runOnMainSync(() -> {
+                for (Ticket t : blockers) t.close();
+                for (Ticket t : offscreen) t.close();
+                visible.close();
+            });
+        }
     }
 
     private static void failureRetry(Instrumentation runner, byte[] png) throws Exception {

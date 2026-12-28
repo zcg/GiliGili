@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 #[cfg(any(target_os = "ios", target_os = "tvos"))]
 mod apple;
 #[cfg(any(target_os = "ios", target_os = "tvos"))]
@@ -35,7 +37,6 @@ use media_core::{
 };
 use media_mpv::{Changes, Job, Render, Session, VideoOutput, diagnostics::Measurements, shaders};
 use serde::{Deserialize, Deserializer};
-use serde_json::json;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -412,6 +413,8 @@ struct Player {
     commands: mpsc::Sender<Command>,
     worker: JoinHandle<()>,
     updates: Updates<()>,
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+    metadata: android::MetadataCache,
     revision: u64,
 }
 
@@ -448,6 +451,8 @@ fn open(target: platform::Target, request: Request) -> i64 {
             commands,
             worker: handle,
             updates,
+            #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+            metadata: Default::default(),
             revision: 0,
         },
     );
@@ -471,7 +476,7 @@ fn control(id: i64, op: i32, value: i64) {
     let command = match op {
         1 => Command::SetPaused(value != 0),
         2 => {
-            player.revision += 1;
+            player.revision = player.revision.wrapping_add(1);
             Command::SeekTo {
                 position: value.max(0) as f64 / 1000.,
                 revision: player.revision,
@@ -494,7 +499,41 @@ fn control(id: i64, op: i32, value: i64) {
     player.worker.thread().unpark();
 }
 
-fn snapshot(status: Status, frame: bool) -> String {
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Snapshot<'a> {
+    phase: &'a str,
+    frame: bool,
+    position: u64,
+    duration: u64,
+    revision: u64,
+    size: Option<[u32; 2]>,
+    seekable: bool,
+    #[serde(flatten)]
+    metadata: Metadata<'a>,
+    video_bitrate: Option<u64>,
+    audio_bitrate: Option<u64>,
+    buffer_ms: Option<u64>,
+    buffer_end: Option<u64>,
+    dropped_frames: u64,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Metadata<'a> {
+    decoder: Option<&'a str>,
+    decoder_kind: Option<&'a str>,
+    video_codec: Option<&'a str>,
+    range: Option<&'a str>,
+    source_fps: Option<f64>,
+    primaries: Option<&'a str>,
+    bit_depth: Option<u8>,
+    audio_codec: Option<&'a str>,
+    channels: Option<u32>,
+    sample_rate: Option<u32>,
+}
+
+fn snapshot(status: &Status, frame: bool) -> Snapshot<'_> {
     let phase = match status.phase {
         Phase::Failed(_) => "failed",
         Phase::Playing => "playing",
@@ -518,38 +557,50 @@ fn snapshot(status: Status, frame: bool) -> String {
         ),
         None => (video.and_then(|v| v.decoder.as_deref()), None),
     };
-    let stats = status.stats;
+    let stats = &status.stats;
     let millis = |seconds: f64| (seconds * 1000.).round() as u64;
-    json!({
-        "phase": phase,
-        "frame": frame,
-        "position": millis(status.position),
-        "duration": millis(status.duration),
-        "revision": status.seek_revision,
-        "size": status.display_size,
-        "seekable": status.seekable,
-        "decoder": decoder,
-        "decoderKind": decoder_kind,
-        "videoCodec": video.and_then(|v| v.codec.as_ref()),
-        "range": range,
-        "sourceFps": video.and_then(|v| v.source_fps),
-        "primaries": video.and_then(|v| v.color.primaries.as_ref()),
-        "bitDepth": video.and_then(|v| v.color.bit_depth),
-        "audioCodec": audio.and_then(|a| a.codec.as_ref()),
-        "channels": audio.and_then(|a| a.channel_count),
-        "sampleRate": audio.and_then(|a| a.sample_rate),
-        "videoBitrate": stats.video_bitrate,
-        "audioBitrate": stats.audio_bitrate,
-        "bufferMs": stats.buffer_seconds.map(millis),
-        "bufferEnd": stats.buffer_end_seconds.map(millis),
-        "droppedFrames": stats.decoder_dropped_frames.unwrap_or(0) + stats.output_dropped_frames.unwrap_or(0)
-    }).to_string()
+    Snapshot {
+        phase,
+        frame,
+        position: millis(status.position),
+        duration: millis(status.duration),
+        revision: status.seek_revision,
+        size: status.display_size,
+        seekable: status.seekable,
+        metadata: Metadata {
+            decoder,
+            decoder_kind,
+            video_codec: video.and_then(|v| v.codec.as_deref()),
+            range,
+            source_fps: video.and_then(|v| v.source_fps),
+            primaries: video.and_then(|v| v.color.primaries.as_deref()),
+            bit_depth: video.and_then(|v| v.color.bit_depth),
+            audio_codec: audio.and_then(|a| a.codec.as_deref()),
+            channels: audio.and_then(|a| a.channel_count),
+            sample_rate: audio.and_then(|a| a.sample_rate),
+        },
+        video_bitrate: stats.video_bitrate,
+        audio_bitrate: stats.audio_bitrate,
+        buffer_ms: stats.buffer_seconds.map(millis),
+        buffer_end: stats.buffer_end_seconds.map(millis),
+        dropped_frames: stats
+            .decoder_dropped_frames
+            .unwrap_or(0)
+            .saturating_add(stats.output_dropped_frames.unwrap_or(0)),
+    }
 }
 
-fn poll(id: i64) -> Option<String> {
+struct Update {
+    status: Status,
+    frame: bool,
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+    metadata_changed: bool,
+}
+
+fn poll(id: i64) -> Option<Update> {
+    let mut players = PLAYERS.lock().unwrap_or_else(|e| e.into_inner());
+    let player = players.get_mut(&id)?;
     let update = {
-        let mut players = PLAYERS.lock().unwrap_or_else(|e| e.into_inner());
-        let player = players.get_mut(&id)?;
         let mut cx = Context::from_waker(Waker::noop());
         let mut next = pin!(player.updates.next());
         match next.as_mut().poll(&mut cx) {
@@ -558,12 +609,19 @@ fn poll(id: i64) -> Option<String> {
         }
     };
 
-    Some(snapshot(update.status?, update.frame.is_some()))
+    let status = update.status?;
+    Some(Update {
+        #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+        metadata_changed: player.metadata.update(&status),
+        status,
+        frame: update.frame.is_some(),
+    })
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn request() -> Result<Request, serde_json::Error> {
         serde_json::from_value(json!({
@@ -724,7 +782,7 @@ mod tests {
             })),
             ..Default::default()
         };
-        let hw: serde_json::Value = serde_json::from_str(&snapshot(hw_status, true)).unwrap();
+        let hw: serde_json::Value = serde_json::to_value(snapshot(&hw_status, true)).unwrap();
         assert_eq!(hw["decoder"], "mediacodec");
         assert_eq!(hw["decoderKind"], "hardware");
 
@@ -739,7 +797,7 @@ mod tests {
             })),
             ..Default::default()
         };
-        let sw: serde_json::Value = serde_json::from_str(&snapshot(sw_status, true)).unwrap();
+        let sw: serde_json::Value = serde_json::to_value(snapshot(&sw_status, true)).unwrap();
         assert_eq!(sw["decoder"], "hevc");
         assert_eq!(sw["decoderKind"], "software");
     }

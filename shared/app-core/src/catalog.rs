@@ -4,6 +4,7 @@ use crate::{
     video::{Staff, VideoStats, VideoTarget},
 };
 use http::HeaderValue;
+use media_core::playlist::EndBehavior;
 use std::{
     fmt,
     sync::Arc,
@@ -61,6 +62,32 @@ pub struct Episode {
 }
 
 impl Episode {
+    pub fn is_whole_video(&self) -> bool {
+        self.link.part.is_none() && self.cid.is_none()
+    }
+
+    pub fn next_part(
+        &self,
+        video: &VideoDetail,
+        current: NonZeroU32,
+        behavior: EndBehavior,
+        queue_len: usize,
+    ) -> Option<NonZeroU32> {
+        if !self.is_whole_video()
+            || matches!(behavior, EndBehavior::Stop | EndBehavior::RepeatCurrent)
+            || video.interactive
+            || video.parts.len() < 2
+            || !video.matches_id(&self.link.id)
+        {
+            return None;
+        }
+        let index = video.parts.iter().position(|part| part.number == current)?;
+        let next = video.parts.get(index + 1).or_else(|| {
+            (behavior == EndBehavior::RepeatList && queue_len == 1).then(|| &video.parts[0])
+        })?;
+        (next.number != current).then_some(next.number)
+    }
+
     pub fn playback_link(&self, from_beginning: bool) -> VideoLink {
         let mut link = self.link.clone();
         if from_beginning {

@@ -5,8 +5,7 @@ use nsh_core::Checked;
 use std::time::Duration;
 
 #[test]
-fn tv_watch_later_auto_remove_settings_and_bar_toggle_work_and_stay_tv_only() -> Result<(), String>
-{
+fn watch_later_auto_remove_settings_require_tv_and_secure_storage() -> Result<(), String> {
     let private = tempfile::tempdir().map_err(|_| "tempdir")?;
     let root = private.path();
 
@@ -64,42 +63,6 @@ fn tv_watch_later_auto_remove_settings_and_bar_toggle_work_and_stay_tv_only() ->
         ui.wait_for("id:side-rail")?;
     }
 
-    {
-        let mut tv_ui = guest_in(root, true, false, false, true, None)?;
-        tv_ui.wait_for("id:rail-account")?;
-        tv_ui.press("id:rail-account")?;
-        tv_ui.wait_for("id:mine-history")?;
-        tv_ui.press("id:mine-history")?;
-        tv_ui.wait_for("id:library-section-1")?;
-        tv_ui.press("id:library-section-1")?;
-
-        let toggle = "id:watch-later-auto-remove";
-        tv_ui.wait_for(toggle)?;
-        assert!(!tv_ui.screen().accessibility_state(toggle)?.selected);
-
-        key(&mut tv_ui, "up")?;
-        for _ in 0..5 {
-            key(&mut tv_ui, "right")?;
-        }
-        key(&mut tv_ui, "ok")?;
-        tv_ui.wait_for("text:已开启播完自动移出")?;
-        assert!(
-            Preferences::load()
-                .map_err(|_| "load tv bar enabled")?
-                .watch_later_auto_remove
-        );
-        assert!(tv_ui.screen().accessibility_state(toggle)?.selected);
-
-        key(&mut tv_ui, "ok")?;
-        tv_ui.wait_for("text:已关闭播完自动移出")?;
-        assert!(
-            !Preferences::load()
-                .map_err(|_| "load tv bar disabled")?
-                .watch_later_auto_remove
-        );
-        assert!(!tv_ui.screen().accessibility_state(toggle)?.selected);
-    }
-
     for (tv, secure, width) in [
         (false, true, Some(412)),
         (false, true, Some(800)),
@@ -130,10 +93,8 @@ fn tv_watch_later_auto_remove_settings_and_bar_toggle_work_and_stay_tv_only() ->
         let mut tablet_ui = guest_in(root, false, false, false, true, Some(800))?;
         tablet_ui.wait_for("id:rail-account")?;
         tablet_ui.press("id:rail-account")?;
-        tablet_ui.wait_for("id:mine-history")?;
-        tablet_ui.press("id:mine-history")?;
-        tablet_ui.wait_for("id:library-section-1")?;
-        tablet_ui.press("id:library-section-1")?;
+        tablet_ui.wait_for("id:mine-later")?;
+        tablet_ui.press("id:mine-later")?;
         tablet_ui.wait_for("id:watch-later-0")?;
         assert!(tablet_ui.screen().id("id:watch-later-auto-remove").is_err());
     }

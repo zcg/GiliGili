@@ -1842,7 +1842,7 @@ impl DetailView {
                                     if folder.is_full() {
                                         "已满".into()
                                     } else {
-                                        ui::reaction_count(folder.media_count)
+                                        ui::abbreviated_count(folder.media_count)
                                     },
                                 ))),
                         ),

@@ -6,10 +6,18 @@ import android.net.Uri;
 import android.os.SystemClock;
 import android.view.View;
 import androidx.media3.common.util.UnstableApi;
+import java.io.File;
+import java.io.InputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
 @UnstableApi
@@ -17,6 +25,7 @@ final class MpvTest {
     private final Instrumentation runner;
     private final Activity host;
     private volatile Map<String, Object> state = Map.of();
+    private volatile Map<String, Object> statistics = Map.of();
     private VideoSurface video;
 
     MpvTest(Instrumentation runner, Activity host) {
@@ -55,8 +64,59 @@ final class MpvTest {
             throw new AssertionError("audio delay bounds");
     }
 
+    private void systemCertificates() throws Exception {
+        Path pem = new File(MpvPlayer.installCertificates(host)).toPath();
+        String content = new String(Files.readAllBytes(pem), StandardCharsets.US_ASCII);
+        int count = content.split("-----BEGIN CERTIFICATE-----", -1).length - 1;
+        if (count < 20) throw new AssertionError("too few exported system CAs: " + count);
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            server.setSoTimeout(7000);
+            int port = server.getLocalPort();
+            CompletableFuture<int[]> clientHello = CompletableFuture.supplyAsync(() -> {
+                try (Socket client = server.accept()) {
+                    client.setSoTimeout(7000);
+                    InputStream input = client.getInputStream();
+                    return new int[]{input.read(), input.read()};
+                } catch (Exception failure) {
+                    throw new RuntimeException(failure);
+                }
+            });
+            runner.runOnMainSync(() -> {
+                video = new VideoSurface(host, (name, data) -> {
+                    if ("status".equals(name)) state = data;
+                });
+                host.setContentView(video.view());
+                video.onHostResume();
+                video.setProp("source", Map.of("id", 99, "playing", true, "muted", true,
+                        "audioOnly", true,
+                        "audio", List.of("https://127.0.0.1:" + port + "/probe.m4a")));
+            });
+            try {
+                int[] header;
+                try {
+                    header = clientHello.get(8, TimeUnit.SECONDS);
+                } catch (Exception failure) {
+                    throw new AssertionError("tls probe failed: " + failure.getCause(), failure);
+                }
+                if (header[0] != 0x16 || header[1] != 0x03) {
+                    throw new AssertionError("mpv TLS handshake did not start after CA load: "
+                            + header[0] + "," + header[1]);
+                }
+            } finally {
+                runner.runOnMainSync(() -> {
+                    if (video != null) {
+                        video.destroy();
+                        video = null;
+                    }
+                    host.setContentView(new View(host));
+                });
+            }
+        }
+    }
+
     void run() throws Exception {
         outputOptions();
+        systemCertificates();
         var root = host.getFilesDir().toPath().resolve("giligili");
         Files.createDirectories(root);
         var directory = Files.createTempDirectory(root, "mpv-");
@@ -70,6 +130,7 @@ final class MpvTest {
             runner.runOnMainSync(() -> {
                 video = new VideoSurface(host, (name, data) -> {
                     if ("status".equals(name)) state = data;
+                    if ("statistics".equals(name)) statistics = data;
                 });
                 host.setContentView(video.view());
                 video.onHostResume();
@@ -82,12 +143,21 @@ final class MpvTest {
             await("split", () -> yes("playing") && yes("firstFrame") && position() > 300
                     && !state.get("audioDecoder").equals(""));
             runner.runOnMainSync(() -> {
+                video.command("statistics", 1L);
+                video.command("volume", 0);
+                video.command("mute", false);
+                video.command("mute", true);
+                video.command("volume", 1);
                 video.setProp("audioDelayMs", 200);
                 video.command("audioDelayMs", 0);
                 video.command("pause", null);
                 video.command("seek", 2000);
                 video.command("seek", 5500);
             });
+            if (!"mpv".equals(statistics.get("engine")) || !statistics.containsKey("videoCodec")
+                    || !statistics.containsKey("audioCodec") || !statistics.containsKey("width")) {
+                throw new AssertionError("missing split track metadata");
+            }
             await("paused seek", () -> !yes("playing") && "ready".equals(state.get("phase"))
                     && Math.abs(position() - 5500) < 200);
             runner.runOnMainSync(() -> { video.command("rate", 1.5); video.command("play", null); });
@@ -104,6 +174,15 @@ final class MpvTest {
             });
             await("backward segment seek", () -> "ready".equals(state.get("phase"))
                     && !yes("playing") && Math.abs(position() - 1000) < 200);
+            runner.runOnMainSync(() -> {
+                video.command("seek", 8000);
+                video.command("play", null);
+            });
+            await("segment end", () -> "ended".equals(state.get("phase")));
+            runner.runOnMainSync(() -> video.setProp("source", Map.of("id", 102, "playing", true,
+                    "muted", true, "hardwareDecode", "software", "superResolution", "anime4k_s",
+                    "video", List.of(uri(picture)), "audio", List.of(uri(audio)))));
+            await("software gpu-next shader", () -> yes("playing") && yes("firstFrame") && position() > 300);
         } finally {
             runner.runOnMainSync(() -> {
                 if (video != null) video.destroy();

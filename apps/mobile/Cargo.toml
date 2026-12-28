@@ -12,6 +12,8 @@ publish = false
 [workspace.lints.clippy]
 expect_used = "deny"
 panic = "deny"
+todo = "deny"
+unimplemented = "deny"
 unwrap_used = "deny"
 
 [workspace.dependencies]
@@ -45,6 +47,52 @@ nsh-core = { path = "../../outputs/mobile/build/sources/nsh-runtime/crates/nsh-c
 debug = 0
 
 [profile.release]
+opt-level = "z"
 lto = "thin"
 strip = "symbols"
 codegen-units = 8
+
+[profile.release.package.danmaku-core]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.image-webp]
+opt-level = 3
+
+[profile.release.package.media-core]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.native-overlay]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.read-fonts]
+opt-level = 3
+
+[profile.release.package.regex-automata]
+opt-level = 3
+
+[profile.release.package.resvg]
+opt-level = 3
+
+[profile.release.package.skrifa]
+opt-level = 3
+
+[profile.release.package.taffy]
+opt-level = 3
+
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.zune-jpeg]
+opt-level = 3

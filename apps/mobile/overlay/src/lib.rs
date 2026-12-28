@@ -1,7 +1,4 @@
-//! One synchronous call per measured window or mask update. Motion follows
-//! a short segment from the shared player clock between media observations.
-//! The app links this into its existing native library. The isolated Android
-//! benchmark links the same routines without loading NSH or application state.
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 use danmaku_core::motion::{Mode, Planner, Viewport};
 
 pub mod advanced;
@@ -25,13 +22,21 @@ fn motion(elapsed_ms: f64, position_ms: i64, rate: f32, active: bool, state: &mu
         return -1;
     }
     let previous = if active {
-        let speed_up_at = state[5].is_finite().then_some(state[5] / 1000.);
+        let [
+            anchor_ms,
+            velocity,
+            limit_ms,
+            progress_ms,
+            prev_rate,
+            speed_up_raw,
+        ] = *state;
+        let speed_up_at = speed_up_raw.is_finite().then_some(speed_up_raw / 1000.);
         let Some(prev) = Motion::from_raw(
-            state[3] / 1000.,
-            state[4],
-            state[0] / 1000.,
-            state[1],
-            state[2] / 1000.,
+            progress_ms / 1000.,
+            prev_rate,
+            anchor_ms / 1000.,
+            velocity,
+            limit_ms / 1000.,
             speed_up_at,
         ) else {
             return -1;
@@ -77,10 +82,16 @@ pub extern "system" fn Java_io_github_giligili_VideoOverlay_nextMotion(
     if env.get_array_length(&data).ok() != Some(6)
         || env.get_double_array_region(&data, 0, &mut state).is_err()
     {
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
         return -1;
     }
     let status = motion(elapsed_ms, position_ms, rate, active != 0, &mut state);
     if status > 0 && env.set_double_array_region(&data, 0, &state).is_err() {
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
         return -1;
     }
     status
@@ -110,34 +121,51 @@ pub fn plan(values: &mut [f64]) -> bool {
     if matches!(values.first(), Some(&v) if v == advanced::VERSION) {
         return advanced::plan(values);
     }
-    if !placement_size(values.len()) || values[0] != 1. {
+    if !placement_size(values.len()) {
+        return false;
+    }
+    let Some((header, rows)) = values.split_first_chunk_mut::<HEADER>() else {
+        return false;
+    };
+    let [
+        version,
+        width,
+        height,
+        step,
+        scroll_ms,
+        fixed_ms,
+        fixed_speed,
+        massive,
+    ] = *header;
+    if version != 1. {
         return false;
     }
     let Some(mut planner) = Planner::new(Viewport {
-        width: values[1],
-        height: values[2],
-        step: values[3],
-        scroll_ms: values[4],
-        fixed_ms: values[5],
-        fixed_speed: values[6] == 1.,
-        massive: values[7] == 1.,
+        width,
+        height,
+        step,
+        scroll_ms,
+        fixed_ms,
+        fixed_speed: fixed_speed == 1.,
+        massive: massive == 1.,
     }) else {
         return false;
     };
-    for row in values[HEADER..].as_chunks_mut::<STRIDE>().0 {
-        let mode = match row[2] {
+    for row in rows.as_chunks_mut::<STRIDE>().0 {
+        let [time_ms, row_width, mode_raw, own_raw] = *row;
+        let mode = match mode_raw {
             0. => Mode::Scroll,
             1. => Mode::Reverse,
             2. => Mode::Top,
             3. => Mode::Bottom,
             _ => return false,
         };
-        if !(0. ..=9_000_000_000_000.).contains(&row[0]) {
+        if !(0. ..=9_000_000_000_000.).contains(&time_ms) {
             return false;
         }
-        match planner.place(row[0] as u64, mode, row[1], row[3] == 1.) {
-            Some(p) => row.copy_from_slice(&[p.left, p.y, p.velocity, p.duration_ms as f64]),
-            None => row.copy_from_slice(&[0., -1., 0., 0.]),
+        match planner.place(time_ms as u64, mode, row_width, own_raw == 1.) {
+            Some(p) => *row = [p.left, p.y, p.velocity, p.duration_ms as f64],
+            None => *row = [0., -1., 0., 0.],
         }
     }
     true
@@ -151,16 +179,25 @@ pub extern "system" fn Java_io_github_giligili_VideoOverlay_layoutBatch(
     data: jni::objects::JDoubleArray<'_>,
 ) -> jni::sys::jboolean {
     let Ok(n) = env.get_array_length(&data) else {
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
         return 0;
     };
-    if !valid_size(n as usize) {
+    let Ok(len) = usize::try_from(n) else {
+        return 0;
+    };
+    if !valid_size(len) {
         return 0;
     }
-    // Do not pin the Java heap or enter a JNI critical section during planning.
-    let mut copy = vec![0.; n as usize];
-    (env.get_double_array_region(&data, 0, &mut copy).is_ok()
+    let mut copy = vec![0.; len];
+    let ok = env.get_double_array_region(&data, 0, &mut copy).is_ok()
         && plan(&mut copy)
-        && env.set_double_array_region(&data, 0, &copy).is_ok()) as u8
+        && env.set_double_array_region(&data, 0, &copy).is_ok();
+    if !ok && env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    u8::from(ok)
 }
 
 /// # Safety

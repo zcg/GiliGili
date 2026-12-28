@@ -15,6 +15,7 @@ mod phone_tests;
 mod queue;
 mod reviews;
 mod strip;
+mod theater_sidebar;
 mod timeline;
 mod workflow;
 
@@ -38,6 +39,7 @@ use kit::{
 use navigation::{Bookmark, GridLink};
 pub(super) use navigation::{DetailRoute, LaunchMode, Navigation, ReturnPath};
 use player::{FullscreenDrawerTab, Player};
+pub(super) use strip::AudioPreview;
 use tokens::{ControlScale, TypeScale};
 
 const PART_HEIGHT: f32 = 40.;
@@ -96,8 +98,7 @@ struct Details {
     drawer_strip: ScrollableTabs,
     tab: Signal<Tab>,
     split: split::Panes,
-    theater_sidebar: Memo<bool>,
-    inspector_open: Signal<bool>,
+    theater: theater_sidebar::TheaterSidebar,
     lower: bool,
     before_notes: Stored<Tab>,
     about_expanded: Signal<bool>,
@@ -169,7 +170,7 @@ pub(super) fn page(
             }
             Some(navigation::Previous::Video(resume)) => {
                 let resume = *resume;
-                return crate::kit::transition::page(shell.ui_ctx)
+                return crate::kit::transition::navigate(shell.ui_ctx, true)
                     .absolute()
                     .inset_0()
                     .bg(tokens::BG)
@@ -271,8 +272,12 @@ pub(super) fn page(
                 }
             },
             move |result| {
-                if result.is_err() && nav.audio.get_untracked().is_some() {
-                    nav.audio.set(Some(strip::Strip::Failed));
+                if result.is_err()
+                    && let Some(strip) = nav.audio.get_untracked()
+                {
+                    nav.audio.set(Some(strip::Strip::Failed {
+                        preview: strip.preview().cloned(),
+                    }));
                 }
                 loading.set(Some(result.map(Arc::new).map_err(|e| describe(&e))));
             },
@@ -391,12 +396,6 @@ pub(super) fn page(
 }
 
 impl Details {
-    pub(super) fn toggle_theater_sidebar(self) {
-        let next = !self.inspector_open.get_untracked();
-        self.inspector_open.set(next);
-        self.shell.sidebars.commit_theater_sidebar(self.shell, next);
-    }
-
     fn toggle_player_sidebar(self) -> bool {
         if !self.shell.policy_untracked().is_tablet() {
             return false;
@@ -411,7 +410,7 @@ impl Details {
             }
             return true;
         }
-        if self.player.is_theater_untracked() && untracked(|| self.split_available()) {
+        if untracked(|| self.theater_active()) {
             self.toggle_theater_sidebar();
             return true;
         }
@@ -486,12 +485,30 @@ impl Details {
                         self.open_author();
                         true
                     }
-                    Shortcut::Theater if self.shell.policy_untracked().is_tablet() => {
+                    Shortcut::Theater if self.theater_available_untracked() => {
                         self.toggle_theater();
                         true
                     }
                     Shortcut::PlayerSidebar => self.toggle_player_sidebar(),
                     Shortcut::VideoDetails => {
+                        if untracked(|| self.theater_active()) {
+                            let opening = !self.theater.is_open_untracked();
+                            let showing_intro = self.theater.state.with_untracked(|s| {
+                                s.visible(ui_model::player_sidebar::Pane::Tab(
+                                    ui_model::player_sidebar::PlayerSidebarTab::Intro,
+                                ))
+                            });
+                            if !showing_intro {
+                                self.open_theater_intro();
+                                if opening {
+                                    self.shell.sidebars.commit_theater_sidebar(self.shell, true);
+                                }
+                                self.about_expanded.set(true);
+                            } else {
+                                self.about_expanded.update(|open| *open = !*open);
+                            }
+                            return true;
+                        }
                         self.player.set_theater(false);
                         if self.inline.get_untracked().two_pane && self.data.get().local().is_none()
                         {
@@ -587,7 +604,9 @@ impl Details {
         };
         let phone = workspace.phone();
         let links = rich::Links::new(shell, data.get().is_upload(), move || {
-            player.key("pause");
+            if try_os() != Some(nsh_core::platform::Os::Android) {
+                player.key("pause");
+            }
         });
         let comments_enabled = phone.is_some()
             || shell
@@ -628,19 +647,7 @@ impl Details {
             }
             let mut layout = Layout::read(policy, false, player.inline_aspect());
             if tablet_upload {
-                if layout.two_pane && player.is_theater() {
-                    let pad = policy.overscan_padding();
-                    let width = layout.panel().2;
-                    layout.x = pad.left;
-                    layout.y = pad.top + policy.top_bar_height() + 1.;
-                    layout.w = policy.viewport.width.0 - pad.horizontal();
-                    layout.h = (policy.viewport.height.0 - layout.y - pad.bottom).max(1.);
-                    layout.player_w = (layout.w - width).max(1.);
-                    layout.player_h = layout.h;
-                    layout.summary_h = 0.;
-                } else {
-                    layout = layout.tablet_upload();
-                }
+                layout = layout.tablet_upload();
             }
             if ime && layout.two_pane {
                 layout.h = (layout.h - (keyboard_height().0 - policy.safe_area.bottom)).max(1.);
@@ -667,44 +674,41 @@ impl Details {
         if resume.is_none()
             && shell.policy_untracked().is_tablet()
             && !player.is_fullscreen_untracked()
-            && inline.get_untracked().two_pane
+            && !player.audio_only()
             && shell.sidebars.playback_layouts(shell).is_theater(surface)
         {
             player.set_theater(true);
         }
-        let inspector_open =
-            signal(player.is_theater_untracked() && shell.sidebars.theater_sidebar_open(shell));
+        let resumed_theater = resume
+            .as_ref()
+            .and_then(|r| r.theater_sidebar.clone())
+            .or_else(|| nav.take_theater_continuation());
+        let theater = theater_sidebar::TheaterSidebar::new(
+            shell.sidebars.theater_sidebar_tab(shell),
+            resumed_theater,
+        );
         let last_theater = stored(player.is_theater_untracked());
         effect(move || {
-            let theater = player.is_theater();
-            if last_theater.replace(theater) == theater {
+            let is_theater = player.is_theater();
+            if last_theater.replace(is_theater) == is_theater {
                 return;
             }
-            if theater {
-                inspector_open.set(shell.sidebars.theater_sidebar_open(shell));
+            if is_theater {
+                theater.state.update(|s| s.request_theater_restore());
             } else {
-                inspector_open.set(false);
+                theater.state.update(|s| {
+                    s.close();
+                    s.request_theater_restore();
+                });
             }
-            if shell.policy_untracked().is_tablet() && inline.get_untracked().two_pane {
-                shell.sidebars.commit_theater(shell, surface, theater);
+            if shell.policy_untracked().is_tablet() {
+                shell.sidebars.commit_theater(shell, surface, is_theater);
             }
         });
         effect(move || {
-            if !inline.get().two_pane && player.is_theater_untracked() {
+            if player.audio_only() && player.is_theater_untracked() {
                 player.set_theater(false);
-                inspector_open.set(false);
             }
-        });
-        let theater_sidebar = computed(move || {
-            tablet_upload
-                && inspector_open.get()
-                && inline.get().two_pane
-                && player.is_theater()
-                && !player.is_fullscreen()
-                && !shell.in_pip.get()
-                && !player.showing_story()
-                && !player.reading()
-                && player.drawer_tab().is_none()
         });
         let layout = computed(move || {
             let policy = shell.policy();
@@ -713,15 +717,33 @@ impl Details {
             } else {
                 inline.get()
             };
-            if player.is_theater() && !player.is_fullscreen() && !shell.in_pip.get() {
-                if theater_sidebar.get() {
-                    return inline.get();
-                }
+            if policy.is_tablet()
+                && player.is_theater()
+                && !player.is_fullscreen()
+                && !shell.in_pip.get()
+            {
                 let pad = policy.overscan_padding();
+                let viewport_w = (policy.viewport.width.0 - pad.horizontal()).max(1.);
+                let open = theater.is_open()
+                    && !player.showing_story()
+                    && player.drawer_tab().is_none()
+                    && !player.audio_only();
+                let geometry = ui_model::player_sidebar::ExpandedSidebar::new(
+                    viewport_w,
+                    policy.sidebars.fullscreen,
+                    if open { 1. } else { 0. },
+                    true,
+                );
                 layout.x = pad.left;
                 layout.y = pad.top + policy.top_bar_height() + 1.;
-                layout.player_w = (layout.w - pad.horizontal()).max(1.);
-                layout.player_h = (layout.h - layout.y - pad.bottom).max(1.);
+                layout.w = viewport_w;
+                layout.h = (policy.viewport.height.0 - layout.y - pad.bottom).max(1.);
+                layout.player_w = ui_model::player_sidebar::ExpandedSidebar::stage_width(
+                    viewport_w,
+                    Some(geometry),
+                );
+                layout.player_h = layout.h;
+                layout.summary_h = 0.;
             }
             if player.showing_story() {
                 layout.story(policy.is_tv())
@@ -818,8 +840,7 @@ impl Details {
             tab_strip: ScrollableTabs::new().leading(shell.policy_untracked().is_tablet()),
             drawer_strip: ScrollableTabs::new(),
             tab: split.top,
-            theater_sidebar,
-            inspector_open,
+            theater,
             split,
             lower: false,
             before_notes: stored(initial_tab),
@@ -848,6 +869,22 @@ impl Details {
             discussion,
             links,
         };
+        if shell.policy_untracked().is_tablet() {
+            player
+                .theater_toggle
+                .replace(Some(std::rc::Rc::new(move || this.toggle_theater())));
+            player
+                .sidebar_toggle
+                .replace(Some(std::rc::Rc::new(move || {
+                    this.toggle_theater_sidebar()
+                })));
+            player
+                .open_subtitles
+                .replace(Some(std::rc::Rc::new(move || {
+                    this.open_theater_subtitles()
+                })));
+            this.observe_theater_sidebar();
+        }
         if let Some(panel) = workspace.actions() {
             panel.bind(this);
             if shell.family == UiFamily::Phone || shell.policy_untracked().is_tablet() {
@@ -899,8 +936,12 @@ impl Details {
         }
         this.bind_departure();
         if nav.audio.get_untracked().is_some() {
-            nav.audio
-                .set(Some(strip::Strip::Ready(std::rc::Rc::new(this))));
+            if this.player.can_browse_audio() {
+                nav.audio
+                    .set(Some(strip::Strip::Ready(std::rc::Rc::new(this))));
+            } else {
+                nav.audio.set(None);
+            }
         }
         effect(move || {
             if this.focus.get() == Focus::Player {
@@ -1244,6 +1285,13 @@ impl Details {
             && !self.player.fills_window()
         {
             self.toggle_notes();
+            return;
+        }
+        if self.about_expanded.get_untracked() && untracked(|| self.theater_sidebar_visible()) {
+            self.about_expanded.set(false);
+            return;
+        }
+        if untracked(|| self.theater_sidebar_visible()) && self.close_theater_sidebar() {
             return;
         }
         if self.about_expanded.get_untracked()
@@ -2085,7 +2133,7 @@ impl Details {
             })
         };
         let strip = if untracked(|| self.tablet_upload()) {
-            self.tab_strip.on_tab_touch(move |i, e| {
+            self.tab_strip.tinted().on_tab_touch(move |i, e| {
                 if let Some(&(index, _)) = indices.get_untracked().get(i) {
                     self.drag_tab(index, e)
                 }
@@ -2200,6 +2248,20 @@ impl Details {
         })
         .flex_1()
         .min_h_0()
+        .map(crate::kit::transition::changes(
+            self.shell.ui_ctx,
+            move || self.tab.get(),
+            move |old, new| {
+                let tabs = self.tabs.get_untracked();
+                let index = |tab| tabs.iter().position(|t| *t == tab);
+                match (index(*old), index(*new)) {
+                    (Some(a), Some(b)) => crate::kit::transition::ordered(&a, &b),
+                    (Some(_), None) => 16.,
+                    (None, Some(_)) => -12.,
+                    _ => 0.,
+                }
+            },
+        ))
         .child(dynamic(move || render(self.tab.get())))
     }
 
@@ -2354,13 +2416,14 @@ impl Details {
     }
 
     fn inspector_hidden(self) -> bool {
-        self.player.fills_window() && !self.theater_sidebar.get()
+        self.player.fills_window()
     }
 
     fn inspector(self, tabs: View, body: View, replies: impl IntoElement) -> View {
         let g = self.inline;
         view()
             .accessibility_elements_hidden(move || self.inspector_hidden())
+            .style_when(move || self.inspector_hidden(), |s| s.invisible())
             .absolute()
             .bg(tokens::BG)
             .flex_col()
@@ -2784,7 +2847,16 @@ impl Details {
         if !drawer && self.workspace.actions().is_some() {
             let row = VideoRow {
                 cover,
-                width: computed(move || if ctx.get().is_tv() { 115. } else { 96. }),
+                width: computed(move || {
+                    if ctx.get().is_tv() {
+                        115.
+                    } else if self.split_available() {
+                        ((self.inline.get().panel().2 - ctx.get().detail_gap()) * 0.28)
+                            .clamp(78., 116.)
+                    } else {
+                        96.
+                    }
+                }),
             };
             return row.sidebar(index, focused, open, move || {
                 self.shell.note_touch_input();

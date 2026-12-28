@@ -1,9 +1,20 @@
 use super::*;
 
 #[derive(Clone)]
+pub(crate) struct AudioPreview {
+    pub title: String,
+    pub cover: Option<String>,
+}
+
+#[derive(Clone)]
 pub(super) enum Strip {
-    Loading,
-    Failed,
+    Loading {
+        switching: bool,
+        preview: Option<AudioPreview>,
+    },
+    Failed {
+        preview: Option<AudioPreview>,
+    },
     Ready(std::rc::Rc<Details>),
 }
 
@@ -14,6 +25,32 @@ impl Strip {
             _ => None,
         }
     }
+
+    pub(super) fn preview(&self) -> Option<&AudioPreview> {
+        match self {
+            Self::Loading { preview, .. } | Self::Failed { preview } => preview.as_ref(),
+            Self::Ready(_) => None,
+        }
+    }
+}
+
+fn poster(src: Option<ImageSrc>) -> View {
+    view()
+        .w(px(60.))
+        .h(px(36.))
+        .rounded(px(tokens::radius::SM))
+        .overflow_hidden()
+        .items_center()
+        .justify_center()
+        .bg(ACTIVE)
+        .child(icon(SOUND, 18., || ACCENT.rgba()))
+        .child(src.map(|src| {
+            image(src)
+                .absolute()
+                .inset_0()
+                .size_full()
+                .object_fit(nsh_core::ResizeMode::Cover)
+        }))
 }
 
 impl Navigation {
@@ -39,6 +76,7 @@ impl Navigation {
             let strip = self.audio.get()?;
             let ctx = shell.ui_ctx;
             let player = strip.details().map(|d| d.player);
+            let preview_title = strip.preview().map(|p| p.title.clone());
             let resume = view()
                 .flex_1()
                 .min_w_0()
@@ -49,10 +87,10 @@ impl Navigation {
                 .role(AccessibilityRole::Button)
                 .test_id("audio-strip-resume")
                 .label(move || {
-                    player.map_or_else(
-                        || "返回播放器".to_owned(),
-                        |p| format!("返回播放器 · {}", p.display_title()),
-                    )
+                    player
+                        .map(|p| format!("返回播放器 · {}", p.display_title()))
+                        .or_else(|| preview_title.as_ref().map(|t| format!("返回播放器 · {t}")))
+                        .unwrap_or_else(|| "返回播放器".to_owned())
                 })
                 .on_press(move || {
                     shell.note_touch_input();
@@ -62,43 +100,41 @@ impl Navigation {
             let resume = match player {
                 Some(player) => {
                     let time = computed(move || player.audio_time());
-                    resume
-                        .child(
-                            view()
-                                .w(px(60.))
-                                .h(px(36.))
-                                .rounded(px(tokens::radius::SM))
-                                .overflow_hidden()
-                                .items_center()
-                                .justify_center()
-                                .bg(ACTIVE)
-                                .child(icon(SOUND, 18., || ACCENT.rgba()))
-                                .child(player.audio_poster(160).map(|src| {
-                                    image(src)
-                                        .absolute()
-                                        .inset_0()
-                                        .size_full()
-                                        .object_fit(nsh_core::ResizeMode::Cover)
-                                })),
-                        )
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(2.))
-                                .child(label(move || player.display_title(), 14., PRIMARY))
-                                .child(label(move || time.get(), 12., MUTED)),
-                        )
+                    resume.child(poster(player.audio_poster(160))).child(
+                        view()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(label(move || player.display_title(), 14., PRIMARY))
+                            .child(label(move || time.get(), 12., MUTED)),
+                    )
                 }
-                None => resume.child(label(
-                    if matches!(strip, Strip::Failed) {
-                        "加载失败，点此查看"
+                None => {
+                    let status = match &strip {
+                        Strip::Failed { .. } => "加载失败，点此查看",
+                        Strip::Loading {
+                            switching: true, ..
+                        } => "正在切集…",
+                        Strip::Loading {
+                            switching: false, ..
+                        } => "正在加载音频…",
+                        Strip::Ready(_) => "",
+                    };
+                    if let Some(preview) = strip.preview().cloned() {
+                        resume
+                            .child(poster(preview.cover.map(ImageSrc::from)))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(2.))
+                                    .child(label(preview.title, 14., PRIMARY))
+                                    .child(label(status, 12., MUTED)),
+                            )
                     } else {
-                        "正在切集…"
-                    },
-                    14.,
-                    PRIMARY,
-                )),
+                        resume.child(label(status, 14., PRIMARY))
+                    }
+                }
             };
             Some(
                 view()

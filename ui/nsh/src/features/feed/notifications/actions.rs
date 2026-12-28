@@ -21,6 +21,29 @@ pub(super) struct ReportTarget {
     pub(super) message: Option<Message>,
 }
 
+fn command_choice(command: &Command) -> Choice {
+    use crate::theme::icons::*;
+    let icon = match command {
+        Command::Read(_) => DONE,
+        Command::Pin(_, true) => MOVE_UP,
+        Command::Pin(_, false) => MOVE_DOWN,
+        Command::Mute(_, true) => MUTE,
+        Command::Mute(_, false) => BELL,
+        Command::Remove(_) | Command::Local(..) | Command::DeleteNotice(_) => ERASE,
+        Command::Recall(_) => UNDO,
+        Command::ReportMessage(_) | Command::ReportConversation(..) => FLAG,
+        Command::MuteLike(n) => {
+            if n.muted {
+                BELL
+            } else {
+                MUTE
+            }
+        }
+        Command::Link(_) => LINK,
+    };
+    Choice::new(command.label(), "", false).icon(icon)
+}
+
 impl Panel {
     pub(super) fn dismiss_menu(self) {
         self.menu.set(false);
@@ -36,10 +59,7 @@ impl Panel {
         self.detail_menu.replace(self.parent.is_some());
         self.picker.set(
             "消息操作",
-            commands
-                .iter()
-                .map(|c| Choice::new(c.label(), "", false))
-                .collect(),
+            commands.iter().map(command_choice).collect(),
             None,
         );
         self.commands.replace(commands);
@@ -63,8 +83,8 @@ impl Panel {
             self.picker.set(
                 format!("确定要{}吗？", command.label()),
                 vec![
-                    Choice::new("取消", "", false),
-                    Choice::new(command.label(), "", false),
+                    Choice::new("取消", "", false).icon(crate::theme::icons::CLOSE),
+                    command_choice(&command),
                 ],
                 Some(0),
             );

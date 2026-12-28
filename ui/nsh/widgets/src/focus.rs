@@ -13,9 +13,13 @@ pub fn reveal_focused(
     ctx: Memo<impl ControlContext>,
     focused: impl Fn() -> bool + 'static,
 ) -> ElementRef {
+    reveal_focused_inner((move || shows_focus(ctx.get(), focused())).into_reactive())
+}
+
+fn reveal_focused_inner(visible: Reactive<bool>) -> ElementRef {
     let target = element_ref();
     effect(move || {
-        if shows_focus(ctx.get(), focused()) {
+        if visible.get() {
             target.reveal(
                 RevealOptions::default()
                     .vertical(ScrollAlignment::Nearest)
@@ -35,19 +39,47 @@ pub fn focus_chrome(
     active: impl Fn() -> bool + Copy + 'static,
     radius: impl IntoReactive<f32>,
 ) -> View {
-    focus_ring_only(target, ctx, focused, radius)
-        .bg(move || {
+    focus_chrome_inner(
+        focus_ring_only(target, ctx, focused, radius),
+        (move || {
             let policy = ctx.get();
-            if shows_focus(policy, focused()) {
-                tokens::FOCUS_SURFACE.rgba()
-            } else if active() && policy.controls().layout != ControlLayout::Phone {
-                tokens::SELECTION.rgba()
-            } else if active() {
-                tokens::active_fill_rgba()
-            } else {
-                tokens::transparent()
-            }
+            focus_fill(policy.controls(), shows_focus(policy, focused()), active)
         })
+        .into_reactive(),
+    )
+}
+
+pub(crate) fn focus_fill(
+    style: tokens::ControlStyle,
+    ring: bool,
+    active: impl Fn() -> bool,
+) -> Rgba {
+    if ring {
+        tokens::FOCUS_SURFACE.rgba()
+    } else if active() && style.layout != ControlLayout::Phone {
+        tokens::SELECTION.rgba()
+    } else if active() {
+        tokens::active_fill_rgba()
+    } else {
+        tokens::transparent()
+    }
+}
+
+pub(crate) fn chrome(
+    base: View,
+    radius: Reactive<f32>,
+    width: Reactive<AbsoluteLength>,
+    ring: impl Fn() -> bool + 'static,
+    fill: impl Fn() -> Rgba + 'static,
+) -> View {
+    let color = move || ring_color(ring());
+    let base = focus_ring_inner(base, radius, width, color.into_reactive());
+    focus_chrome_inner(base, fill.into_reactive())
+}
+
+fn focus_chrome_inner(target: View, background: Reactive<AdaptiveColor>) -> View {
+    target
+        .bg(background)
         .hover(|s| s.bg(tokens::HOVER))
         .active(|s| s.opacity(0.76))
 }
@@ -59,8 +91,9 @@ pub fn focus_card_chrome(
     focused: impl Fn() -> bool + Copy + 'static,
     radius: impl IntoReactive<f32>,
 ) -> View {
-    focus_ring_only(target, ctx, focused, radius)
-        .bg(move || {
+    focus_card_chrome_inner(
+        focus_ring_only(target, ctx, focused, radius),
+        (move || {
             if shows_focus(ctx.get(), focused()) {
                 tokens::FOCUS_SURFACE.rgba()
             } else if ctx.get().controls().layout == ControlLayout::Phone {
@@ -69,6 +102,13 @@ pub fn focus_card_chrome(
                 tokens::transparent()
             }
         })
+        .into_reactive(),
+    )
+}
+
+fn focus_card_chrome_inner(target: View, background: Reactive<AdaptiveColor>) -> View {
+    target
+        .bg(background)
         .hover(|s| s.bg(tokens::RAISED))
         .active(|s| s.opacity(0.80))
 }
@@ -80,17 +120,33 @@ pub fn focus_ring_only(
     focused: impl Fn() -> bool + Copy + 'static,
     radius: impl IntoReactive<f32>,
 ) -> View {
-    let radius = radius.into_reactive();
+    let color = move || ring_color(shows_focus(ctx.get(), focused()));
+    focus_ring_inner(
+        target,
+        radius.into_reactive(),
+        (move || px(focus_border_width(ctx.get()))).into_reactive(),
+        color.into_reactive(),
+    )
+}
+
+fn ring_color(visible: bool) -> Rgba {
+    if visible {
+        tokens::FOCUS_RING.rgba()
+    } else {
+        tokens::transparent()
+    }
+}
+
+fn focus_ring_inner(
+    target: View,
+    radius: Reactive<f32>,
+    width: Reactive<AbsoluteLength>,
+    color: Reactive<AdaptiveColor>,
+) -> View {
     target
         .rounded(move || px(radius.get()))
-        .border(move || px(focus_border_width(ctx.get())))
-        .border_color(move || {
-            if shows_focus(ctx.get(), focused()) {
-                tokens::FOCUS_RING.rgba()
-            } else {
-                tokens::transparent()
-            }
-        })
+        .border(width)
+        .border_color(color)
 }
 
 pub fn navigation_button(
@@ -99,8 +155,9 @@ pub fn navigation_button(
     focused: impl Fn() -> bool + Copy + 'static,
     selected: impl Fn() -> bool + Copy + 'static,
 ) -> View {
-    focus_ring_only(base, ctx, focused, move || ctx.get().controls().radii.small)
-        .bg(move || {
+    navigation_button_inner(
+        focus_ring_only(base, ctx, focused, move || ctx.get().controls().radii.small),
+        (move || {
             if selected() {
                 tokens::SELECTION.rgba()
             } else if shows_focus(ctx.get(), focused()) {
@@ -109,14 +166,25 @@ pub fn navigation_button(
                 tokens::transparent()
             }
         })
-        .hover(|s| {
-            s.bg(move || {
-                if selected() {
-                    tokens::SELECTION.rgba()
-                } else {
-                    tokens::HOVER.rgba()
-                }
-            })
+        .into_reactive(),
+        (move || {
+            if selected() {
+                tokens::SELECTION.rgba()
+            } else {
+                tokens::HOVER.rgba()
+            }
         })
+        .into_reactive(),
+    )
+}
+
+fn navigation_button_inner(
+    target: View,
+    background: Reactive<AdaptiveColor>,
+    hover: Reactive<AdaptiveColor>,
+) -> View {
+    target
+        .bg(background)
+        .hover(|s| s.bg(hover))
         .active(|s| s.bg(tokens::PRESSED))
 }

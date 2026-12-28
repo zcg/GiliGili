@@ -62,6 +62,8 @@ pub(super) enum Item {
     Expand,
     Switch(Tab),
     Clear,
+    Query,
+    Complete(usize),
     Row(usize),
     Delete(usize),
 }

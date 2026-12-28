@@ -14,6 +14,7 @@ use gpui_kit::{
         input::Input,
         slider::Slider,
         switch::Switch,
+        tooltip::{ManagedTooltipExt as _, Tooltip},
     },
     div,
     prelude::*,
@@ -40,6 +41,7 @@ pub(super) struct SliderReset<'a> {
     pub(super) slider: &'a Entity<SliderState>,
     pub(super) label: &'static str,
     pub(super) readout: String,
+    pub(super) tooltip: Option<String>,
     pub(super) reset_id: &'static str,
     pub(super) reset_label: &'static str,
     pub(super) is_default: bool,
@@ -53,20 +55,39 @@ impl SettingsView {
         reset: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &Context<Self>,
     ) -> Div {
+        let slider = div()
+            .id((config.reset_id, 0usize))
+            .flex_1()
+            .min_w_0()
+            .pr_1()
+            .when_some(config.tooltip.clone(), |el, tip| {
+                el.managed_tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            })
+            .child(
+                Slider::new(config.slider)
+                    .accessibility_label(config.label)
+                    .bg(rgb(palette.primary_fill())),
+            );
+        let readout = div()
+            .id((config.reset_id, 1usize))
+            .w(rems(3.25))
+            .flex_none()
+            .whitespace_nowrap()
+            .font_features(ui::tabular_numbers())
+            .text_sm()
+            .text_right()
+            .when_some(config.tooltip, |el, tip| {
+                el.managed_tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            })
+            .child(config.readout);
         div()
             .flex()
             .items_center()
             .gap_2()
             .w(LAYOUT_CONTROL_WIDTH)
             .max_w_full()
-            .child(
-                div().flex_1().min_w_0().pr_1().child(
-                    Slider::new(config.slider)
-                        .accessibility_label(config.label)
-                        .bg(rgb(palette.primary_fill())),
-                ),
-            )
-            .child(div().w(rems(3.)).text_sm().text_right().child(config.readout))
+            .child(slider)
+            .child(readout)
             .child(
                 Button::new(config.reset_id)
                     .small()
@@ -118,6 +139,7 @@ impl SettingsView {
                 slider: &self.toolbar_height,
                 label: "顶部栏高度",
                 readout: format!("{height} px"),
+                tooltip: None,
                 reset_id: "reset-toolbar-height",
                 reset_label: "恢复默认高度",
                 is_default: height == WindowPrefs::DEFAULT_TOOLBAR_HEIGHT,

@@ -12,6 +12,7 @@ import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -26,12 +27,26 @@ import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import java.io.File;
 import java.io.IOException;
+import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.security.GeneralSecurityException;
+import java.security.KeyStore;
+import java.security.PublicKey;
+import java.security.cert.X509Certificate;
+import java.security.interfaces.ECPublicKey;
+import java.security.interfaces.RSAPublicKey;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.CompletableFuture;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509TrustManager;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -40,7 +55,7 @@ import org.json.JSONObject;
 final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback, TextureView.SurfaceTextureListener {
     private static native long open(Surface surface, String request);
     private static native void control(long handle, int command, long value);
-    private static native String poll(long handle);
+    private static native String poll(long handle, long[] state);
 
     private static final int CLOSE = 0, PAUSE = 1, SEEK = 2, RATE = 3, VOLUME = 4, AUDIO_DELAY = 5, RESIZE = 6;
     private static final int AUDIO_DELAY_MIN_MS = -2000, AUDIO_DELAY_MAX_MS = 2000;
@@ -89,6 +104,8 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
                 this.nativePaused = nativePaused;
             }
             @Override public Kind kind() { return Kind.RUNNING; }
+            JSONObject metadata;
+
             boolean queueOrDispatchSeek(long ms) {
                 if (loaded) {
                     revision++;
@@ -168,6 +185,26 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
     private long surfaceGeneration;
     private boolean background, playing, first, seekable;
     private long position, duration, buffered;
+    private PositionClock clock;
+
+    private static final class PositionClock implements PositionSupplier {
+        private final float rate;
+        private long anchor, time;
+
+        PositionClock(long position, float rate) {
+            this.rate = rate;
+            reset(position);
+        }
+
+        void reset(long position) {
+            anchor = position;
+            time = SystemClock.elapsedRealtime();
+        }
+
+        @Override public long get() {
+            return anchor + (long) ((SystemClock.elapsedRealtime() - time) * rate);
+        }
+    }
     private int state = STATE_IDLE;
     private float volume;
     private int audioDelayMs;
@@ -175,6 +212,11 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
     private VideoSize size = VideoSize.UNKNOWN;
     private String ca;
     private CompletableFuture<Void> stopped = CompletableFuture.completedFuture(null);
+    private static final int PHASE = 0, POSITION = 1, DURATION = 2, BUFFER_MS = 3, BUFFER_END = 4,
+            REVISION = 5, WIDTH = 6, HEIGHT = 7, DROPPED = 8, FLAGS = 9, VIDEO_BITRATE = 10, AUDIO_BITRATE = 11;
+    private static final int FRAME = 1, SEEKABLE = 2;
+    private final long[] hot = new long[12];
+    private long dropped, videoBitrate = -1, audioBitrate = -1, bufferMs = -1;
     private JSONObject snapshot = new JSONObject();
 
     static boolean available() {
@@ -220,12 +262,91 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
         }
     }
 
-    private static String installCertificates(Context app) {
-        var target = app.getCacheDir().toPath().resolve("mpv-ca.pem");
-        try (var input = app.getAssets().open("cacert.pem")) {
-            Files.copy(input, target, StandardCopyOption.REPLACE_EXISTING);
+    private static final Set<String> SUPPORTED_SIG_OIDS = Set.of(
+            "1.2.840.113549.1.1.5",
+            "1.2.840.113549.1.1.10",
+            "1.2.840.113549.1.1.11",
+            "1.2.840.113549.1.1.12",
+            "1.2.840.113549.1.1.13",
+            "1.2.840.10045.4.1",
+            "1.2.840.10045.4.3.2",
+            "1.2.840.10045.4.3.3",
+            "1.2.840.10045.4.3.4"
+    );
+    private static final Set<String> SUPPORTED_CRITICAL_OIDS = Set.of(
+            "2.5.29.14",
+            "2.5.29.15",
+            "2.5.29.17",
+            "2.5.29.19",
+            "2.5.29.35",
+            "2.5.29.37",
+            "2.16.840.1.113730.1.1"
+    );
+
+    private static final Set<BigInteger> SUPPORTED_EC_ORDERS = Set.of(
+            new BigInteger("FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551", 16),
+            new BigInteger("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC7634D81F4372DDF581A0DB248B0A77AECEC196ACCC52973", 16),
+            new BigInteger("01FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFA51868783BF2F966B7FCC0148F709A5D03BB5C9B8899C47AEBB6FB71E91386409", 16)
+    );
+
+    static boolean mbedTlsCompatible(X509Certificate cert) {
+        if (cert == null || !SUPPORTED_SIG_OIDS.contains(cert.getSigAlgOID())) return false;
+        PublicKey key = cert.getPublicKey();
+        if (key instanceof RSAPublicKey rsa) {
+            if (rsa.getModulus().bitLength() < 1024) return false;
+        } else if (key instanceof ECPublicKey ec) {
+            if (!SUPPORTED_EC_ORDERS.contains(ec.getParams().getOrder())) return false;
+        } else {
+            return false;
+        }
+        Set<String> critical = cert.getCriticalExtensionOIDs();
+        if (critical != null) {
+            for (String oid : critical) {
+                if (!SUPPORTED_CRITICAL_OIDS.contains(oid)) return false;
+            }
+        }
+        return true;
+    }
+
+    static String installCertificates(Context app) {
+        var dir = app.getCacheDir().toPath();
+        var target = dir.resolve("mpv-ca.pem");
+        try {
+            TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+            tmf.init((KeyStore) null);
+            X509TrustManager manager = null;
+            for (TrustManager tm : tmf.getTrustManagers()) {
+                if (tm instanceof X509TrustManager x509) {
+                    manager = x509;
+                    break;
+                }
+            }
+            if (manager == null) throw new IllegalStateException("No X509TrustManager");
+            Base64.Encoder pem = Base64.getMimeEncoder(64, new byte[]{'\n'});
+            StringBuilder out = new StringBuilder(163840);
+            int count = 0;
+            for (X509Certificate cert : manager.getAcceptedIssuers()) {
+                if (!mbedTlsCompatible(cert)) continue;
+                out.append("-----BEGIN CERTIFICATE-----\n");
+                out.append(pem.encodeToString(cert.getEncoded()));
+                out.append("\n-----END CERTIFICATE-----\n");
+                count++;
+            }
+            if (count == 0) throw new IllegalStateException("No compatible system CA certificates");
+            Files.createDirectories(dir);
+            var temp = Files.createTempFile(dir, ".mpv-ca.", ".pem");
+            try {
+                Files.write(temp, out.toString().getBytes(StandardCharsets.US_ASCII));
+                try {
+                    Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException fallback) {
+                    Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                Files.deleteIfExists(temp);
+            }
             return target.toString();
-        } catch (IOException failure) {
+        } catch (GeneralSecurityException | IOException failure) {
             throw new IllegalStateException(failure);
         }
     }
@@ -293,6 +414,8 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
         var item = new MediaItemData.Builder(source.id()).setIsSeekable(seekable)
                 .setDurationUs(duration > 0 ? duration * 1000 : C.TIME_UNSET).build();
         PlaybackException currentError = engine instanceof EngineState.Failed failed ? failed.error() : null;
+        boolean advancing = playing && state == STATE_READY && audioFocus != AudioFocusState.TRANSIENT_LOSS;
+        clock = new PositionClock(position, advancing ? speed.speed : 0);
         var result = new State.Builder().setAvailableCommands(COMMANDS)
                 .setPlaylist(List.of(item)).setCurrentMediaItemIndex(0)
                 .setPlaybackState(state).setPlayerError(currentError)
@@ -300,7 +423,7 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
                 .setPlaybackSuppressionReason(audioFocus == AudioFocusState.TRANSIENT_LOSS
                         ? PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS
                         : PLAYBACK_SUPPRESSION_REASON_NONE)
-                .setVolume(volume).setPlaybackParameters(speed).setContentPositionMs(position)
+                .setVolume(volume).setPlaybackParameters(speed).setContentPositionMs(clock)
                 .setContentBufferedPositionMs(() -> Math.max(position, buffered))
                 .setTotalBufferedDurationMs(() -> Math.max(0, buffered - position))
                 .setVideoSize(size).setNewlyRenderedFirstFrame(first).build();
@@ -376,13 +499,21 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
 
     private void update() {
         if (!(engine instanceof EngineState.Running running)) return;
-        String data = poll(running.handle);
-        if (data != null) {
+        hot[PHASE] = 0;
+        String data = poll(running.handle, hot);
+        if (hot[PHASE] != 0) {
             try {
-                JSONObject value = new JSONObject(data);
-                String phase = value.getString("phase");
+                String phase = switch ((int) hot[PHASE]) {
+                    case 1 -> "playing";
+                    case 2 -> "paused";
+                    case 3 -> "ended";
+                    case 5 -> "buffering";
+                    default -> "failed";
+                };
                 if ("failed".equals(phase)) { fail(); return; }
-                first |= value.optBoolean("frame");
+                if (data != null) running.metadata = new JSONObject(data);
+                if (running.metadata == null) { fail(); return; }
+                first |= (hot[FLAGS] & FRAME) != 0;
                 Long deferredSeek = running.markLoadedAndTakeSeek(phase);
                 if (deferredSeek != null) {
                     position = deferredSeek;
@@ -396,21 +527,37 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
                     main.postDelayed(refresh, 16);
                     return;
                 }
-                if (value.optLong("revision") >= running.revision) {
-                    snapshot = value;
-                    position = Math.max(0, value.optLong("position"));
-                    duration = Math.max(0, value.optLong("duration"));
-                    buffered = value.optLong("bufferEnd", position + value.optLong("bufferMs"));
-                    seekable = value.optBoolean("seekable");
-                    JSONArray dimensions = value.optJSONArray("size");
-                    if (dimensions != null) size = new VideoSize(dimensions.getInt(0), dimensions.getInt(1));
+                if (hot[REVISION] >= running.revision) {
+                    int previousState = state;
+                    long previousDuration = duration;
+                    boolean wasSeekable = seekable;
+                    VideoSize previousSize = size;
+                    snapshot = running.metadata;
+                    position = hot[POSITION];
+                    duration = hot[DURATION];
+                    bufferMs = hot[BUFFER_MS];
+                    buffered = hot[BUFFER_END] >= 0 ? hot[BUFFER_END] : position + Math.max(0, bufferMs);
+                    seekable = (hot[FLAGS] & SEEKABLE) != 0;
+                    dropped = hot[DROPPED];
+                    videoBitrate = hot[VIDEO_BITRATE];
+                    audioBitrate = hot[AUDIO_BITRATE];
+                    int width = (int) hot[WIDTH], height = (int) hot[HEIGHT];
+                    if (width >= 0 && (size.width != width || size.height != height)) {
+                        size = new VideoSize(width, height);
+                    }
                     state = switch (phase) {
                         case "playing", "paused" -> STATE_READY;
                         case "ended" -> STATE_ENDED;
                         default -> STATE_BUFFERING;
                     };
                     if (state == STATE_ENDED) applyPlayback();
-                    invalidateState();
+                    if (first || previousState != state || previousDuration != duration
+                            || wasSeekable != seekable || previousSize != size
+                            || clock == null || Math.abs(clock.get() - position) >= 1000) {
+                        invalidateState();
+                    } else {
+                        clock.reset(position);
+                    }
                 }
             } catch (JSONException invalid) {
                 fail();
@@ -425,7 +572,7 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
 
     String decoder() { return snapshot.isNull("decoder") ? "" : snapshot.optString("decoder"); }
     String audioDecoder() { return snapshot.isNull("audioCodec") ? "" : snapshot.optString("audioCodec"); }
-    long dropped() { return snapshot.optLong("droppedFrames"); }
+    long dropped() { return dropped; }
     double sourceFps() { return snapshot.isNull("sourceFps") ? 0 : snapshot.optDouble("sourceFps", 0); }
     String dynamicRange() { return snapshot.isNull("range") ? "" : snapshot.optString("range"); }
     boolean isHdr() {
@@ -446,8 +593,11 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
     }
 
     void statistics(Map<String, Object> out) {
+        if (bufferMs >= 0) out.put("bufferMs", bufferMs);
+        if (videoBitrate >= 0) out.put("videoBitrate", videoBitrate);
+        if (audioBitrate >= 0) out.put("audioBitrate", audioBitrate);
         for (String field : List.of("videoCodec", "audioCodec", "sourceFps", "primaries", "range",
-                "channels", "sampleRate", "videoBitrate", "audioBitrate", "bitDepth", "bufferMs", "decoderKind")) {
+                "channels", "sampleRate", "bitDepth", "decoderKind")) {
             if (!snapshot.isNull(field)) out.put(field, snapshot.opt(field));
         }
     }

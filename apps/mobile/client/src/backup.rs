@@ -14,6 +14,7 @@ const PORTABLE: &[&str] = &[
     "grid_widths",
     "playback_layouts",
     "theater_sidebar_open",
+    "theater_sidebar_tab",
     "split_sidebar",
     "feed",
     "comments",
@@ -275,6 +276,7 @@ mod tests {
         source.live_buffer.mib = 16;
         source.playback_layouts.video = crate::preferences::PlaybackLayout::Theater;
         source.theater_sidebar_open = true;
+        source.theater_sidebar_tab = crate::preferences::PlayerSidebarTab::Comments;
         source.watch_later_auto_remove = true;
         source.wifi_only_download = true;
         source.cellular_quality =
@@ -319,6 +321,7 @@ mod tests {
         assert_eq!(copy.live_buffer, source.live_buffer);
         assert_eq!(copy.playback_layouts, source.playback_layouts);
         assert_eq!(copy.theater_sidebar_open, source.theater_sidebar_open);
+        assert_eq!(copy.theater_sidebar_tab, source.theater_sidebar_tab);
         assert!(copy.watch_later_auto_remove);
         assert!(!reset(&copy).watch_later_auto_remove);
         assert!(copy.wifi_only_download);

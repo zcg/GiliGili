@@ -285,7 +285,6 @@ impl PlayerControls for DetailView {
             || self.media.audio_only
             || self.controls_focus.contains_focused(window, cx)
             || fullscreen && player::input::editing_input(window)
-            || (!fullscreen && self.player_sidebar_open())
             || fullscreen
                 && !self.focus.is_focused(window)
                 && self.focus.contains_focused(window, cx)

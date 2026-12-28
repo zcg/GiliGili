@@ -1190,6 +1190,72 @@ mod tests {
     }
 
     #[test]
+    fn queued_upload_finishes_its_parts_before_advancing_or_looping() {
+        use crate::playlist::{Finish, Queue, Trail};
+        use app_core::list::Continuation;
+        use media_core::playlist::{EndBehavior, Order};
+
+        let detail = fixture_detail();
+        let first = NonZeroU32::MIN;
+        let second = NonZeroU32::new(2).unwrap();
+        let mut entry = app_core::Episode {
+            link: detail.requested.clone(),
+            cid: None,
+            title: "Video".into(),
+            cover: None,
+            duration: None,
+        };
+        let mut collection = app_core::Collection {
+            id: None,
+            owner: None,
+            title: "Queue".into(),
+            episodes: vec![entry.clone()],
+        };
+        let mut trail = Trail::default();
+        let mut queue = Queue::collection(&collection, Continuation::First).unwrap();
+        let mut finish = |mode, part| trail.finish(mode, &detail, part, Some(&mut queue), &[]);
+        assert!(matches!(
+            finish(Some(EndBehavior::Stop), first),
+            Finish::Stop
+        ));
+        assert!(matches!(
+            finish(Some(EndBehavior::RepeatCurrent), first),
+            Finish::Replay
+        ));
+        assert!(matches!(finish(None, first), Finish::Local(Destination::Part(n)) if n == second));
+        assert!(matches!(finish(None, second), Finish::Stop));
+        assert!(
+            matches!(finish(Some(EndBehavior::RepeatList), second), Finish::Local(Destination::Part(n)) if n == first)
+        );
+
+        entry.link = direct("https://www.bilibili.com/video/BV1et411b73Z").unwrap();
+        collection.episodes.push(entry.clone());
+        for order in [Order::Forward, Order::Shuffle, Order::Reverse] {
+            let mut queue = Queue::collection(&collection, Continuation::First).unwrap();
+            queue.set_order(order);
+            assert!(matches!(
+                trail.finish(None, &detail, first, Some(&mut queue), &[]),
+                Finish::Local(Destination::Part(n)) if n == second
+            ));
+            assert_eq!(queue.list().current_index(), 0);
+            let next = trail.finish(None, &detail, second, Some(&mut queue), &[]);
+            if order == Order::Reverse {
+                assert!(matches!(next, Finish::Stop));
+            } else {
+                assert!(
+                    matches!(next, Finish::Queue(Target::Online(link)) if link == entry.playback_link(true))
+                );
+            }
+        }
+        collection.episodes[0].link.part = Some(first);
+        let mut queue = Queue::collection(&collection, Continuation::First).unwrap();
+        assert!(matches!(
+            trail.finish(None, &detail, first, Some(&mut queue), &[]),
+            Finish::Queue(Target::Online(link)) if link == entry.playback_link(true)
+        ));
+    }
+
+    #[test]
     fn collection_navigation_advances_and_wraps_only_when_requested() {
         use crate::playlist::{Finish, Trail};
         use media_core::playlist::EndBehavior;

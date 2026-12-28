@@ -11,6 +11,7 @@ pub mod grid;
 pub mod layout;
 pub mod messages;
 pub mod navigation;
+pub mod player_sidebar;
 pub mod split_sidebar;
 pub mod notes;
 pub mod playlist;

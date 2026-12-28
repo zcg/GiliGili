@@ -60,6 +60,7 @@ pub struct PostMedia {
     pub duration: Option<Duration>,
     pub views: Option<String>,
     pub danmaku: Option<String>,
+    pub detail: Option<&'static str>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -97,15 +98,19 @@ fn strip_authors(
         .collect()
 }
 
-pub fn following_strip(app: &Application) -> Result<Vec<FollowedAuthor>, RequestError> {
+pub struct FollowingStrip {
+    pub authors: Vec<FollowedAuthor>,
+    pub has_more: bool,
+}
+
+pub fn following_strip(app: &Application) -> Result<FollowingStrip, RequestError> {
     let account = app.playback_account_for(Purpose::Main)?;
     let (Some(uid), Some(cookie)) = (account.uid, account.cookie.as_ref()) else {
         return Err(RequestError::SignIn("登录主账号后可查看关注动态。".into()));
     };
-    let authors = app
-        .dynamic_feed()
-        .dynamic_followed(None, Some(cookie))?
-        .items;
+    let page = app.dynamic_feed().dynamic_followed(None, Some(cookie))?;
+    let has_more = page.next.is_some();
+    let authors = page.items;
     let rooms = if authors.is_empty() {
         Vec::new()
     } else {
@@ -118,7 +123,10 @@ pub fn following_strip(app: &Application) -> Result<Vec<FollowedAuthor>, Request
         }
     };
     app.verify_reader(Purpose::Main, Identity::Saved(uid))?;
-    Ok(strip_authors(authors, &rooms))
+    Ok(FollowingStrip {
+        authors: strip_authors(authors, &rooms),
+        has_more,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

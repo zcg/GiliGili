@@ -48,17 +48,7 @@ impl VideoTile {
         };
         let art = self
             .cover
-            .render(
-                Format::Grid,
-                move || {
-                    if large {
-                        11. * geo.get().scale
-                    } else {
-                        TypeScale::for_distance(ctx.get().distance).badge
-                    }
-                },
-                move || geo.get().portrait,
-            )
+            .render(Format::Grid(geo))
             .w_full()
             .child(dynamic(move || {
                 if ranked() || geo.get().portrait {
@@ -357,7 +347,8 @@ impl VideoTile {
             let owner_width = video.owner.chars().take(5).count() as f32 * owner_size * scale;
             let mut remaining = g.inner_width - menu() - owner_width;
             let mut fits = |count: &u64| {
-                let needed = measure_text(&font, &number(*count)).0 + g.metadata + 3. + gap();
+                let needed =
+                    measure_text(&font, &number(*count)).0.ceil() + g.metadata + 3. + gap();
                 if needed > remaining {
                     return false;
                 }

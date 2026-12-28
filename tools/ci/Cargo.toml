@@ -7,6 +7,13 @@ edition = "2024"
 rust-version = "1.89"
 publish = false
 
+[lints.clippy]
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+
 [dependencies]
 anyhow = "1"
 http = "1"

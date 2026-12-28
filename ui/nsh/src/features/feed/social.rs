@@ -1,7 +1,6 @@
 //! Topics work without a saved account. Personal feeds and the followed
 //! author list are offered only on a host with protected account storage.
 mod large_screen;
-mod later;
 pub(in crate::features) mod modals;
 use std::num::NonZeroU64;
 use ui_model::navigation::FeedTab;
@@ -18,12 +17,37 @@ use crate::{
     tokens::{self, TypeScale},
 };
 
-pub(super) fn large_geometry(geo: &mut Geometry, ctx: UiContext, timeline: bool) {
+pub(super) fn large_geometry(
+    geo: &mut Geometry,
+    ctx: UiContext,
+    timeline: bool,
+    manual: Option<f32>,
+) {
     use ui_model::grid::DynamicsGrid;
     let width = geo.width;
     if ctx.is_tablet() {
+        let target = manual.map_or_else(
+            || {
+                if timeline && width >= 1280. {
+                    DynamicsGrid::default_width(width, 1.).min(width)
+                } else {
+                    width.min(748.)
+                }
+            },
+            |w| w.clamp(440_f32.min(width), width),
+        );
+        if timeline {
+            let grid = DynamicsGrid::fit(width, target, 1.);
+            if grid.columns > 1 {
+                geo.columns = usize::from(grid.columns);
+                geo.margin = (width - target) * 0.5;
+                geo.spacing = grid.gap;
+                geo.width = (target - (geo.columns - 1) as f32 * geo.spacing) / geo.columns as f32;
+                return;
+            }
+        }
         geo.columns = 1;
-        geo.width = width.min(748.);
+        geo.width = target;
         geo.margin = (width - geo.width) * 0.5;
         geo.spacing = 0.;
         return;
@@ -244,7 +268,6 @@ pub(super) fn tile(
 
 #[derive(Clone, Copy)]
 pub(super) struct Header {
-    later: later::Later,
     id: Stored<Option<NonZeroU64>>,
     data: Signal<Option<Rc<Heading>>>,
     request: Task,
@@ -256,7 +279,6 @@ pub(super) struct Header {
 impl Header {
     pub(super) fn new() -> Self {
         Self {
-            later: later::Later::new(),
             id: stored(None),
             data: signal_with(None, SignalEquals::Never),
             request: Task::new(),
@@ -505,6 +527,42 @@ impl Header {
         });
     }
 
+    pub(super) fn set_post_access(
+        self,
+        b: Browser,
+        id: DynamicId,
+        access: app_core::dynamics::Access,
+    ) {
+        if self.card_busy.get_untracked() == Some(id) {
+            return;
+        }
+        self.card_busy.set(Some(id));
+        let client = b.shell.client.get();
+        let epoch = b.shell.identity_epoch.get_untracked();
+        spawn(async move {
+            let result = client
+                .write(move |app| social::action(app, id, DynamicAction::Access(access)))
+                .await;
+            if self.card_busy.try_get().is_none() || b.shell.identity_epoch.try_get() != Some(epoch)
+            {
+                return;
+            }
+            self.card_busy.set(None);
+            match result {
+                Ok(()) => {
+                    let private = access == app_core::dynamics::Access::Private;
+                    update_row_post(b, id, |post| post.private = private);
+                    b.notify(if private {
+                        "已设为仅自己可见"
+                    } else {
+                        "已设为所有人可见"
+                    });
+                }
+                Err(error) => b.notify(modals::dynamic_error(&error)),
+            }
+        });
+    }
+
     pub(super) fn pin_post(self, b: Browser, id: DynamicId, pinned: bool) {
         if self.card_busy.get_untracked() == Some(id) {
             return;
@@ -577,9 +635,6 @@ impl Header {
     }
 
     pub(super) fn load(self, shell: Shell, query: &Query, refresh: bool) {
-        if refresh {
-            self.invalidate_later();
-        }
         let Stream::Topic { id, .. } = query.stream else {
             self.reset();
             return;
@@ -1064,8 +1119,10 @@ pub(super) fn post_menu(b: Browser, index: usize) -> View {
         ExportImage,
         Edit,
         Pin(bool),
+        Access(app_core::dynamics::Access),
         Delete,
         Report,
+        BlockAuthor,
         Author,
         Copy,
     }
@@ -1080,7 +1137,24 @@ pub(super) fn post_menu(b: Browser, index: usize) -> View {
     let mut choices = Vec::new();
     let mut entries = Vec::new();
     let mut push = |entry: Entry, label: &str| {
-        choices.push(Choice::new(label, "", false));
+        use crate::theme::icons::*;
+        let icon = match entry {
+            Entry::Open => SOCIAL,
+            Entry::Reactions => THUMB,
+            Entry::Repost => REPOST,
+            Entry::ExportImage => MEDIA_IMAGE,
+            Entry::Edit => EDIT,
+            Entry::Pin(true) => MOVE_UP,
+            Entry::Pin(false) => MOVE_DOWN,
+            Entry::Access(app_core::dynamics::Access::Public) => EYE,
+            Entry::Access(app_core::dynamics::Access::Private) => HIDDEN,
+            Entry::Delete => ERASE,
+            Entry::Report => FLAG,
+            Entry::BlockAuthor => BLOCK,
+            Entry::Author => PROFILE,
+            Entry::Copy => LINK,
+        };
+        choices.push(Choice::new(label, "", false).icon(icon));
         entries.push(entry);
     };
     let dynamic_id = post.source.dynamic_id();
@@ -1096,30 +1170,45 @@ pub(super) fn post_menu(b: Browser, index: usize) -> View {
             push(Entry::Repost, "转发动态");
         }
         if post.post.is_some() {
-            push(Entry::ExportImage, "保存动态长图");
+            push(Entry::ExportImage, "保存为 PNG");
         }
         if post.owned && b.shell.secure_storage {
             if post.post.is_some() {
-                push(Entry::Edit, "编辑动态");
+                push(Entry::Edit, "编辑");
             }
             push(
                 Entry::Pin(!post.pinned),
                 if post.pinned {
                     "取消置顶"
                 } else {
-                    "置顶动态"
+                    "置顶"
                 },
             );
-            push(Entry::Delete, "删除动态");
-        } else if author.is_some() && b.shell.secure_storage {
-            push(Entry::Report, "举报动态");
+            push(
+                Entry::Access(if post.private {
+                    app_core::dynamics::Access::Public
+                } else {
+                    app_core::dynamics::Access::Private
+                }),
+                if post.private {
+                    "设为所有人可见"
+                } else {
+                    "设为仅自己可见"
+                },
+            );
+            push(Entry::Delete, "删除");
+        } else if author.is_some() {
+            if b.shell.secure_storage {
+                push(Entry::Report, "举报动态");
+            }
+            push(Entry::BlockAuthor, "屏蔽作者");
         }
     }
     if !inline && author.is_some() {
         push(Entry::Author, "作者主页");
     }
     if b.shell.clipboard {
-        push(Entry::Copy, "复制链接");
+        push(Entry::Copy, "复制动态链接");
     }
     picker.set("动态", choices, None);
     let entries = stored(entries);
@@ -1199,6 +1288,12 @@ pub(super) fn post_menu(b: Browser, index: usize) -> View {
                     b.social.pin_post(b, id, pinned);
                 }
             }
+            Entry::Access(access) => {
+                close();
+                if let Some(id) = id {
+                    b.social.set_post_access(b, id, access);
+                }
+            }
             Entry::Delete => {
                 if let Some(id) = id {
                     b.social
@@ -1219,6 +1314,29 @@ pub(super) fn post_menu(b: Browser, index: usize) -> View {
                     );
                 } else {
                     close();
+                }
+            }
+            Entry::BlockAuthor => {
+                close();
+                if let Some(person) = &snapshot.author {
+                    let uid = person.id;
+                    let name = person.name.clone();
+                    b.shell.change_block(
+                        b.shell.owner,
+                        crate::library::CreatorChange {
+                            scope: mobile_client::blocks::Scope::Local,
+                            uid,
+                            hidden: true,
+                        },
+                        None,
+                        move |result| match result {
+                            Ok(()) => {
+                                b.notify(format!("已屏蔽 {name}"));
+                                b.fetch(Load::Refresh);
+                            }
+                            Err(_) => b.notify("屏蔽作者失败，请重试"),
+                        },
+                    );
                 }
             }
             Entry::Author => {
@@ -1406,5 +1524,36 @@ mod tests {
         restrict_tv(&mut authors);
         assert!(authors.stream == Stream::Authors);
         assert!(!authors.video_only);
+    }
+
+    #[test]
+    fn tablet_large_geometry_keeps_total_width_continuous_across_column_threshold() {
+        let ctx = crate::policy::UiContext::from_metrics(
+            crate::policy::DeviceKind::Handheld,
+            crate::policy::InputMode::Touch,
+            Size {
+                width: px(1400.),
+                height: px(900.),
+            },
+            Default::default(),
+            Some(800.),
+        );
+        for target in [748., 950., 1050., 1200.] {
+            let mut geo =
+                Geometry::from_policy(ctx, false, 5, ui_model::grid::CardDensity::Standard);
+            geo.width = 1400.;
+            large_geometry(&mut geo, ctx, true, Some(target));
+            let content = geo.columns as f32 * geo.width
+                + (geo.columns.saturating_sub(1)) as f32 * geo.spacing;
+            assert!(
+                (content - target).abs() < 0.01,
+                "target={target}: content={content}, geo={geo:?}"
+            );
+            assert!(
+                (geo.margin * 2. + content - 1400.).abs() < 0.01,
+                "target={target}: margin={}, content={content}",
+                geo.margin
+            );
+        }
     }
 }

@@ -215,6 +215,33 @@ impl Prefs {
             .any(|rule| matches!(rule, Rule::Keyword(existing) if existing == keyword))
     }
 
+    pub fn scroll_speed(duration: u16) -> f32 {
+        let setting = Numeric::ScrollDuration.setting();
+        let clamped = duration.clamp(setting.minimum, setting.maximum);
+        f32::from(Self::default().scroll_duration) / f32::from(clamped)
+    }
+
+    pub fn format_scroll_speed(duration: u16) -> String {
+        format!("{:.2}×", Self::scroll_speed(duration))
+    }
+
+    pub fn scroll_speed_tooltip(duration: u16) -> String {
+        let setting = Numeric::ScrollDuration.setting();
+        let clamped = duration.clamp(setting.minimum, setting.maximum);
+        let base = Self::default().scroll_duration;
+        if base.is_multiple_of(10) {
+            format!("滚过屏幕 {}（1× = {} 秒）", seconds(clamped), base / 10)
+        } else {
+            format!("滚过屏幕 {}（1× = {}）", seconds(clamped), seconds(base))
+        }
+    }
+
+    pub fn scroll_speed_slider_position(value: u16) -> u16 {
+        let setting = Numeric::ScrollDuration.setting();
+        let clamped = value.clamp(setting.minimum, setting.maximum);
+        setting.minimum + setting.maximum - clamped
+    }
+
     pub fn normalize(&mut self) {
         for kind in Numeric::ALL {
             let setting = kind.setting();
@@ -328,6 +355,22 @@ mod tests {
         assert_eq!((setting.format)(0), "0%");
         assert_eq!((setting.format)(Prefs::default().outline), "100%");
         assert_eq!((setting.format)(30), "200%");
+    }
+
+    #[test]
+    fn scroll_speed_formats_relative_to_default_duration_and_maps_slider_reversibly() {
+        let setting = super::Numeric::ScrollDuration.setting();
+        let default = Prefs::default().scroll_duration;
+        assert_eq!(Prefs::format_scroll_speed(default), "1.00×");
+        assert_eq!(Prefs::format_scroll_speed(100), "0.70×");
+        assert_eq!(Prefs::format_scroll_speed(35), "2.00×");
+        assert_eq!(Prefs::scroll_speed_tooltip(100), "滚过屏幕 10.0 秒（1× = 7 秒）");
+        assert_eq!(Prefs::scroll_speed_slider_position(setting.maximum), setting.minimum);
+        assert_eq!(Prefs::scroll_speed_slider_position(setting.minimum), setting.maximum);
+        for duration in [setting.minimum, default, 100, setting.maximum] {
+            let position = Prefs::scroll_speed_slider_position(duration);
+            assert_eq!(Prefs::scroll_speed_slider_position(position), duration);
+        }
     }
 
     #[test]

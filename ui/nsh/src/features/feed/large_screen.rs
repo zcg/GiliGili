@@ -27,6 +27,7 @@ impl Browser {
                     ctx,
                     move || route.get(),
                     |old, new| match (old, new) {
+                        (Browse::Search(a), Browse::Search(b)) => filters::slide(a, b),
                         (_, Browse::Creator(_)) => 12.,
                         (Browse::Creator(_), _) => -10.,
                         _ => 0.,
@@ -185,23 +186,37 @@ impl Browser {
                         route if channels::rank_queue(&route) => {
                             self.tool_icon(SEARCH_TOOL, PLAY, "播放全部", "play-list")
                         }
-                        Browse::Social(_) if !self.shell.tv => crate::kit::controls::pill_button(
-                            ctx,
-                            None,
-                            "#",
-                            move || self.focused(Focus::Tool(SEARCH_TOOL)),
-                            || false,
-                            move || {
-                                self.shell.note_touch_input();
-                                self.search_topics("");
-                            },
-                        )
-                        .test_id("social-topics")
-                        .label("话题广场")
-                        .tooltip(crate::kit::controls::icon_hint("话题广场")),
+                        Browse::Social(ref query) if !self.shell.tv => {
+                            let is_feed = matches!(
+                                query.stream,
+                                mobile_client::social::Stream::Timeline(_)
+                                    | mobile_client::social::Stream::Following(_)
+                            );
+                            chrome::actions()
+                                .child(self.tool_icon(
+                                    SEARCH_TOOL,
+                                    SOCIAL,
+                                    "话题广场",
+                                    "social-topics",
+                                ))
+                                .child((is_feed && self.shell.secure_storage).then(move || {
+                                    chrome::toolbar_button(
+                                        ctx,
+                                        COMPOSE,
+                                        "发布动态",
+                                        || false,
+                                        || false,
+                                        move || {
+                                            self.shell.note_touch_input();
+                                            self.social.open_compose(self, None);
+                                        },
+                                    )
+                                    .test_id("social-compose")
+                                }))
+                        }
                         Browse::Social(_) => view(),
                         Browse::Live(..) if ctx.get().is_tablet() => {
-                            self.tool_icon(SEARCH_TOOL, BROADCAST, "打开直播间", "live-open")
+                            self.tool_icon(SEARCH_TOOL, LOG_IN, "打开直播间", "live-open")
                         }
                         _ => self.tool_icon(SEARCH_TOOL, FILTER, "在当前栏目搜索", "section-find"),
                     })

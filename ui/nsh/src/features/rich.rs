@@ -14,7 +14,7 @@ use nsh_core::element::ImageSrc;
 use std::sync::Arc;
 
 type Select = Rc<dyn Fn(Action)>;
-pub(super) type CommentAction = (&'static str, Rc<dyn Fn()>);
+pub(super) type CommentAction = (Choice, Rc<dyn Fn()>);
 
 #[derive(Clone)]
 enum Item {
@@ -86,9 +86,10 @@ impl Links {
     ) -> bool {
         let mut entries = Vec::new();
         let mut labels = Vec::new();
-        let mut add = |item, label: String, hint: &str| {
+        use crate::theme::icons;
+        let mut add = |item, choice| {
             entries.push(item);
-            labels.push(Choice::new(label, hint, false));
+            labels.push(choice);
         };
         let title = if comment.is_some() || !extra.is_empty() {
             "评论操作"
@@ -96,20 +97,19 @@ impl Links {
             "相关内容"
         };
         if let Some((label, open)) = comment {
-            add(Item::Comment(open), label.into(), "");
+            add(Item::Comment(open), label);
         }
         if !self.tv && !pictures.is_empty() {
             add(
                 Item::Pictures(pictures.to_vec()),
-                format!("查看图片  ·  {} 张", pictures.len()),
-                "",
+                Choice::new(format!("查看图片  ·  {} 张", pictures.len()), "", false)
+                    .icon(icons::MEDIA_IMAGE),
             );
         }
         if let Some((uid, name)) = author.filter(|_| self.follow) {
             add(
                 Item::Action(Action::Open(Target::Creator(uid.into()))),
-                name.to_owned(),
-                "作者主页",
+                Choice::new(name, "作者主页", false).icon(icons::PROFILE),
             );
         }
         for item in choices {
@@ -121,19 +121,22 @@ impl Links {
             {
                 continue;
             }
-            let hint = match &item.action {
-                Action::Jump(_) => "跳到视频位置",
-                Action::Open(Target::Creator(_)) => "主页",
-                Action::Open(Target::Social(_)) => "话题",
-                Action::Open(Target::Comment(..)) => "打开评论",
-                Action::Open(Target::Reading(_)) => "图文",
-                Action::Open(Target::Live(_)) => "直播",
-                _ => "视频",
+            let (hint, icon) = match &item.action {
+                Action::Jump(_) => ("跳到视频位置", icons::CLOCK),
+                Action::Open(Target::Creator(_)) => ("主页", icons::PROFILE),
+                Action::Open(Target::Social(_)) => ("话题", icons::SOCIAL),
+                Action::Open(Target::Comment(..)) => ("打开评论", icons::COMMENT),
+                Action::Open(Target::Reading(_)) => ("图文", icons::EDIT),
+                Action::Open(Target::Live(_)) => ("直播", icons::LIVE),
+                _ => ("视频", icons::PLAY),
             };
-            add(Item::Action(item.action.clone()), item.label.clone(), hint);
+            add(
+                Item::Action(item.action.clone()),
+                Choice::new(item.label.clone(), hint, false).icon(icon),
+            );
         }
         for (label, action) in extra {
-            add(Item::Comment(action), label.into(), "");
+            add(Item::Comment(action), label);
         }
         if labels.is_empty() {
             return false;

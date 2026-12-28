@@ -23,6 +23,8 @@ impl AndroidCipher {
         value: &str,
         encrypt: bool,
     ) -> Result<String, StoreError> {
+        let _scope =
+            mobile_client::maintenance::enter_diagnostic_scope("android_jni::credential_cipher");
         with_env(|env| {
             let result = (|| {
                 let mid = env.new_string(mid.to_string())?;
@@ -44,7 +46,14 @@ impl AndroidCipher {
                 return Err(nsh::jni::errors::Error::JavaException);
             }
             result
-        }).map_err(|_| StoreError::CredentialProtection)
+        })
+        .map_err(|_| {
+            mobile_client::maintenance::record_error(
+                "Android 凭据保护调用失败",
+                if encrypt { "encrypt" } else { "decrypt" },
+            );
+            StoreError::CredentialProtection
+        })
     }
 }
 
@@ -73,17 +82,22 @@ pub extern "system" fn Java_io_github_giligili_CredentialStore_install(
     mut env: JNIEnv<'_>,
     class: JClass<'_>,
 ) {
+    let _scope =
+        mobile_client::maintenance::enter_diagnostic_scope("android_jni::credential_install");
     let result = (|| {
-        let mut installed = INSTALLED.lock().map_err(|_| ())?;
+        let mut installed = INSTALLED.lock().map_err(|_| "lock_poisoned")?;
         if *installed {
             return Ok(());
         }
-        let class = env.new_global_ref(JObject::from(class)).map_err(|_| ())?;
-        install_credential_cipher(Box::new(AndroidCipher { class })).map_err(|_| ())?;
+        let class = env
+            .new_global_ref(JObject::from(class))
+            .map_err(|_| "global_ref")?;
+        install_credential_cipher(Box::new(AndroidCipher { class })).map_err(|_| "install")?;
         *installed = true;
-        Ok::<(), ()>(())
+        Ok::<(), &'static str>(())
     })();
-    if result.is_err() {
+    if let Err(reason) = result {
+        mobile_client::maintenance::record_error("Android 凭据保护初始化失败", reason);
         let _ = env.exception_clear();
         let _ = env.throw_new(
             "java/lang/IllegalStateException",

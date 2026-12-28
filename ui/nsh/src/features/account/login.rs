@@ -89,7 +89,7 @@ impl Form {
     }
 }
 
-impl<C: Fn() + Copy + 'static> AccountPage<C> {
+impl AccountPage {
     fn password_input(self) -> bool {
         self.form.method.get_untracked() == Method::Password
             && self.mode.with_untracked(|m| m.phone_confirm().is_none())
@@ -577,7 +577,7 @@ struct Answer {
     geetest_seccode: String,
 }
 
-impl<C: Fn() + Copy + 'static> AccountPage<C> {
+impl AccountPage {
     fn captcha_view(self) -> impl IntoElement {
         let f = self.form;
         let page = f

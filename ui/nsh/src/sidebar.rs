@@ -1,10 +1,25 @@
 use super::*;
 use mobile_client::preferences::{
-    GridKind, GridWidth, LayoutPrefs, PlaybackLayouts, PlaybackSurface, Preferences, SidebarWidths,
+    GridKind, GridWidth, LayoutPrefs, PlaybackLayouts, PlaybackSurface, PlayerSidebarTab,
+    Preferences, SidebarWidths,
 };
 use policy::UiContext;
-use ui_model::{design, split_sidebar::SidebarMemory};
+use ui_model::{
+    design,
+    player_sidebar::{ExpandedSidebar, TheaterDrawerMode},
+    split_sidebar::SidebarMemory,
+};
 use ui_nsh_widgets::nav_shell;
+
+#[derive(Clone, Copy)]
+pub(crate) struct TheaterDividerLayout {
+    pub(crate) viewport: f32,
+    pub(crate) top: f32,
+    pub(crate) height: f32,
+    pub(crate) right_edge: f32,
+    pub(crate) width: f32,
+    pub(crate) mode: TheaterDrawerMode,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Sidebar {
@@ -225,6 +240,17 @@ impl Sidebars {
         });
     }
 
+    pub(crate) fn dynamics_width(self, shell: Shell) -> GridWidth {
+        self.current(shell).grid_widths.dynamics()
+    }
+
+    pub(crate) fn commit_dynamics_width(self, shell: Shell, value: Option<(f32, bool)>) {
+        self.save(shell, |w| {
+            let next = w.grid_widths.dynamics().resized(GridKind::Home, value);
+            w.grid_widths.set_dynamics(next);
+        });
+    }
+
     pub(crate) fn playback_layouts(self, shell: Shell) -> PlaybackLayouts {
         self.pending
             .get_untracked()
@@ -245,6 +271,68 @@ impl Sidebars {
 
     pub(crate) fn commit_theater_sidebar(self, shell: Shell, open: bool) {
         self.save(shell, |w| w.theater_sidebar_open = open);
+    }
+
+    pub(crate) fn theater_sidebar_tab(self, shell: Shell) -> PlayerSidebarTab {
+        self.pending
+            .get_untracked()
+            .map(|w| w.theater_sidebar_tab)
+            .unwrap_or_else(|| shell.preferences.with_untracked(|p| p.theater_sidebar_tab))
+    }
+
+    pub(crate) fn commit_theater_sidebar_tab(self, shell: Shell, tab: PlayerSidebarTab) {
+        self.save(shell, |w| w.theater_sidebar_tab = tab);
+    }
+
+    pub(crate) fn theater_divider(
+        self,
+        shell: Shell,
+        layout: impl Fn() -> TheaterDividerLayout + Copy + 'static,
+    ) -> View {
+        const HANDLE_WIDTH: f32 = 16.;
+        let handle = view()
+            .absolute()
+            .right(move || px(layout().right_edge - HANDLE_WIDTH * 0.5))
+            .top(move || px(layout().top))
+            .h(move || px(layout().height))
+            .test_id("theater-sidebar-divider")
+            .label("调整侧栏宽度")
+            .tooltip(kit::controls::icon_hint("拖动调整侧栏，双击恢复自动宽度"))
+            .w(move || {
+                let current = layout();
+                px(
+                    if ExpandedSidebar::can_resize(current.viewport, current.mode) {
+                        HANDLE_WIDTH
+                    } else {
+                        0.
+                    },
+                )
+            });
+        width_handle(
+            handle,
+            shell,
+            move || layout().width,
+            move |event| {
+                let current = layout();
+                let (min, max) = ExpandedSidebar::width_limits(current.viewport, current.mode);
+                match event {
+                    Resize::Cancel => self.preview.set(None),
+                    Resize::Reset => {
+                        self.preview.set(None);
+                        self.commit(shell, Sidebar::Fullscreen, None);
+                    }
+                    Resize::Drag { start, delta, end } => {
+                        let target = (start - delta).round().clamp(min, max.max(min)) as u16;
+                        if end {
+                            self.preview.set(None);
+                            self.commit(shell, Sidebar::Fullscreen, Some(target));
+                        } else {
+                            self.preview.set(Some((Sidebar::Fullscreen, Some(target))));
+                        }
+                    }
+                }
+            },
+        )
     }
 
     pub(crate) fn split_sidebar(self, shell: Shell) -> SidebarMemory {

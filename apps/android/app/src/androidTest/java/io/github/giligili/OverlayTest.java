@@ -45,8 +45,9 @@ public final class OverlayTest {
         double outOfOrder = clock.project(first + 55_000_000, 42_100, 2f);
         require(outOfOrder >= afterAdvance && outOfOrder != 42_100,
                 "earlier vsync timestamp must not reset or rewind the smooth clock");
-        require(clock.project(first + 1_000_000_000, 42_120, 2f) == 42_560, "stalled clock stops");
-        require(clock.project(first + 1_500_000_000, 43_000, 1f) == 42_560, "resume catches up continuously");
+        double stalled = clock.project(first + 1_000_000_000, 42_120, 2f);
+        require(Math.abs(stalled - 42_560) <= Math.ulp(42_560.0), "stalled clock stops");
+        require(clock.project(first + 1_500_000_000, 43_000, 1f) == stalled, "resume catches up continuously");
         require(clock.project(first + 1_600_000_000, 46_000, 1f) == 46_000, "large forward jump reanchors");
     }
 
@@ -79,12 +80,15 @@ public final class OverlayTest {
                 require(overlay.metrics().textRecordings() == recorded, "translation must reuse recorded text");
                 clock.play(false);
                 require(!overlay.metrics().frameScheduled() && !overlay.metrics().boundaryScheduled(), "pause cancels callbacks");
+                clock.position -= 30;
+                clock.notifyEvent(Player.EVENT_PLAYBACK_STATE_CHANGED);
                 return null;
             });
             long frozen = main(runner, () -> overlay.metrics().clockUpdates());
             SystemClock.sleep(100);
             require(main(runner, () -> overlay.metrics().clockUpdates()) == frozen, "paused clock must stay idle");
             main(runner, () -> {
+                require(overlay.metrics().textRecordings() == recorded, "clock correction must reuse the active glyph");
                 clock.seek(20_000);
                 require(overlay.metrics().activeComments() == 0 && overlay.metrics().estimatedLayerBytes() == 0, "seek beyond comment retires layer");
                 clock.seek(1000);

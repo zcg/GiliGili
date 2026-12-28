@@ -1,4 +1,6 @@
 use std::{
+    any::Any,
+    cell::RefCell,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     panic,
@@ -12,20 +14,161 @@ use std::{
 use tempfile::NamedTempFile;
 
 const LOG_LIMIT: u64 = 128 * 1024;
+const MAX_SCOPES: usize = 8;
 pub(crate) const FILENAME: &str = "errors.log";
 static LOG: Mutex<()> = Mutex::new(());
 static LOGGER_PERSISTS_WARNINGS: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK_INSTALLED: OnceLock<()> = OnceLock::new();
 
+struct ScopeStack {
+    entries: [Option<&'static str>; MAX_SCOPES],
+    depth: usize,
+}
+
+thread_local! {
+    static SCOPES: RefCell<ScopeStack> = const {
+        RefCell::new(ScopeStack { entries: [None; MAX_SCOPES], depth: 0 })
+    };
+}
+
+pub struct ScopeGuard {
+    pushed: bool,
+}
+
+pub fn push_scope(scope: &'static str) -> bool {
+    SCOPES.with(|stack| {
+        let Ok(mut stack) = stack.try_borrow_mut() else {
+            return false;
+        };
+        let depth = stack.depth;
+        if let Some(slot) = stack.entries.get_mut(depth) {
+            *slot = Some(scope);
+            stack.depth = depth + 1;
+            true
+        } else {
+            false
+        }
+    })
+}
+
+pub fn pop_scope() {
+    SCOPES.with(|stack| {
+        let Ok(mut stack) = stack.try_borrow_mut() else {
+            return;
+        };
+        if stack.depth > 0 {
+            let depth = stack.depth - 1;
+            stack.depth = depth;
+            if let Some(slot) = stack.entries.get_mut(depth) {
+                *slot = None;
+            }
+        }
+    });
+}
+
+pub fn enter_scope(scope: &'static str) -> ScopeGuard {
+    ScopeGuard { pushed: push_scope(scope) }
+}
+
+impl Drop for ScopeGuard {
+    fn drop(&mut self) {
+        if self.pushed {
+            pop_scope();
+        }
+    }
+}
+
+pub fn active_scope() -> String {
+    SCOPES.with(|stack| {
+        let Ok(stack) = stack.try_borrow() else {
+            return String::new();
+        };
+        let mut out = String::new();
+        for scope in stack.entries.iter().take(stack.depth).flatten() {
+            if !out.is_empty() {
+                out.push('>');
+            }
+            out.push_str(scope);
+        }
+        out
+    })
+}
+
+fn panic_payload_message(payload: &(dyn Any + Send)) -> Option<&str> {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+}
+
+fn format_panic_detail(
+    scope: &str,
+    thread: &str,
+    location: Option<&str>,
+    message: Option<&str>,
+) -> String {
+    let mode = if cfg!(panic = "abort") { "abort" } else { "unwind" };
+    let mut detail = format!("mode={mode} thread={thread}");
+    if !scope.is_empty() {
+        detail.push_str(" scope=");
+        detail.push_str(scope);
+    }
+    if let Some(loc) = location.filter(|loc| !loc.is_empty()) {
+        detail.push_str(" at=");
+        detail.push_str(loc);
+    }
+    if let Some(msg) = message.filter(|msg| !msg.is_empty()) {
+        detail.push_str(" msg=");
+        detail.push_str(msg);
+    }
+    detail
+}
+
+#[cfg(target_os = "android")]
+fn emit_platform_panic(detail: &str) {
+    #[link(name = "log")]
+    unsafe extern "C" {
+        fn __android_log_write(
+            prio: std::ffi::c_int,
+            tag: *const std::ffi::c_char,
+            text: *const std::ffi::c_char,
+        ) -> std::ffi::c_int;
+    }
+    let text = std::ffi::CString::new(format!("panic: {detail}").replace('\0', " ")).unwrap_or_default();
+    unsafe {
+        __android_log_write(6, c"GiliGili".as_ptr(), text.as_ptr());
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn emit_platform_panic(_detail: &str) {}
+
 pub fn install_panic_hook() {
     PANIC_HOOK_INSTALLED.get_or_init(|| {
         let previous = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
-            let location = info.location().map_or_else(String::new, ToString::to_string);
-            record("程序异常退出", &location);
+            let scope = active_scope();
+            let current = std::thread::current();
+            let thread = current.name().unwrap_or("unnamed");
+            let location = info.location().map(ToString::to_string);
+            let message = panic_payload_message(info.payload());
+            let detail = format_panic_detail(&scope, thread, location.as_deref(), message);
+            let sanitized = sanitize_detail(&detail);
+            emit_platform_panic(&sanitized);
+            record("程序异常退出", &sanitized);
             previous(info);
         }));
     });
+}
+
+pub fn record_caught_panic(scope: &str, payload: &(dyn Any + Send)) {
+    let current = std::thread::current();
+    let thread = current.name().unwrap_or("unnamed");
+    let message = panic_payload_message(payload);
+    let detail = format_panic_detail(scope, thread, None, message);
+    let sanitized = sanitize_detail(&detail);
+    emit_platform_panic(&sanitized);
+    record("捕获异常恢复", &sanitized);
 }
 
 pub fn mark_logger_persisting() {
@@ -274,4 +417,40 @@ fn append(line: &str) -> io::Result<()> {
     temp.write_all(line.as_bytes())?;
     temp.persist(path).map_err(|error| error.error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_guards_nest_and_restore_on_drop() {
+        assert_eq!(active_scope(), "");
+        {
+            let _outer = enter_scope("download_offline");
+            assert_eq!(active_scope(), "download_offline");
+            {
+                let _inner = enter_scope("transfer");
+                assert_eq!(active_scope(), "download_offline>transfer");
+            }
+            assert_eq!(active_scope(), "download_offline");
+        }
+        assert_eq!(active_scope(), "");
+    }
+
+    #[test]
+    fn panic_detail_preserves_scope_and_redacts_secrets() {
+        let raw = format_panic_detail(
+            "android_bridge::proxy",
+            "giligili-download",
+            Some("downloads.rs:932:9"),
+            Some("failed https://cdn.example/a.m4s?auth_key=secret123 SESSDATA=cookie456"),
+        );
+        let sanitized = sanitize_detail(&raw);
+        assert!(sanitized.contains("scope=android_bridge::proxy"));
+        assert!(sanitized.contains("thread=giligili-download"));
+        assert!(sanitized.contains("at=downloads.rs:932:9"));
+        assert!(!sanitized.contains("secret123"));
+        assert!(!sanitized.contains("cookie456"));
+    }
 }

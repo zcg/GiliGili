@@ -10,30 +10,22 @@ pub enum ButtonVariant {
     Destructive,
 }
 
-fn action(
-    node: View,
-    ctx: Memo<impl ControlContext>,
-    focused: impl Fn() -> bool + Copy + 'static,
-    active: impl Fn() -> bool + Copy + 'static,
-    enabled: impl Fn() -> bool + Copy + 'static,
-    press: impl Fn() + 'static,
-) -> View {
-    node.flex_none()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .role(AccessibilityRole::Button)
-        .disabled(move || !enabled())
-        .opacity(move || if enabled() { 1. } else { 0.45_f32 })
-        .accessibility_state(move || AccessibilityState {
-            disabled: !enabled(),
-            ..selection(active() || shows_focus(ctx.get(), focused()))
-        })
-        .on_press(move || {
-            if enabled() {
-                press();
-            }
-        })
+impl Control {
+    fn action(&self, press: Listener<PressEvent>) -> View {
+        view()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .role(AccessibilityRole::Button)
+            .disabled(self.bind(|s| !s.enabled()))
+            .opacity(self.bind(|s| if s.enabled() { 1. } else { 0.45_f32 }))
+            .accessibility_state(self.bind(|s| AccessibilityState {
+                disabled: !s.enabled(),
+                ..selection(s.active() || s.ring())
+            }))
+            .on_press(press)
+    }
 }
 
 const CHECK_PADDING: f32 = tokens::space::SM;
@@ -83,46 +75,59 @@ pub fn check_button(
     enabled: impl Fn() -> bool + Copy + 'static,
     press: impl Fn() + 'static,
 ) -> View {
-    let ink = move || {
-        if checked() {
+    let state = Control::new(ctx, move || enabled() && focused(), checked, enabled);
+    let desktop = ctx.get_untracked().controls().layout == ControlLayout::Desktop;
+    check_button_inner(&state, caption, desktop, state.press(press))
+}
+
+fn check_button_inner(
+    state: &Control,
+    caption: &'static str,
+    desktop: bool,
+    press: Listener<PressEvent>,
+) -> View {
+    let ink = state.bind(|s| {
+        if s.active() {
             tokens::ACCENT.rgba()
         } else {
             tokens::MUTED.rgba()
         }
-    };
-    let desktop = ctx.get_untracked().controls().layout == ControlLayout::Desktop;
-    let focused = move || enabled() && focused();
-    let base = action(view(), ctx, focused, checked, enabled, press)
+    });
+    let base = state
+        .action(press)
         .label(caption)
         .role(AccessibilityRole::Switch)
-        .accessibility_state(move || {
-            switch_state(checked(), shows_focus(ctx.get(), focused()), enabled())
-        })
+        .accessibility_state(state.bind(|s| switch_state(s.active(), s.ring(), s.enabled())))
         .min_w(px(48.))
         .h(px(30.))
         .px(px(CHECK_PADDING))
-        .hit_slop(move || touch_insets(ctx.get(), 30., Some(4.)))
+        .hit_slop(state.bind(|s| touch_insets(s.style(), 30., Some(4.))))
         .when(desktop, |button| {
+            let tint = ink.clone();
             button.px(px(6.)).gap(px(CHECK_GAP)).child(
-                view().size(px(CHECK_ICON)).child(when(checked, move || {
-                    icon(tokens::icons::DONE, CHECK_ICON, ink)
-                })),
+                view()
+                    .size(px(CHECK_ICON))
+                    .child(when(state.bind(|s| s.active()), move || {
+                        icon(tokens::icons::DONE, CHECK_ICON, tint.clone())
+                    })),
             )
         })
         .child(
             text(caption)
-                .text_size(move || px(ctx.get().controls().typography.label))
+                .text_size(state.bind(|s| px(s.style().typography.label)))
                 .font_weight(FontWeight::MEDIUM)
                 .number_of_lines(1)
                 .text_color(ink),
         );
-    focus_chrome(base, ctx, focused, checked, tokens::radius::SM).bg(move || {
-        if checked() {
-            tokens::active_fill_rgba()
-        } else {
-            tokens::INK.rgba().opacity(0.05)
-        }
-    })
+    state
+        .chrome(base, tokens::radius::SM.into_reactive())
+        .bg(state.bind(|s| {
+            if s.active() {
+                tokens::active_fill_rgba()
+            } else {
+                tokens::INK.rgba().opacity(0.05)
+            }
+        }))
 }
 
 pub fn icon_button(
@@ -168,14 +173,10 @@ pub fn render_icon_button(
     enabled: impl Fn() -> bool + Copy + 'static,
     press: impl Fn() + 'static,
 ) -> View {
-    let base = icon_button_base(ctx, glyph, name, size, focused, active, enabled, press);
-    focus_chrome(
-        base,
-        ctx,
-        move || enabled() && focused(),
-        active,
-        move || ctx.get().controls().radii.medium,
-    )
+    let state = Control::new(ctx, move || enabled() && focused(), active, enabled);
+    let base = icon_button_inner(&state, glyph, name, size, state.press(press));
+    let radius = state.bind(|s| s.style().radii.medium).into_reactive();
+    state.chrome(base, radius)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -189,24 +190,36 @@ pub fn icon_button_base(
     enabled: impl Fn() -> bool + Copy + 'static,
     press: impl Fn() + 'static,
 ) -> View {
-    let focused = move || enabled() && focused();
-    let side = move || size.unwrap_or_else(|| ctx.get().controls().scale.button);
-    action(view(), ctx, focused, active, enabled, press)
-        .size(move || px(side()))
-        .hit_slop(move || touch_insets(ctx.get(), side(), None))
+    let state = Control::new(ctx, move || enabled() && focused(), active, enabled);
+    icon_button_inner(&state, glyph, name, size, state.press(press))
+}
+
+fn icon_button_inner(
+    state: &Control,
+    glyph: &'static str,
+    name: &'static str,
+    size: Option<f32>,
+    press: Listener<PressEvent>,
+) -> View {
+    let side = move |s: &dyn ControlState| size.unwrap_or_else(|| s.style().scale.button);
+    let ink = state.bind(|s| {
+        (if s.ring() || s.active() {
+            tokens::ACCENT
+        } else {
+            tokens::INK
+        })
+        .rgba()
+    });
+    state
+        .action(press)
+        .size(state.bind(move |s| px(side(s))))
+        .hit_slop(state.bind(move |s| touch_insets(s.style(), side(s), None)))
         .label(name)
         .tooltip(icon_hint(name))
-        .child(dynamic(move || {
-            let size = size.map_or_else(|| ctx.get().controls().scale.icon, |value| value * 0.5);
-            icon(glyph, size, move || {
-                (if shows_focus(ctx.get(), focused()) || active() {
-                    tokens::ACCENT
-                } else {
-                    tokens::INK
-                })
-                .rgba()
-            })
-        }))
+        .child(dynamic(state.bind(move |s| {
+            let size = size.map_or_else(|| s.style().scale.icon, |value| value * 0.5);
+            icon(glyph, size, ink.clone())
+        })))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -220,16 +233,29 @@ pub fn button(
     enabled: impl Fn() -> bool + Copy + 'static,
     press: impl Fn() + 'static,
 ) -> View {
-    let caption = caption.into_reactive();
-    let label = caption.clone();
-    let focused = move || enabled() && focused();
-    let ring = move || shows_focus(ctx.get(), focused());
-    let ink = move || {
+    let state = Control::new(ctx, move || enabled() && focused(), active, enabled);
+    button_inner(
+        &state,
+        glyph,
+        caption.into_reactive(),
+        variant,
+        state.press(press),
+    )
+}
+
+fn button_inner(
+    state: &Control,
+    glyph: Option<&'static str>,
+    caption: Reactive<SharedString>,
+    variant: ButtonVariant,
+    press: Listener<PressEvent>,
+) -> View {
+    let ink = state.bind(move |s| {
         (if variant == ButtonVariant::Primary {
             tokens::ON_ACCENT
         } else if variant == ButtonVariant::Destructive {
             tokens::status::DANGER
-        } else if ring() || active() {
+        } else if s.ring() || s.active() {
             tokens::ACCENT
         } else if matches!(variant, ButtonVariant::Subtle | ButtonVariant::Quiet) {
             tokens::MUTED
@@ -237,19 +263,20 @@ pub fn button(
             tokens::INK
         })
         .rgba()
-    };
+    });
     let ghost = matches!(variant, ButtonVariant::Ghost | ButtonVariant::Subtle);
-    let border = move || {
-        if ring() {
-            focus_border_width(ctx.get())
+    let border = |s: &dyn ControlState| {
+        if s.ring() {
+            focus_border_width(s.style())
         } else {
             1.
         }
     };
-    let base = action(view(), ctx, focused, active, enabled, press)
-        .h(move || px(ctx.get().controls().scale.pill_height))
-        .px(move || {
-            let padding = if ctx.get().controls().layout == ControlLayout::Tv {
+    let base = state
+        .action(press)
+        .h(state.bind(|s| px(s.style().scale.pill_height)))
+        .px(state.bind(move |s| {
+            let padding = if s.style().layout == ControlLayout::Tv {
                 tokens::space::LG
             } else {
                 tokens::space::MD
@@ -257,40 +284,39 @@ pub fn button(
             px(if ghost {
                 padding
             } else {
-                padding + 1. - border()
+                padding + 1. - border(s)
             })
-        })
+        }))
         .gap(px(tokens::space::SM))
-        .hit_slop(move || phone_hit_slop(ctx.get()))
-        .label(move || label.get())
+        .hit_slop(state.bind(|s| phone_hit_slop(s.style())))
+        .label(caption.clone())
         .children(glyph.map(|source| {
-            dynamic(move || icon(source, ctx.get().controls().scale.icon * 0.82, ink))
+            let ink = ink.clone();
+            dynamic(state.bind(move |s| icon(source, s.style().scale.icon * 0.82, ink.clone())))
         }))
         .child(
             text(caption)
-                .text_size(move || px(ctx.get().controls().typography.label))
+                .text_size(state.bind(|s| px(s.style().typography.label)))
                 .text_color(ink)
                 .font_weight(FontWeight::MEDIUM)
                 .number_of_lines(1),
         );
     if ghost {
-        return focus_chrome(base, ctx, focused, active, move || {
-            ctx.get().controls().radii.small
-        });
+        return state.chrome(base, state.bind(|s| s.style().radii.small).into_reactive());
     }
     let primary = variant == ButtonVariant::Primary;
     let quiet = variant == ButtonVariant::Quiet;
-    base.rounded(move || px(ctx.get().controls().radii.small))
-        .border(move || px(border()))
-        .border_color(move || {
-            if ring() && primary {
+    base.rounded(state.bind(|s| px(s.style().radii.small)))
+        .border(state.bind(move |s| px(border(s))))
+        .border_color(state.bind(move |s| {
+            if s.ring() && primary {
                 tokens::INK.rgba()
-            } else if ring() {
+            } else if s.ring() {
                 tokens::FOCUS_RING.rgba()
             } else if primary {
                 tokens::transparent()
             } else if quiet {
-                if active() {
+                if s.active() {
                     tokens::ACCENT.rgba().opacity(0.28)
                 } else {
                     tokens::hairline()
@@ -298,30 +324,30 @@ pub fn button(
             } else {
                 tokens::BORDER.rgba()
             }
-        })
-        .bg(move || {
+        }))
+        .bg(state.bind(move |s| {
             if primary {
                 tokens::ACCENT.rgba()
-            } else if active() {
+            } else if s.active() {
                 tokens::active_fill_rgba()
-            } else if ring() {
+            } else if s.ring() {
                 tokens::FOCUS_SURFACE.rgba()
             } else if quiet {
                 tokens::transparent()
             } else {
                 tokens::SURFACE.rgba()
             }
-        })
-        .hover(move |s| {
-            s.bg(move || {
+        }))
+        .hover(|v| {
+            v.bg(state.bind(move |s| {
                 if primary {
                     tokens::ACCENT_HOVER.rgba()
-                } else if active() {
+                } else if s.active() {
                     tokens::active_fill_rgba()
                 } else {
                     tokens::HOVER.rgba()
                 }
-            })
+            }))
         })
         .active(|s| s.opacity(0.76))
 }

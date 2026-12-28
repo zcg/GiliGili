@@ -166,6 +166,10 @@ pub(crate) fn thumbnail() -> impl IntoElement {
 }
 
 pub(crate) fn wallpaper() -> impl IntoElement {
+    wallpaper_hidden(|| false)
+}
+
+pub(crate) fn wallpaper_hidden(hidden: impl Fn() -> bool + Copy + 'static) -> impl IntoElement {
     let active = use_context::<Personal>();
     let blur = computed(move || active.map_or(0, |p| p.backdrop.get().blur));
     dynamic(move || {
@@ -178,6 +182,7 @@ pub(crate) fn wallpaper() -> impl IntoElement {
                 .inset_0()
                 .pointer_events(PointerEvents::None)
                 .accessibility_elements_hidden(true)
+                .style_when(hidden, |s| s.invisible())
                 .overflow_hidden()
                 .child(
                     image(src)

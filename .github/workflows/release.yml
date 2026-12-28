@@ -258,7 +258,8 @@ jobs:
           if timeout 15 docker info >/dev/null; then
             echo 'appimage=true' >> "$GITHUB_OUTPUT"
           fi
-          if [[ -x "$JAVA_HOME/bin/javac" && -s "$GILIGILI_TOOLCHAINS_DIR/sdk/licenses/android-sdk-license" ]]; then
+          if [[ -x "$JAVA_HOME/bin/javac" && -s "$GILIGILI_TOOLCHAINS_DIR/sdk/licenses/android-sdk-license" ]] &&
+             command -v ninja cmake nasm pkg-config python3 make bzip2 xz >/dev/null; then
             echo 'android=true' >> "$GITHUB_OUTPUT"
           fi
 
@@ -289,6 +290,52 @@ jobs:
 
       - name: Install Android build tools and NSH
         run: scripts/mobile/dev setup
+
+      - name: Configure Android libmpv cache
+        id: android-mpv
+        shell: bash
+        run: |
+          ndk=$(sed -n 's/^NDK=//p' scripts/mobile/dev)
+          test -n "$ndk"
+          echo "ndk=$ndk" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Android libmpv
+        id: android-libmpv
+        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: outputs/mobile/build/libmpv
+          key: android-libmpv-${{ steps.android-mpv.outputs.ndk }}-${{ env.ANDROID_ABI }}-${{ hashFiles('scripts/mobile/build-libmpv', 'scripts/libmpv-sources', 'scripts/desktop/fetch-source') }}
+
+      - name: Install Android libmpv host build tools
+        if: steps.android-libmpv.outputs.cache-hit != 'true' && runner.environment == 'github-hosted'
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bzip2 cmake make nasm ninja-build pkg-config xz-utils
+
+      - name: Cache Android libmpv sources
+        if: steps.android-libmpv.outputs.cache-hit != 'true' && runner.environment == 'github-hosted'
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: ${{ runner.temp }}/mpv-sources
+          key: android-mpv-sources-${{ hashFiles('scripts/mobile/build-libmpv', 'scripts/libmpv-sources', 'scripts/desktop/fetch-source') }}
+          restore-keys: android-mpv-sources-
+
+      - name: Build Android libmpv
+        if: steps.android-libmpv.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          if [[ $RUNNER_ENVIRONMENT == github-hosted ]]; then
+            export GILIGILI_SOURCE_CACHE="$RUNNER_TEMP/mpv-sources"
+          fi
+          scripts/mobile/dev libmpv "$ANDROID_ABI"
+
+      - name: Save Android libmpv
+        if: steps.android-libmpv.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: outputs/mobile/build/libmpv
+          key: ${{ steps.android-libmpv.outputs.cache-primary-key }}
 
       - name: Build unsigned APK
         run: |
@@ -593,7 +640,7 @@ jobs:
         uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
         with:
           path: target/flatpak/state
-          key: flatpak-state-x64-${{ hashFiles('scripts/desktop/linux/*.yml', 'scripts/desktop/linux/libmpv-vulkan.c', 'scripts/desktop/linux/libmpv-vulkan.patch', 'scripts/desktop/build-libmpv', 'scripts/desktop/fetch-source') }}
+          key: flatpak-state-x64-${{ hashFiles('scripts/desktop/linux/*.yml', 'scripts/desktop/linux/libmpv-vulkan.c', 'scripts/desktop/linux/libmpv-vulkan.patch', 'scripts/libmpv-sources', 'scripts/desktop/build-libmpv', 'scripts/desktop/fetch-source') }}
           restore-keys: flatpak-state-x64-
 
       - name: Build Flatpak

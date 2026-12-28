@@ -56,6 +56,8 @@ modules:
       - type: file
         path: ../fetch-source
       - type: file
+        path: ../../libmpv-sources
+      - type: file
         path: libmpv-vulkan.c
         dest: linux
       - type: file

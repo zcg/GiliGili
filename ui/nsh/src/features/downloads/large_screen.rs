@@ -17,7 +17,11 @@ impl Section {
 impl Manager {
     pub(super) fn content(self) -> View {
         if self.shell.family == UiFamily::Phone {
-            return view();
+            return view().map(crate::kit::transition::changes(
+                self.shell.ui_ctx,
+                move || self.phase.get() as usize,
+                crate::kit::transition::ordered,
+            ));
         }
         crate::kit::tabs::swipe_tabs(self.shell, move |swipe| {
             if self.modal() || !self.active.get_untracked() {
@@ -28,6 +32,11 @@ impl Manager {
                 crate::kit::tabs::Swipe::Previous => Section::Cached,
             });
         })
+        .map(crate::kit::transition::changes(
+            self.shell.ui_ctx,
+            move || self.section.get() == Some(Section::Queue),
+            crate::kit::transition::ordered,
+        ))
         .test_id("download-content")
     }
 

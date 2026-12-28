@@ -20,17 +20,24 @@ fn wide_tablet_settings_categories_are_visible_and_keep_the_active_page() -> Res
         "id:settings-content",
         "id:settings-cat-4",
     ];
-    let mut bottom = 0.;
+    let mut right = 0.;
+    let mut row_y = None;
     for id in categories {
         let item = ui.screen().layout(id)?.ok_or(id)?;
         let bounds = item.bounds;
         assert!(!item.hidden && !item.clipped, "{id}: {item:?}");
-        assert!(
-            bounds.size.height.0 >= 44. && bounds.origin.y.0 >= bottom,
-            "{id}: {item:?}"
-        );
-        bottom = bounds.origin.y.0 + bounds.size.height.0;
+        assert!(bounds.origin.x.0 >= right, "{id}: {item:?}");
+        let y = *row_y.get_or_insert(bounds.origin.y.0);
+        assert!((bounds.origin.y.0 - y).abs() <= 2., "{id}: {item:?}");
+        right = bounds.origin.x.0 + bounds.size.width.0;
     }
+    let first = ui.screen().layout(categories[0])?.ok_or("first")?.bounds;
+    let last = ui.screen().layout(categories[4])?.ok_or("last")?.bounds;
+    let center = (first.origin.x.0 + last.origin.x.0 + last.size.width.0) * 0.5;
+    assert!(
+        (center - 640.).abs() < 120.,
+        "categories not centered: {center}"
+    );
     ui.press("id:settings-cat-1")?;
     ui.wait_for("id:settings-density")?;
     let row = ui
@@ -39,9 +46,9 @@ fn wide_tablet_settings_categories_are_visible_and_keep_the_active_page() -> Res
         .ok_or("density")?;
     assert!(row.bounds.size.width.0 <= ui_nsh::tokens::space::SETTINGS_MAX_WIDTH);
     key(&mut ui, "left")?;
-    key(&mut ui, "down")?;
-    wait_selected(&mut ui, "id:settings-viewing")?;
     key(&mut ui, "right")?;
+    wait_selected(&mut ui, "id:settings-viewing")?;
+    key(&mut ui, "down")?;
     key(&mut ui, "right")?;
     wait_selected(&mut ui, "id:settings-cat-2")?;
     ui.press("id:settings-cat-3")?;
@@ -58,7 +65,7 @@ fn wide_tablet_settings_categories_are_visible_and_keep_the_active_page() -> Res
 
     ui.press("id:settings-cat-1")?;
     ui.set_viewport(viewport(1280., 220.))?;
-    for step in ["left", "down", "down", "down"] {
+    for step in ["left", "right", "right", "right"] {
         key(&mut ui, step)?;
     }
     let system = "id:settings-cat-4";
@@ -74,7 +81,7 @@ fn wide_tablet_settings_categories_are_visible_and_keep_the_active_page() -> Res
                 .is_some_and(|item| !item.clipped && !item.hidden)
         },
     )?;
-    key(&mut ui, "up")?;
+    key(&mut ui, "left")?;
     wait_selected(&mut ui, "id:settings-content")?;
     Ok(())
 }

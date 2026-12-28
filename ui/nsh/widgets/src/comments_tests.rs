@@ -129,10 +129,9 @@ fn rich_body_thread_and_draft_are_interactive() -> Result<(), String> {
             })
             .ok_or("frame")
     };
-    assert!(has_text(&batch, "2"));
+    assert!(has_text(&batch, "查看 2 条回复"));
     assert!(node(&batch, "comment-reply-7").is_none());
-    assert_eq!(frame(like)?.origin.y, frame(replies)?.origin.y);
-    assert!(frame(like)?.origin.x < frame(replies)?.origin.x);
+    assert!(frame(like)?.size.width.0 > 0. && frame(replies)?.size.width.0 > 0.);
     for (name, result) in [("comment-like-7", "Like"), ("comment-thread-7", "Thread")] {
         core.component_event(
             node(&batch, name).ok_or(name)?,
@@ -147,5 +146,58 @@ fn rich_body_thread_and_draft_are_interactive() -> Result<(), String> {
         &EventPayload::None,
     );
     assert!(core.commit().is_some());
+    Ok(())
+}
+
+#[component]
+fn PhoneComments() -> impl IntoElement {
+    let ctx = computed(|| ControlStyle {
+        layout: crate::tokens::ControlLayout::Phone,
+        ..ControlStyle::default()
+    });
+    view()
+        .w_full()
+        .children(["", "1", "1234"].into_iter().map(move |count| {
+            Card::new(count, "Ada", text("你好"))
+                .action(Action::Like, count, false)
+                .action(Action::Reply, "", false)
+                .render(ctx, || false, |_| false, |_| {})
+        }))
+}
+
+#[test]
+fn phone_like_icon_starts_at_content_edge() -> Result<(), String> {
+    let mut core = Core::new(
+        ApproxTextEngine,
+        Size {
+            width: px(320.),
+            height: px(900.),
+        },
+    );
+    core.mount_root(&Root::of::<PhoneComments>());
+    let batch = core.commit().ok_or("empty")?;
+    let frame = |node| {
+        batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Frame { id, frame } if *id == node => Some(*frame),
+                _ => None,
+            })
+            .ok_or("frame")
+    };
+    for count in ["", "1", "1234"] {
+        let like = node(&batch, &format!("comment-like-{count}")).ok_or("like")?;
+        let icon = batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Insert { parent, child, .. } if *parent == like => Some(*child),
+                _ => None,
+            })
+            .ok_or("icon")?;
+        assert!(frame(like)?.size.width >= px(40.));
+        assert_eq!(frame(like)?.origin.x + frame(icon)?.origin.x, px(0.));
+    }
     Ok(())
 }

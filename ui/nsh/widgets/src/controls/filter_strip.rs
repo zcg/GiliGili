@@ -65,6 +65,17 @@ impl FilterStrip {
         focused: impl Fn() -> bool + Copy + 'static,
         on_press: impl Fn() + 'static,
     ) -> View {
+        let state = Control::new(ctx, focused, selected, || true);
+        Self::chip_inner(ctx, item, role, &state, on_press.into_listener())
+    }
+
+    fn chip_inner(
+        ctx: Memo<impl ControlContext>,
+        item: FilterItem,
+        role: AccessibilityRole,
+        state: &Control,
+        on_press: Listener<PressEvent>,
+    ) -> View {
         let target = element_ref();
         let reveal = move || {
             target.reveal(
@@ -77,14 +88,14 @@ impl FilterStrip {
                     ),
             )
         };
-        effect(move || {
-            if shows_focus(ctx.get(), focused()) {
+        effect(state.bind(move |s| {
+            if s.ring() {
                 reveal();
             }
-        });
+        }));
         let a11y_label = item.accessible_label.clone();
         let label_for_a11y = item.label.clone();
-        let is_focused = move || shows_focus(ctx.get(), focused());
+
         let visual = view()
             .flex_row()
             .items_center()
@@ -104,36 +115,36 @@ impl FilterStrip {
             })
             .rounded(px(tokens::radius::SM))
             .border(move || px(focus_border_width(ctx.get())))
-            .border_color(move || {
-                if is_focused() {
+            .border_color(state.bind(move |s| {
+                if s.ring() {
                     tokens::FOCUS_RING.rgba()
                 } else {
                     tokens::transparent()
                 }
-            })
-            .bg(move || {
-                if is_focused() && !selected() {
+            }))
+            .bg(state.bind(move |s| {
+                if s.ring() && !s.active() {
                     tokens::FOCUS_SURFACE.rgba()
-                } else if selected() {
+                } else if s.active() {
                     tokens::active_fill_rgba()
                 } else {
                     tokens::transparent()
                 }
-            })
-            .group_hover(move |s| {
-                s.bg(move || {
-                    if selected() {
+            }))
+            .group_hover(|v| {
+                v.bg(state.bind(|s| {
+                    if s.active() {
                         tokens::active_fill_rgba()
                     } else {
                         tokens::INK.rgba().opacity(0.04)
                     }
-                })
+                }))
             })
             .group_active(|s| s.opacity(0.76))
-            .child(dynamic(move || {
+            .child(dynamic(state.bind(move |s| {
                 let style = ctx.get().controls();
-                let active = selected();
-                let focused_now = is_focused();
+                let active = s.active();
+                let focused_now = s.ring();
                 text(item.label.clone())
                     .number_of_lines(1)
                     .text_size(px(if style.layout == ControlLayout::Tv {
@@ -156,7 +167,8 @@ impl FilterStrip {
                         })
                         .rgba()
                     })
-            }));
+            })));
+        let highlighted = state.bind(|s| s.active() || s.ring());
         let mut wrapper = view()
             .element_ref(&target)
             .flex_none()
@@ -170,9 +182,9 @@ impl FilterStrip {
             })
             .role(role)
             .label(move || a11y_label.clone().unwrap_or_else(|| label_for_a11y.get()))
-            .accessibility_state(move || selection(selected() || is_focused()))
+            .accessibility_state(state.bind(|s| selection(s.active() || s.ring())))
             .on_layout(move |_: &Bounds<Points>| {
-                if selected() || is_focused() {
+                if highlighted() {
                     reveal();
                 }
             })

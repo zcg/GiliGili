@@ -236,6 +236,7 @@ pub struct Folder {
     pub id: NonZeroU64,
     pub name: String,
     pub selected: bool,
+    pub full: bool,
 }
 
 fn actor(app: &Application, expected: NonZeroU64) -> Result<VideoIdentity, RequestError> {
@@ -269,12 +270,65 @@ pub fn folders(
     app.verify_reader(Purpose::Main, Identity::Saved(expected))?;
     Ok(folders
         .into_iter()
-        .map(|f| Folder {
-            id: f.id,
-            name: f.title,
-            selected: f.contains_video,
+        .map(|f| {
+            let full = f.is_full();
+            Folder {
+                id: f.id,
+                name: f.title,
+                selected: f.contains_video,
+                full,
+            }
         })
         .collect())
+}
+
+pub fn card_folders(
+    app: &Application,
+    id: &app_core::links::VideoId,
+    expected: NonZeroU64,
+) -> Result<(VideoTarget, Vec<Folder>), RequestError> {
+    let user = actor(app, expected)?;
+    let account = user.account();
+    let target = app
+        .catalog()
+        .detail_for_playback(id, Some(account.cookie), true)?
+        .target()
+        .ok_or_else(|| RequestError::Unavailable("无法识别要收藏的视频。".into()))?;
+    let folders = app.video_actions().video_folders(&target, &account)?;
+    app.verify_reader(Purpose::Main, Identity::Saved(expected))?;
+    Ok((
+        target,
+        folders
+            .into_iter()
+            .map(|f| {
+                let full = f.is_full();
+                Folder {
+                    id: f.id,
+                    name: f.title,
+                    selected: f.contains_video,
+                    full,
+                }
+            })
+            .collect(),
+    ))
+}
+
+pub fn toggle_card_folder(
+    app: &Application,
+    target: &VideoTarget,
+    folder: NonZeroU64,
+    selected: bool,
+    expected: NonZeroU64,
+) -> Result<bool, RequestError> {
+    let user = actor(app, expected)?;
+    let account = user.account();
+    if selected {
+        app.set_video_folders(target, &account, &[], &[folder])?;
+    } else {
+        app.set_video_folders(target, &account, &[folder], &[])?;
+    }
+    app.verify_reader(Purpose::Main, Identity::Saved(expected))?;
+    Ok(!selected)
 }
 
 #[derive(Clone, Copy)]

@@ -75,6 +75,38 @@ enum Action {
     Play(Target),
 }
 
+impl Action {
+    fn icon(&self) -> &'static str {
+        use crate::theme::icons::*;
+        match self {
+            Self::CopyRow(_) => COPY,
+            Self::RowVote(..) | Self::Edit(_, Edit::Like) | Self::Triple(_) => THUMB,
+            Self::Recall(..) | Self::ConfirmRecall(_) => UNDO,
+            Self::Report(_) | Self::Reason(..) | Self::ConfirmReport(..) => FLAG,
+            Self::Cancel => CLOSE,
+            Self::React(button) => button.info().2,
+            Self::Send(..) | Self::ShareDm(_) => SEND,
+            Self::Style(..) => KEYWORD,
+            Self::Copy(_) => LINK,
+            Self::Qr => FRAME,
+            Self::Compose => COMPOSE,
+            Self::DanmakuList => CHAT,
+            Self::Login => LOG_IN,
+            Self::Unfollow(_) => REMOVE,
+            Self::Watch => CLOCK,
+            Self::Folders => SAVE,
+            Self::Dislike | Self::Edit(_, Edit::Dislike) => DISLIKE,
+            Self::Notes => EDIT,
+            Self::Web(_) => EXTERNAL,
+            Self::Subscribe(..) => STAR,
+            Self::Edit(_, Edit::Coin(_) | Edit::CoinLike(_)) => COINS,
+            Self::Edit(_, Edit::Folder { .. }) => FOLDER,
+            Self::Author(_) => PROFILE,
+            Self::Play(_) => PLAY,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::features::detail) struct Panel {
     status: Signal<State<Status>>,
@@ -273,7 +305,7 @@ impl Panel {
         };
         base.map(|n| n.saturating_add_signed(self.counts.get()[index]))
             .filter(|n| *n > 0)
-            .map_or_else(|| button.info().1.into(), ui_model::format::reaction_count)
+            .map_or_else(|| button.info().1.into(), number)
     }
 
     fn record(self, new: Status) {
@@ -369,7 +401,10 @@ impl Panel {
     }
 
     fn present(self, title: &str, rows: Vec<(Choice, Action)>) {
-        let (entries, actions) = rows.into_iter().unzip();
+        let (entries, actions) = rows
+            .into_iter()
+            .map(|(choice, action)| (choice.icon(action.icon()), action))
+            .unzip();
         self.actions.replace(actions);
         self.menu.set(title, entries, Some(0));
         self.open.set(true);

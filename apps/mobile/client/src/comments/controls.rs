@@ -96,7 +96,7 @@ impl Control {
             Self::Opacity => "弹幕不透明度",
             Self::Area => "弹幕显示区域",
             Self::Subjects => "避开画面主体",
-            Self::Duration => "滚动弹幕时长",
+            Self::Duration => "滚动速度",
             Self::FixedDuration => "固定弹幕时长",
             Self::FixedSpeed => "等速滚动",
             Self::Merge => "合并重复弹幕",
@@ -160,7 +160,7 @@ impl Control {
             ),
             Self::Opacity => (Numeric::Opacity, &[25, 40, 55, 70, 85, 100]),
             Self::Area => (Numeric::Area, &AREA_PRESETS),
-            Self::Duration => (Numeric::ScrollDuration, &[40, 50, 60, 70, 80, 100, 120]),
+            Self::Duration => (Numeric::ScrollDuration, &[120, 100, 80, 70, 60, 50, 40]),
             Self::FixedDuration => (Numeric::FixedDuration, &[20, 30, 40, 50, 60, 80, 100]),
             Self::Weight => (Numeric::Cloud, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
             _ => return None,
@@ -186,6 +186,8 @@ impl Control {
         if matches!(self, Self::WindowSize | Self::FullscreenSize) {
             let base = kind.setting().value(&Prefs::default());
             format!("{}%", value * 100 / base)
+        } else if self == Self::Duration {
+            Prefs::format_scroll_speed(value)
         } else {
             (kind.setting().format)(value)
         }

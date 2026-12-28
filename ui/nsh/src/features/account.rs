@@ -6,6 +6,7 @@ use login::Form;
 use std::{
     collections::HashMap,
     num::NonZeroU64,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -132,12 +133,21 @@ impl AccountMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Entry {
+    Directory,
+    AddLogin,
+    RefreshLogin(NonZeroU64),
+    Authorize,
+}
+
 #[derive(Clone, Copy)]
-struct AccountPage<C: Fn() + Copy + 'static> {
+struct AccountPage {
     rail: PageRail,
     shell: Shell,
-    close: C,
+    close: Stored<Rc<dyn Fn()>>,
     from_prompt: Stored<bool>,
+    refresh_target: Option<NonZeroU64>,
     owner: Owner,
     snapshot: Stored<Option<AccountSnapshot>>,
     rows: Signal<Vec<Row<Purpose>>>,
@@ -170,6 +180,15 @@ pub(super) fn page(
     scoped_page(shell, browser, login, None, close)
 }
 
+pub(super) fn entry_page(
+    shell: Shell,
+    browser: Option<Browser>,
+    entry: Entry,
+    close: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    open_page(shell, browser, false, None, entry, stored(Rc::new(close)))
+}
+
 pub(super) fn scoped_page(
     shell: Shell,
     browser: Option<Browser>,
@@ -177,7 +196,29 @@ pub(super) fn scoped_page(
     purpose: Option<Purpose>,
     close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
+    open_page(
+        shell,
+        browser,
+        login,
+        purpose,
+        Entry::Directory,
+        stored(Rc::new(close)),
+    )
+}
+
+fn open_page(
+    shell: Shell,
+    browser: Option<Browser>,
+    login: bool,
+    purpose: Option<Purpose>,
+    entry: Entry,
+    close: Stored<Rc<dyn Fn()>>,
+) -> impl IntoElement {
     let purpose = if shell.tv { None } else { purpose };
+    let refresh_target = match entry {
+        Entry::RefreshLogin(mid) => Some(mid),
+        _ => None,
+    };
     let mode = signal(AccountMode::Directory { remove: None });
     let form = Form::new();
     let authorize = Authorize::new();
@@ -190,6 +231,7 @@ pub(super) fn scoped_page(
         shell,
         close,
         from_prompt: stored(false),
+        refresh_target,
         owner: Owner::current(),
         snapshot: stored(None),
         rows: signal_with(Vec::new(), SignalEquals::Never),
@@ -212,7 +254,7 @@ pub(super) fn scoped_page(
     };
     page.rebuild();
     page.reload();
-    if login {
+    if login || entry != Entry::Directory {
         let pending = stored(true);
         effect(move || {
             if lifecycle() != Lifecycle::Active
@@ -221,15 +263,35 @@ pub(super) fn scoped_page(
                     .with(|m| !matches!(m, AccountMode::Directory { .. }))
             {
                 pending.replace(false);
-            } else if !page.reading.get()
-                && page.display_ready.get()
-                && pending.replace(false)
-                && page
-                    .snapshot
-                    .with(|s| s.as_ref().is_some_and(|s| s.accounts.is_empty()))
-            {
-                page.from_prompt.replace(true);
-                untracked(|| page.begin());
+                return;
+            }
+            if page.reading.get() {
+                return;
+            }
+            match entry {
+                Entry::Authorize => {
+                    if pending.replace(false) && page.can_authorize_device() {
+                        page.from_prompt.replace(true);
+                        untracked(|| page.begin_authorize());
+                    }
+                }
+                Entry::AddLogin | Entry::RefreshLogin(_) => {
+                    if page.display_ready.get() && pending.replace(false) {
+                        page.from_prompt.replace(true);
+                        untracked(|| page.begin());
+                    }
+                }
+                Entry::Directory => {
+                    if page.display_ready.get()
+                        && pending.replace(false)
+                        && page
+                            .snapshot
+                            .with(|s| s.as_ref().is_some_and(|s| s.accounts.is_empty()))
+                    {
+                        page.from_prompt.replace(true);
+                        untracked(|| page.begin());
+                    }
+                }
             }
         });
     }
@@ -308,7 +370,7 @@ pub(super) fn scoped_page(
     let in_authorize = move || page.mode.with(AccountMode::is_authorize);
     let in_subpage = move || in_login() || in_authorize();
 
-    view()
+    crate::kit::transition::page(ctx)
         .absolute()
         .inset_0()
         .bg(tokens::BG)
@@ -379,6 +441,11 @@ pub(super) fn scoped_page(
             page.rail.body(
                 ctx,
                 view()
+                    .map(crate::kit::transition::changes(
+                        ctx,
+                        in_subpage,
+                        crate::kit::transition::ordered,
+                    ))
                     .flex_1()
                     .min_h_0()
                     .child(when(
@@ -457,7 +524,7 @@ fn message(error: &RequestError) -> String {
     }
 }
 
-impl<C: Fn() + Copy + 'static> AccountPage<C> {
+impl AccountPage {
     fn stop_qr(self) {
         self.foreground.replace(None);
         self.flow.with(|flow| {
@@ -491,7 +558,7 @@ impl<C: Fn() + Copy + 'static> AccountPage<C> {
                 self.form.close();
                 self.mode.set(AccountMode::Directory { remove: None });
                 if self.from_prompt.replace(false) {
-                    (self.close)();
+                    self.close.get()();
                     return;
                 }
                 self.message.set(String::new());
@@ -512,12 +579,15 @@ impl<C: Fn() + Copy + 'static> AccountPage<C> {
                     return;
                 }
                 self.stop_qr();
-                (self.close)();
+                self.close.get()();
             }
         }
     }
 
     fn login_request(self) -> LoginRequest {
+        if let Some(mid) = self.refresh_target {
+            return LoginRequest::Refresh(mid);
+        }
         let Some(purpose) = self
             .initial_scope
             .filter(|p| self.scope.get_untracked() == Some(*p))
@@ -925,7 +995,7 @@ impl<C: Fn() + Copy + 'static> AccountPage<C> {
                     self.foreground.replace(None);
                     self.flow.replace(None);
                     if self.from_prompt.replace(false) && result.is_ok() {
-                        (self.close)();
+                        self.close.get()();
                         return;
                     }
                     self.message.set(match result {

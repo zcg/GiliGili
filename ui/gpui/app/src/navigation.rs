@@ -46,9 +46,8 @@ pub(crate) type DetailSubscriptions = Rc<[Subscription; 7]>;
 impl Route {
     pub(crate) fn has_overlay(&self, cx: &App) -> bool {
         match self {
-            Self::Comments { view, .. } => view.read(cx).blocks_navigation(),
-            Self::Article { view, .. } => view.read(cx).has_overlay(cx),
-            Self::Dynamics { view, .. } => view.read(cx).has_overlay(cx),
+            Self::Article { view, .. } => view.read(cx).has_overlay(),
+            Self::Dynamics { view, .. } => view.read(cx).has_overlay(),
             _ => false,
         }
     }

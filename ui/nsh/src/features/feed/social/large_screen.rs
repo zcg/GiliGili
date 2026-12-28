@@ -41,7 +41,6 @@ impl Browser {
             .flex_row()
             .items_center()
             .justify_center()
-            .gap(px(tokens::space::SM))
             .test_id("social-header")
             .child(self.home_tabs.view(
                 self.shell.ui_ctx,
@@ -83,20 +82,6 @@ impl Browser {
                     move |i| activate(self, i),
                 ),
             ))
-            .child(self.shell.secure_storage.then(move || {
-                crate::kit::controls::pill_button(
-                    self.shell.ui_ctx,
-                    Some(EDIT),
-                    "发布动态",
-                    || false,
-                    || false,
-                    move || {
-                        self.shell.note_touch_input();
-                        self.social.open_compose(self, None);
-                    },
-                )
-                .test_id("social-compose")
-            }))
     }
     pub(in crate::features::feed) fn large_social_header(self) -> View {
         let ctx = self.shell.ui_ctx;
@@ -104,7 +89,22 @@ impl Browser {
         view().w_full().flex_none().child(
             when(
                 move || self.route.with(timeline),
-                move || self.following.strip(self, true),
+                move || {
+                    view()
+                        .w_full()
+                        .when(!self.shell.tv, |v| {
+                            v.px(move || {
+                                let geo = self.geometry.get();
+                                let inset = if geo.columns > 1 {
+                                    geo.margin
+                                } else {
+                                    geo.margin + tokens::space::LG
+                                };
+                                px(inset.max(16.))
+                            })
+                        })
+                        .child(self.following.strip(self, true))
+                },
             )
             .otherwise(move || {
                 dynamic(move || {

@@ -56,9 +56,22 @@ impl Search {
         }
         self.error.set(String::new());
         self.term.set(value.to_owned());
-        if self.is_global() && self.words.tab.get_untracked() == Tab::Suggestions {
-            self.focused.set(Item::Field);
-            self.request_words(Tab::Suggestions);
+        if self.is_global() {
+            if !self.shell.tv {
+                self.focused.set(Item::Field);
+                if self.visible(Tab::Suggestions) && hints::suggestible(value) {
+                    self.request_words(Tab::Suggestions);
+                } else {
+                    self.words.tab.set(Tab::History);
+                    self.words.request.cancel();
+                    self.words.loading.set(false);
+                    self.words.prompt.set(String::new());
+                    self.words.suggestions.set(vec![]);
+                }
+            } else if self.words.tab.get_untracked() == Tab::Suggestions {
+                self.focused.set(Item::Field);
+                self.request_words(Tab::Suggestions);
+            }
         }
     }
 
@@ -112,6 +125,7 @@ impl Search {
         if tab != Tab::Suggestions {
             return;
         }
+        words.tab.set(Tab::Suggestions);
         let rows = words.suggestions;
         rows.set(vec![]);
         let term = self.term.get_untracked();
@@ -125,11 +139,13 @@ impl Search {
         let client = shell.client.get();
         let epoch = shell.identity_epoch.get_untracked();
         words.loading.set(true);
+        let requested = term.clone();
         words.request.start(async move {
             timer(Duration::from_millis(250)).await;
             let valid = move || {
                 shell.identity_epoch.get_untracked() == epoch
-                    && words.tab.get_untracked() == tab
+                    && (!shell.tv || words.tab.get_untracked() == tab)
+                    && self.term.with_untracked(|current| current == &requested)
                     && lifecycle() != Lifecycle::Background
             };
             if !valid() {
@@ -146,6 +162,12 @@ impl Search {
                 return;
             }
             match result {
+                Ok(mut items) if !shell.tv => {
+                    self.term.with_untracked(|term| {
+                        items.retain(|item| !item.eq_ignore_ascii_case(term.trim()));
+                    });
+                    rows.set(items);
+                }
                 Ok(items) if !items.is_empty() => rows.set(items),
                 Ok(_) => words
                     .prompt
@@ -168,7 +190,9 @@ impl Search {
         }
         if self.words.loading.get_untracked() {
             self.words.loading.set(false);
-            self.words.prompt.set("选择上方栏目重新加载。".into());
+            if self.shell.tv {
+                self.words.prompt.set("选择上方栏目重新加载。".into());
+            }
         }
     }
 

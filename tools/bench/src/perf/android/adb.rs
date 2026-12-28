@@ -161,11 +161,20 @@ impl Device {
             | ["exec-out", "uiautomator", "dump", "/dev/tty"] => true,
             ["shell", "input", "keyevent", keys @ ..] => {
                 (1..=30).contains(&keys.len())
-                    && keys.iter().all(|k| matches!(*k, "4" | "21" | "126" | "127" | "224"))
+                    && keys
+                        .iter()
+                        .all(|k| matches!(*k, "3" | "4" | "21" | "126" | "127" | "224"))
             }
             ["shell", "input", "tap", x, y] => [x, y]
                 .iter()
                 .all(|v| digits(v) && v.parse::<u16>().is_ok_and(|n| n <= 16384)),
+            ["shell", "input", "swipe", x1, y1, x2, y2, ms] => {
+                [x1, y1, x2, y2]
+                    .iter()
+                    .all(|v| digits(v) && v.parse::<u16>().is_ok_and(|n| n <= 16384))
+                    && digits(ms)
+                    && ms.parse::<u16>().is_ok_and(|n| (50..=5000).contains(&n))
+            }
             ["shell", line] => line
                 .strip_prefix("read now idle < /proc/uptime && echo $now && cat /proc/")
                 .and_then(|s| s.strip_suffix("/stat"))
@@ -179,6 +188,7 @@ impl Device {
     pub(in crate::perf) fn read(&self, args: &[&str]) -> String {
         match args {
             ["shell", "getprop", "ro.build.version.sdk"]
+            | ["shell", "wm", "size"]
             | ["shell", "getconf", "CLK_TCK" | "_NPROCESSORS_ONLN"]
             | ["shell", "pidof", PACKAGE]
             | ["shell", "cat", "/proc/uptime"]

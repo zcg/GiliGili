@@ -16,7 +16,7 @@ use crate::{
     CurrentSettings, Dismiss, SettingsView,
     preferences::{
         Settings,
-        danmaku::{AREA_PRESETS, BLOCK_TYPES, Numeric, NumericSetting, Rule, RuleKind, Style},
+        danmaku::{AREA_PRESETS, BLOCK_TYPES, Numeric, NumericSetting, Prefs, Rule, RuleKind, Style},
     },
     ui::{
         Palette,
@@ -27,7 +27,9 @@ use crate::{
 
 use super::{
     Card,
-    controls::{choice, disclosure_row, segmented, step_control, toggle_chip, toggle_group},
+    controls::{
+        SliderReset, choice, disclosure_row, segmented, step_control, toggle_chip, toggle_group,
+    },
     watching::{Detail, WatchRows},
 };
 
@@ -35,6 +37,7 @@ const RULE_KINDS: [RuleKind; 3] = RuleKind::ALL;
 const RULE_CHANGED: &str = "这条规则已更改，请重新选择。";
 pub(super) const RULES_TITLE: &str = "屏蔽规则";
 pub(super) const STYLE: &str = "弹幕样式";
+pub(super) const SCROLL_SPEED: &str = "滚动速度";
 
 struct RuleDraft {
     kind: RuleKind,
@@ -212,7 +215,7 @@ impl SettingsView {
         let motion = crate::SettingsDetail::DanmakuMotion;
         if rows.matches(defaults, motion.title())
             || self
-                .motion_rows(cx)
+                .motion_rows(palette, cx)
                 .iter()
                 .any(|(_, label, _, _)| rows.matches(defaults, label))
         {
@@ -307,7 +310,7 @@ impl SettingsView {
             .into_any_element(),
         )
     }
-    pub(super) fn motion_rows(&self, cx: &Context<Self>) -> Vec<crate::watching::Row> {
+    pub(super) fn motion_rows(&self, palette: Palette, cx: &Context<Self>) -> Vec<crate::watching::Row> {
         let prefs = &self.settings.danmaku;
         let defaults = Card::DanmakuDefaults;
         let toggle =
@@ -336,11 +339,36 @@ impl SettingsView {
             ),
         ];
         let mut rows = vec![
-            self.danmaku_number(defaults, Numeric::ScrollDuration, "danmaku-scroll-duration", cx),
+            (
+                defaults,
+                SCROLL_SPEED,
+                "默认 1× 为 7 秒滚过屏幕",
+                self.danmaku_scroll_speed_control(palette, cx).into_any_element(),
+            ),
             self.danmaku_number(defaults, Numeric::FixedDuration, "danmaku-fixed-duration", cx),
         ];
         rows.extend(toggles);
         rows
+    }
+
+    fn danmaku_scroll_speed_control(&self, palette: Palette, cx: &Context<Self>) -> gpui_kit::Div {
+        let position = self.danmaku_scroll_speed.read(cx).value().end().round() as u16;
+        let duration = Prefs::scroll_speed_slider_position(position);
+        let default = Prefs::default().scroll_duration;
+        self.slider_with_reset(
+            SliderReset {
+                slider: &self.danmaku_scroll_speed,
+                label: SCROLL_SPEED,
+                readout: Prefs::format_scroll_speed(duration),
+                tooltip: Some(Prefs::scroll_speed_tooltip(duration)),
+                reset_id: "reset-danmaku-scroll-speed",
+                reset_label: "恢复默认速度",
+                is_default: duration == default,
+            },
+            palette,
+            move |view, window, cx| view.set_danmaku_scroll_duration(default, window, cx),
+            cx,
+        )
     }
     fn danmaku_number_choice(
         &self,

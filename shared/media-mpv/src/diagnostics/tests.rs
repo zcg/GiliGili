@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(feature = "cdn-diagnostics")]
 #[test]
 fn endpoints_only_publish_http_origin_and_path() {
     let endpoint =
@@ -25,6 +26,7 @@ fn endpoints_only_publish_http_origin_and_path() {
     }
 }
 
+#[cfg(feature = "cdn-diagnostics")]
 #[test]
 fn segmented_playback_only_reports_the_first_segments_endpoint() {
     let first = "https://first.example/片段;a?signature=first";

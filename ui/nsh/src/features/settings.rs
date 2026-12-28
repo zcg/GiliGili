@@ -107,6 +107,43 @@ impl Category {
         use Setting::*;
         match self {
             Self::Detail(page) => page.groups(),
+            Self::Playback if experience == Experience::Tv => &[
+                ("播放与画质", &[Autoplay, Muted, Quality, CellularQuality]),
+                ("播放与交互", &[Rate, Hold, Skip, Rates]),
+                (
+                    "音画偏好",
+                    &[
+                        AudioQualityChoice,
+                        LiveQualityChoice,
+                        PreferredCodec,
+                        VolumeBalance,
+                        AudioDelay,
+                    ],
+                ),
+                ("解码设置", &[HardwareDecode, SuperResolution]),
+                (
+                    "连播与跳过",
+                    &[
+                        EndBehavior,
+                        WatchLaterAutoRemove,
+                        Credits(PgcKind::Opening),
+                        Credits(PgcKind::Ending),
+                        SponsorEnabled,
+                    ],
+                ),
+                (
+                    "全屏与控件",
+                    &[EnterFullscreen, ExitFullscreen, ProgressStyle],
+                ),
+                (
+                    "系统媒体控制",
+                    &[PauseDisconnect, SystemControls, PrivateTitle, TrackButtons],
+                ),
+                (
+                    "播放缓冲",
+                    &[VodSize, VodDuration, LiveSize, LiveDuration, ResetBuffers],
+                ),
+            ],
             Self::Playback => &[
                 ("播放与画质", &[Autoplay, Muted, Quality, CellularQuality]),
                 ("播放与交互", &[Rate, Hold, Skip, Rates]),
@@ -317,7 +354,10 @@ enum Overlay {
     Cloud,
     Messages(messages::Item),
     Shortcuts,
-    Account,
+    Account(account::Entry),
+    AccountAction,
+    AccountPurpose,
+    AccountRemove,
     Text(Setting),
     Search,
     Rules,
@@ -328,13 +368,16 @@ enum Overlay {
 impl Overlay {
     fn delegates_events(self) -> bool {
         match self {
-            Self::Account | Self::Shortcuts => true,
+            Self::Account(_) | Self::Shortcuts => true,
             Self::Picker(_)
             | Self::Navigation
             | Self::Confirm(_)
             | Self::Folders
             | Self::Cloud
             | Self::Messages(_)
+            | Self::AccountAction
+            | Self::AccountPurpose
+            | Self::AccountRemove
             | Self::Text(_)
             | Self::Search
             | Self::Rules
@@ -565,7 +608,12 @@ pub(super) fn page_for(
     } else if shell.policy_untracked().is_tablet() && shell.secure_storage {
         editor.select(Category::Accounts);
     }
-    let root = view().size_full();
+    let root = if browser.is_none() {
+        crate::kit::transition::page(shell.ui_ctx)
+    } else {
+        view()
+    }
+    .size_full();
     #[cfg(feature = "screenshots")]
     let root = if let Some(route) = shell.screenshot_route.get() {
         let category = match route.as_str() {
@@ -612,6 +660,16 @@ pub(super) fn page_for(
             view()
                 .flex_1()
                 .flex_col()
+                .map(crate::kit::transition::reveal(
+                    ctx,
+                    move || {
+                        matches!(
+                            editor.overlay.get(),
+                            Some(Overlay::Rules | Overlay::Account(_))
+                        )
+                    },
+                    move || editor.overlay.get().is_some(),
+                ))
                 .accessibility_elements_hidden(move || editor.overlay.get().is_some())
                 .child(toolbar(
                     ctx,
@@ -632,17 +690,7 @@ pub(super) fn page_for(
                             .flex_1()
                             .flex_row()
                             .min_w_0()
-                            .child(dynamic(move || {
-                                if editor.has_rail() {
-                                    view().justify_center().child(
-                                        text("设置")
-                                            .text_color(tokens::INK)
-                                            .font_weight(FontWeight::SEMIBOLD),
-                                    )
-                                } else {
-                                    editor.categories(false)
-                                }
-                            }))
+                            .child(editor.categories(false))
                             .into_element(),
                         UiFamily::Phone => text("设置")
                             .text_size(move || {
@@ -678,17 +726,11 @@ pub(super) fn page_for(
                             .pl(move || px(ctx.get().safe_area.left))
                             .pr(move || px(ctx.get().safe_area.right))
                     }
-                    UiFamily::LargeScreen => {
-                        let rail = view().child(when(
-                            move || editor.has_rail(),
-                            move || editor.categories(true),
-                        ));
-                        editor.rail.body(
-                            ctx,
-                            settings::shell(Some(rail), editor.settings_body()),
-                            move || editor.overlay.get() == Some(Overlay::Account),
-                        )
-                    }
+                    UiFamily::LargeScreen => editor.rail.body(
+                        ctx,
+                        settings::shell(None, editor.settings_body()),
+                        move || matches!(editor.overlay.get(), Some(Overlay::Account(_))),
+                    ),
                 }),
         )
         .child(dynamic(move || {
@@ -743,6 +785,9 @@ impl Editor {
             Some(Overlay::Text(_)) => self.text.reset(),
             Some(Overlay::Search) => self.search.reset(),
             Some(Overlay::Folders) => self.accounts.reset(),
+            Some(Overlay::AccountAction | Overlay::AccountPurpose | Overlay::AccountRemove) => {
+                self.accounts.reset_account_overlays()
+            }
             Some(Overlay::Cloud) => self.cloud.reset(),
             Some(Overlay::Messages(_)) => self.messages.reset(),
             Some(Overlay::Navigation) => self.navigation.reset(),
@@ -751,7 +796,7 @@ impl Editor {
             Some(
                 Overlay::Picker(_)
                 | Overlay::Shortcuts
-                | Overlay::Account
+                | Overlay::Account(_)
                 | Overlay::Rules
                 | Overlay::Feed,
             )
@@ -778,10 +823,13 @@ impl Editor {
             Overlay::Shortcuts => {
                 super::shortcuts::help(self.shell, move || self.close_overlay()).into_element()
             }
-            Overlay::Account => {
-                account::page(self.shell, browser, false, move || self.close_overlay())
+            Overlay::Account(entry) => {
+                account::entry_page(self.shell, browser, entry, move || self.close_overlay())
                     .into_element()
             }
+            Overlay::AccountAction => self.account_action_view().into_element(),
+            Overlay::AccountPurpose => self.account_purpose_view().into_element(),
+            Overlay::AccountRemove => self.account_remove_view().into_element(),
             Overlay::Text(setting) => self.text_dialog(setting).into_element(),
             Overlay::Search => self.search_view().into_element(),
             Overlay::Rules => self.rules.view().into_element(),
@@ -829,17 +877,20 @@ impl Editor {
             | Setting::PostWords
             | Setting::CommercialPost
             | Setting::Attachment(_)
-            | Setting::SponsorEnabled
             | Setting::SponsorMinimum
             | Setting::SponsorServer
             | Setting::SponsorCheck
+            | Setting::SponsorUserId
+            | Setting::SponsorRegenerateUserId
             | Setting::Community(_)
-            | Setting::Order(_)
-            | Setting::Width(_)
             | Setting::Density
             | Setting::FoldLines
             | Setting::ThemeMode
             | Setting::WebUpload => !self.shell.tv,
+
+            Setting::Order(navigation::Group::PhoneBar) => self.shell.family == UiFamily::Phone,
+            Setting::Order(navigation::Group::Tabs | navigation::Group::Rail)
+            | Setting::Width(_) => self.shell.policy_untracked().is_tablet(),
 
             Setting::MineStart | Setting::DynamicsStart => {
                 self.shell.policy_untracked().is_tablet() && self.shell.secure_storage
@@ -863,7 +914,8 @@ impl Editor {
             | Setting::ManageAccounts => self.shell.secure_storage,
             Setting::WatchLaterAutoRemove => self.shell.tv && self.shell.secure_storage,
             Setting::Feedback | Setting::Repository => !self.shell.tv,
-            Setting::CopyInfo | Setting::SponsorCopyUserId => self.shell.clipboard,
+            Setting::CopyInfo => self.shell.clipboard,
+            Setting::SponsorCopyUserId => !self.shell.tv && self.shell.clipboard,
             Setting::CardWidth(_)
             | Setting::FoldDepth
             | Setting::EnterFullscreen
@@ -873,7 +925,7 @@ impl Editor {
             Setting::CellularQuality => !self.shell.tv,
             Setting::SuperResolution => !self.shell.tv,
             Setting::VolumeBalance => self.shell.can_balance_volume(),
-            Setting::AudioDelay => self.shell.tv,
+            Setting::AudioDelay => true,
             Setting::VodSize | Setting::VodDuration | Setting::LiveSize | Setting::LiveDuration => {
                 self.shell.can_tune_buffers()
             }
@@ -916,17 +968,14 @@ impl Editor {
 
     fn detail_width(self) -> f32 {
         let ctx = self.shell.ui_ctx.get();
-        let rail = if self.has_rail() {
-            settings::RAIL_WIDTH
-        } else {
-            0.
-        };
         let limit = if ctx.is_tv() {
             SETTINGS_WIDTH
         } else {
             tokens::space::SETTINGS_MAX_WIDTH
         };
-        (self.rail.content_width(ctx) - rail).clamp(0., limit + 2. * tokens::space::XXL)
+        self.rail
+            .content_width(ctx)
+            .clamp(0., limit + 2. * tokens::space::XXL)
     }
 
     fn row_usable_width(self) -> f32 {
@@ -987,6 +1036,9 @@ impl Editor {
                 raised,
             )
         };
+        if cat == Category::Accounts && ctx.get().is_tablet() {
+            return self.tablet_accounts_view();
+        }
         match cat {
             Category::Detail(Detail::Typeface) => content = content.child(self.preview(false)),
             Category::Subtitles => content = content.child(self.preview(true)),
@@ -1247,8 +1299,15 @@ impl Editor {
         let note = if unavailable {
             kit::controls::RowNote::Subtitle(Some("未能读取搜索偏好，请重新启动后重试。".into()))
         } else {
-            match setting.description(input, self.shell.supports_keyboard_navigation()) {
+            match setting.description(
+                input,
+                self.shell.supports_keyboard_navigation(),
+                self.shell.tv,
+            ) {
                 "" => kit::controls::RowNote::Subtitle(None),
+                help if self.shell.tv && setting == Setting::SponsorEnabled => {
+                    kit::controls::RowNote::Subtitle(Some(help.into()))
+                }
                 help => kit::controls::RowNote::Help(setting.id(), help),
             }
         };
@@ -1336,7 +1395,10 @@ impl Editor {
                 Overlay::Feed => self.feed.back(|| self.close_overlay()),
                 Overlay::Rules => self.rules.back(),
                 Overlay::ErrorLog => self.dismiss_overlay(),
-                Overlay::Account | Overlay::Shortcuts => {}
+                Overlay::AccountAction | Overlay::AccountPurpose | Overlay::AccountRemove => {
+                    self.dismiss_overlay()
+                }
+                Overlay::Account(_) | Overlay::Shortcuts => {}
             },
             SurfaceAction::Base => {
                 if self.rail.key("back", false) {
@@ -1387,7 +1449,10 @@ impl Editor {
                     | Overlay::Cloud
                     | Overlay::Messages(_)
                     | Overlay::Shortcuts
-                    | Overlay::Account
+                    | Overlay::Account(_)
+                    | Overlay::AccountAction
+                    | Overlay::AccountPurpose
+                    | Overlay::AccountRemove
                     | Overlay::Search
                     | Overlay::Rules
                     | Overlay::Feed
@@ -1457,14 +1522,12 @@ impl Editor {
                 if let Some(uid) = self.accounts.main() {
                     self.rail.open_space(uid, section);
                 } else {
-                    self.open_overlay(Overlay::Account);
+                    self.open_overlay(Overlay::Account(account::Entry::Directory));
                 }
                 return;
             }
             Setting::FavoriteFolder => return self.open_folders(),
-            Setting::More(Detail::Navigation) if self.shell.family == UiFamily::Phone => {
-                return self.open_navigation();
-            }
+            Setting::More(Detail::Badges) if self.shell.policy_untracked().is_tablet() => return,
             Setting::More(detail) => return self.select(Category::Detail(detail)),
             Setting::Order(group) => return self.open_order(group),
             Setting::Width(side) => return self.open_width(side),
@@ -1501,7 +1564,7 @@ impl Editor {
             return;
         }
         if setting == Setting::ManageAccounts {
-            self.open_overlay(Overlay::Account);
+            self.open_overlay(Overlay::Account(account::Entry::Directory));
             return;
         }
         if setting == Setting::Shortcuts {
@@ -1569,6 +1632,9 @@ impl Editor {
                 Overlay::Feed => self.feed.key(key, || self.close_overlay()),
                 Overlay::Rules => self.rules.key(key),
                 Overlay::ErrorLog => self.error_log_key(key),
+                Overlay::AccountAction => self.account_action_key(key),
+                Overlay::AccountPurpose => self.account_purpose_key(key),
+                Overlay::AccountRemove => self.account_remove_key(key),
                 Overlay::Picker(setting) => {
                     if key == "back" {
                         self.close_overlay();
@@ -1592,7 +1658,7 @@ impl Editor {
                         false,
                     );
                 }
-                Overlay::Account | Overlay::Shortcuts => {}
+                Overlay::Account(_) | Overlay::Shortcuts => {}
             },
             SurfaceAction::Base => {
                 if key == "back" {
@@ -1750,63 +1816,73 @@ mod tests {
     fn descriptions_adapt_to_input_mode_without_cross_platform_leakage() {
         assert!(
             !Setting::EndBehavior
-                .description(InputMode::Touch, false)
+                .description(InputMode::Touch, false, false)
                 .contains("遥控器")
         );
         assert!(
             !Setting::EndBehavior
-                .description(InputMode::SiriRemote, true)
+                .description(InputMode::SiriRemote, true, true)
                 .contains("按上键")
         );
         assert!(
             !Setting::Comment(Control::Enabled)
-                .description(InputMode::Touch, false)
+                .description(InputMode::Touch, false, false)
                 .contains("遥控器")
         );
         assert!(
             !Setting::Comment(Control::Enabled)
-                .description(InputMode::SiriRemote, true)
+                .description(InputMode::SiriRemote, true, true)
                 .contains("按上键")
         );
         assert!(
             !Setting::Feed
-                .description(InputMode::SiriRemote, true)
+                .description(InputMode::SiriRemote, true, true)
                 .contains("菜单键")
         );
         assert!(
             !Setting::Feed
-                .description(InputMode::SiriRemote, true)
+                .description(InputMode::SiriRemote, true, true)
                 .contains("长按")
         );
         assert!(
             !Setting::Skip
-                .description(InputMode::Touch, false)
+                .description(InputMode::Touch, false, false)
                 .contains("方向键")
         );
         assert!(
             !Setting::Hold
-                .description(InputMode::SiriRemote, true)
+                .description(InputMode::SiriRemote, true, true)
                 .contains("画面")
         );
         assert!(
             !Setting::Rates
-                .description(InputMode::Touch, false)
+                .description(InputMode::Touch, false, false)
                 .contains("快捷键")
         );
         assert!(
             !Setting::Rates
-                .description(InputMode::Touch, true)
+                .description(InputMode::Touch, true, false)
                 .contains("快捷键")
         );
         assert!(
             Setting::Rates
-                .description(InputMode::PointerKeyboard, true)
+                .description(InputMode::PointerKeyboard, true, false)
                 .contains("快捷键")
         );
         assert!(
             !Setting::Hold
-                .description(InputMode::PointerKeyboard, false)
+                .description(InputMode::PointerKeyboard, false, false)
                 .contains("方向键")
+        );
+        assert!(
+            Setting::SponsorEnabled
+                .description(InputMode::DpadRemote, true, true)
+                .contains("WebDAV")
+        );
+        assert!(
+            !Setting::SponsorEnabled
+                .description(InputMode::Touch, false, false)
+                .contains("WebDAV")
         );
     }
 
@@ -1914,7 +1990,10 @@ mod tests {
             );
         }
 
-        for delegated in [Overlay::Account, Overlay::Shortcuts] {
+        for delegated in [
+            Overlay::Account(account::Entry::Directory),
+            Overlay::Shortcuts,
+        ] {
             assert!(delegated.delegates_events(), "{delegated:?}");
             assert_eq!(
                 route_surface(Some(delegated), false),

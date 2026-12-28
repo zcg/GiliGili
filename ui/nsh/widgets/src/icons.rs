@@ -1,6 +1,8 @@
 use nsh_core::{element::ImageSrc, prelude::*};
 
 pub const PAUSE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>"#;
+pub const COMMENT: &str = include_str!("../../../../assets/icons/lucide/message-circle.svg");
+pub const REPOST: &str = include_str!("../../../../assets/icons/lucide/repeat-2.svg");
 pub const SOCIAL: &str = include_str!("../../../../assets/icons/custom/social.svg");
 pub const ASPECT: &str = include_str!("../../../../assets/icons/custom/aspect.svg");
 pub const RESTART: &str = include_str!("../../../../assets/icons/custom/restart.svg");
@@ -14,7 +16,7 @@ macro_rules! icons {
 }
 
 icons!(
-    INFO: "info-circle", THUMB: "thumbs-up", COINS: "coins", STAR: "star", SHARE: "share-android",
+    INFO: "info-circle", THUMB: "thumbs-up", LIKED: "thumbs-up-solid", COINS: "coins", STAR: "star", SHARE: "share-android",
     PLUS: "plus", CHEVRON_UP: "nav-arrow-up", CHEVRON_DOWN: "nav-arrow-down",
     TROPHY: "trophy", CALENDAR: "calendar", FLAME: "fire-flame",
     MEDIA_IMAGE: "media-image",
@@ -22,7 +24,7 @@ icons!(
     BACK: "nav-arrow-left", CLOSE: "xmark", PLAY: "play", BIG: "expand",
     SMALL: "collapse", CHAT: "chat-lines", CHAT_OFF: "chat-lines-off", SUBTITLE: "closed-captions-tag", EYE: "eye",
     BELL: "bell", SETTINGS: "settings", DOWNLOAD: "download", PROFILE: "user-circle",
-    COPY: "copy", EDIT: "edit-pencil", ERASE: "trash", DONE: "check",
+    COPY: "copy", EDIT: "edit-pencil", COMPOSE: "page-edit", LOG_IN: "log-in", ERASE: "trash", DONE: "check",
     SAVE: "bookmark", LIST: "list", SHIELD: "shield",
     SOUND: "sound-high", MUTE: "sound-off",
     ACTIVITY: "activity", BROADCAST: "antenna-signal", ANIME: "tv", FILM: "cinema-old",
@@ -32,6 +34,12 @@ icons!(
     SKIP: "forward-15-seconds", REWIND: "backward-15-seconds",
     CHEVRON_RIGHT: "nav-arrow-right", MORE_HORIZ: "more-horiz", MORE_VERT: "more-vert",
     REPEAT: "repeat", FRAME: "frame", CAMERA: "camera", MICROPHONE: "microphone", EMOJI: "emoji-satisfied",
+    PANEL_RIGHT: "layout-right", MAXIMIZE: "maximize", VIEW_GRID: "view-grid", MENU: "menu",
+    MEDIA_VIDEO: "media-video",
+    LINK: "link", PLAYLIST: "playlist-play", DISLIKE: "thumbs-down", FUNNEL: "filter",
+    BLOCK: "prohibition", FOLDER: "folder", FLAG: "white-flag", KEYWORD: "text",
+    UNDO: "undo-action", REVERSE: "sort-up", WIFI: "wifi", SHUFFLE: "shuffle", CHECKBOX: "check-square",
+    SEND: "send-diagonal", EXTERNAL: "open-new-window", REMOVE: "minus",
 );
 
 /// Closed padlock glyph for control-lock active state.
@@ -48,6 +56,10 @@ pub fn icon(
     size: f32,
     tint: impl Fn() -> Rgba + 'static,
 ) -> impl IntoElement {
+    icon_inner(source, size, tint.into_reactive())
+}
+
+fn icon_inner(source: &'static str, size: f32, tint: Reactive<AdaptiveColor>) -> impl IntoElement {
     svg(ImageSrc::svg_markup(source))
         .size(px(size))
         .flex_none()

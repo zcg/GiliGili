@@ -150,7 +150,28 @@ pub(super) fn page(
     covered: impl Fn() -> bool + Copy + 'static,
     nav: detail::Navigation,
     close: impl Fn() + Copy + 'static,
-) -> impl IntoElement {
+) -> View {
+    page_inner(shell, browser, covered, nav, close, false)
+}
+
+pub(super) fn embedded_page(
+    shell: Shell,
+    browser: Browser,
+    covered: impl Fn() -> bool + Copy + 'static,
+    nav: detail::Navigation,
+    close: impl Fn() + Copy + 'static,
+) -> View {
+    page_inner(shell, browser, covered, nav, close, true)
+}
+
+fn page_inner(
+    shell: Shell,
+    browser: Browser,
+    covered: impl Fn() -> bool + Copy + 'static,
+    nav: detail::Navigation,
+    close: impl Fn() + Copy + 'static,
+    embedded: bool,
+) -> View {
     let work = signal(ManagerWork::InitialLoading);
     let manager = Manager {
         rail: PageRail::new(Some(browser), Primary::Mine, move || work.get().is_busy()),
@@ -221,7 +242,11 @@ pub(super) fn page(
             && ctx.get().safe_width() >= 540.
             && !manager.filtered()
     };
-    let root = view().size_full();
+    let root = if embedded {
+        view().flex_1().min_w_0().min_h_0()
+    } else {
+        view().size_full()
+    };
     #[cfg(feature = "screenshots")]
     let root = if shell.screenshot_route.get().as_deref() == Some("downloads") {
         super::feed::screenshots::report(root, move || {
@@ -238,6 +263,147 @@ pub(super) fn page(
     } else {
         root
     };
+    let toolbar_actions = move || {
+        actions()
+            .child(when(
+                move || !empty.get() && !manager.selecting.get(),
+                move || {
+                    crate::kit::controls::pill_button(
+                        ctx,
+                        None,
+                        "多选",
+                        || false,
+                        || false,
+                        move || {
+                            shell.note_touch_input();
+                            manager.enter_select();
+                        },
+                    )
+                    .test_id("downloads-select-mode")
+                },
+            ))
+            .child(
+                toolbar_button(
+                    ctx,
+                    SEARCH,
+                    "搜索离线下载",
+                    move || manager.focused(&Focus::Search),
+                    move || manager.filtered(),
+                    move || {
+                        shell.note_touch_input();
+                        manager.start_search();
+                    },
+                )
+                .test_id("downloads-search"),
+            )
+            .child(
+                toolbar_button(
+                    ctx,
+                    LIST,
+                    "连播与下载管理",
+                    move || manager.focused(&Focus::Actions),
+                    || false,
+                    move || {
+                        shell.note_touch_input();
+                        manager.offer(None);
+                    },
+                )
+                .test_id("downloads-actions"),
+            )
+            .child(toolbar_button(
+                ctx,
+                REFRESH,
+                "刷新下载",
+                move || manager.focused(&Focus::Refresh),
+                || false,
+                move || {
+                    shell.note_touch_input();
+                    manager.refresh();
+                },
+            ))
+    };
+    let body_content = view()
+        .flex_1()
+        .min_h_0()
+        .child(when(
+            move || shell.family == UiFamily::LargeScreen && !inline(),
+            move || {
+                view()
+                    .pl(px(tokens::space::SM))
+                    .pr(move || px(ctx.get().overscan_padding().right + tokens::space::SM))
+                    .child(manager.sections())
+            },
+        ))
+        .child((shell.family == UiFamily::Phone).then(|| {
+            filters(ctx, manager.phase, move |phase| {
+                if manager.work.get_untracked().is_busy() || manager.phase.get_untracked() == phase
+                {
+                    return;
+                }
+                shell.note_touch_input();
+                manager.exit_select();
+                manager.phase.set(phase);
+                manager.list.scroll_to_offset(px(0.), false);
+                manager.refresh();
+            })
+        }))
+        .child(when(
+            move || manager.selecting.get() && !empty.get(),
+            move || manager.batch_bar(),
+        ))
+        .child(when(
+            move || !empty.get() && !manager.selecting.get(),
+            move || manager.summary(),
+        ))
+        .child(
+            manager
+                .content()
+                .flex_1()
+                .min_h_0()
+                .pr(move || px(ctx.get().overscan_padding().right))
+                .pb(move || {
+                    if embedded && ctx.get().uses_bottom_nav() {
+                        px(0.)
+                    } else {
+                        px(ctx.get().overscan_padding().bottom)
+                    }
+                })
+                .child(dynamic(move || {
+                    if manager.work.get().is_loading() && empty.get() {
+                        return Notice::Loading
+                            .panel(ctx, "正在读取离线任务", None)
+                            .into_element();
+                    }
+                    if empty.get() {
+                        return manager.empty_view().into_element();
+                    }
+                    manager.list().into_element()
+                })),
+        )
+        .child(when(
+            move || manager.message().is_some() && !empty.get(),
+            move || {
+                view()
+                    .pl(px(tokens::space::LG))
+                    .pr(move || px(ctx.get().overscan_padding().right + tokens::space::LG))
+                    .pb(move || {
+                        px(if embedded && ctx.get().uses_bottom_nav() {
+                            tokens::space::SM
+                        } else {
+                            ctx.get().overscan_padding().bottom + tokens::space::SM
+                        })
+                    })
+                    .pt(px(tokens::space::SM))
+                    .bg(tokens::CHROME)
+                    .border_t_1()
+                    .border_color(tokens::hairline)
+                    .child(label(
+                        move || manager.message().unwrap_or_default(),
+                        14.,
+                        tokens::MUTED,
+                    ))
+            },
+        ));
     root.bg(tokens::BG)
         .accessibility_elements_hidden(covered)
         .style_when(covered, |s| s.invisible())
@@ -245,173 +411,85 @@ pub(super) fn page(
             view()
                 .flex_1()
                 .flex_col()
-                .accessibility_elements_hidden(move || manager.modal())
-                .child(toolbar(
+                .map(crate::kit::transition::reveal(
                     ctx,
-                    toolbar_button(
-                        ctx,
-                        BACK,
-                        "返回",
-                        move || manager.focused(&Focus::Back),
-                        || false,
-                        move || {
-                            shell.note_touch_input();
-                            manager.back(close);
-                        },
-                    ),
-                    when(inline, move || manager.sections()).otherwise(move || {
-                        text(move || manager.title())
-                            .text_size(move || {
-                                px(TypeScale::for_distance(ctx.get().distance).section)
+                    move || !embedded && covered(),
+                    move || manager.modal(),
+                ))
+                .accessibility_elements_hidden(move || manager.modal())
+                .child(if embedded {
+                    view()
+                        .w_full()
+                        .flex_none()
+                        .bg(tokens::CHROME)
+                        .border_b_1()
+                        .border_color(tokens::hairline)
+                        .pt(move || px(ctx.get().overscan_padding().top))
+                        .pl(move || {
+                            px(if ctx.get().uses_bottom_nav() {
+                                ctx.get().overscan_padding().left + tokens::space::SM
+                            } else {
+                                tokens::space::SM
                             })
-                            .text_color(tokens::INK)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .number_of_lines(1)
-                    }),
-                    actions()
-                        .child(when(
-                            move || !empty.get() && !manager.selecting.get(),
-                            move || {
-                                crate::kit::controls::pill_button(
-                                    ctx,
-                                    None,
-                                    "多选",
-                                    || false,
-                                    || false,
-                                    move || {
-                                        shell.note_touch_input();
-                                        manager.enter_select();
-                                    },
+                        })
+                        .pr(move || px(ctx.get().overscan_padding().right + 4.))
+                        .child(
+                            view()
+                                .flex_row()
+                                .h(move || px(ctx.get().top_bar_height()))
+                                .items_center()
+                                .gap(px(tokens::space::XS))
+                                .child(
+                                    text(move || manager.title())
+                                        .test_id("downloads-heading")
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(move || {
+                                            px(TypeScale::for_distance(ctx.get().distance).section)
+                                        })
+                                        .text_color(tokens::INK)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .number_of_lines(1),
                                 )
-                                .test_id("downloads-select-mode")
-                            },
-                        ))
-                        .child(
-                            toolbar_button(
-                                ctx,
-                                SEARCH,
-                                "搜索离线下载",
-                                move || manager.focused(&Focus::Search),
-                                move || manager.filtered(),
-                                move || {
-                                    shell.note_touch_input();
-                                    manager.start_search();
-                                },
-                            )
-                            .test_id("downloads-search"),
+                                .child(toolbar_actions()),
                         )
-                        .child(
-                            toolbar_button(
-                                ctx,
-                                LIST,
-                                "连播与下载管理",
-                                move || manager.focused(&Focus::Actions),
-                                || false,
-                                move || {
-                                    shell.note_touch_input();
-                                    manager.offer(None);
-                                },
-                            )
-                            .test_id("downloads-actions"),
-                        )
-                        .child(toolbar_button(
+                } else {
+                    toolbar(
+                        ctx,
+                        toolbar_button(
                             ctx,
-                            REFRESH,
-                            "刷新下载",
-                            move || manager.focused(&Focus::Refresh),
+                            BACK,
+                            "返回",
+                            move || manager.focused(&Focus::Back),
                             || false,
                             move || {
                                 shell.note_touch_input();
-                                manager.refresh();
+                                manager.back(close);
                             },
-                        )),
-                ))
-                .child(
-                    manager.rail.body(
-                        ctx,
-                        view()
-                            .flex_1()
-                            .min_h_0()
-                            .child(when(
-                                move || shell.family == UiFamily::LargeScreen && !inline(),
-                                move || {
-                                    view()
-                                        .pl(px(tokens::space::SM))
-                                        .pr(move || {
-                                            px(ctx.get().overscan_padding().right
-                                                + tokens::space::SM)
-                                        })
-                                        .child(manager.sections())
-                                },
-                            ))
-                            .child((shell.family == UiFamily::Phone).then(|| {
-                                filters(ctx, manager.phase, move |phase| {
-                                    if manager.work.get_untracked().is_busy()
-                                        || manager.phase.get_untracked() == phase
-                                    {
-                                        return;
-                                    }
-                                    shell.note_touch_input();
-                                    manager.exit_select();
-                                    manager.phase.set(phase);
-                                    manager.list.scroll_to_offset(px(0.), false);
-                                    manager.refresh();
+                        ),
+                        when(inline, move || manager.sections()).otherwise(move || {
+                            text(move || manager.title())
+                                .text_size(move || {
+                                    px(TypeScale::for_distance(ctx.get().distance).section)
                                 })
-                            }))
-                            .child(when(
-                                move || manager.selecting.get() && !empty.get(),
-                                move || manager.batch_bar(),
-                            ))
-                            .child(when(
-                                move || !empty.get() && !manager.selecting.get(),
-                                move || manager.summary(),
-                            ))
-                            .child(
-                                manager
-                                    .content()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .pr(move || px(ctx.get().overscan_padding().right))
-                                    .pb(move || px(ctx.get().overscan_padding().bottom))
-                                    .child(dynamic(move || {
-                                        if manager.work.get().is_loading() && empty.get() {
-                                            return Notice::Loading
-                                                .panel(ctx, "正在读取离线任务", None)
-                                                .into_element();
-                                        }
-                                        if empty.get() {
-                                            return manager.empty_view().into_element();
-                                        }
-                                        manager.list().into_element()
-                                    })),
-                            )
-                            .child(when(
-                                move || manager.message().is_some() && !empty.get(),
-                                move || {
-                                    view()
-                                        .pl(px(tokens::space::LG))
-                                        .pr(move || {
-                                            px(ctx.get().overscan_padding().right
-                                                + tokens::space::LG)
-                                        })
-                                        .pb(move || {
-                                            px(ctx.get().overscan_padding().bottom
-                                                + tokens::space::SM)
-                                        })
-                                        .pt(px(tokens::space::SM))
-                                        .bg(tokens::CHROME)
-                                        .border_t_1()
-                                        .border_color(tokens::hairline)
-                                        .child(label(
-                                            move || manager.message().unwrap_or_default(),
-                                            14.,
-                                            tokens::MUTED,
-                                        ))
-                                },
-                            )),
-                        covered,
-                    ),
-                ),
+                                .text_color(tokens::INK)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .number_of_lines(1)
+                        }),
+                        toolbar_actions(),
+                    )
+                })
+                .child(if embedded {
+                    body_content.pl(move || {
+                        px(if ctx.get().uses_bottom_nav() {
+                            ctx.get().overscan_padding().left
+                        } else {
+                            0.
+                        })
+                    })
+                } else {
+                    manager.rail.body(ctx, body_content, covered)
+                }),
         )
         .child(dynamic(move || match manager.modal.get() {
             ManagerModal::None => None,

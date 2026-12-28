@@ -2,9 +2,10 @@
 //! and cover scrim atoms.
 
 use nsh_core::prelude::*;
+use std::rc::Rc;
 
 use crate::{
-    focus::{focus_border_width, focus_chrome, shows_focus},
+    focus::{focus_border_width, shows_focus},
     icons::icon,
     tokens::{self, ControlContext, ControlLayout},
 };
@@ -19,6 +20,104 @@ pub use button::{
 };
 pub use filter_strip::{FilterItem, FilterStrip};
 pub use segmented::{SegmentedControl, SegmentedItem, segment_thumb_layer};
+
+pub(crate) trait ControlState {
+    fn style(&self) -> tokens::ControlStyle;
+    fn focused(&self) -> bool;
+    fn active(&self) -> bool;
+    fn enabled(&self) -> bool;
+
+    fn ring(&self) -> bool {
+        shows_focus(self.style(), self.focused())
+    }
+}
+
+struct Inputs<C, F, A, E> {
+    ctx: Memo<C>,
+    focused: F,
+    active: A,
+    enabled: E,
+}
+
+impl<C: ControlContext, F: Fn() -> bool, A: Fn() -> bool, E: Fn() -> bool> ControlState
+    for Inputs<C, F, A, E>
+{
+    fn style(&self) -> tokens::ControlStyle {
+        self.ctx.get().controls()
+    }
+    fn focused(&self) -> bool {
+        (self.focused)()
+    }
+    fn active(&self) -> bool {
+        (self.active)()
+    }
+    fn enabled(&self) -> bool {
+        (self.enabled)()
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Control(Rc<dyn ControlState>);
+
+impl Control {
+    pub(crate) fn new(
+        ctx: Memo<impl ControlContext>,
+        focused: impl Fn() -> bool + 'static,
+        active: impl Fn() -> bool + 'static,
+        enabled: impl Fn() -> bool + 'static,
+    ) -> Self {
+        Self(Rc::new(Inputs {
+            ctx,
+            focused,
+            active,
+            enabled,
+        }))
+    }
+
+    pub(crate) fn bind<T, F: Fn(&dyn ControlState) -> T + Clone + 'static>(
+        &self,
+        read: F,
+    ) -> impl Fn() -> T + Clone + use<T, F> {
+        let state = self.0.clone();
+        move || read(&*state)
+    }
+
+    pub(crate) fn leading_icon(&self, source: &'static str) -> AnyElement {
+        let tint = self.bind(|s| {
+            (if s.ring() || s.active() {
+                tokens::ACCENT
+            } else {
+                tokens::MUTED
+            })
+            .rgba()
+        });
+        dynamic(self.bind(move |s| icon(source, s.style().scale.icon * 0.85, tint.clone())))
+    }
+
+    pub(crate) fn chrome(&self, base: View, radius: Reactive<f32>) -> View {
+        crate::focus::chrome(
+            base,
+            radius,
+            self.bind(|s| px(s.style().scale.focus_border))
+                .into_reactive(),
+            self.bind(|s| s.ring()),
+            self.bind(|s| {
+                let style = s.style();
+                crate::focus::focus_fill(style, shows_focus(style, s.focused()), || s.active())
+            }),
+        )
+    }
+
+    pub(crate) fn press(&self, press: impl Fn() + 'static) -> Listener<PressEvent> {
+        let state = self.0.clone();
+        (move || {
+            if state.enabled() {
+                press()
+            }
+        })
+        .into_listener()
+    }
+}
 
 /// Subtle bottom linear gradient scrim overlaid on video/live covers so duration
 /// badges remain legible over bright thumbnails.
@@ -40,13 +139,20 @@ pub fn section_header(
     title: impl IntoReactive<SharedString>,
     ctx: Memo<impl ControlContext>,
 ) -> View {
+    section_header_inner(
+        title.into_reactive(),
+        (move || px(ctx.get().controls().typography.meta)).into_reactive(),
+    )
+}
+
+fn section_header_inner(title: Reactive<SharedString>, size: Reactive<Length>) -> View {
     view()
         .px(px(tokens::space::LG))
         .pt(px(tokens::space::LG))
         .pb(px(tokens::space::SM))
         .child(
             text(title)
-                .text_size(move || px(ctx.get().controls().typography.meta))
+                .text_size(size)
                 .text_color(tokens::MUTED)
                 .font_weight(FontWeight::MEDIUM)
                 .number_of_lines(1),
@@ -54,8 +160,19 @@ pub fn section_header(
 }
 
 pub fn with_card_menu(card: View, open: impl Fn() + Copy + 'static) -> View {
-    card.on_long_press(open)
-        .on_context_menu(move |_: &ContextMenuEvent| open())
+    card_menu_inner(
+        card,
+        open.into_listener(),
+        (move |_: &ContextMenuEvent| open()).into_listener(),
+    )
+}
+
+fn card_menu_inner(
+    card: View,
+    press: Listener<PressEvent>,
+    menu: Listener<ContextMenuEvent>,
+) -> View {
+    card.on_long_press(press).on_context_menu(menu)
 }
 
 pub fn divider() -> View {
@@ -76,6 +193,9 @@ pub fn grouped_surface(
     ctx: Memo<impl ControlContext>,
     content: impl IntoElement + 'static,
 ) -> View {
+    grouped_surface_inner(ctx, content.into_element())
+}
+fn grouped_surface_inner(ctx: Memo<impl ControlContext>, content: AnyElement) -> View {
     view()
         .w_full()
         .max_w(px(tokens::space::SETTINGS_MAX_WIDTH))
@@ -230,53 +350,58 @@ pub fn switch_indicator(
     ctx: Memo<impl ControlContext>,
     checked: impl Fn() -> bool + Copy + 'static,
 ) -> View {
-    let height = move || match ctx.get().controls().layout {
+    let state = Control::new(ctx, || false, checked, || true);
+    switch_indicator_inner(&state)
+}
+
+fn switch_indicator_inner(state: &Control) -> View {
+    let height = |s: &dyn ControlState| match s.style().layout {
         ControlLayout::Phone => 20.,
         ControlLayout::Tv => 22.,
         ControlLayout::Desktop => 16.,
     };
-    let desktop = move || ctx.get().controls().layout == ControlLayout::Desktop;
-    let tv = move || ctx.get().controls().layout == ControlLayout::Tv;
-    let travel = move || if desktop() { 13. } else { height() * 0.8 };
-    let colors = move || {
+    let desktop = |s: &dyn ControlState| s.style().layout == ControlLayout::Desktop;
+    let tv = |s: &dyn ControlState| s.style().layout == ControlLayout::Tv;
+    let travel = move |s: &dyn ControlState| if desktop(s) { 13. } else { height(s) * 0.8 };
+    let colors = move |s: &dyn ControlState| {
         switch_colors(
             tokens::SURFACE.rgba(),
             tokens::ACCENT.rgba(),
             tokens::INK.rgba(),
-            checked(),
-            tv(),
+            s.active(),
+            tv(s),
         )
     };
     view()
         .flex_none()
-        .w(move || px(height() + travel()))
-        .h(move || px(height()))
+        .w(state.bind(move |s| px(height(s) + travel(s))))
+        .h(state.bind(move |s| px(height(s))))
         .rounded(px(tokens::radius::PILL))
-        .bg(move || colors().0)
+        .bg(state.bind(move |s| colors(s).0))
         .border_1()
-        .border_color(move || {
-            if checked() {
+        .border_color(state.bind(|s| {
+            if s.active() {
                 tokens::transparent()
             } else {
                 tokens::INK.rgba().opacity(0.08)
             }
-        })
+        }))
         .p(px(1.))
         .child(
             view()
                 .flex_none()
-                .size(move || px(height() - 4.))
-                .ml(move || px(if checked() { travel() } else { 0. }))
+                .size(state.bind(move |s| px(height(s) - 4.)))
+                .ml(state.bind(move |s| px(if s.active() { travel(s) } else { 0. })))
                 .rounded(px(tokens::radius::PILL))
-                .bg(move || colors().1)
+                .bg(state.bind(move |s| colors(s).1))
                 .border(px(0.5))
-                .border_color(move || {
-                    if checked() {
+                .border_color(state.bind(|s| {
+                    if s.active() {
                         tokens::transparent()
                     } else {
                         tokens::INK.rgba().opacity(0.10)
                     }
-                }),
+                })),
         )
 }
 
@@ -389,7 +514,6 @@ pub fn control_row(
     stacked: bool,
 ) -> View {
     let title = title.into_reactive();
-    let label_a11y = title.clone();
     let note = subtitle.into();
     let remote_help = matches!(note, RowNote::Help(..))
         && ctx.get_untracked().controls().layout == ControlLayout::Tv;
@@ -398,6 +522,30 @@ pub fn control_row(
         RowNote::Help(_, help) if remote_help => (Some(help.into()), None),
         RowNote::Help(id, help) => (None, Some(help_button(ctx, id, help))),
     };
+    let state = Control::new(ctx, focused, || false, || true);
+    control_row_inner(
+        &state,
+        leading_icon,
+        title,
+        subtitle,
+        help,
+        remote_help,
+        trailing.into_element(),
+        stacked,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn control_row_inner(
+    state: &Control,
+    leading_icon: Option<&'static str>,
+    title: Reactive<SharedString>,
+    subtitle: Option<SharedString>,
+    help: Option<View>,
+    remote_help: bool,
+    trailing: AnyElement,
+    stacked: bool,
+) -> View {
     view()
         .w_full()
         .when(!stacked, |v| v.flex_row().items_center())
@@ -407,47 +555,35 @@ pub fn control_row(
         } else {
             tokens::space::SM + 2.
         }))
-        .min_h(move || {
-            px(match ctx.get().controls().layout {
+        .min_h(state.bind(|s| {
+            px(match s.style().layout {
                 ControlLayout::Tv => 56.,
                 ControlLayout::Desktop => 44.,
                 ControlLayout::Phone => 48.,
             })
-        })
+        }))
         .px(px(tokens::space::LG - 4.))
         .py(px(6.))
-        .rounded(move || px(ctx.get().controls().radii.medium))
-        .border(move || px(focus_border_width(ctx.get())))
-        .border_color(move || {
-            if shows_focus(ctx.get(), focused()) {
+        .rounded(state.bind(|s| px(s.style().radii.medium)))
+        .border(state.bind(|s| px(s.style().scale.focus_border)))
+        .border_color(state.bind(|s| {
+            if s.ring() {
                 tokens::FOCUS_RING.rgba()
             } else {
                 tokens::transparent()
             }
-        })
-        .bg(move || {
-            if shows_focus(ctx.get(), focused()) {
+        }))
+        .bg(state.bind(|s| {
+            if s.ring() {
                 tokens::FOCUS_SURFACE.rgba()
             } else {
                 tokens::transparent()
             }
-        })
+        }))
         .hover(|s| s.bg(move || tokens::HOVER.rgba().opacity(0.6)))
         .active(|s| s.bg(move || tokens::PRESSED.rgba().opacity(0.6)))
-        .label(move || label_a11y.get())
-        .children(leading_icon.map(|source| {
-            dynamic(move || {
-                let icon_size = ctx.get().controls().scale.icon * 0.85;
-                icon(source, icon_size, move || {
-                    (if shows_focus(ctx.get(), focused()) {
-                        tokens::ACCENT
-                    } else {
-                        tokens::MUTED
-                    })
-                    .rgba()
-                })
-            })
-        }))
+        .label(title.clone())
+        .children(leading_icon.map(|source| state.leading_icon(source)))
         .child(
             view()
                 .when(!stacked, |v| v.flex_1())
@@ -463,22 +599,22 @@ pub fn control_row(
                             text(title)
                                 .min_w_0()
                                 .flex_shrink(1.)
-                                .text_size(move || px(ctx.get().controls().typography.body))
+                                .text_size(state.bind(|s| px(s.style().typography.body)))
                                 .text_color(tokens::INK)
                                 .number_of_lines(1),
                         )
                         .children(help),
                 )
                 .children(subtitle.map(|sub| {
-                    when(
-                        move || !remote_help || focused(),
+                    when(state.bind(move |s| !remote_help || s.focused()), {
+                        let size = state.bind(|s| px(s.style().typography.meta));
                         move || {
                             text(sub.clone())
-                                .text_size(move || px(ctx.get().controls().typography.meta))
+                                .text_size(size.clone())
                                 .text_color(tokens::MUTED)
                                 .number_of_lines(4)
-                        },
-                    )
+                        }
+                    })
                 })),
         )
         .child(

@@ -66,6 +66,8 @@ fn remote_and_touch_card_menu_without_playback() -> Result<(), &'static str> {
     expect(&mut ui, "text:从这里连播")?;
     key(&mut ui, "back")?;
     ui.long_press("id:video-card-0").map_err(|_| "hold")?;
+    expect(&mut ui, "text:屏蔽与过滤")?;
+    ui.press("text:屏蔽与过滤").map_err(|_| "filter")?;
     expect(&mut ui, "text:屏蔽这位 UP 主")?;
     ui.press("text:屏蔽这位 UP 主").map_err(|_| "hide")?;
     key(&mut ui, "ok")?;

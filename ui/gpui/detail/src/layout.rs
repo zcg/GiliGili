@@ -677,8 +677,10 @@ impl DetailView {
             (
                 NarrowContentTab::Comments,
                 "video-content-comments",
-                count
-                    .map_or_else(|| "评论".into(), |count| format!("评论 {}", ui::grouped_count(count))),
+                count.map_or_else(
+                    || "评论".into(),
+                    |count| format!("评论 {}", ui::abbreviated_count(count)),
+                ),
             ),
             (NarrowContentTab::Related, "video-content-related", Self::RELATED_TITLE.into()),
         ];

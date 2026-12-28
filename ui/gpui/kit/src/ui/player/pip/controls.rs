@@ -15,6 +15,7 @@ use super::{
     geometry::{RESIZE_BORDER, RESIZE_CORNER},
 };
 
+pub(super) const PLAYBACK: &str = "pip-playback";
 const CONTROL_INSET: Pixels = px(10.);
 
 impl<T: PipSource> MiniPlayer<T> {
@@ -116,6 +117,10 @@ impl<T: PipSource> MiniPlayer<T> {
             )
     }
 
+    pub(super) fn has_playback_controls(&self, content: &PipContent) -> bool {
+        !self.locked && (content.playback.is_some() || content.can_refresh)
+    }
+
     pub(super) fn controls(
         &self,
         content: &PipContent,
@@ -123,8 +128,17 @@ impl<T: PipSource> MiniPlayer<T> {
         interactive: bool,
         cx: &Context<Self>,
     ) -> Div {
-        let capsule = || {
+        let capsule = |id: &'static str| {
             div()
+                .id(id)
+                .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
+                    if *hovered {
+                        view.hovered_group = Some(id);
+                    } else if view.hovered_group == Some(id) {
+                        view.hovered_group = None;
+                    }
+                    cx.notify();
+                }))
                 .flex()
                 .items_center()
                 .gap_0p5()
@@ -138,7 +152,11 @@ impl<T: PipSource> MiniPlayer<T> {
                     group.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 })
         };
-        let mut right = capsule().absolute().top(CONTROL_INSET).right(CONTROL_INSET).gap_1();
+        let mut right = capsule("pip-tools-right")
+            .absolute()
+            .top(CONTROL_INSET)
+            .right(CONTROL_INSET)
+            .gap_1();
         if !self.locked {
             if let Some(enabled) = content.danmaku {
                 right = right.child(Self::action_button(
@@ -189,11 +207,15 @@ impl<T: PipSource> MiniPlayer<T> {
             .on_click(cx.listener(|view, _, window, cx| view.exit(PipExit::Return, window, cx))),
         );
 
-        let close = capsule().absolute().top(CONTROL_INSET).left(CONTROL_INSET).child(
-            Self::control(cx, "close-pip", ui::player::control_glyph("xmark"), "关闭画中画", false)
-                .on_click(cx.listener(|view, _, window, cx| view.exit(PipExit::Close, window, cx))),
-        );
-        let bottom = (!self.locked && (content.playback.is_some() || content.can_refresh)).then(|| {
+        let close = capsule("pip-tools-left")
+            .absolute()
+            .top(CONTROL_INSET)
+            .left(CONTROL_INSET)
+            .child(
+                Self::control(cx, "close-pip", ui::player::control_glyph("xmark"), "关闭画中画", false)
+                    .on_click(cx.listener(|view, _, window, cx| view.exit(PipExit::Close, window, cx))),
+            );
+        let bottom = self.has_playback_controls(content).then(|| {
             let skip = |id, icon, direction, delta: i32| {
                 let seconds = delta.abs();
                 Self::action_button(
@@ -211,7 +233,7 @@ impl<T: PipSource> MiniPlayer<T> {
                 .h(ui::rem(28.))
                 .w(ui::rem(42.))
             };
-            let mut controls = capsule().relative();
+            let mut controls = capsule(PLAYBACK).relative();
             if let Some(timeline) = &content.timeline {
                 controls = controls.child(skip("pip-back", "undo", "后退", -timeline.step));
             }

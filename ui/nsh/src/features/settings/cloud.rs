@@ -105,7 +105,7 @@ impl Editor {
             self.focus_item(Setting::CloudSync);
             self.highlight.set(Some(Setting::CloudSync));
         } else if state.guest() {
-            self.open_overlay(Overlay::Account);
+            self.open_overlay(Overlay::Account(account::Entry::Directory));
         } else if state.busy() {
             self.message.set(state.summary());
         } else if setting == Setting::CloudRefresh || state.rules.with_untracked(Option::is_none) {

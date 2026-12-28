@@ -221,12 +221,8 @@ impl ArticleView {
         }
     }
 
-    pub(crate) fn has_overlay(&self, cx: &gpui_kit::App) -> bool {
+    pub(crate) fn has_overlay(&self) -> bool {
         self.editor.is_some()
-            || self
-                .comments
-                .as_ref()
-                .is_some_and(|(view, _)| view.read(cx).blocks_navigation())
     }
 
     pub(crate) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {

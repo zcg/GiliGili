@@ -397,7 +397,7 @@ impl Rules {
         let ctx = self.shell.ui_ctx;
         let mode = move || self.kind.get().label();
         let limit = Comments::MAX_LENGTH as u32;
-        view()
+        crate::kit::transition::page(ctx)
             .absolute()
             .inset_0()
             .bg(tokens::BG)

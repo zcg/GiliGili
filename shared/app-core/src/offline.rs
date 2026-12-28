@@ -375,7 +375,8 @@ impl DownloadBandwidth {
             return Duration::ZERO;
         };
         let transfers = self.transfers.load(Ordering::Relaxed).max(1);
-        Duration::from_secs_f64(bytes as f64 * transfers as f64 / f64::from(bytes_per_second))
+        Duration::try_from_secs_f64(bytes as f64 * transfers as f64 / f64::from(bytes_per_second))
+            .unwrap_or(Duration::ZERO)
     }
 
     pub fn pace(&self, start: Instant, bytes: usize, cancelled: &AtomicBool) {

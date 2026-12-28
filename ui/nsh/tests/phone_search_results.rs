@@ -20,18 +20,16 @@ fn phone_search_avoids_ime_keeps_categories_below_query_and_removes_recent_terms
     let rect =
         |ui: &nsh_testing::Headless, id: &str| ui.screen().layout(id).unwrap().unwrap().bounds;
     let page = rect(&ui, "id:search-box");
-    assert_eq!(
-        page.size,
-        Size {
-            width: px(390.),
-            height: px(800.)
-        }
-    );
+    let nav = rect(&ui, "id:bottom-nav");
+    assert_eq!(page.size.width, px(390.));
+    assert_eq!(page.origin.y + page.size.height, nav.origin.y);
+    assert!(ui.screen().accessibility_state("id:rail-search")?.selected);
     let input = rect(&ui, "id:search-input");
     assert!(input.origin.y.0 >= 24. && input.origin.y.0 < 48.);
     let list = rect(&ui, "id:search-directory");
-    assert_eq!(list.origin.y + list.size.height, px(784.));
+    assert_eq!(list.origin.y + list.size.height, nav.origin.y);
     ui.set_environment("show keyboard", |env| env.keyboard_height = px(300.))?;
+    assert!(ui.screen().id("id:bottom-nav").is_err());
     let list = rect(&ui, "id:search-directory");
     assert_eq!(list.origin.y + list.size.height, px(500.));
     assert_eq!(rect(&ui, "id:search-input").origin.y, input.origin.y);
@@ -39,6 +37,10 @@ fn phone_search_avoids_ime_keeps_categories_below_query_and_removes_recent_terms
     ui.press("id:search-paste")?;
     ui.wait_for("id:search-clear")?;
     assert_eq!(ui.screen().input_text("id:search-input")?, Some("C++"));
+    assert!(ui.screen().id("id:search-hot").is_err());
+    assert!(ui.screen().id("id:search-discovery").is_err());
+    assert!(!ui.shows("在线联想"));
+    assert!(rect(&ui, "id:search-query").size.height.0 >= 48.);
     assert!(ui.screen().id("id:search-categories").is_err());
     ui.set_environment("landscape keyboard", |env| {
         env.keyboard_height = px(190.);
@@ -96,6 +98,9 @@ fn phone_search_avoids_ime_keeps_categories_below_query_and_removes_recent_terms
         assert!(ui.shows("直播"));
     }
     ui.press("id:search-open")?;
+    ui.wait_for("id:search-query")?;
+    assert!(ui.screen().id("id:search-recent").is_err());
+    ui.press("id:search-clear")?;
     ui.wait_for("id:search-remove-0")?;
     ui.wait_for("id:search-hot")?;
     ui.wait_for("id:search-discovery")?;

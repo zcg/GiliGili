@@ -1,4 +1,5 @@
 use super::*;
+use crate::theme::icons;
 use crate::{
     kit::{
         controls::{self, ButtonVariant},
@@ -909,8 +910,8 @@ impl Follows {
         picker.set(
             format!("确认对已选 {count} 位用户执行「{}」？", action.label()),
             vec![
-                Choice::new("取消", "", false),
-                Choice::new(action.label(), "", false),
+                Choice::new("取消", "", false).icon(icons::CLOSE),
+                Choice::new(action.label(), "", false).icon(icons::DONE),
             ],
             Some(0),
         );
@@ -1271,8 +1272,8 @@ impl Follows {
         picker.set(
             "取消关注这位 UP 主？",
             vec![
-                Choice::new("取消", "", false),
-                Choice::new("取消关注", "", false),
+                Choice::new("取消", "", false).icon(icons::CLOSE),
+                Choice::new("取消关注", "", false).icon(icons::REMOVE),
             ],
             Some(0),
         );
@@ -1427,26 +1428,29 @@ impl Follows {
         let mut entries = Vec::new();
         let mut actions = Vec::new();
         if shelf.is_following() {
-            entries.push(Choice::new(
-                if special {
-                    "取消特别关注"
-                } else {
-                    "设为特别关注"
-                },
-                "",
-                special,
-            ));
+            entries.push(
+                Choice::new(
+                    if special {
+                        "取消特别关注"
+                    } else {
+                        "设为特别关注"
+                    },
+                    "",
+                    special,
+                )
+                .icon(icons::STAR),
+            );
             actions.push(UserAction::ToggleSpecial);
-            entries.push(Choice::new("取消关注", "", false));
+            entries.push(Choice::new("取消关注", "", false).icon(icons::REMOVE));
             actions.push(UserAction::Unfollow);
         } else if shelf.is_fans() {
-            entries.push(Choice::new("移除粉丝", "", false));
+            entries.push(Choice::new("移除粉丝", "", false).icon(icons::REMOVE));
             actions.push(UserAction::RemoveFan);
         }
         if b.shell.secure_storage && b.main_uid() != Some(uid) {
-            entries.push(Choice::new("发私信", "", false));
+            entries.push(Choice::new("发私信", "", false).icon(icons::SEND));
             actions.push(UserAction::Chat);
-            entries.push(Choice::new("举报用户", "", false));
+            entries.push(Choice::new("举报用户", "", false).icon(icons::FLAG));
             actions.push(UserAction::Report);
         }
         let picker = Picker::for_shell(b.shell);
@@ -1487,8 +1491,8 @@ impl Follows {
         picker.set(
             format!("确认移除粉丝「{name}」？"),
             vec![
-                Choice::new("取消", "", false),
-                Choice::new("移除粉丝", "对方将不再关注你", false),
+                Choice::new("取消", "", false).icon(icons::CLOSE),
+                Choice::new("移除粉丝", "对方将不再关注你", false).icon(icons::REMOVE),
             ],
             Some(0),
         );

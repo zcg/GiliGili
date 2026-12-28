@@ -60,7 +60,7 @@ pub(super) fn kind(scope: Scope) -> Kind {
 impl Editor {
     pub(super) fn block_item(self, kind: Kind, add: bool) {
         let Some(scope) = kind.scope(self) else {
-            self.open_overlay(Overlay::Account);
+            self.open_overlay(Overlay::Account(account::Entry::Directory));
             return;
         };
         if add {

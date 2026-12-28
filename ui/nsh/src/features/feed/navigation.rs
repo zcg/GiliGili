@@ -191,15 +191,7 @@ impl Chrome {
                 .chain([Primary::Settings, Primary::Mine])
                 .collect(),
             ),
-            Experience::Phone => (
-                PHONE_TABS.to_vec(),
-                vec![
-                    Primary::Home,
-                    Primary::Social,
-                    Primary::Mine,
-                    Primary::Search,
-                ],
-            ),
+            Experience::Phone => (PHONE_TABS.to_vec(), prefs.phone_primary(&supported)),
         };
         let desktop = experience != Experience::Phone;
         let start = if !desktop && CHARTS.contains(&prefs.home_start) {
@@ -256,12 +248,41 @@ impl Chrome {
         if item == Primary::Search && !self.primary.contains(&item) {
             return Focus::Tool(SEARCH_TOOL);
         }
-        let item = primary(ctx, item);
+        let item = self.resolve_primary(ctx, item);
         Focus::Rail(if self.primary.contains(&item) {
             item
         } else {
             Primary::Home
         })
+    }
+
+    pub(super) fn resolve_primary(&self, ctx: crate::policy::UiContext, item: Primary) -> Primary {
+        match item {
+            Primary::History | Primary::WatchLater | Primary::Favorites => {
+                if ctx.family() == UiFamily::Phone && self.primary.contains(&item) {
+                    item
+                } else {
+                    Primary::Mine
+                }
+            }
+            Primary::Live if ctx.family() == UiFamily::Phone => Primary::Home,
+            _ => item,
+        }
+    }
+
+    pub(super) fn phone_active(&self, route: &Browse, entered_from_mine: bool) -> Option<Primary> {
+        let dest = destination(route, UiFamily::Phone);
+        match dest {
+            Primary::History | Primary::WatchLater | Primary::Favorites => {
+                if !entered_from_mine && self.primary.contains(&dest) {
+                    Some(dest)
+                } else {
+                    Some(Primary::Mine)
+                }
+            }
+            Primary::Live => Some(Primary::Home),
+            _ => self.primary.contains(&dest).then_some(dest),
+        }
     }
 
     pub(super) fn adjacent(&self, current: Focus, forward: bool) -> Focus {
@@ -314,7 +335,7 @@ pub(super) fn tool(tab: Tab) -> usize {
 
 fn primary(ctx: UiContext, item: Primary) -> Primary {
     match item {
-        Primary::History => Primary::Mine,
+        Primary::History | Primary::WatchLater | Primary::Favorites => Primary::Mine,
         Primary::Live if ctx.family() == UiFamily::Phone => Primary::Home,
         _ => item,
     }
@@ -331,7 +352,10 @@ pub(super) fn destination(route: &Browse, family: UiFamily) -> Primary {
         Browse::Creator(q) if q.mine => Primary::Mine,
         Browse::Home(_) | Browse::Channel(_) => Primary::Home,
         Browse::Search(_) | Browse::Creator(_) => Primary::Search,
-        Browse::History(_) | Browse::Library(..) => Primary::History,
+        Browse::History(_) => Primary::History,
+        Browse::Library(q, _) if q.favorites() => Primary::Favorites,
+        Browse::Library(mobile_client::library::Query::WatchLater { .. }, _) => Primary::WatchLater,
+        Browse::Library(..) => Primary::History,
         Browse::Live(..) => Primary::Live,
         Browse::Social(_) => Primary::Social,
     }
@@ -342,6 +366,8 @@ pub(super) fn short_label(item: Primary) -> &'static str {
         Primary::Home => "首页",
         Primary::Search => "搜索",
         Primary::History => "历史",
+        Primary::WatchLater => "稍后再看",
+        Primary::Favorites => "收藏",
         Primary::Live => "直播",
         Primary::Anime => "番剧",
         Primary::Film => "影视",
@@ -359,6 +385,8 @@ pub(super) fn rail_icon(item: Primary) -> (&'static str, &'static str) {
         Primary::Home => (HOME, "rail-home"),
         Primary::Search => (SEARCH, "rail-search"),
         Primary::History => (HISTORY, "rail-history"),
+        Primary::WatchLater => (CLOCK, "rail-watch-later"),
+        Primary::Favorites => (STAR, "rail-favorites"),
         Primary::Live => (BROADCAST, "rail-live"),
         Primary::Anime => (ANIME, "rail-anime"),
         Primary::Film => (FILM, "rail-film"),
@@ -459,7 +487,49 @@ impl Browser {
         }
     }
 
+    pub(super) fn phone_library_root(self) -> bool {
+        if self.shell.family != UiFamily::Phone || self.entered_from_mine.get() {
+            return false;
+        }
+        let dest = self.route.with(|r| destination(r, UiFamily::Phone));
+        matches!(
+            dest,
+            Primary::WatchLater | Primary::Favorites | Primary::History
+        ) && self.chrome.with(|nav| nav.primary.contains(&dest))
+    }
+
+    pub(super) fn phone_library_root_untracked(self) -> bool {
+        if self.shell.family != UiFamily::Phone || self.entered_from_mine.get_untracked() {
+            return false;
+        }
+        let dest = self
+            .route
+            .with_untracked(|r| destination(r, UiFamily::Phone));
+        matches!(
+            dest,
+            Primary::WatchLater | Primary::Favorites | Primary::History
+        ) && self
+            .chrome
+            .with_untracked(|nav| nav.primary.contains(&dest))
+    }
+
     pub(super) fn reconcile_navigation(self, nav: &Chrome) {
+        if self.shell.family == UiFamily::Phone {
+            if self.phone_downloads.get_untracked() && !nav.primary.contains(&Primary::Downloads) {
+                self.phone_downloads.set(false);
+            }
+            let current = self
+                .route
+                .with_untracked(|r| destination(r, UiFamily::Phone));
+            if matches!(
+                current,
+                Primary::WatchLater | Primary::Favorites | Primary::History
+            ) && !self.entered_from_mine.get_untracked()
+                && !nav.primary.contains(&current)
+            {
+                self.entered_from_mine.set(true);
+            }
+        }
         if !self.route.with_untracked(|r| nav.visible(r)) {
             self.home(Tab::Feed(nav.home));
         }
@@ -502,6 +572,12 @@ impl Browser {
                 return self.grid_top();
             }
         }
+        if self.shell.family == UiFamily::Phone {
+            self.entered_from_mine.set(false);
+            if item != Primary::Downloads {
+                self.phone_downloads.set(false);
+            }
+        }
         match item {
             Primary::Mine if self.shell.policy_untracked().is_tablet() => self.enter_mine(),
             Primary::Mine => self.go(Browse::Mine),
@@ -527,7 +603,42 @@ impl Browser {
                 };
                 self.go(route)
             }
+            Primary::Search if self.shell.family == UiFamily::Phone => {
+                if self.search.get_untracked() {
+                    self.search_focus.update(|n| *n = n.wrapping_add(1));
+                } else if self
+                    .route
+                    .with_untracked(|r| matches!(r, Browse::Search(_)))
+                {
+                    self.search.set(true);
+                } else if let Some(saved) = self.tabs.with(|tabs| tabs.last_search.clone()) {
+                    self.go(saved);
+                } else {
+                    self.search.set(true);
+                }
+            }
             Primary::Search => self.search.set(true),
+            Primary::WatchLater => {
+                let route = self
+                    .tabs
+                    .with(|tabs| tabs.last_watch_later.clone())
+                    .unwrap_or_else(|| library::section(1));
+                self.go(route);
+            }
+            Primary::Favorites => {
+                let route = self
+                    .tabs
+                    .with(|tabs| tabs.last_favorites.clone())
+                    .unwrap_or_else(|| library::section(2));
+                self.go(route);
+            }
+            Primary::History if self.shell.family == UiFamily::Phone => {
+                let route = self
+                    .tabs
+                    .with(|tabs| tabs.last_history.clone())
+                    .unwrap_or_else(|| Self::initial_history(self.shell));
+                self.go(route);
+            }
             Primary::History => self.history_page(),
             Primary::Live if self.shell.family == UiFamily::LargeScreen => {
                 if !matches!(self.route.get_untracked(), Browse::Live(..)) {
@@ -560,6 +671,11 @@ impl Browser {
                 "热门".into(),
             )),
             Primary::Social => self.social_page(),
+            Primary::Downloads if self.shell.offline && self.shell.family == UiFamily::Phone => {
+                self.search.set(false);
+                dismiss_keyboard();
+                self.phone_downloads.set(true);
+            }
             Primary::Downloads if self.shell.offline => self.sheet.set(Some(Sheet::Downloads)),
             Primary::Downloads => {}
             Primary::Account => self.sheet.set(Some(Sheet::Account)),
@@ -698,6 +814,8 @@ impl Browser {
             .map(|value| {
                 let (glyph, id) = if value == Primary::Search
                     && self.shell.family == UiFamily::Phone
+                    && !self.search.get()
+                    && !self.phone_downloads.get()
                     && self.route.with(|r| {
                         Tab::of(r).is_some()
                             || social::phone_index(r).is_some()
@@ -743,6 +861,19 @@ impl Browser {
                 if let RailOwner::Page(page) = owner {
                     return item == page.active;
                 }
+                if self.shell.family == UiFamily::Phone {
+                    if self.phone_downloads.get() {
+                        return item == Primary::Downloads;
+                    }
+                    if self.search.get() {
+                        return item == Primary::Search;
+                    }
+                    let from_mine = self.entered_from_mine.get();
+                    return self.route.with(|route| {
+                        self.chrome
+                            .with(|nav| nav.phone_active(route, from_mine) == Some(item))
+                    });
+                }
                 self.route.with(|route| {
                     !self.search.get()
                         && primary(
@@ -760,7 +891,28 @@ impl Browser {
                 RailOwner::Page(page) => page.select(item),
                 RailOwner::Detail => self.leave_for(item),
                 RailOwner::Browse => {
-                    if self.search.get_untracked() {
+                    if self.shell.family == UiFamily::Phone {
+                        let leaving_search = self.search.get_untracked() && item != Primary::Search;
+                        let leaving_downloads =
+                            self.phone_downloads.get_untracked() && item != Primary::Downloads;
+                        if leaving_search {
+                            self.search.set(false);
+                            dismiss_keyboard();
+                        }
+                        if leaving_downloads {
+                            self.phone_downloads.set(false);
+                        }
+                        if (leaving_search || leaving_downloads)
+                            && self.route.with_untracked(|r| {
+                                self.chrome.with_untracked(|nav| {
+                                    nav.phone_active(r, self.entered_from_mine.get_untracked())
+                                        == Some(item)
+                                })
+                            })
+                        {
+                            return;
+                        }
+                    } else if self.search.get_untracked() {
                         self.search.set(false);
                         dismiss_keyboard();
                     }
@@ -926,7 +1078,7 @@ mod tests {
     }
 
     #[test]
-    fn handheld_navigation_keeps_search_after_mine_and_respects_configured_home() {
+    fn handheld_navigation_places_mine_last_and_respects_configured_phone_bar() {
         let mut prefs = Navigation {
             home_start: Home::Popular,
             ..Default::default()
@@ -962,9 +1114,13 @@ mod tests {
             [
                 Primary::Home,
                 Primary::Social,
-                Primary::Mine,
-                Primary::Search
+                Primary::Search,
+                Primary::Mine
             ]
+        );
+        assert_eq!(
+            nav.phone_active(&Browse::History(String::new()), false),
+            Some(Primary::Mine)
         );
         for policy in [
             ctx(DeviceKind::Handheld, 412., 915., Some(412.)),
@@ -982,8 +1138,35 @@ mod tests {
             );
             assert_eq!(
                 nav.adjacent(Focus::Rail(Primary::Social), true),
+                Focus::Rail(Primary::Search)
+            );
+            assert_eq!(
+                nav.adjacent(Focus::Rail(Primary::Search), true),
                 Focus::Rail(Primary::Mine)
             );
         }
+
+        assert!(prefs.toggle_phone_destination(Primary::WatchLater, |_| true));
+        assert!(prefs.toggle_phone_destination(Primary::Social, |_| true));
+        assert!(prefs.toggle_phone_destination(Primary::History, |_| true));
+        let custom = Chrome::new(&prefs, crate::policy::Experience::Phone, |_| true);
+        assert_eq!(
+            custom.primary,
+            [
+                Primary::Home,
+                Primary::Search,
+                Primary::WatchLater,
+                Primary::History,
+                Primary::Mine
+            ]
+        );
+        assert_eq!(
+            custom.phone_active(&Browse::History(String::new()), false),
+            Some(Primary::History)
+        );
+        assert_eq!(
+            custom.phone_active(&Browse::History(String::new()), true),
+            Some(Primary::Mine)
+        );
     }
 }

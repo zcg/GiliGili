@@ -1,5 +1,6 @@
 use super::*;
 use crate::kit::sheet::{SheetConfig, adaptive_sheet, confirmation_dialog, confirmation_key};
+use crate::theme::icons;
 use mobile_client::catalog::engagement;
 
 #[derive(Clone, Copy)]
@@ -155,43 +156,50 @@ impl Directory {
         let mut choices = Vec::new();
         if let Some(folder) = &owned {
             actions.push(FolderMenuAction::Edit);
-            choices.push(Choice::new("编辑收藏夹", "修改名称、简介与隐私", false));
+            choices
+                .push(Choice::new("编辑收藏夹", "修改名称、简介与隐私", false).icon(icons::EDIT));
             actions.push(FolderMenuAction::Clean);
-            choices.push(Choice::new(
-                "清理失效内容",
-                "移除当前收藏夹中的失效视频",
-                false,
-            ));
+            choices.push(
+                Choice::new("清理失效内容", "移除当前收藏夹中的失效视频", false).icon(icons::ERASE),
+            );
             if folder.public {
                 actions.push(FolderMenuAction::Share);
-                choices.push(Choice::new("分享收藏夹", "分享到动态或复制链接", false));
+                choices.push(
+                    Choice::new("分享收藏夹", "分享到动态或复制链接", false).icon(icons::SHARE),
+                );
             }
             if b.shell.clipboard {
                 actions.push(FolderMenuAction::CopyLink);
-                choices.push(Choice::new("复制收藏夹链接", "", false));
+                choices.push(Choice::new("复制收藏夹链接", "", false).icon(icons::LINK));
             }
             if !folder.default_folder {
                 actions.push(FolderMenuAction::Delete);
-                choices.push(Choice::new("删除收藏夹", "永久删除此收藏夹", false));
+                choices
+                    .push(Choice::new("删除收藏夹", "永久删除此收藏夹", false).icon(icons::ERASE));
             }
         } else {
             let subscribed = untracked(|| self.is_subscribed(id));
             actions.push(FolderMenuAction::ToggleSubscribe);
-            choices.push(Choice::new(
-                if subscribed { "取消订阅" } else { "订阅" },
-                if matches!(id, SubscriptionId::Season(_)) {
-                    "合集订阅状态"
-                } else {
-                    "公开收藏夹订阅状态"
-                },
-                false,
-            ));
+            choices.push(
+                Choice::new(
+                    if subscribed { "取消订阅" } else { "订阅" },
+                    if matches!(id, SubscriptionId::Season(_)) {
+                        "合集订阅状态"
+                    } else {
+                        "公开收藏夹订阅状态"
+                    },
+                    false,
+                )
+                .icon(icons::SAVE),
+            );
             if let SubscriptionId::Folder(_) = id {
                 actions.push(FolderMenuAction::Share);
-                choices.push(Choice::new("分享收藏夹", "分享到动态或复制链接", false));
+                choices.push(
+                    Choice::new("分享收藏夹", "分享到动态或复制链接", false).icon(icons::SHARE),
+                );
                 if b.shell.clipboard {
                     actions.push(FolderMenuAction::CopyLink);
-                    choices.push(Choice::new("复制收藏夹链接", "", false));
+                    choices.push(Choice::new("复制收藏夹链接", "", false).icon(icons::LINK));
                 }
             }
         }

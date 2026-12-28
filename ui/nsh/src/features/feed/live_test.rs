@@ -247,7 +247,7 @@ fn phone_following_live_covers_pagination_rotation_room_return_errors_and_cancel
             .selected
     );
     ui.wait_for("id:video-card-0")?;
-    assert!(ui.shows("关注直播间 101") && ui.shows("直播中"));
+    assert!(ui.shows("关注直播间 101") && !ui.shows("直播中"));
 
     ui.send_host_event("test.live", json!("append_page_2"))?;
     ui.scroll("id:videos", px(1600.))?;
@@ -292,7 +292,7 @@ fn phone_following_live_covers_pagination_rotation_room_return_errors_and_cancel
 
     ui.send_host_event("test.live", json!("empty"))?;
     ui.wait_for("id:grid-empty")?;
-    assert!(ui.shows("关注的主播暂未开播") && ui.shows("重新加载"));
+    assert!(ui.shows("关注的主播暂未开播") && !ui.shows("重新加载"));
 
     ui.send_host_event("test.live", json!("error_initial"))?;
     ui.wait_for("id:grid-empty")?;

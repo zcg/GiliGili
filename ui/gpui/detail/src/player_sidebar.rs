@@ -615,7 +615,7 @@ impl DetailView {
             Tab(Intro) => self.playback_title(),
             Tab(Comments) => self
                 .video_comment_count(cx)
-                .map(|n| format!("共 {} 条评论", ui::grouped_count(n)))
+                .map(|n| format!("共 {} 条评论", ui::abbreviated_count(n)))
                 .unwrap_or_default(),
             Tab(Subtitles) => self.subtitle_preview().unwrap_or("暂无台词").to_owned(),
             Episodes => self.episode_summary().unwrap_or_default(),

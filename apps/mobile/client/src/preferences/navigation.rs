@@ -19,6 +19,8 @@ pub enum Primary {
     Home,
     Search,
     History,
+    WatchLater,
+    Favorites,
     Live,
     Social,
     Downloads,
@@ -46,6 +48,25 @@ impl Primary {
         Self::Settings,
     ];
 
+    pub const PHONE_MIDDLE: [Self; 6] = [
+        Self::Social,
+        Self::Search,
+        Self::WatchLater,
+        Self::Favorites,
+        Self::History,
+        Self::Downloads,
+    ];
+
+    pub const MAX_PHONE_MIDDLE: usize = 3;
+
+    pub fn phone_default_visible(self) -> bool {
+        matches!(self, Self::Social | Self::Search)
+    }
+
+    pub fn phone_can_hide(self) -> bool {
+        self != Self::Search
+    }
+
     pub fn channel(tab: Home) -> Option<Self> {
         match tab {
             Home::Anime => Some(Self::Anime),
@@ -69,6 +90,8 @@ impl Primary {
             Self::Film => "影视",
             Self::Search => "搜索",
             Self::History => "历史",
+            Self::WatchLater => "稍后再看",
+            Self::Favorites => "收藏",
             Self::Live => "直播",
             Self::Social => "动态和话题",
             Self::Downloads => "离线下载",
@@ -97,6 +120,7 @@ pub struct Navigation {
     pub layout: NavigationLayout,
     pub home_views: Vec<Placement<Home>>,
     pub destinations: Vec<Placement<Primary>>,
+    pub phone_destinations: Vec<Placement<Primary>>,
     pub home_start: Home,
     pub search_start: Category,
     pub dynamics_start: Option<FeedTab>,
@@ -112,6 +136,7 @@ impl Default for Navigation {
             layout: NavigationLayout::default(),
             home_views: Placement::defaults(&Self::TABS),
             destinations: Placement::defaults(&Primary::ALL),
+            phone_destinations: Self::default_phone_destinations(),
             home_start: Home::default(),
             search_start: Category::default(),
             dynamics_start: Some(FeedTab::default()),
@@ -202,7 +227,110 @@ impl Navigation {
         for entry in &mut self.destinations {
             entry.visible |= !entry.item.can_hide();
         }
+        self.normalize_phone_destinations();
         self.home_start = self.available(self.home_start);
+    }
+
+    pub fn default_phone_destinations() -> Vec<Placement<Primary>> {
+        Primary::PHONE_MIDDLE
+            .into_iter()
+            .map(|item| Placement {
+                item,
+                visible: item.phone_default_visible(),
+            })
+            .collect()
+    }
+
+    fn normalize_phone_destinations(&mut self) {
+        let mut normalized = Vec::with_capacity(Primary::PHONE_MIDDLE.len());
+        for entry in self.phone_destinations.drain(..) {
+            if Primary::PHONE_MIDDLE.contains(&entry.item)
+                && !normalized
+                    .iter()
+                    .any(|e: &Placement<Primary>| e.item == entry.item)
+            {
+                normalized.push(entry);
+            }
+        }
+        if normalized.is_empty() {
+            self.phone_destinations = Self::default_phone_destinations();
+            return;
+        }
+        for item in Primary::PHONE_MIDDLE {
+            if !normalized.iter().any(|e| e.item == item) {
+                normalized.push(Placement {
+                    item,
+                    visible: !item.phone_can_hide(),
+                });
+            }
+        }
+        let mut optional_visible = 0usize;
+        let max_optional = Primary::MAX_PHONE_MIDDLE.saturating_sub(1);
+        for entry in &mut normalized {
+            if !entry.item.phone_can_hide() {
+                entry.visible = true;
+            } else if entry.visible {
+                if optional_visible < max_optional {
+                    optional_visible += 1;
+                } else {
+                    entry.visible = false;
+                }
+            }
+        }
+        self.phone_destinations = normalized;
+    }
+
+    pub fn phone_primary(&self, supported: impl Fn(Primary) -> bool) -> Vec<Primary> {
+        let mut items = Vec::with_capacity(Primary::MAX_PHONE_MIDDLE + 2);
+        items.push(Primary::Home);
+        let mut middle = 0usize;
+        for entry in &self.phone_destinations {
+            if entry.visible && supported(entry.item) && middle < Primary::MAX_PHONE_MIDDLE {
+                items.push(entry.item);
+                middle += 1;
+            }
+        }
+        items.push(Primary::Mine);
+        items
+    }
+
+    pub fn phone_visible_count(&self, supported: impl Fn(Primary) -> bool) -> usize {
+        self.phone_destinations
+            .iter()
+            .filter(|entry| entry.visible && supported(entry.item))
+            .count()
+    }
+
+    pub fn toggle_phone_destination(
+        &mut self,
+        item: Primary,
+        supported: impl Fn(Primary) -> bool,
+    ) -> bool {
+        if !item.phone_can_hide() || !Primary::PHONE_MIDDLE.contains(&item) {
+            return false;
+        }
+        let Some(index) = self
+            .phone_destinations
+            .iter()
+            .position(|entry| entry.item == item)
+        else {
+            return false;
+        };
+        if !self.phone_destinations[index].visible
+            && self.phone_visible_count(supported) >= Primary::MAX_PHONE_MIDDLE
+        {
+            return false;
+        }
+        self.phone_destinations[index].visible = !self.phone_destinations[index].visible;
+        true
+    }
+
+    pub fn move_phone_destination(&mut self, from: Primary, to: Primary) {
+        Placement::move_to(&mut self.phone_destinations, from, to, |_| true);
+    }
+
+    pub fn reset_phone_destinations(&mut self) {
+        self.phone_destinations = Self::default_phone_destinations();
     }
     pub fn available(&self, preferred: Home) -> Home {
         if self.start_choices().any(|item| item == preferred) {
@@ -372,5 +500,80 @@ mod tests {
         .unwrap();
         assert!(!prefs.autoplay);
         assert_eq!(prefs.navigation, Navigation::default());
+    }
+
+    #[test]
+    fn phone_destinations_default_four_enforce_anchors_bounds_and_survive_restart() {
+        let mut prefs = Preferences::default();
+        let nav = &mut prefs.navigation;
+        assert_eq!(
+            nav.phone_primary(|_| true),
+            [
+                Primary::Home,
+                Primary::Social,
+                Primary::Search,
+                Primary::Mine
+            ]
+        );
+        assert!(!nav.toggle_phone_destination(Primary::Search, |_| true));
+        assert!(nav.toggle_phone_destination(Primary::WatchLater, |_| true));
+        assert!(!nav.toggle_phone_destination(Primary::Favorites, |_| true));
+        assert!(nav.toggle_phone_destination(Primary::Social, |_| true));
+        assert!(nav.toggle_phone_destination(Primary::Favorites, |_| true));
+        nav.move_phone_destination(Primary::Search, Primary::Favorites);
+        assert_eq!(
+            nav.phone_primary(|_| true),
+            [
+                Primary::Home,
+                Primary::WatchLater,
+                Primary::Favorites,
+                Primary::Search,
+                Primary::Mine
+            ]
+        );
+        let saved = prefs.encode(serde_json::Value::Null).unwrap();
+        let restarted = Preferences::decode(saved).unwrap();
+        assert_eq!(restarted, prefs);
+
+        let mut corrupt = Navigation {
+            phone_destinations: vec![
+                Placement {
+                    item: Primary::Social,
+                    visible: true,
+                },
+                Placement {
+                    item: Primary::WatchLater,
+                    visible: true,
+                },
+                Placement {
+                    item: Primary::Favorites,
+                    visible: true,
+                },
+                Placement {
+                    item: Primary::History,
+                    visible: true,
+                },
+                Placement {
+                    item: Primary::Search,
+                    visible: false,
+                },
+                Placement {
+                    item: Primary::Live,
+                    visible: true,
+                },
+            ],
+            ..Default::default()
+        };
+        corrupt.normalize();
+        assert_eq!(
+            corrupt.phone_primary(|_| true),
+            [
+                Primary::Home,
+                Primary::Social,
+                Primary::WatchLater,
+                Primary::Search,
+                Primary::Mine
+            ]
+        );
     }
 }

@@ -1574,9 +1574,6 @@ impl Room {
     }
 
     fn show_audio_delay(self, parent: Option<MoreAction>) {
-        if !self.shell.tv {
-            return;
-        }
         self.menu_title.set(SharedString::from("音画同步"));
         self.menu_rows.replace(Vec::new());
         self.settings.replace(Vec::new());
@@ -1588,9 +1585,6 @@ impl Room {
     }
 
     fn set_audio_delay(self, ms: i32) {
-        if !self.shell.tv {
-            return;
-        }
         let next = media_core::playback::normalize_audio_delay_ms(ms);
         if self.shell.preferences.with_untracked(|p| p.audio_delay_ms) == next {
             return;
@@ -1771,7 +1765,7 @@ impl Room {
             ),
             Some(MoreAction::Sound),
         );
-        if shell.tv {
+        if !self.audio_only.get_untracked() {
             let delay = shell
                 .preferences
                 .with_untracked(|p| media_core::playback::format_audio_delay_ms(p.audio_delay_ms));
@@ -2448,10 +2442,56 @@ impl Room {
         let has_parent = parent.is_some();
         if kind == LiveMenuKind::AudioDelay {
             use media_core::playback::{
-                AUDIO_DELAY_MAX_MS, AUDIO_DELAY_MIN_MS, AUDIO_DELAY_STEP_MS, format_audio_delay_ms,
+                AUDIO_DELAY_COARSE_STEP_MS, AUDIO_DELAY_MAX_MS, AUDIO_DELAY_MIN_MS,
+                AUDIO_DELAY_STEP_MS, format_audio_delay_ms, normalize_audio_delay_ms,
             };
             let steps = ((AUDIO_DELAY_MAX_MS - AUDIO_DELAY_MIN_MS) / AUDIO_DELAY_STEP_MS) as u16;
             let current = move || self.shell.preferences.with(|p| p.audio_delay_ms);
+            let step_buttons = (!self.shell.tv).then(|| {
+                let btn = |id: &'static str, label: &'static str, delta: i32| {
+                    kit::controls::button(
+                        ctx,
+                        None,
+                        label,
+                        kit::controls::ButtonVariant::Ghost,
+                        || false,
+                        || false,
+                        move || {
+                            let cur = current();
+                            normalize_audio_delay_ms(cur.saturating_add(delta)) != cur
+                        },
+                        move || {
+                            self.shell.note_touch_input();
+                            self.step_audio_delay(delta);
+                        },
+                    )
+                    .test_id(id)
+                    .h(px(32.))
+                };
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(4.))
+                    .px(px(12.))
+                    .pb(px(6.))
+                    .child(btn(
+                        "live-audio-delay-minus-100",
+                        "-100",
+                        -AUDIO_DELAY_COARSE_STEP_MS,
+                    ))
+                    .child(btn(
+                        "live-audio-delay-minus-25",
+                        "-25",
+                        -AUDIO_DELAY_STEP_MS,
+                    ))
+                    .child(btn("live-audio-delay-plus-25", "+25", AUDIO_DELAY_STEP_MS))
+                    .child(btn(
+                        "live-audio-delay-plus-100",
+                        "+100",
+                        AUDIO_DELAY_COARSE_STEP_MS,
+                    ))
+            });
             let body = view()
                 .px(px(4.))
                 .child(
@@ -2474,10 +2514,11 @@ impl Room {
                     )
                     .test_id("live-audio-delay"),
                 )
+                .children(step_buttons)
                 .child(
                     view().px(px(12.)).pb(px(6.)).child(
                         text("声音偏慢调负值 (−)，声音偏快调正值 (+)")
-                            .text_size(px(TypeScale::TEN_FOOT.meta))
+                            .text_size(move || px(TypeScale::for_distance(ctx.get().distance).meta))
                             .text_color(tokens::MUTED),
                     ),
                 )
@@ -2499,8 +2540,9 @@ impl Room {
                     )
                     .test_id("live-audio-delay-reset"),
                 );
+            let rows = if self.shell.tv { 4 } else { 5 };
             return if popup {
-                self.menu_popover(title, self.more_button, 4, kind, has_parent, body)
+                self.menu_popover(title, self.more_button, rows, kind, has_parent, body)
             } else {
                 let mut config = SheetConfig::new("live-options", title).translucent();
                 if has_parent {
@@ -2855,11 +2897,7 @@ impl Room {
                             .test_id("live-player")
                             .prop("volume", move || json!(self.levels.volume.get().fraction()))
                             .prop("audioDelayMs", move || {
-                                json!(if self.shell.tv {
-                                    self.shell.preferences.with(|p| p.audio_delay_ms)
-                                } else {
-                                    0
-                                })
+                                json!(self.shell.preferences.with(|p| p.audio_delay_ms))
                             })
                             .element_ref(&self.video)
                             .absolute()
@@ -3783,7 +3821,19 @@ mod tests {
         assert_eq!(live_audio_delay(&tablet)?, 0);
         tablet.send_host_event("giligili.key", json!("menu"))?;
         tablet.wait_for("id:live-more-sound")?;
-        assert!(tablet.screen().id("id:live-more-audio-delay").is_err());
+        tablet.wait_for("id:live-more-audio-delay")?;
+        tablet.press("id:live-more-audio-delay")?;
+        tablet.wait_for("id:live-audio-delay")?;
+        tablet.press("id:live-audio-delay-minus-25")?;
+        assert_eq!(live_audio_delay(&tablet)?, -25);
+        tablet.press("id:live-audio-delay-minus-100")?;
+        assert_eq!(live_audio_delay(&tablet)?, -125);
+        tablet.press("id:live-audio-delay-plus-100")?;
+        assert_eq!(live_audio_delay(&tablet)?, -25);
+        tablet.press("id:live-audio-delay-reset")?;
+        assert_eq!(live_audio_delay(&tablet)?, 0);
+        tablet.send_host_event("giligili.key", json!("back"))?;
+        tablet.wait_for("id:live-more-audio-delay")?;
 
         let (_tv_dir, mut tv) = open(true, 960.)?;
         assert_eq!(live_audio_delay(&tv)?, 0);

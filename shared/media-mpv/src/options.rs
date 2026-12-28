@@ -37,6 +37,12 @@ pub fn configure(
     init.set_option("sub-auto", "no")?;
     init.set_option("sub-visibility", false)?;
     init.set_option("sid", "no")?;
+    for name in ["secondary-sub-visibility", "secondary-sid"] {
+        match init.set_option(name, "no") {
+            Ok(()) | Err(MpvError::Raw(mpv_error::OptionNotFound)) => {}
+            Err(error) => return Err(error),
+        }
+    }
     init.set_property("idle", "yes")?;
     init.set_property("keep-open", if live { "no" } else { "yes" })?;
     init.set_property("tls-verify", "yes")?;

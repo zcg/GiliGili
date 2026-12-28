@@ -434,9 +434,14 @@ impl Trail {
         if behavior == Related && detail.is_upload() && self.0.len() < LIMIT {
             self.0.insert(detail.video.bvid.clone());
         }
-        // An explicit queue can already contain separate clips of the
-        // same upload. Follow its exact entries before considering related.
         if let Some(queue) = queue {
+            if detail.is_upload()
+                && let Clip::Online(entry) = queue.list.current()
+                && let Some(next) =
+                    entry.next_part(&detail.video, part, behavior, queue.list.entries().len())
+            {
+                return Finish::Local(Destination::Part(next));
+            }
             if behavior == RepeatList && queue.list.entries().len() == 1 {
                 return Finish::Replay;
             }

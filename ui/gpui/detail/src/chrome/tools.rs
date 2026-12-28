@@ -116,6 +116,16 @@ impl DetailView {
                 Some(self.session_tools(status, fullscreen, theater_available, layout, window, cx)),
             ),
             Some(ControlPanel::Picture) => tools(tools_width, Some(self.picture_options(cx))),
+            Some(ControlPanel::AudioDelay) => tools(
+                tools_width,
+                Some(ui::player::audio_delay_panel(
+                    "vod-audio-delay",
+                    self.media_prefs.audio_delay_ms,
+                    self.palette.player(),
+                    Self::set_audio_delay,
+                    cx,
+                )),
+            ),
             Some(ControlPanel::OtherTools | ControlPanel::Seek) => {
                 tools(tools_width, Some(self.other_tools(status, fullscreen, theater_available, cx)))
             }
@@ -166,6 +176,7 @@ impl DetailView {
             }
             let title = match active {
                 Some(ControlPanel::Picture) => "画面调整",
+                Some(ControlPanel::AudioDelay) => "音画同步",
                 Some(ControlPanel::Queue) => "播放顺序与循环",
                 Some(ControlPanel::Segments) if self.editing_segments() => "提交片段",
                 Some(ControlPanel::Segments) => "空降片段",
@@ -374,14 +385,25 @@ impl DetailView {
             ))
             .child(divider())
             .when(video, |panel| {
-                panel.child(self.tool_submenu(
-                    button("picture-options", "画面调整"),
-                    "frame",
-                    None,
-                    ControlPanel::Picture,
-                    Some(self.picture.summary()),
-                    cx,
-                ))
+                panel
+                    .child(self.tool_submenu(
+                        button("picture-options", "画面调整"),
+                        "frame",
+                        None,
+                        ControlPanel::Picture,
+                        Some(self.picture.summary()),
+                        cx,
+                    ))
+                    .child(self.tool_submenu(
+                        button("audio-delay-options", "音画同步"),
+                        "sound-high",
+                        None,
+                        ControlPanel::AudioDelay,
+                        Some(media_core::playback::format_audio_delay_ms(
+                            self.media_prefs.audio_delay_ms,
+                        )),
+                        cx,
+                    ))
             })
             .children(self.segment_notice(cx).and_then(|notice| {
                 self.segments_button(cx)

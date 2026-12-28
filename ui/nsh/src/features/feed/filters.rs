@@ -32,6 +32,14 @@ pub(super) fn index(query: &Query) -> usize {
         .unwrap_or_default()
 }
 
+pub(super) fn slide(old: &Query, new: &Query) -> f32 {
+    if old.term == new.term {
+        crate::kit::transition::ordered(&index(old), &index(new))
+    } else {
+        0.
+    }
+}
+
 fn configurable(category: Category) -> bool {
     matches!(category, Category::All | Category::User | Category::Article)
 }

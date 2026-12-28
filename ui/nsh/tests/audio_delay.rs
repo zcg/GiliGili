@@ -5,8 +5,7 @@ use nsh_core::prelude::{Size, px};
 use std::time::Duration;
 
 #[test]
-fn tv_settings_audio_delay_persists_across_restarts_and_is_hidden_on_phone_and_tablet()
--> Result<(), String> {
+fn settings_audio_delay_persists_across_tv_tablet_and_phone() -> Result<(), String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     {
         let mut ui = guest_in(dir.path(), true, false, false, false, None)?;
@@ -50,13 +49,27 @@ fn tv_settings_audio_delay_persists_across_restarts_and_is_hidden_on_phone_and_t
         let mut tablet = guest_in(dir.path(), false, false, false, false, Some(800))?;
         tablet.wait_for("id:rail-settings")?;
         tablet.press("id:rail-settings")?;
-        tablet.wait_for("id:settings-autoplay")?;
-        assert!(tablet.screen().id("id:settings-audio-delay").is_err());
+        tablet.wait_for("id:settings-audio-delay")?;
+        assert!(tablet.shows("-100 ms"));
         tablet.press("id:settings-search")?;
         tablet.wait_for("id:settings-query")?;
         tablet.type_text("id:settings-query", "音画同步")?;
-        tablet.wait_for("text:没有匹配的设置")?;
-        assert!(tablet.screen().id("id:find-settings-audio-delay").is_err());
+        tablet.wait_for("id:find-settings-audio-delay")?;
+        key(&mut tablet, "back")?;
+
+        tablet.press("id:settings-audio-delay")?;
+        tablet.wait_for("id:choice-panel")?;
+        for _ in 0..8 {
+            key(&mut tablet, "down")?;
+        }
+        key(&mut tablet, "ok")?;
+        tablet.wait_for("text:已保存")?;
+        tablet.wait_until(
+            "tablet audio delay persisted",
+            Duration::from_secs(3),
+            |_| Preferences::load().is_ok_and(|p| p.audio_delay_ms == 100),
+        )?;
+        assert!(tablet.shows("+100 ms"));
     }
 
     {
@@ -69,8 +82,8 @@ fn tv_settings_audio_delay_persists_across_restarts_and_is_hidden_on_phone_and_t
         phone.press("id:nav-mine")?;
         phone.wait_for("id:mine-settings")?;
         phone.press("id:mine-settings")?;
-        phone.wait_for("id:settings-autoplay")?;
-        assert!(phone.screen().id("id:settings-audio-delay").is_err());
+        phone.wait_for("id:settings-audio-delay")?;
+        assert!(phone.shows("+100 ms"));
     }
 
     Ok(())

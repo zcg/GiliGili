@@ -100,8 +100,10 @@ fn handheld_navigation_survives_rotation_split_screen_and_settings() -> Result<(
     }
     let button = ui.screen().layout("id:search-open")?.ok_or("search")?;
     let mine = ui.screen().layout("id:nav-mine")?.ok_or("mine")?;
+    let social = ui.screen().layout("id:rail-social")?.ok_or("social")?;
     assert_eq!(button.bounds.origin.y, mine.bounds.origin.y);
-    assert!(button.bounds.origin.x.0 >= mine.bounds.origin.x.0 + mine.bounds.size.width.0);
+    assert!(button.bounds.origin.x.0 >= social.bounds.origin.x.0 + social.bounds.size.width.0);
+    assert!(mine.bounds.origin.x.0 >= button.bounds.origin.x.0 + button.bounds.size.width.0);
     assert_eq!(button.bounds.size, mine.bounds.size);
     assert!(button.bounds.size.height.0 >= 48.);
     assert!(ui.shows("搜索"));
@@ -181,14 +183,15 @@ fn handheld_navigation_survives_rotation_split_screen_and_settings() -> Result<(
         .layout("id:search-panel")?
         .ok_or("search")?
         .bounds;
+    let nav_bounds = ui
+        .screen()
+        .layout("id:bottom-nav")?
+        .ok_or("bottom-nav")?
+        .bounds;
     assert_eq!(bounds.size.width, px(412.));
     assert_eq!(bounds.origin.y, px(0.));
-    assert_eq!(bounds.origin.y + bounds.size.height, px(915.));
-    assert!(
-        ui.screen()
-            .layout("id:bottom-nav")?
-            .is_none_or(|l| l.hidden)
-    );
+    assert_eq!(bounds.origin.y + bounds.size.height, nav_bounds.origin.y);
+    assert!(selected(ui.screen(), "id:rail-search"));
     ui.type_text("id:search-input", "C++")?;
     ui.press("id:search-clear")?;
     assert!(ui.screen().id("id:search-clear").is_err());

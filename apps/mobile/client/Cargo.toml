@@ -19,6 +19,7 @@ chrono.workspace = true
 cosmic-text = "0.19.0"
 ui-model.workspace = true
 danmaku-core.workspace = true
+futures-channel = "0.3"
 image.workspace = true
 native-overlay.workspace = true
 media-core.workspace = true

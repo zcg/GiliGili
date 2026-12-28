@@ -888,6 +888,18 @@ public final class VideoOverlay extends ViewGroup {
         tick(System.nanoTime());
     }
 
+    private boolean sameComments(Plan plan, long now) {
+        if (plan.cues.length != 0 || (plan.advanced != null && plan.advanced.length != 0)) return false;
+        if (cursor > 0 && plan.comments[cursor - 1].start > now) return false;
+        int active = 0;
+        for (int i = lowerBound(plan.comments, Math.max(0, now - plan.maxDuration)); i < cursor; i++) {
+            if (plan.comments[i].end <= now) continue;
+            if (active >= visible.size() || visible.get(active).index != i) return false;
+            active++;
+        }
+        return active == visible.size();
+    }
+
     private void tick(long frameNs) {
         if (!ready || released) return;
         stopScheduling();
@@ -895,7 +907,11 @@ public final class VideoOverlay extends ViewGroup {
         if (!drawable(plan)) { clearVisible(); rebuild = true; return; }
         ticks++;
         long now = Math.max(0, player.getCurrentPosition());
-        if (lastPosition > now || (lastPosition >= 0 && now - lastPosition > 1000)) rebuild = true;
+        if (lastPosition > now && !rebuild) {
+            motion.reset();
+            rebuild = !sameComments(plan, now);
+        }
+        if (lastPosition >= 0 && now - lastPosition > 1000) rebuild = true;
         if (rebuild) {
             clearVisible();
             cursor = lowerBound(plan.comments, Math.max(0, now - plan.maxDuration));
@@ -1202,9 +1218,7 @@ public final class VideoOverlay extends ViewGroup {
             setScaleX(item.horizontalScale);
             setScaleY(1f);
             setTranslationZ(1f + layerIndex * 0.001f);
-            setVisibility(VISIBLE);
-            requestLayout();
-            invalidate();
+            showBox();
             long estimate = (long) boxWidth * boxHeight * 4;
             if (isHardwareAccelerated() && boxWidth <= 2048 && boxHeight <= 512 && layerBytes + estimate <= LAYER_BUDGET) {
                 layerEstimate = estimate;
@@ -1237,8 +1251,18 @@ public final class VideoOverlay extends ViewGroup {
             boxHeight = Math.max(1, (int) Math.ceil(descent - ascent + (lines.length - 1) * advance + padding * 2));
             fill = color;
             outline = Color.luminance(color) < .12f ? Color.WHITE : Color.BLACK;
+            showBox();
+        }
+
+        private void measureBox() {
+            measure(MeasureSpec.makeMeasureSpec(boxWidth, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(boxHeight, MeasureSpec.EXACTLY));
+        }
+
+        private void showBox() {
+            measureBox();
+            layout(0, 0, boxWidth, boxHeight);
             setVisibility(VISIBLE);
-            requestLayout();
             invalidate();
         }
 
@@ -1287,9 +1311,7 @@ public final class VideoOverlay extends ViewGroup {
     @Override protected void onMeasure(int widthSpec, int heightSpec) {
         setMeasuredDimension(MeasureSpec.getSize(widthSpec), MeasureSpec.getSize(heightSpec));
         for (int i = 0; i < getChildCount(); i++) {
-            Glyph glyph = (Glyph) getChildAt(i);
-            glyph.measure(MeasureSpec.makeMeasureSpec(glyph.boxWidth, MeasureSpec.EXACTLY),
-                    MeasureSpec.makeMeasureSpec(glyph.boxHeight, MeasureSpec.EXACTLY));
+            ((Glyph) getChildAt(i)).measureBox();
         }
     }
 

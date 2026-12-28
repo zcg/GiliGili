@@ -536,10 +536,7 @@ impl Reviews {
             !has_article && (excerpt.chars().count() > 140 || excerpt.lines().count() > 4);
         let stars = review.score.map(|s| format!("{}星", s.stars()));
         let date = review.date.filter(|s| !s.trim().is_empty());
-        let likes = review
-            .likes
-            .filter(|&n| n > 0)
-            .map(ui_model::format::reaction_count);
+        let likes = review.likes.filter(|&n| n > 0).map(number);
         let hint = if has_article {
             Some("阅读全文")
         } else if truncated_short {

@@ -763,6 +763,77 @@ impl Player {
             move || self.more_button().ml(spacing),
         ))
         .child(when(
+            move || {
+                ctx.get().is_tablet()
+                    && !bar.get().compact
+                    && !self.audio_only()
+                    && !self.is_fullscreen()
+                    && self.theater_toggle.get().is_some()
+            },
+            move || {
+                let active = move || self.is_theater();
+                hud_action(
+                    ctx,
+                    move || {
+                        HudAction::new(
+                            MEDIA_VIDEO,
+                            if active() {
+                                "退出影院模式"
+                            } else {
+                                "影院模式"
+                            },
+                        )
+                    },
+                    || false,
+                    active,
+                    move || {
+                        self.shell.note_touch_input();
+                        if let Some(toggle) = self.theater_toggle.get() {
+                            toggle();
+                        }
+                    },
+                )
+                .ml(spacing)
+                .test_id("player-theater")
+            },
+        ))
+        .child(when(
+            move || {
+                ctx.get().is_tablet()
+                    && !bar.get().compact
+                    && !self.audio_only()
+                    && !self.is_fullscreen()
+                    && self.is_theater()
+                    && self.sidebar_toggle.get().is_some()
+            },
+            move || {
+                let open = move || self.sidebar_open.get();
+                hud_action(
+                    ctx,
+                    move || {
+                        HudAction::new(
+                            PANEL_RIGHT,
+                            if open() {
+                                "收起侧栏"
+                            } else {
+                                "显示侧栏"
+                            },
+                        )
+                    },
+                    || false,
+                    open,
+                    move || {
+                        self.shell.note_touch_input();
+                        if let Some(toggle) = self.sidebar_toggle.get() {
+                            toggle();
+                        }
+                    },
+                )
+                .ml(spacing)
+                .test_id("player-sidebar-toggle")
+            },
+        ))
+        .child(when(
             move || bar.get().visible(Tool::Expand),
             move || {
                 when(

@@ -11,6 +11,9 @@ final class ImageTestProbe {
     private ImageTestProbe() {}
     static int activeRegions() { return ImageRegions.activeCount(); }
     static boolean bounded() { return true; }
+    static Images.Image requestPrioritized(Images images, String uri, int target, int priority, int score, Images.Callback callback) {
+        return images.request(uri, target, 0, 0, 0, false, priority, score, callback);
+    }
     static Bundle snapshot() {
         long[] counts = ImageTasks.snapshot();
         Bundle values = new Bundle();

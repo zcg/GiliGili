@@ -48,10 +48,23 @@ impl Browser {
             Account => self.select_rail(Primary::Account),
             Messages => self.sheet.set(Some(Sheet::Notifications)),
             Settings => self.select_rail(Primary::Settings),
-            Section(Rail::Downloads) => self.select_rail(Primary::Downloads),
-            Section(Rail::History) => self.history_page(),
-            Section(Rail::Later) => self.go(library::section(1)),
-            Favorites | AllFolders => self.go(library::section(2)),
+            Section(Rail::Downloads) => {
+                if self.shell.offline {
+                    self.sheet.set(Some(Sheet::Downloads));
+                }
+            }
+            Section(Rail::History) => {
+                self.entered_from_mine.set(true);
+                self.history_page();
+            }
+            Section(Rail::Later) => {
+                self.entered_from_mine.set(true);
+                self.go(library::section(1));
+            }
+            Favorites | AllFolders => {
+                self.entered_from_mine.set(true);
+                self.go(library::section(2));
+            }
             AllFollowing => self.open_grid(
                 Browse::Social(mobile_client::social::Stream::Authors.into()),
                 None,
@@ -80,11 +93,15 @@ impl Browser {
                             app_core::favorites::SubscriptionId::Folder(id),
                         ))
                     };
+                    self.entered_from_mine.set(true);
                     self.go(Browse::Library(query, title));
                 }
             }
 
-            Cloud => self.go(library::section(3)),
+            Cloud => {
+                self.entered_from_mine.set(true);
+                self.go(library::section(3));
+            }
             Space => {
                 if let Some(uid) = state.user.with_untracked(|user| user.id) {
                     self.mine_focus.replace(Some(Focus::Mine(Space)));

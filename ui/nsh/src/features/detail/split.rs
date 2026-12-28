@@ -437,47 +437,266 @@ impl Details {
             }))
     }
 
+    pub(super) fn sidebar_title(self, title: String) -> View {
+        let data = self.data.get();
+        let video = &data.video;
+        let stats = video.stats.as_ref();
+        let part = self.player.part.get();
+        let date = video
+            .published_at
+            .filter(|t| *t > 0)
+            .map(ui_model::comments::timestamp);
+        let views = stats
+            .and_then(|s| s.views)
+            .map(|n| format!("{} 播放", number(n)));
+        let danmaku = stats
+            .and_then(|s| s.danmaku)
+            .map(|n| format!("{} 弹幕", ui_model::format::grouped_count(n)));
+        let part = (video.parts.len() > 1).then(|| format!("第 {part} P"));
+        let join = |fields: &[&Option<String>]| {
+            fields
+                .iter()
+                .filter_map(|s| s.as_deref())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
+        let caption = join(&[&date, &views, &danmaku, &part]);
+        let stacked = [join(&[&date, &part]), join(&[&views, &danmaku])]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let needed = measure_text("400 12px sans-serif", &caption).0;
+        let wrap = signal(false);
+        let expanded = self.about_expanded;
+        view()
+            .test_id("detail-intro-toggle")
+            .w_full()
+            .gap(px(4.))
+            .role(AccessibilityRole::Button)
+            .label(title.clone())
+            .accessibility_state(move || AccessibilityState {
+                expanded: Some(expanded.get()),
+                ..Default::default()
+            })
+            .on_press(move || {
+                self.shell.note_touch_input();
+                expanded.update(|value| *value = !*value);
+            })
+            .child(
+                text(title)
+                    .test_id("detail-title")
+                    .text_size(px(16.))
+                    .line_height(px(23.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(tokens::INK)
+                    .number_of_lines(move || if expanded.get() { 0u32 } else { 2u32 }),
+            )
+            .child(
+                view()
+                    .test_id("detail-stats-line")
+                    .flex_row()
+                    .items_center()
+                    .min_h(px(28.))
+                    .gap(px(6.))
+                    .child(
+                        text(move || {
+                            if wrap.get() {
+                                stacked.clone()
+                            } else {
+                                caption.clone()
+                            }
+                        })
+                        .on_layout(move |bounds: &Bounds<Points>| {
+                            wrap.set(bounds.size.width.0 + 0.5 < needed);
+                        })
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(tokens::META),
+                    )
+                    .child(
+                        label(
+                            move || if expanded.get() { "收起" } else { "展开" },
+                            12.,
+                            tokens::MUTED,
+                        )
+                        .flex_none(),
+                    )
+                    .child(dynamic(move || {
+                        icon(
+                            if expanded.get() {
+                                CHEVRON_UP
+                            } else {
+                                CHEVRON_DOWN
+                            },
+                            14.,
+                            || tokens::MUTED.rgba(),
+                        )
+                    })),
+            )
+    }
+
+    pub(super) fn preview(self) -> Option<(Tab, std::ops::Range<usize>, usize)> {
+        let tabs = self.tabs.get();
+        let tab = tabs.iter().copied().find(|t| {
+            matches!(t, Tab::Queue | Tab::Parts | Tab::Collection) && self.count_for(*t) > 1
+        })?;
+        let count = self.count_for(tab) - usize::from(tab == Tab::Collection);
+        let current = self.active_episode(tab).unwrap_or_default();
+        let start = current.saturating_sub(2).min(count.saturating_sub(5));
+        Some((tab, start..(start + 5).min(count), count))
+    }
+
+    fn preview_episode(self, tab: Tab, index: usize) -> Option<widgets::Episode> {
+        use app_core::list::Progress;
+        let data = self.data.get();
+        let (title, duration, progress) = match tab {
+            Tab::Queue => self.nav.playlist.queue.with(|queue| {
+                let list = queue.as_ref()?.list();
+                let source = ui_model::playlist::playback_position(
+                    index,
+                    list.entries().len(),
+                    list.order(),
+                );
+                let clip = list.entries().get(source)?;
+                Some((clip.title().to_owned(), clip.duration(), None))
+            })?,
+            Tab::Parts => {
+                let part = data.video.parts.get(index)?;
+                (
+                    part.title.clone(),
+                    part.duration,
+                    data.part_history.status(index),
+                )
+            }
+            Tab::Collection => {
+                let entry = data.video.collection.as_ref()?.episodes.get(index)?;
+                (
+                    entry.title.clone(),
+                    entry.duration,
+                    data.collection_history.status(index),
+                )
+            }
+            _ => return None,
+        };
+        let duration = match progress {
+            Some(Progress::Completed) => Some("已看完".to_owned()),
+            Some(Progress::Elapsed(t)) if !t.is_zero() => {
+                Some(format!("看到 {}", clock(t.as_secs())))
+            }
+            _ => duration
+                .filter(|d| !d.is_zero())
+                .map(|d| clock(d.as_secs())),
+        };
+        Some(widgets::Episode {
+            number: format!("{:02}", index + 1),
+            title,
+            duration,
+            font: 13.,
+            ..Default::default()
+        })
+    }
+
+    fn preview_button(self, item: phone::Item, selected: bool, press: impl Fn() + 'static) -> View {
+        let focused = move || self.phone_focused(item);
+        let ctx = self.shell.ui_ctx;
+        kit::focus::focus_chrome(
+            view()
+                .h(px(PART_HEIGHT))
+                .px(px(6.))
+                .element_ref(&kit::focus::reveal_focused(ctx, focused))
+                .on_press(move || {
+                    self.shell.note_touch_input();
+                    press();
+                }),
+            ctx,
+            focused,
+            move || selected,
+            tokens::radius::SM,
+        )
+    }
+
     pub(super) fn overview_links(self) -> View {
         view()
-            .px(px(14.))
             .child(dynamic(move || {
-                let tab = self
-                    .tabs
-                    .get()
-                    .iter()
-                    .copied()
-                    .find(|t| matches!(t, Tab::Parts | Tab::Collection))?;
-                let count = self
-                    .count_for(tab)
-                    .saturating_sub(usize::from(tab == Tab::Collection));
-                let current = self.active_episode(tab).map_or_else(
+                self.player.order_changed.get();
+                let (tab, range, count) = self.preview()?;
+                let current = self.active_episode(tab);
+                let progress = current.map_or_else(
                     || format!("共 {count} 集"),
                     |i| format!("{}/{count}", i + 1),
                 );
+                let data = self.data.get();
+                let title = match tab {
+                    Tab::Collection => {
+                        let name = data.video.collection.as_ref()?.title.trim();
+                        if name.is_empty() { "合集" } else { name }
+                    }
+                    Tab::Queue if self.watch_later => "稍后再看",
+                    Tab::Queue => "播放列表",
+                    _ => "分 P 选集",
+                };
+                let item = phone::Item::Section(tab);
                 Some(
                     view()
-                        .h(px(36.))
-                        .border_b(move || px(1. / pixel_ratio().max(1.)))
-                        .border_color(tokens::hairline)
-                        .flex_row()
-                        .items_center()
-                        .test_id("detail-overview-parts")
-                        .role(AccessibilityRole::Button)
-                        .label("全部选集")
-                        .on_press(move || {
-                            self.shell.note_touch_input();
-                            self.switch(tab);
-                        })
-                        .child(label(
-                            format!("{} · {current}", tab.label()),
-                            14.,
-                            tokens::INK,
-                        ))
-                        .child(view().flex_1())
-                        .child(label("全部", 13., tokens::MUTED))
-                        .child(icon(CHEVRON_RIGHT, 15., || tokens::MUTED.rgba())),
+                        .rounded(px(tokens::radius::MD))
+                        .bg(tokens::RAISED)
+                        .px(px(4.))
+                        .pb(px(4.))
+                        .mt(px(6.))
+                        .mb(px(12.))
+                        .child(
+                            self.preview_button(item, false, move || self.switch(tab))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.))
+                                .test_id("detail-overview-parts")
+                                .role(AccessibilityRole::Button)
+                                .label("全部选集")
+                                .child(
+                                    label(title.to_owned(), 14., tokens::INK)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .flex_1()
+                                        .min_w_0(),
+                                )
+                                .child(label(progress, 12., tokens::MUTED))
+                                .child(icon(BIG, 14., || tokens::MUTED.rgba())),
+                        )
+                        .children(range.filter_map(move |index| {
+                            let mut episode = self.preview_episode(tab, index)?;
+                            let selected = current == Some(index);
+                            episode.selected = selected;
+                            let name = format!("{} {}", episode.number, episode.title);
+                            let item = phone::Item::Episode(tab, index);
+                            Some(
+                                widgets::episode_button(
+                                    self.preview_button(item, selected, move || {
+                                        self.choose_preview(tab, index)
+                                    })
+                                    .test_id(&format!("detail-preview-{index}"))
+                                    .justify_center(),
+                                    move || name.clone(),
+                                    move || selected,
+                                )
+                                .child(episode.render()),
+                            )
+                        })),
                 )
             }))
-            .child(view().py(px(9.)).child(label("相关推荐", 14., tokens::INK)))
+            .child(
+                view()
+                    .border_t(move || px(1. / pixel_ratio().max(1.)))
+                    .border_color(tokens::hairline)
+                    .pt(px(12.))
+                    .pb(px(8.))
+                    .child(label("相关推荐", 13., tokens::MUTED).font_weight(FontWeight::MEDIUM)),
+            )
+    }
+
+    pub(super) fn choose_preview(self, tab: Tab, index: usize) {
+        self.choose_in(tab, index + usize::from(tab == Tab::Collection));
     }
 }

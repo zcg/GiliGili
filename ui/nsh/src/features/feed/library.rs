@@ -144,6 +144,31 @@ impl Browser {
         self.remove_cards(|card| card.owner_id == Some(change.uid));
     }
 
+    pub(super) fn feed_filter_added(self, titles: Vec<String>, categories: Vec<String>) {
+        self.invalidate_creators(Browse::filters_creators);
+        if !self.route.with_untracked(Browse::filters_creators) {
+            return;
+        }
+        if self.load.with_untracked(FeedLoad::is_loading) {
+            self.reset_grid();
+            self.fetch(Load::Open);
+            return;
+        }
+        self.request.cancel();
+        self.load.set(FeedLoad::Idle);
+        self.remove_cards(|card| {
+            (!titles.is_empty()
+                && app_core::feed::preferences::contains_keyword(&titles, &card.title))
+                || (!categories.is_empty()
+                    && mobile_client::catalog::feed::card_feedback(card)
+                        .categories
+                        .iter()
+                        .any(|name| {
+                            app_core::feed::preferences::contains_keyword(&categories, name)
+                        }))
+        });
+    }
+
     pub(super) fn remove_favorite_cards(
         self,
         keys: &HashSet<String>,
@@ -160,7 +185,7 @@ impl Browser {
     }
 
     pub(in crate::features) fn watch_later_changed(self) {
-        self.social.invalidate_later();
+        self.later.invalidate();
         self.invalidate_creators(watch_later);
     }
 
@@ -187,7 +212,7 @@ impl Browser {
     }
 
     fn remove_watch_later_where(self, remove: impl Fn(&Card) -> bool) {
-        self.social.invalidate_later();
+        self.later.invalidate();
         self.invalidate_creators(watch_later);
         self.mine_state.remove_later(&remove);
         if !self.route.with_untracked(watch_later) {
@@ -1862,6 +1887,9 @@ mod tests {
     fn LibraryParityPage() -> impl IntoElement {
         crate::with_shell(|shell| {
             let b = browser(shell);
+            if shell.tv {
+                shell.on_key(move |key| b.key(key));
+            }
             b.route.set(section(1));
             b.cloud_history.paused.set(Some(true));
             let items: Vec<Card> = (1..=3)
@@ -1942,6 +1970,7 @@ mod tests {
                     b.phone_workspace()
                 })
                 .child(b.history.dialog(b))
+                .child(dynamic(move || b.banner.get().map(text)))
                 .child(dynamic(move || match b.sheet.get()? {
                     Sheet::Library(mode) => Some(untracked(|| page(b, mode))),
                     Sheet::WatchLaterBatch => {
@@ -1958,37 +1987,69 @@ mod tests {
         })
     }
 
+    fn library_ui(width: u16, tv: bool) -> Result<(tempfile::TempDir, Headless), String> {
+        let private = tempfile::tempdir().unwrap();
+        let root = windowed_root::<LibraryParityPage>()
+            .app_id("io.github.giligili.library.parity")
+            .capabilities_json(
+                r#"{"host":["giligili.environment","giligili.getEnvironment","giligili.key","giligili.codecs","giligili.testRoute"]}"#,
+            );
+        let mut cfg = EngineConfig::new(root);
+        cfg.environment.os = Os::Android;
+        cfg.viewport = Size {
+            width: px(f32::from(width)),
+            height: px(780.),
+        };
+        cfg.support_dir = Some(private.path().join("runtime"));
+        cfg.data_dir = Some(private.path().join("state"));
+        cfg.host
+            .send(
+                "giligili.environment",
+                json!({"tv":tv,"smallest_width_dp":width,"secure_storage":true,
+                    "files":crate::fixture_storage().join("files"),
+                    "cache":crate::fixture_storage().join("cache")}),
+            )
+            .unwrap();
+        cfg.host
+            .handle("giligili.codecs", |call| call.resolve(json!(["video/avc"])));
+        let mut ui = Headless::start(cfg).unwrap();
+        ui.first_render()?;
+
+        Ok((private, ui))
+    }
+
+    #[test]
+    fn tv_remote_toggles_and_persists_watch_later_auto_remove() -> Result<(), String> {
+        use mobile_client::preferences::Preferences;
+
+        let (_private, mut ui) = library_ui(960, true)?;
+        let toggle = "id:watch-later-auto-remove";
+        ui.wait_for(toggle)?;
+        assert!(!ui.screen().accessibility_state(toggle)?.selected);
+        ui.send_host_event("giligili.key", json!("up"))?;
+        for _ in 0..5 {
+            ui.send_host_event("giligili.key", json!("right"))?;
+        }
+        for (enabled, message) in [(true, "已开启播完自动移出"), (false, "已关闭播完自动移出")]
+        {
+            ui.send_host_event("giligili.key", json!("ok"))?;
+            ui.wait_for(&format!("text:{message}"))?;
+            assert_eq!(
+                Preferences::load()
+                    .map_err(|_| "load preferences")?
+                    .watch_later_auto_remove,
+                enabled
+            );
+            assert_eq!(ui.screen().accessibility_state(toggle)?.selected, enabled);
+        }
+        Ok(())
+    }
+
     #[test]
     fn watch_later_batch_and_cloud_history_controls_work_on_phone_and_tablet() -> Result<(), String>
     {
         for (width, is_tablet) in [(1200u16, true), (390u16, false)] {
-            let private = tempfile::tempdir().unwrap();
-            let root = windowed_root::<LibraryParityPage>()
-                .app_id("io.github.giligili.library.parity")
-                .capabilities_json(
-                    r#"{"host":["giligili.environment","giligili.getEnvironment","giligili.key","giligili.codecs","giligili.testRoute"]}"#,
-                );
-            let mut cfg = EngineConfig::new(root);
-            cfg.environment.os = Os::Android;
-            cfg.viewport = Size {
-                width: px(f32::from(width)),
-                height: px(780.),
-            };
-            cfg.support_dir = Some(private.path().join("runtime"));
-            cfg.data_dir = Some(private.path().join("state"));
-            cfg.host
-                .send(
-                    "giligili.environment",
-                    json!({"tv":false,"smallest_width_dp":width,"secure_storage":true,
-                        "files":crate::fixture_storage().join("files"),
-                        "cache":crate::fixture_storage().join("cache")}),
-                )
-                .unwrap();
-            cfg.host
-                .handle("giligili.codecs", |call| call.resolve(json!(["video/avc"])));
-            let mut ui = Headless::start(cfg).unwrap();
-            ui.first_render()?;
-
+            let (_private, mut ui) = library_ui(width, false)?;
             if is_tablet {
                 ui.wait_for("id:watch-later-manage")?;
                 ui.press("id:watch-later-cleanup")?;

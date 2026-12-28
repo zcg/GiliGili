@@ -175,6 +175,7 @@ pub(super) fn page(
             },
         );
     };
+    let returning = restored.is_some();
     if let Some(saved) = restored {
         state.set(Some(Ok(saved)));
     } else {
@@ -201,7 +202,7 @@ pub(super) fn page(
             }
         }
     });
-    crate::kit::transition::page(shell.ui_ctx)
+    crate::kit::transition::navigate(shell.ui_ctx, returning)
         .test_id("article")
         .absolute()
         .inset_0()
@@ -247,6 +248,13 @@ impl Reader {
         let meta = location.document.dynamic.clone();
         let document = stored(location.document);
         let links = rich::Links::new(shell, true, || {});
+        let focus = signal(Focus::Body);
+        let discussion = Discussion::new(shell, document.get().topic, links).with_article_sharing(
+            document.get().source,
+            move |index| {
+                focus.set(Focus::Discussion(index));
+            },
+        );
         let this = Self {
             shell,
             nav,
@@ -259,7 +267,7 @@ impl Reader {
             top: stored(location.top),
             progress: signal(0),
             visible_media: signal(None),
-            focus: signal(Focus::Body),
+            focus,
             picker: Picker::for_shell(shell),
             menu: signal(None),
             entries: stored(vec![]),
@@ -269,7 +277,7 @@ impl Reader {
             feedback: signal(String::new()),
             links,
             comments: signal(false),
-            discussion: Discussion::new(shell, document.get().topic, links),
+            discussion,
             panel: element_ref(),
             modal: signal_with(None, SignalEquals::Never),
             share_dm: signal(false),
@@ -507,6 +515,19 @@ impl Reader {
     fn wide(self) -> bool {
         let ctx = self.shell.policy();
         ctx.detail_two_pane() && (ctx.is_tv() || ctx.viewport.width.0 > ctx.viewport.height.0)
+    }
+
+    fn comments_pane_width(self) -> f32 {
+        let ctx = self.shell.policy();
+        let usable = (ctx.viewport.width.0 - ctx.overscan_padding().horizontal()).max(1.);
+        let min = 280.;
+        let max = (usable * 0.44).clamp(min, 500.);
+        let preferred = ctx
+            .sidebars
+            .detail
+            .map(f32::from)
+            .unwrap_or_else(|| (usable * 0.31).clamp(320., 400.));
+        preferred.clamp(min, max)
     }
 
     fn body_list(self) -> ElementRef {
@@ -757,7 +778,7 @@ impl Reader {
                     .child((self.shell.tv && doc.topic.is_some()).then(|| {
                         crate::kit::controls::sized_icon_button(
                             self.shell.ui_ctx,
-                            CHAT,
+                            COMMENT,
                             "评论",
                             size,
                             move || {
@@ -774,26 +795,21 @@ impl Reader {
                         .test_id("article-comments")
                     })),
             )
-            .child(
-                view().h(px(2.)).bg(DIVIDER).child(
+            .child(view().h(px(1.)).bg(tokens::hairline).child(when(
+                move || self.shell.tv || !self.wide() || !self.comments.get(),
+                move || {
                     view()
-                        .h_full()
+                        .h(px(2.))
                         .bg(ACCENT)
-                        .w(move || relative(f32::from(self.progress.get()) / 100.)),
-                ),
-            )
+                        .w(move || relative(f32::from(self.progress.get()) / 100.))
+                },
+            )))
     }
 
     fn render(self) -> View {
         let ctx = self.shell.ui_ctx;
         let wide = move || self.wide();
-        let body_fraction = if self.shell.tv {
-            0.62
-        } else if matches!(self.document.get().source.kind, service::Kind::Post(_)) {
-            0.58
-        } else {
-            0.61
-        };
+        let body_fraction = if self.shell.tv { 0.62 } else { 0.69 };
         let hidden = move || {
             self.links.visible()
                 || self.menu.get().is_some()
@@ -817,9 +833,26 @@ impl Reader {
                     .child(reader::discussion(
                         self.shell.tv,
                         body_fraction,
+                        move || self.comments_pane_width(),
                         wide,
                         self.comments,
-                        move || self.body(),
+                        move || {
+                            view()
+                                .size_full()
+                                .flex_col()
+                                .items_center()
+                                .child(when(
+                                    move || !self.shell.tv && self.wide() && self.comments.get(),
+                                    move || {
+                                        view().w_full().h(px(2.)).bg(tokens::transparent()).child(
+                                            view().h_full().bg(ACCENT).w(move || {
+                                                relative(f32::from(self.progress.get()) / 100.)
+                                            }),
+                                        )
+                                    },
+                                ))
+                                .child(self.body())
+                        },
                         move || {
                             if self.shell.tv {
                                 self.comments_view(wide)
@@ -829,6 +862,12 @@ impl Reader {
                                     .min_h_0()
                                     .child(dynamic(move || self.conversation(!wide())))
                             }
+                        },
+                        move || {
+                            self.shell.policy_untracked().is_tablet().then(|| {
+                                crate::sidebar::Sidebar::Detail
+                                    .divider_at(self.shell, move || self.comments_pane_width())
+                            })
                         },
                     )),
             )
@@ -873,20 +912,55 @@ impl Reader {
             .child(self.links.layer())
     }
 
-    fn sort_bar(self) -> View {
-        self.discussion.toolbar(
-            || None,
-            move |tool| {
-                if self.discussion.activate(tool, self.panel) && !untracked(|| self.wide()) {
-                    self.panel.scroll_to_index(
-                        self.comment_start() as u32,
-                        Percentage(0.),
-                        px(0.),
-                        false,
-                    );
-                }
-            },
-        )
+    fn sort_bar(self, split_header: bool) -> View {
+        let on_tool = move |tool| {
+            if self.discussion.activate(tool, self.panel) && !untracked(|| self.wide()) {
+                self.panel.scroll_to_index(
+                    self.comment_start() as u32,
+                    Percentage(0.),
+                    px(0.),
+                    false,
+                );
+            }
+        };
+        if !split_header {
+            return self.discussion.toolbar(|| None, on_tool);
+        }
+        view()
+            .test_id("article-comments-header")
+            .w_full()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .px(px(14.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(tokens::hairline)
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        text("评论")
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(tokens::INK)
+                            .number_of_lines(1),
+                    )
+                    .child(dynamic(move || {
+                        let total = self.discussion.total.get()?;
+                        Some(
+                            text(number(total))
+                                .text_size(px(12.))
+                                .text_color(MUTED)
+                                .number_of_lines(1),
+                        )
+                    })),
+            )
+            .child(self.discussion.toolbar_without_count(|| None, on_tool))
     }
 
     fn conversation(self, combined: bool) -> View {
@@ -901,7 +975,7 @@ impl Reader {
             .min_h_0()
             .child(when(
                 move || !combined && !self.discussion.in_replies(),
-                move || self.sort_bar(),
+                move || self.sort_bar(true),
             ))
             .child(self.discussion.with_content(
                 self.panel,
@@ -916,7 +990,7 @@ impl Reader {
                         view()
                             .border_t_1()
                             .border_color(DIVIDER)
-                            .child(self.sort_bar())
+                            .child(self.sort_bar(false))
                     } else {
                         view().px(px(18.)).py(px(7.)).child(self.row(i))
                     }
@@ -1003,6 +1077,7 @@ impl Reader {
 
     fn body(self) -> impl IntoElement {
         let count = self.comment_start() - usize::from(self.shell.tv);
+        let pad_x = if self.shell.tv { 18. } else { 24. };
         self.track(
             list(count, move |at| {
                 view().w_full().child(dynamic(move || {
@@ -1011,11 +1086,12 @@ impl Reader {
                 }))
             })
             .estimated_item_size(px(136.))
-            .content_padding(px(18.))
+            .content_padding_x(px(pad_x))
+            .content_padding_y(px(16.))
             .row_gap(px(14.))
             .flex_1()
             .w_full()
-            .max_w(px(if self.shell.tv { 920. } else { 760. }))
+            .max_w(px(if self.shell.tv { 920. } else { 720. }))
             .element_ref(&self.list),
         )
     }
@@ -1320,12 +1396,8 @@ impl Reader {
         enum Command {
             Update(ArticleUpdate),
             Repost,
-            Reactions,
-            ExportImage,
             Copy,
-            ShareDm,
             Comments,
-            More,
         }
         view()
             .w_full()
@@ -1340,13 +1412,14 @@ impl Reader {
                 }
                 let post_id = meta.id;
                 let busy = self.reservation_busy.get();
+                let desktop = self.shell.ui_ctx.get_untracked().is_tablet();
                 Some(
                     view()
                         .w_full()
                         .gap(px(8.))
                         .child(vote.map(|(vote_id, title)| {
                             let open_title = title.clone();
-                            modals::vote_card("detail", title.as_deref(), move || {
+                            modals::vote_card("detail", title.as_deref(), desktop, move || {
                                 self.modal.set(Some(DynamicModal::Vote {
                                     post: post_id,
                                     vote: vote_id,
@@ -1360,6 +1433,7 @@ impl Reader {
                                 "detail",
                                 &res,
                                 busy,
+                                desktop,
                                 move || self.toggle_reservation(toggle_res.clone()),
                                 move |url| {
                                     if let Some(target) = app_core::links::LinkTarget::parse(&url)
@@ -1396,19 +1470,10 @@ impl Reader {
                 if doc.dynamic.is_some() && !self.shell.tv {
                     let forwards = self.forwards.get();
                     items.push(
-                        Tool::new(format!("转发 {}", number(forwards)), Command::Repost)
-                            .icon(REPEAT, false)
+                        Tool::new(number(forwards), Command::Repost)
+                            .icon(REPOST, false)
                             .enabled(ready),
                     );
-                    items.push(Tool::new("赞转名单", Command::Reactions).icon(LIST, false));
-                    items
-                        .push(Tool::new("保存长图", Command::ExportImage).icon(MEDIA_IMAGE, false));
-                }
-                if !self.shell.tv && self.shell.secure_storage && doc.share_card.is_some() {
-                    items.push(Tool::new("私信分享", Command::ShareDm).icon(CHAT, false));
-                }
-                if self.shell.clipboard {
-                    items.push(Action::Share.tool(None, false, Command::Copy));
                 }
                 if doc.topic.is_some() {
                     items.push(Action::Comments.tool(
@@ -1417,19 +1482,20 @@ impl Reader {
                         Command::Comments,
                     ));
                 }
-                if doc.dynamic.is_some() && !self.shell.tv {
-                    items.push(Tool::new("更多", Command::More).icon(MORE_HORIZ, false));
+                if self.shell.tv && self.shell.clipboard {
+                    items.push(Action::Share.tool(None, false, Command::Copy));
                 }
-                reader::actions(&items, move |command| match command {
-                    Command::Copy => self.copy_link(),
-                    Command::ShareDm => self.share_dm.set(true),
-                    Command::Update(update) => self.update(update),
-                    Command::Repost => self.open_repost(),
-                    Command::Reactions => self.open_reactions(),
-                    Command::ExportImage => self.export_image(),
-                    Command::Comments => self.toggle_comments(),
-                    Command::More => self.open_menu(Menu::Contents),
-                })
+                let more = (!self.shell.tv).then_some(move || self.open_menu(Menu::Contents));
+                reader::actions(
+                    &items,
+                    move |command| match command {
+                        Command::Copy => self.copy_link(),
+                        Command::Update(update) => self.update(update),
+                        Command::Repost => self.open_repost(),
+                        Command::Comments => self.toggle_comments(),
+                    },
+                    more,
+                )
             }))
     }
 

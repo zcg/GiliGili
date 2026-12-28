@@ -61,6 +61,9 @@ pub mod player {
     pub const TV_DRAWER_ALPHA: f32 = 0.95;
     pub const BACKDROP_ALPHA: f32 = 0.62;
     pub const COVER_SCRIM_ALPHA: f32 = 0.68;
+    pub const COVER_ICON_BG_ALPHA: f32 = 0.34;
+    pub const COVER_ICON_ALPHA: f32 = 0.72;
+    pub const COVER_ICON_ACTIVE_ALPHA: f32 = 0.88;
 }
 
 /// Spacing scale (dp).

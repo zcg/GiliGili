@@ -1,0 +1,133 @@
+diff --git a/crates/nsh-platform-android/src/component.rs b/crates/nsh-platform-android/src/component.rs
+index 57a98e4..32400b4 100644
+--- a/crates/nsh-platform-android/src/component.rs
++++ b/crates/nsh-platform-android/src/component.rs
+@@ -323,6 +323,7 @@ fn clear_exception(env: &mut JNIEnv<'_>) {
+ }
+ 
+ fn call_user<R>(what: &str, f: impl FnOnce() -> R) -> Option<R> {
++    let _scope = crate::logger::enter_bridge_scope("android_bridge::component");
+     match catch_unwind(AssertUnwindSafe(f)) {
+         Ok(value) => Some(value),
+         Err(_) => {
+diff --git a/crates/nsh-platform-android/src/lib.rs b/crates/nsh-platform-android/src/lib.rs
+index cf77c57..6dc0a34 100644
+--- a/crates/nsh-platform-android/src/lib.rs
++++ b/crates/nsh-platform-android/src/lib.rs
+@@ -205,6 +205,16 @@ pub fn with_env<R>(
+ ) -> jni::errors::Result<R> {
+     java::try_with_env(f)
+ }
++
++#[allow(missing_docs)]
++pub fn set_error_sink(sink: fn(log::Level, &str, &str)) {
++    logger::set_error_sink(sink);
++}
++
++#[allow(missing_docs)]
++pub fn set_panic_scope_hook(push: fn(&'static str) -> bool, pop: fn()) {
++    logger::set_panic_scope_hook(push, pop);
++}
+ use jni::{JavaVM, sys::jint};
+ 
+ /// Called by the VM when `System.loadLibrary("nsh")` runs.
+diff --git a/crates/nsh-platform-android/src/logger.rs b/crates/nsh-platform-android/src/logger.rs
+index d920a16..d0a5e2d 100644
+--- a/crates/nsh-platform-android/src/logger.rs
++++ b/crates/nsh-platform-android/src/logger.rs
+@@ -1,7 +1,35 @@
+ //! `log` facade -> Android's log (`adb logcat -s nsh`), or the dev server's
+ //! terminal while connected (development builds).
+ 
+-use std::ffi::{CString, c_char, c_int};
++use std::{ffi::{CString, c_char, c_int}, sync::OnceLock};
++
++static ERROR_SINK: OnceLock<fn(log::Level, &str, &str)> = OnceLock::new();
++static SCOPE_HOOK: OnceLock<(fn(&'static str) -> bool, fn())> = OnceLock::new();
++
++pub(crate) fn set_error_sink(sink: fn(log::Level, &str, &str)) {
++    let _ = ERROR_SINK.set(sink);
++}
++
++pub(crate) fn set_panic_scope_hook(push: fn(&'static str) -> bool, pop: fn()) {
++    let _ = SCOPE_HOOK.set((push, pop));
++}
++
++pub(crate) struct BridgeScope {
++    pushed: bool,
++}
++
++pub(crate) fn enter_bridge_scope(scope: &'static str) -> BridgeScope {
++    let pushed = SCOPE_HOOK.get().is_some_and(|(push, _)| push(scope));
++    BridgeScope { pushed }
++}
++
++impl Drop for BridgeScope {
++    fn drop(&mut self) {
++        if self.pushed && let Some((_, pop)) = SCOPE_HOOK.get() {
++            pop();
++        }
++    }
++}
+ 
+ #[link(name = "log")]
+ unsafe extern "C" {
+@@ -21,6 +49,11 @@ impl log::Log for Logger {
+             return;
+         }
+         let message = record.args().to_string();
++        if record.level() <= log::Level::Warn
++            && let Some(sink) = ERROR_SINK.get()
++        {
++            sink(record.level(), record.target(), &message);
++        }
+         #[cfg(feature = "dev")]
+         if crate::dev::forward(record.level(), record.target(), &message) {
+             return;
+diff --git a/crates/nsh-platform-android/src/proxy.rs b/crates/nsh-platform-android/src/proxy.rs
+index 81fcb51..e0606b7 100644
+--- a/crates/nsh-platform-android/src/proxy.rs
++++ b/crates/nsh-platform-android/src/proxy.rs
+@@ -122,8 +122,9 @@ pub fn implement(
+     + 'static,
+ ) -> jni::errors::Result<Proxy> {
+     let handle = NEXT.fetch_add(1, Ordering::Relaxed);
+-    let names =
+-        env.new_object_array(interfaces.len() as i32, "java/lang/String", JObject::null())?;
++    let len = i32::try_from(interfaces.len())
++        .map_err(|_| jni::errors::Error::NullPtr("interfaces length overflow"))?;
++    let names = env.new_object_array(len, "java/lang/String", JObject::null())?;
+     for (i, name) in interfaces.iter().enumerate() {
+         let name = env.new_string(name)?;
+         env.set_object_array_element(&names, i as i32, name)?;
+@@ -185,6 +186,7 @@ extern "system" fn Java_com_longbridge_nsh_NativeProxy_call(
+         let _ = env.exception_clear();
+         return std::ptr::null_mut();
+     };
++    let _scope = crate::logger::enter_bridge_scope("android_bridge::proxy");
+     let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+         handler(&mut env, &name, &args)
+     }));
+@@ -203,6 +205,10 @@ extern "system" fn Java_com_longbridge_nsh_NativeProxy_call(
+             std::ptr::null_mut()
+         }
+         Err(_) => {
++            if env.exception_check().unwrap_or(false) {
++                let _ = env.exception_describe();
++                let _ = env.exception_clear();
++            }
+             log::error!("nsh: a Java proxy's `{name}` panicked");
+             std::ptr::null_mut()
+         }
+diff --git a/crates/nsh-platform-android/src/receiver.rs b/crates/nsh-platform-android/src/receiver.rs
+index b8f9529..477ade5 100644
+--- a/crates/nsh-platform-android/src/receiver.rs
++++ b/crates/nsh-platform-android/src/receiver.rs
+@@ -185,6 +185,7 @@ extern "system" fn Java_com_longbridge_nsh_NativeReceiver_receive(
+     let Some(handler) = handler else {
+         return;
+     };
++    let _scope = crate::logger::enter_bridge_scope("android_bridge::receiver");
+     let heard =
+         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(&mut env, &intent)));
+     // Whatever the handler returned: a call it mapped to `Ok`, or one a

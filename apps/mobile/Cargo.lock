@@ -2399,6 +2399,7 @@ dependencies = [
  "chrono",
  "cosmic-text",
  "danmaku-core",
+ "futures-channel",
  "futures-executor",
  "image",
  "log",

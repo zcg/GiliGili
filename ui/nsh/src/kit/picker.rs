@@ -13,6 +13,7 @@ use crate::{
     tokens::{self, ControlScale, TypeScale},
 };
 use nsh_core::prelude::*;
+use std::rc::Rc;
 use ui_nsh_widgets::sheet::{modal_backdrop, sheet_backdrop, sheet_surface};
 
 mod filter;
@@ -24,6 +25,7 @@ pub(crate) struct Choice {
     pub selected: bool,
     pub submenu: bool,
     pub enabled: bool,
+    icon: Option<&'static str>,
     checked: Option<bool>,
 }
 
@@ -35,8 +37,14 @@ impl Choice {
             selected,
             submenu: false,
             enabled: true,
+            icon: None,
             checked: None,
         }
+    }
+
+    pub fn icon(mut self, icon: &'static str) -> Self {
+        self.icon = Some(icon);
+        self
     }
 
     pub fn submenu(mut self, submenu: bool) -> Self {
@@ -137,7 +145,12 @@ impl Picker {
         back: impl Fn() + Copy + 'static,
         choose: impl Fn(usize) + Copy + 'static,
     ) -> View {
+        self.view_inner(Rc::new(back), Rc::new(choose))
+    }
+
+    fn view_inner(self, back: Rc<dyn Fn()>, choose: Rc<dyn Fn(usize)>) -> View {
         let ctx = self.input.ui_ctx;
+        let close = back.clone();
         let count = move || self.count();
 
         let header = choice_header(
@@ -145,7 +158,7 @@ impl Picker {
             move || self.title.get(),
             move || {
                 self.input.note_touch();
-                back();
+                close();
             },
         );
         let header = if self.search.is_some() {
@@ -166,10 +179,12 @@ impl Picker {
                 self.choice(self.source(at.index())?)
             };
             let selected = move || row().is_some_and(|item| item.selected);
+            let choose = choose.clone();
             let press = move || {
                 self.input.note_touch();
-                self.pick(at.index(), choose);
+                self.pick(at.index(), |index| choose(index));
             };
+            let toggle = press.clone();
             let checked = move || row().and_then(|item| item.checked);
             when(
                 move || checked().is_some(),
@@ -182,28 +197,33 @@ impl Picker {
                         focused,
                         move || checked().unwrap_or_default(),
                         || true,
-                        press,
+                        toggle.clone(),
                     )
                 },
             )
             .otherwise(move || {
-                let submenu = move || row().is_some_and(|item| item.submenu);
+                let layout = computed(move || {
+                    row()
+                        .map(|item| (item.icon, item.submenu))
+                        .unwrap_or_default()
+                });
                 let enabled = move || row().is_none_or(|item| item.enabled);
-                let build = move |has_submenu: bool| {
+                let press = press.clone();
+                dynamic(move || {
+                    let (icon, has_submenu) = layout.get();
                     option_row(
                         ctx,
-                        None,
+                        icon,
                         move || row().map_or_else(String::new, |item| item.label),
                         move || row().map_or_else(String::new, |item| item.detail),
                         focused,
                         selected,
                         has_submenu,
                         enabled,
-                        press,
+                        press.clone(),
                     )
                     .h(move || px(ctx.get().sheet_row_height()))
-                };
-                when(submenu, move || build(true)).otherwise(move || build(false))
+                })
             })
         })
         .element_ref(&self.list)
@@ -255,10 +275,11 @@ pub(crate) fn choice_panel(
     count: impl Fn() -> usize + Copy + 'static,
     header: View,
     rows: impl IntoElement + 'static,
-    dismiss: impl Fn() + Copy + 'static,
+    dismiss: impl Fn() + 'static,
 ) -> View {
     if ctx.get_untracked().family() == UiFamily::LargeScreen {
         let panel = view()
+            .map(crate::kit::transition::dialog(ctx))
             .test_id("choice-panel")
             .w(move || {
                 px((ctx.get().safe_width() - 24.)
@@ -297,22 +318,26 @@ pub(crate) fn choice_panel(
     }
     .layout(ctx, count);
     let bottom = move || layout.get().presentation == SheetPresentation::BottomSheet;
-    let panel = sheet_surface(view(), layout, tokens::radius::XL)
-        .bg(move || {
-            if bottom() {
-                tokens::POPOVER
-                    .rgba()
-                    .opacity(tokens::player::SHEET_OPAQUE_ALPHA)
-            } else {
-                tokens::CHROME.rgba()
-            }
-        })
-        .border_l(move || px(if bottom() { 0. } else { 1. }))
-        .border_l_color(tokens::hairline)
-        .border_t(move || px(if bottom() { 1. } else { 0. }))
-        .border_t_color(tokens::hairline)
-        .child(header)
-        .child(view().flex_1().min_h_0().child(rows));
+    let panel = sheet_surface(
+        crate::kit::transition::panel(ctx),
+        layout,
+        tokens::radius::XL,
+    )
+    .bg(move || {
+        if bottom() {
+            tokens::POPOVER
+                .rgba()
+                .opacity(tokens::player::SHEET_OPAQUE_ALPHA)
+        } else {
+            tokens::CHROME.rgba()
+        }
+    })
+    .border_l(move || px(if bottom() { 0. } else { 1. }))
+    .border_l_color(tokens::hairline)
+    .border_t(move || px(if bottom() { 1. } else { 0. }))
+    .border_t_color(tokens::hairline)
+    .child(header)
+    .child(view().flex_1().min_h_0().child(rows));
 
     sheet_backdrop(id, layout, dismiss, panel)
 }
@@ -337,7 +362,28 @@ pub(crate) fn filter_dialog(
     cancel: impl Fn() + Copy + 'static,
     submit: impl Fn(&str) + Copy + 'static,
 ) -> View {
-    let shell = input.into();
+    filter_dialog_inner(
+        input.into(),
+        query,
+        id,
+        prompt,
+        hint.into_reactive(),
+        Rc::new(cancel),
+        Rc::new(submit),
+    )
+}
+
+fn filter_dialog_inner(
+    shell: InputContext,
+    query: Signal<String>,
+    id: &'static str,
+    prompt: Prompt,
+    hint: Reactive<SharedString>,
+    cancel: Rc<dyn Fn()>,
+    submit: Rc<dyn Fn(&str)>,
+) -> View {
+    let dismiss = cancel.clone();
+    let on_submit = submit.clone();
     let (placeholder, limit, confirm, glyph, key, field) = match prompt {
         Prompt::Search(title) => (
             title,
@@ -381,7 +427,6 @@ pub(crate) fn filter_dialog(
         prompt,
         Prompt::Duration(_) | Prompt::Seek(_) | Prompt::Credential(..)
     );
-    let hint = hint.into_reactive();
     // A full-screen keyboard hides the dialog and its validation message.
     // Its title comes from the native text field placeholder.
     let field_hint = hint.clone();
@@ -402,13 +447,14 @@ pub(crate) fn filter_dialog(
     let auto_focus = ctx
         .get_untracked()
         .search_auto_focus(shell.fullscreen_input);
-    modal_backdrop(rgb(tokens::player::SCRIM).opacity(0.70), cancel)
+    modal_backdrop(rgb(tokens::player::SCRIM).opacity(0.70), move || dismiss())
         .pt(move || px(ctx.get().overscan_padding().top + tokens::space::MD))
         .pl(move || px(ctx.get().overscan_padding().left + tokens::space::SM))
         .pr(move || px(ctx.get().overscan_padding().right + tokens::space::SM))
         .items_center()
         .child(
             view()
+                .map(crate::kit::transition::dialog(ctx))
                 .w_full()
                 .max_w(px(620.))
                 .bg(move || {
@@ -426,7 +472,14 @@ pub(crate) fn filter_dialog(
                         .flex_row()
                         .items_center()
                         .gap(px(tokens::space::SM))
-                        .child(icon_button(ctx, BACK, "取消", || false, || false, cancel))
+                        .child(icon_button(
+                            ctx,
+                            BACK,
+                            "取消",
+                            || false,
+                            || false,
+                            move || cancel(),
+                        ))
                         .child(
                             nsh_core::element::input()
                                 .element_ref(&field)
@@ -462,7 +515,7 @@ pub(crate) fn filter_dialog(
                                     },
                                 )
                                 .on_change(move |s: &str| query.set(s.to_owned()))
-                                .on_submit(submit)
+                                .on_submit(move |text: &str| on_submit(text))
                                 .h(
                                     move || {
                                         px(ControlScale::for_distance(ctx.get().distance).button)

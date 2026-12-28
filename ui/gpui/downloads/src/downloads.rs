@@ -339,6 +339,7 @@ impl Downloads {
             let key = entry.key();
             let (sender, receiver) = async_channel::bounded(1);
             let api = application(cx);
+            let local = local_data(cx);
             let sponsor_server = cx.global::<CurrentSettings>().0.segments.configured_server();
             cx.background_executor()
                 .spawn_with_priority(Priority::Low, async move {
@@ -347,7 +348,15 @@ impl Downloads {
                             let _ = sender.force_send(TransferEvent::Progress(progress));
                         })
                     }))
-                    .unwrap_or_else(|_| Err("离线工作线程意外终止，请重试。".into()));
+                    .unwrap_or_else(|payload| {
+                        let detail = payload
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                            .unwrap_or("unknown");
+                        local.record_error("离线下载任务异常中断", detail);
+                        Err("离线工作线程意外终止，请重试。".into())
+                    });
                     let _ = sender.force_send(TransferEvent::Finished(result));
                 })
                 .detach();

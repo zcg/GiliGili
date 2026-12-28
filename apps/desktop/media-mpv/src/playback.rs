@@ -16,8 +16,6 @@ use std::{
 };
 
 use libmpv2::{Mpv, MpvInitializer};
-#[cfg(target_os = "macos")]
-use libmpv2::{Error as MpvError, mpv_error};
 use media_core::{
     playback::{Mode, OutputOptions, StartupStage, StartupTrace, SubtitleFile, VideoCommand},
     source::{RelayFactory, Source},
@@ -313,13 +311,6 @@ fn run(slot: &SessionSlot, config: WorkerConfig) -> Result<(), String> {
         } else {
             init.set_property("vo", "libmpv")?;
             init.set_option("hwdec-codecs", "all")?;
-        }
-        #[cfg(target_os = "macos")]
-        for name in ["secondary-sub-visibility", "secondary-sid"] {
-            match init.set_option(name, "no") {
-                Ok(()) | Err(MpvError::Raw(mpv_error::OptionNotFound)) => {}
-                Err(error) => return Err(error),
-            }
         }
         #[cfg(target_os = "macos")]
         if online {

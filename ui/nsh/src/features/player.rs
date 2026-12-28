@@ -803,7 +803,7 @@ impl PlaybackError {
         match self {
             Self::Retry(message) => (message, "重新加载"),
             Self::AudioOutput(message) => (message, "重试"),
-            Self::NeedsVideo => ("本集无法仅听音频，可播放视频或跳过本集".into(), "播放视频"),
+            Self::NeedsVideo => ("本集没有独立音轨，可播放视频或跳过本集".into(), "播放视频"),
         }
     }
 }
@@ -1196,6 +1196,10 @@ pub(super) struct Player {
     watch_later_auto_removed: Stored<bool>,
     pub(in crate::features) compose: ExitCallback,
     pub(in crate::features) reactions: ExitCallback,
+    pub(in crate::features) theater_toggle: ExitCallback,
+    pub(in crate::features) sidebar_toggle: ExitCallback,
+    pub(in crate::features) sidebar_open: Signal<bool>,
+    pub(in crate::features) open_subtitles: Stored<Option<Rc<dyn Fn() -> bool>>>,
     danmaku: Signal<Comments>,
     hint: Signal<Option<String>>,
     clear_hint: Task,
@@ -1235,6 +1239,19 @@ impl Player {
 
     pub(in crate::features) fn is_theater_untracked(self) -> bool {
         self.presentation.get_untracked().is_theater()
+    }
+
+    pub(in crate::features) fn controls_height(self) -> f32 {
+        self.controls_height.get()
+    }
+
+    pub(in crate::features) fn is_resolving(self) -> bool {
+        self.session.with(|state| {
+            matches!(
+                state,
+                SessionState::CheckingResume { .. } | SessionState::Resolving { .. }
+            )
+        })
     }
 
     pub(in crate::features) fn set_theater(self, yes: bool) {
@@ -1512,11 +1529,7 @@ impl Player {
                         }
                     })
                     .prop("audioDelayMs", move || {
-                        json!(if self.shell.tv {
-                            self.shell.preferences.with(|p| p.audio_delay_ms)
-                        } else {
-                            0
-                        })
+                        json!(self.shell.preferences.with(|p| p.audio_delay_ms))
                     })
                     .prop("windowBrightness", move || {
                         let override_level =

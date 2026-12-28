@@ -51,6 +51,7 @@ const STATUS_PROPERTIES: &[(&str, Format)] = &[
     ("speed", Format::Double),
     ("volume", Format::Double),
     ("sub-text", Format::String),
+    ("secondary-sub-text", Format::String),
     ("dwidth", Format::Int64),
     ("dheight", Format::Int64),
     ("video-out-params/rotate", Format::Int64),
@@ -70,28 +71,67 @@ pub struct Job<T, F, C> {
 #[derive(Default)]
 struct SubtitlePlayback {
     file: Option<SubtitleFile>,
+    secondary: Option<SubtitleFile>,
     delay: SubtitleDelay,
     revision: u64,
     error: Option<String>,
+    primary_sid: Option<i64>,
+    secondary_sid: Option<i64>,
 }
 
 impl SubtitlePlayback {
+    fn clear_tracks(&mut self, mpv: &Mpv) {
+        let _ = mpv.set_property("secondary-sid", "no");
+        let _ = mpv.set_property("sid", "no");
+        for sid in [self.secondary_sid.take(), self.primary_sid.take()]
+            .into_iter()
+            .flatten()
+        {
+            let id = sid.to_string();
+            let _ = mpv.command("sub-remove", &[id.as_str()]);
+        }
+    }
+
+    fn set_delays(mpv: &Mpv, delay: SubtitleDelay) -> Result<(), String> {
+        let seconds = delay.seconds();
+        mpv.set_property("sub-delay", seconds)
+            .map_err(|error| error.to_string())?;
+        match mpv.set_property("secondary-sub-delay", seconds) {
+            Ok(())
+            | Err(libmpv2::Error::Raw(
+                libmpv2::mpv_error::PropertyNotFound | libmpv2::mpv_error::OptionNotFound,
+            )) => Ok(()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     fn apply(&mut self, mpv: &Mpv) {
+        self.clear_tracks(mpv);
         self.error = (|| {
-            mpv.set_property("sub-delay", self.delay.seconds())
-                .map_err(|error| error.to_string())?;
+            Self::set_delays(mpv, self.delay)?;
             if let Some(file) = &self.file {
+                if let Some(secondary) = &self.secondary {
+                    let sec_path = local_path(secondary.path())?;
+                    mpv.command("sub-add", &[sec_path, "select"])
+                        .map_err(|error| error.to_string())?;
+                    let sec_id = mpv.get_property::<i64>("sid").map_err(|error| error.to_string())?;
+                    self.secondary_sid = Some(sec_id);
+                }
                 let path = local_path(file.path())?;
                 mpv.command("sub-add", &[path, "select"])
                     .map_err(|error| error.to_string())?;
-            } else {
-                mpv.set_property("sid", "no").map_err(|error| error.to_string())?;
+                let pri_id = mpv.get_property::<i64>("sid").map_err(|error| error.to_string())?;
+                self.primary_sid = Some(pri_id);
+                if let Some(sec_id) = self.secondary_sid {
+                    mpv.set_property("secondary-sid", sec_id)
+                        .map_err(|error| error.to_string())?;
+                }
             }
             Ok::<_, String>(())
         })()
         .err();
         if self.error.is_some() {
-            let _ = mpv.set_property("sid", "no");
+            self.clear_tracks(mpv);
         }
     }
 }
@@ -463,6 +503,7 @@ fn play<T, V: VideoOutput>(
         )?;
         mpv.set_property("mute", false)?;
         mpv.set_property("sid", "no")?;
+        let _ = mpv.set_property("secondary-sid", "no");
         if let Some(referer) = &referer {
             mpv.set_property("options/referrer", referer.as_str())?;
         }
@@ -819,8 +860,12 @@ impl<V: VideoOutput> Playback<'_, V> {
 
             Command::Video(command) => return Ok(self.video.command(command, phase, measurements)),
             Command::CaptureFrame(request) => self.video.capture(request),
-            Command::SetSubtitle { file, delay, revision } => {
-                self.subtitle = SubtitlePlayback { file, delay, revision, error: None };
+            Command::SetSubtitle { file, secondary, delay, revision } => {
+                self.subtitle.secondary = file.as_ref().and(secondary);
+                self.subtitle.file = file;
+                self.subtitle.delay = delay;
+                self.subtitle.revision = revision;
+                self.subtitle.error = None;
                 if stream.ready() {
                     self.subtitle.apply(mpv);
                 }
@@ -830,9 +875,9 @@ impl<V: VideoOutput> Playback<'_, V> {
                 self.subtitle.delay = delay;
                 if stream.ready()
                     && self.subtitle.error.is_none()
-                    && let Err(error) = mpv.set_property("sub-delay", delay.seconds())
+                    && let Err(error) = SubtitlePlayback::set_delays(mpv, delay)
                 {
-                    self.subtitle.error = Some(error.to_string());
+                    self.subtitle.error = Some(error);
                 }
                 changes.status = true;
             }
@@ -932,7 +977,7 @@ impl PropertyChanges {
     fn observe(&mut self, name: &str, value: PropertyData<'_>) {
         match (name, value) {
             ("dwidth" | "dheight" | "video-out-params/rotate", _) => self.geometry = true,
-            ("sub-text", _) => self.subtitle = true,
+            ("sub-text" | "secondary-sub-text", _) => self.subtitle = true,
             ("volume", PropertyData::Double(v)) if v.is_finite() => self.volume = Some(v.round() as u16),
             ("speed", PropertyData::Double(v)) if v.is_finite() => self.speed = Some(v.max(0.01)),
             ("seekable", PropertyData::Flag(v)) => self.seekable = Some(v),
@@ -1541,11 +1586,15 @@ fn play_url<V: VideoOutput>(
                 current.subtitle_revision = playback.subtitle.revision;
                 current.subtitle_error = playback.subtitle.error.clone();
                 if calibrate || properties.subtitle {
-                    current.subtitle_text = (playback.subtitle.file.is_some()
-                        && playback.subtitle.error.is_none())
-                    .then(|| mpv.get_property::<String>("sub-text").ok())
-                    .flatten()
-                    .filter(|text| !text.trim().is_empty());
+                    let ok = playback.subtitle.file.is_some() && playback.subtitle.error.is_none();
+                    current.subtitle_text = ok
+                        .then(|| mpv.get_property::<String>("sub-text").ok())
+                        .flatten()
+                        .filter(|text| !text.trim().is_empty());
+                    current.secondary_subtitle_text = (ok && playback.subtitle.secondary.is_some())
+                        .then(|| mpv.get_property::<String>("secondary-sub-text").ok())
+                        .flatten()
+                        .filter(|text| !text.trim().is_empty());
                 }
                 if video {
                     playback.video.capabilities(&mut current);

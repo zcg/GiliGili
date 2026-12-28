@@ -42,7 +42,10 @@ fn affected(path: &str) -> Jobs {
     ]) {
         return Jobs::from(["mobile"]);
     }
-    if path == "Cargo.toml" || under(&["shared/", "vendor/libmpv2-sys/"]) {
+    if path == "Cargo.toml"
+        || matches!(path, "scripts/libmpv-sources" | "scripts/desktop/fetch-source")
+        || under(&["shared/", "vendor/libmpv2-sys/"])
+    {
         return DESKTOP.into_iter().chain(["mobile"]).collect();
     }
     if matches!(path, "scripts/desktop/check-playback" | "tools/bench/src/perf/apple.rs") {
@@ -118,6 +121,7 @@ fn classify(path: &str) -> (Jobs, PreviewPlatforms) {
                 | "Cargo.lock"
                 | "rust-toolchain.toml"
                 | "tools/xtask/src/mpv.rs"
+                | "scripts/libmpv-sources"
                 | "scripts/desktop/build-libmpv"
                 | "scripts/desktop/fetch-source"
                 | "scripts/desktop/linux/AppRun"
@@ -151,7 +155,16 @@ fn classify(path: &str) -> (Jobs, PreviewPlatforms) {
         .any(|prefix| path.starts_with(prefix))
             || matches!(path, "Cargo.toml" | "rust-toolchain.toml" | "scripts/mobile/nsh.rev");
 
-        if shared_mobile_input || path.starts_with("apps/android/") || path == "scripts/mobile/dev" {
+        if shared_mobile_input
+            || path.starts_with("apps/android/")
+            || matches!(
+                path,
+                "scripts/mobile/dev"
+                    | "scripts/mobile/build-libmpv"
+                    | "scripts/libmpv-sources"
+                    | "scripts/desktop/fetch-source"
+            )
+        {
             previews.insert(Platform::Android);
         }
         if shared_mobile_input || path.starts_with("apps/tvos/") || path == "scripts/mobile/tvos" {
@@ -264,6 +277,18 @@ mod tests {
             classify("assets/brand/mobile/icon.png").1,
             PreviewPlatforms::from([Platform::Android, Platform::Ios, Platform::Tvos])
         );
+        assert_eq!(
+            classify("scripts/mobile/build-libmpv").1,
+            PreviewPlatforms::from([Platform::Android])
+        );
+        assert_eq!(
+            classify("scripts/libmpv-sources").1,
+            PreviewPlatforms::from([Platform::Desktop, Platform::Android])
+        );
+        assert_eq!(
+            classify("scripts/desktop/fetch-source").1,
+            PreviewPlatforms::from([Platform::Desktop, Platform::Android])
+        );
         assert_eq!(classify("shared/media-core/src/lib.rs").1, all_previews());
     }
 
@@ -293,6 +318,12 @@ mod tests {
             ("tools/xtask/src/mpv.rs", DESKTOP.into()),
             ("tools/ci/src/main.rs", all()),
             ("Cargo.lock", DESKTOP.into()),
+            ("scripts/mobile/build-libmpv", Jobs::from(["mobile"])),
+            ("scripts/libmpv-sources", Jobs::from(["linux", "macos", "windows", "mobile"])),
+            (
+                "scripts/desktop/fetch-source",
+                Jobs::from(["linux", "macos", "windows", "mobile"]),
+            ),
             ("scripts/ci", all()),
         ] {
             assert_eq!(affected(path), jobs, "{path}");

@@ -8,11 +8,12 @@ mod tests;
 
 pub(super) use adb::{ACTIVITY, Device, PACKAGE, Target, valid_serial};
 pub(super) use parse::{
-    Logs, distribution, parse_log_line, parse_memory, parse_proc, parse_refresh, parse_thermal,
+    Logs, distribution, parse_bitmap_memory, parse_display_size, parse_gpu_image_bytes, parse_log_line,
+    parse_memory, parse_proc, parse_refresh, parse_thermal,
 };
 pub(super) use private::{allocate, private_file};
 
-use super::{Round, Scene, journey, mobile, trace};
+use super::{Round, Scene, flow, journey, mobile, trace};
 use crate::metrics;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
@@ -65,6 +66,8 @@ enum Action {
     Monitor(private::Sampling),
     #[command(about = "回放指定历史记录并采样")]
     Journey(journey::Options),
+    #[command(about = "多轮页面流转内存基准测试与版本对比")]
+    Flow(flow::Options),
     #[command(about = "采集或分析 Perfetto 跟踪")]
     Trace(trace::Options),
 }
@@ -245,6 +248,7 @@ pub(super) fn run(args: Options) -> Result<()> {
     if let Some(action) = args.action {
         return match action {
             Action::Journey(opts) => journey::run(opts),
+            Action::Flow(opts) => flow::run(opts),
             Action::Trace(opts) => trace::run(opts),
             Action::Startup(opts) => private::startup(opts),
             Action::Sample(opts) => private::sample(opts, false),

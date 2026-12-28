@@ -33,6 +33,10 @@ pub fn build_script() -> PathBuf {
     Path::new(crate::SCRIPTS).join("build-libmpv")
 }
 
+pub fn shared_sources() -> PathBuf {
+    Path::new(crate::SCRIPTS).join("../libmpv-sources")
+}
+
 pub fn verify_mpv(path: &Path) -> Result<()> {
     if cfg!(target_os = "linux") {
         let deps = read(Command::new("readelf").arg("-d").arg(path))?;
@@ -159,6 +163,7 @@ pub fn cached_library() -> Result<PathBuf> {
     let mut digest = Sha256::new();
     digest.update(include_bytes!("mpv.rs"));
     digest.update(fs::read(build_script())?);
+    digest.update(fs::read(shared_sources())?);
     if cfg!(target_os = "macos") {
         digest.update(fs::read(patch())?);
         digest.update(include_bytes!("../../../scripts/desktop/macos/Info.plist"));

@@ -1,9 +1,21 @@
 use super::*;
-use crate::picker::{Choice, Picker};
-use app_core::VideoCard;
-use mobile_client::catalog::{
-    engagement,
-    feed::{self as feed_api, FeedbackReceipt, FeedbackTarget},
+use crate::theme::icons;
+use crate::{
+    kit::picker::{Prompt, filter_dialog},
+    picker::{Choice, Picker},
+};
+use app_core::{
+    VideoCard,
+    feed::preferences::{append_keywords, contains_keyword},
+    video::VideoTarget,
+};
+use mobile_client::{
+    catalog::{
+        engagement,
+        feed::{self as feed_api, FeedbackReceipt, FeedbackTarget},
+    },
+    playlist::{Entries, Start},
+    preferences::feed::{Change as FeedChange, MAX_INPUT, TextField},
 };
 use nsh_core::element::{ClipboardWrite, set_clipboard_text};
 use std::num::NonZeroU64;
@@ -13,18 +25,34 @@ enum Action {
     Author,
     NotInterested,
     FeedbackReason(usize),
+    FilterMenu,
     Hide,
+    FilterTitle,
+    FilterCategory(usize),
     Queue,
+    PlayFromHere,
     Listen,
     CopyLink,
-    CopyBvid,
     Retry,
     Later(NonZeroU64),
     RemoveLater(NonZeroU64),
+    Favorite(NonZeroU64),
+    ToggleFolder(NonZeroU64, usize),
+    RetryFolders(NonZeroU64),
     DeleteCloudHistory,
     Login,
     Cancel,
     Confirm,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Main,
+    Reasons(usize),
+    Folders(usize),
+    Filter(usize),
+    HideConfirm(usize, usize),
+    TitleKeyword(usize, usize),
 }
 
 #[derive(Clone, Copy)]
@@ -37,9 +65,15 @@ struct Menu {
     request: Task,
     options: Stored<Vec<Action>>,
     reasons: Stored<Vec<(String, FeedbackTarget)>>,
-    confirm: Stored<Option<usize>>,
+    folders: Stored<Option<(VideoTarget, Vec<engagement::Folder>)>>,
+    categories: Stored<Vec<String>>,
+    step: Stored<Step>,
     busy: Stored<bool>,
     later: Stored<Option<Action>>,
+    keyword_open: Signal<bool>,
+    keyword_draft: Signal<String>,
+    keyword_error: Signal<Option<&'static str>>,
+    keyword_input: ElementRef,
     epoch: u64,
 }
 
@@ -141,6 +175,7 @@ pub(super) fn page(b: Browser, index: usize) -> View {
 }
 
 pub(super) fn card_menu(b: Browser, source: Rc<Card>, card: VideoCard) -> View {
+    let title = card.title.clone();
     let panel = Menu {
         owner: Owner::current(),
         browser: b,
@@ -149,10 +184,16 @@ pub(super) fn card_menu(b: Browser, source: Rc<Card>, card: VideoCard) -> View {
         source: stored(source),
         options: stored(Vec::new()),
         reasons: stored(Vec::new()),
-        confirm: stored(None),
+        folders: stored(None),
+        categories: stored(Vec::new()),
+        step: stored(Step::Main),
         request: Task::new(),
         busy: stored(false),
         later: stored(None),
+        keyword_open: signal(false),
+        keyword_draft: signal(String::new()),
+        keyword_error: signal(None),
+        keyword_input: element_ref(),
         epoch: b.shell.identity_epoch.get_untracked(),
     };
     panel.load(0);
@@ -162,12 +203,51 @@ pub(super) fn card_menu(b: Browser, source: Rc<Card>, card: VideoCard) -> View {
     });
     b.shell.on_key(move |key| {
         b.shell.note_key_event(key);
-        panel.picker.key(key, || panel.back(), |i| panel.select(i));
+        if panel.keyword_open.get_untracked() {
+            if panel.busy.get() {
+                return;
+            }
+            match key {
+                "ok" if b.shell.fullscreen_input => panel.keyword_input.focus(),
+                "ok" | "down" => panel.submit_title_filter(&panel.keyword_draft.get_untracked()),
+                "back" => panel.back(),
+                _ => {}
+            }
+        } else {
+            panel.picker.key(key, || panel.back(), |i| panel.select(i));
+        }
     });
-    panel
-        .picker
-        .view(move || panel.back(), move |i| panel.select(i))
+    view()
+        .absolute()
+        .inset_0()
         .test_id("card-actions")
+        .child(
+            panel
+                .picker
+                .view(move || panel.back(), move |i| panel.select(i))
+                .accessibility_elements_hidden(move || panel.keyword_open.get()),
+        )
+        .child(dynamic(move || {
+            if !panel.keyword_open.get() {
+                return None;
+            }
+            let card_title = title.clone();
+            Some(filter_dialog(
+                b.shell,
+                panel.keyword_draft,
+                "card-filter-input",
+                Prompt::Save("添加标题屏蔽词", MAX_INPUT, panel.keyword_input),
+                move || {
+                    panel
+                        .keyword_error
+                        .get()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("逗号分隔 · {card_title}"))
+                },
+                move || panel.back(),
+                move |value| panel.submit_title_filter(value),
+            ))
+        }))
 }
 
 impl Menu {
@@ -202,7 +282,9 @@ impl Menu {
             engagement::interaction_account,
             move |result| {
                 self.later.replace(Some(match result {
-                    Ok(uid) if watch_later => Action::RemoveLater(uid),
+                    Ok(uid) if watch_later || self.source.with(|card| {
+                        matches!(&card.target, Target::Online(link) if link.id.bvid().is_some_and(|key| self.browser.later.saved(self.epoch, &key)))
+                    }) => Action::RemoveLater(uid),
                     Ok(uid) => Action::Later(uid),
                     Err(RequestError::SignIn(_)) => Action::Login,
                     Err(_) => Action::Retry,
@@ -214,21 +296,48 @@ impl Menu {
     }
 
     fn show(self, focus: usize) {
+        self.step.replace(Step::Main);
+        self.folders.replace(None);
         let mut rows = Vec::new();
         let card = self.card.get();
         let watch_later = self.in_watch_later();
+        let shell = self.browser.shell;
+        let tv = shell.policy_untracked().is_tv();
+        let in_mine = matches!(
+            self.browser.sheet.get_untracked(),
+            Some(Sheet::MineCard(..))
+        );
+        let in_recommended =
+            self.browser.route.with_untracked(Browse::tab) == Some(Home::Recommended);
         let later_entry = self.later.get().map(|action| {
             let detail = match action {
                 Action::Login => "请先登录主账号",
                 Action::Retry => "重试读取账号",
                 _ => "",
             };
-            let title = if watch_later {
+            let title = if watch_later || matches!(action, Action::RemoveLater(_)) {
                 "移出稍后再看"
             } else {
                 "加入稍后再看"
             };
-            (action, Choice::new(title, detail, false))
+            (action, Choice::new(title, detail, false).icon(icons::CLOCK))
+        });
+        let favorite_entry = self.later.get().and_then(|action| match action {
+            Action::Later(uid) | Action::RemoveLater(uid) => Some((
+                Action::Favorite(uid),
+                Choice::new("收藏", "", false)
+                    .icon(icons::SAVE)
+                    .submenu(true),
+            )),
+            Action::Login => Some((
+                Action::Login,
+                Choice::new("收藏", "请先登录主账号", false).icon(icons::SAVE),
+            )),
+            Action::Retry => Some((
+                Action::Retry,
+                Choice::new("收藏", "重试读取账号", false).icon(icons::SAVE),
+            )),
+            _ => None,
         });
         if watch_later && let Some(entry) = later_entry.clone() {
             rows.push(entry);
@@ -238,65 +347,116 @@ impl Menu {
         {
             rows.push((
                 Action::DeleteCloudHistory,
-                Choice::new("删除此条云端历史", "", false),
+                Choice::new("删除此条云端历史", "", false).icon(icons::ERASE),
             ));
         }
-        if card.owner_id.is_some() {
+        if tv && card.owner_id.is_some() {
             rows.push((
                 Action::Author,
-                Choice::new("进入 UP 主空间", card.owner, false),
+                Choice::new("进入 UP 主空间", card.owner, false).icon(icons::PROFILE),
             ));
         }
-        if !matches!(
-            self.browser.sheet.get_untracked(),
-            Some(Sheet::MineCard(..))
-        ) {
-            rows.push((Action::Queue, Choice::new("播放列表", "", false)));
+        if shell.online_audio {
+            rows.push((
+                Action::Listen,
+                Choice::new("听视频", "", false).icon(icons::SOUND),
+            ));
         }
-        if card.owner_id.is_some() && self.browser.route.with_untracked(Browse::filters_creators) {
-            rows.push((Action::Hide, Choice::new("屏蔽这位 UP 主", "仅本机", false)));
+        if tv && !in_mine {
+            rows.push((
+                Action::Queue,
+                Choice::new("播放列表", "", false).icon(icons::PLAYLIST),
+            ));
+        } else if !tv && !in_mine && !in_recommended {
+            rows.push((
+                Action::PlayFromHere,
+                Choice::new("从这里连播", "", false).icon(icons::PLAYLIST),
+            ));
         }
-        if !self.browser.shell.policy_untracked().is_tv()
-            && self.browser.route.with_untracked(Browse::tab) == Some(Home::Recommended)
-            && !matches!(
-                self.browser.sheet.get_untracked(),
-                Some(Sheet::MineCard(..))
-            )
-        {
-            let detail = if feed_api::card_feedback(&self.source.get())
+        if !watch_later && let Some(entry) = later_entry {
+            rows.push(entry);
+        }
+        if let Some(entry) = favorite_entry {
+            rows.push(entry);
+        }
+        if !tv && in_recommended && !in_mine {
+            let has_reasons = feed_api::card_feedback(&self.source.get())
                 .app
-                .is_some_and(|menu| !menu.reasons.is_empty())
-            {
+                .is_some_and(|menu| !menu.reasons.is_empty());
+            let detail = if has_reasons {
                 "选择减少推荐原因"
             } else {
                 "减少此类推荐"
             };
             rows.push((
                 Action::NotInterested,
-                Choice::new("不感兴趣", detail, false),
+                Choice::new("不感兴趣", detail, false)
+                    .icon(icons::DISLIKE)
+                    .submenu(has_reasons),
             ));
         }
-        if self.browser.shell.online_audio {
-            rows.push((Action::Listen, Choice::new("仅听音频", "", false)));
+        if self.browser.route.with_untracked(Browse::filters_creators) {
+            rows.push((
+                Action::FilterMenu,
+                Choice::new("屏蔽与过滤", "仅本机", false)
+                    .icon(icons::FUNNEL)
+                    .submenu(true),
+            ));
         }
-        if !watch_later && let Some(entry) = later_entry {
-            rows.push(entry);
-        }
-        let shell = self.browser.shell;
-        if shell.clipboard && shell.policy_untracked().is_tablet() {
-            rows.push((Action::CopyLink, Choice::new("复制链接", "", false)));
-            rows.push((Action::CopyBvid, Choice::new("复制 BV 号", "", false)));
+        if shell.clipboard && !tv {
+            rows.push((
+                Action::CopyLink,
+                Choice::new("复制链接", "", false).icon(icons::LINK),
+            ));
         }
         self.set(card.title, rows, focus);
     }
 
     fn back(self) {
-        if let Some(i) = self.confirm.replace(None)
-            && !self.busy.get()
-        {
-            self.show(i);
-        } else {
-            self.browser.sheet.set(None);
+        if self.keyword_open.get_untracked() {
+            if self.busy.get() {
+                return;
+            }
+            self.keyword_open.set(false);
+            self.keyword_draft.set(String::new());
+            self.keyword_error.set(None);
+            dismiss_keyboard();
+            if let Step::TitleKeyword(origin, filter_focus) = self.step.get() {
+                self.show_filter(origin, filter_focus);
+            } else {
+                self.show(0);
+            }
+            return;
+        }
+        match self.step.get() {
+            Step::Main => {
+                self.request.cancel();
+                self.browser.sheet.set(None);
+            }
+            Step::Reasons(origin) | Step::Filter(origin) => {
+                if !self.busy.get() {
+                    self.show(origin);
+                }
+            }
+            Step::Folders(origin) => {
+                if self.busy.get() && self.folders.with(|slot| slot.is_some()) {
+                    return;
+                }
+                self.request.cancel();
+                self.busy.replace(false);
+                self.folders.replace(None);
+                self.show(origin);
+            }
+            Step::HideConfirm(origin, filter_focus) => {
+                if !self.busy.get() {
+                    self.show_filter(origin, filter_focus);
+                }
+            }
+            Step::TitleKeyword(origin, filter_focus) => {
+                if !self.busy.get() {
+                    self.show_filter(origin, filter_focus);
+                }
+            }
         }
     }
 
@@ -313,24 +473,43 @@ impl Menu {
             Action::Cancel => self.back(),
             Action::Retry => self.load(i),
             Action::Confirm => {
-                if self.confirm.replace(None).is_some() {
+                if matches!(self.step.get(), Step::HideConfirm(..)) {
                     self.hide();
                 }
             }
+            Action::FilterMenu => self.show_filter(i, 0),
             Action::Hide => {
-                self.confirm.replace(Some(i));
+                let origin = match self.step.get() {
+                    Step::Filter(origin) => origin,
+                    _ => i,
+                };
+                self.step.replace(Step::HideConfirm(origin, i));
                 self.set(
                     format!("在本机屏蔽 {}？", card.owner),
                     vec![
-                        (Action::Cancel, Choice::new("取消", "", false)),
+                        (
+                            Action::Cancel,
+                            Choice::new("取消", "", false).icon(icons::CLOSE),
+                        ),
                         (
                             Action::Confirm,
-                            Choice::new("屏蔽", "首页、搜索及相关视频", false),
+                            Choice::new("屏蔽", "首页、搜索及相关视频", false).icon(icons::BLOCK),
                         ),
                     ],
                     0,
                 );
             }
+            Action::FilterTitle => {
+                let origin = match self.step.get() {
+                    Step::Filter(origin) => origin,
+                    _ => 0,
+                };
+                self.step.replace(Step::TitleKeyword(origin, i));
+                self.keyword_draft.set(String::new());
+                self.keyword_error.set(None);
+                self.keyword_open.set(true);
+            }
+            Action::FilterCategory(idx) => self.add_category_filter(idx),
             Action::NotInterested => self.choose_not_interested(i),
             Action::FeedbackReason(idx) => {
                 if let Some((_, target)) = self.reasons.with(|list| list.get(idx).cloned()) {
@@ -340,6 +519,15 @@ impl Menu {
             Action::Login => b.sheet.set(Some(Sheet::Account)),
             Action::Later(uid) => self.later(uid, false),
             Action::RemoveLater(uid) => self.later(uid, true),
+            Action::Favorite(uid) => self.open_folders(uid, i),
+            Action::RetryFolders(uid) => {
+                let origin = match self.step.get() {
+                    Step::Folders(origin) => origin,
+                    _ => 0,
+                };
+                self.open_folders(uid, origin);
+            }
+            Action::ToggleFolder(uid, idx) => self.toggle_folder(uid, idx),
             Action::DeleteCloudHistory => {
                 if let Some(key) = self.source.with(|c| c.history_key.clone()) {
                     b.sheet.set(None);
@@ -352,14 +540,18 @@ impl Menu {
                     b.copy(link.to_url().into());
                 }
             }
-            Action::CopyBvid => {
-                b.sheet.set(None);
-                b.copy(card.bvid.to_string());
-            }
             Action::Listen => {
-                let target = self.source.with(|c| c.target.clone());
+                let (target, preview) = self.source.with(|c| {
+                    (
+                        c.target.clone(),
+                        detail::AudioPreview {
+                            title: c.display_title().into_owned(),
+                            cover: mobile_client::catalog::thumbnail(c.cover.as_deref(), 160),
+                        },
+                    )
+                });
                 b.sheet.set(None);
-                b.detail.listen(target);
+                b.detail.listen(target, Some(preview));
             }
             Action::Author => {
                 if let Some(uid) = card.owner_id {
@@ -379,7 +571,292 @@ impl Menu {
                     b.notify("列表已更新，请重新选择");
                 }
             }
+            Action::PlayFromHere => self.play_from_here(),
         }
+    }
+
+    fn play_from_here(self) {
+        let b = self.browser;
+        let source = self.source.get();
+        let index = b
+            .rows
+            .with(|rows| rows.items.iter().position(|item| Rc::ptr_eq(item, &source)));
+        let Some(index) = index else {
+            b.sheet.set(None);
+            b.notify("列表已更新，请重新选择");
+            return;
+        };
+        let entries = b
+            .rows
+            .with(|rows| Entries::capture(rows.items.iter().map(Rc::as_ref), Some(index)));
+        let remember = b.shell.preferences.with_untracked(|p| p.remember());
+        let sync = b.shell.preferences.with_untracked(|p| p.watch_sync);
+        let from_watch_later = b.route.with_untracked(library::watch_later);
+        self.busy.replace(true);
+        b.shell.load(
+            self.request,
+            Priority::Interactive,
+            move |app| entries.start(app, Start::Here, remember, sync),
+            move |result| {
+                self.busy.replace(false);
+                match result {
+                    Ok(mut queue) => {
+                        queue.watch_later = from_watch_later;
+                        b.sheet.set(None);
+                        b.detail.start_queue(queue);
+                    }
+                    Err(err) => self.finish(Err(err)),
+                }
+            },
+        );
+    }
+
+    fn open_folders(self, uid: NonZeroU64, origin: usize) {
+        let shell = self.browser.shell;
+        if shell.identity_epoch.get_untracked() != self.epoch {
+            self.finish(Err(RequestError::Unavailable(
+                "账号已切换，请重新选择".into(),
+            )));
+            return;
+        }
+        let Target::Online(link) = self.source.with(|card| card.target.clone()) else {
+            return;
+        };
+        self.step.replace(Step::Folders(origin));
+        self.folders.replace(None);
+        self.busy.replace(true);
+        self.options.replace(Vec::new());
+        self.picker.set(
+            "收藏夹",
+            vec![Choice::new("正在加载收藏夹…", "", false)],
+            None,
+        );
+        shell.load(
+            self.request,
+            Priority::Interactive,
+            move |app| engagement::card_folders(app, &link.id, uid),
+            move |result| {
+                if shell.identity_epoch.get_untracked() != self.epoch {
+                    return;
+                }
+                self.busy.replace(false);
+                match result {
+                    Ok((target, folders)) => {
+                        if folders.is_empty() {
+                            self.show(origin);
+                            self.browser.notify("当前账号没有收藏夹");
+                            return;
+                        }
+                        let rows: Vec<_> = folders
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, folder)| {
+                                let detail = if folder.selected {
+                                    "移出"
+                                } else if folder.full {
+                                    "已满"
+                                } else {
+                                    "加入"
+                                };
+                                (
+                                    Action::ToggleFolder(uid, idx),
+                                    Choice::new(folder.name.clone(), detail, folder.selected)
+                                        .icon(icons::FOLDER),
+                                )
+                            })
+                            .collect();
+                        self.folders.replace(Some((target, folders)));
+                        self.set("收藏夹", rows, 0);
+                    }
+                    Err(RequestError::SignIn(_)) => {
+                        self.browser.sheet.set(Some(Sheet::Account));
+                    }
+                    Err(_) => {
+                        self.set(
+                            "收藏夹",
+                            vec![(
+                                Action::RetryFolders(uid),
+                                Choice::new("收藏夹加载失败", "点此重试", false)
+                                    .icon(icons::REFRESH),
+                            )],
+                            0,
+                        );
+                    }
+                }
+            },
+        );
+    }
+
+    fn toggle_folder(self, uid: NonZeroU64, idx: usize) {
+        let shell = self.browser.shell;
+        if shell.identity_epoch.get_untracked() != self.epoch {
+            self.finish(Err(RequestError::Unavailable(
+                "账号已切换，请重新选择".into(),
+            )));
+            return;
+        }
+        let Some((target, folder)) = self.folders.with(|slot| {
+            let (target, list) = slot.as_ref()?;
+            Some((target.clone(), list.get(idx)?.clone()))
+        }) else {
+            return;
+        };
+        if !folder.selected && folder.full {
+            self.browser.notify("该收藏夹已满");
+            return;
+        }
+        self.busy.replace(true);
+        let client = shell.client.get();
+        self.request.start(async move {
+            let result = client
+                .write(move |app| {
+                    engagement::toggle_card_folder(app, &target, folder.id, folder.selected, uid)
+                })
+                .await;
+            if shell.identity_epoch.get_untracked() != self.epoch {
+                return;
+            }
+            self.finish(result.map(|added| {
+                if added {
+                    "已加入收藏夹"
+                } else {
+                    "已移出收藏夹"
+                }
+            }));
+        });
+    }
+
+    fn show_filter(self, origin: usize, focus: usize) {
+        self.step.replace(Step::Filter(origin));
+        let card = self.card.get();
+        let mut categories = Vec::new();
+        for name in feed_api::card_feedback(&self.source.get()).categories {
+            let trimmed = name.trim();
+            if !trimmed.is_empty()
+                && !categories
+                    .iter()
+                    .any(|existing: &String| existing == trimmed)
+            {
+                categories.push(trimmed.to_owned());
+            }
+        }
+        let saved_categories = self
+            .browser
+            .shell
+            .preferences
+            .with_untracked(|p| p.feed.filters.categories.clone());
+        let mut rows = Vec::new();
+        if card.owner_id.is_some() {
+            rows.push((
+                Action::Hide,
+                Choice::new("屏蔽这位 UP 主", card.owner, false).icon(icons::BLOCK),
+            ));
+        }
+        rows.push((
+            Action::FilterTitle,
+            Choice::new("按标题关键词过滤", "添加本机屏蔽词", false).icon(icons::KEYWORD),
+        ));
+        for (idx, name) in categories.iter().enumerate() {
+            let already = contains_keyword(&saved_categories, name);
+            rows.push((
+                Action::FilterCategory(idx),
+                Choice::new(
+                    format!("过滤「{name}」分区"),
+                    if already {
+                        "已过滤"
+                    } else {
+                        "本机隐藏该分区"
+                    },
+                    already,
+                )
+                .icon(icons::VIEW_GRID),
+            ));
+        }
+        self.categories.replace(categories);
+        self.set("屏蔽与过滤", rows, focus);
+    }
+
+    fn submit_title_filter(self, raw: &str) {
+        if self.busy.get() {
+            return;
+        }
+        let mut added = Vec::new();
+        append_keywords(&mut added, raw);
+        if added.is_empty() {
+            self.keyword_error.set(Some("请输入要过滤的关键词"));
+            return;
+        }
+        let shell = self.browser.shell;
+        let prefs = shell.preferences.with_untracked(|p| p.feed.clone());
+        added.retain(|word| !contains_keyword(&prefs.filters.titles, word));
+        if added.is_empty() {
+            self.keyword_error.set(Some("该关键词已在过滤规则中"));
+            return;
+        }
+        let mut merged = prefs.filters.titles.clone();
+        merged.extend(added.iter().cloned());
+        let value = merged.join(",");
+        self.busy.replace(true);
+        self.keyword_error.set(None);
+        let client = shell.client.get();
+        let owner = self.owner;
+        self.request.start(async move {
+            let result = client
+                .edit_feed(prefs, FeedChange::Text(TextField::Titles, value))
+                .await;
+            if !owner.is_live() {
+                return;
+            }
+            self.busy.replace(false);
+            match result {
+                Ok(next) => {
+                    shell.preferences.set(next);
+                    self.keyword_open.set(false);
+                    self.keyword_draft.set(String::new());
+                    dismiss_keyboard();
+                    self.browser.feed_filter_added(added, Vec::new());
+                    self.finish(Ok("已添加标题过滤词"));
+                }
+                Err(message) => self.keyword_error.set(Some(message)),
+            }
+        });
+    }
+
+    fn add_category_filter(self, idx: usize) {
+        let Some(category) = self.categories.with(|list| list.get(idx).cloned()) else {
+            return;
+        };
+        let shell = self.browser.shell;
+        let prefs = shell.preferences.with_untracked(|p| p.feed.clone());
+        if contains_keyword(&prefs.filters.categories, &category) {
+            self.finish(Ok("该分区已在过滤规则中"));
+            return;
+        }
+        let mut merged = prefs.filters.categories.clone();
+        merged.push(category.clone());
+        let value = merged.join(",");
+        self.busy.replace(true);
+        let client = shell.client.get();
+        let owner = self.owner;
+        self.request.start(async move {
+            let result = client
+                .edit_feed(prefs, FeedChange::Text(TextField::Categories, value))
+                .await;
+            if !owner.is_live() {
+                return;
+            }
+            self.busy.replace(false);
+            match result {
+                Ok(next) => {
+                    shell.preferences.set(next);
+                    self.browser
+                        .feed_filter_added(Vec::new(), vec![category.clone()]);
+                    self.browser.sheet.set(None);
+                    self.browser.notify(format!("已过滤「{category}」分区"));
+                }
+                Err(message) => self.finish(Err(RequestError::Unavailable(message.into()))),
+            }
+        });
     }
 
     fn later(self, uid: NonZeroU64, remove: bool) {
@@ -447,12 +924,12 @@ impl Menu {
                 .map(|(idx, (label, _))| {
                     (
                         Action::FeedbackReason(idx),
-                        Choice::new(label.clone(), "", false),
+                        Choice::new(label.clone(), "", false).icon(icons::DISLIKE),
                     )
                 })
                 .collect();
             self.reasons.replace(entries);
-            self.confirm.replace(Some(menu_index));
+            self.step.replace(Step::Reasons(menu_index));
             self.set("选择不感兴趣的原因", rows, 0);
             return;
         }
@@ -545,6 +1022,7 @@ mod tests {
             let mut rows = super::super::tests::sample_page(1);
             rows.next = None;
             rows.items[0].title = "多分集视频的长标题".repeat(20);
+            rows.items[0].owner_id = Some(NonZeroU64::MIN);
             rows.items[0].target = Target::Online(catalog::direct(LINK).unwrap());
             b.display(rows.into(), Load::Open);
             on_host_event("giligili.key", move |key| {
@@ -595,17 +1073,41 @@ mod tests {
         ui.first_render()?;
         ui.wait_for("id:video-card-0")?;
         ui.long_press("id:video-card-0")?;
-        ui.wait_for("text:播放列表")?;
+        ui.wait_for("id:card-actions")?;
         Ok(ui)
     }
 
+    fn assert_leading_icon(ui: &Headless, selector: &str) -> Result<(), String> {
+        let screen = ui.screen();
+        let id = screen.id(selector)?;
+        let nodes = screen.layout_nodes();
+        let label = nodes
+            .iter()
+            .find(|node| node.id == id)
+            .ok_or("menu label")?;
+        assert!(
+            nodes.iter().any(|node| node.parent == label.parent
+                && node.kind == nsh_core::ViewKind::Canvas
+                && !node.hidden
+                && node.bounds.size.width.0 > 0.
+                && node.bounds.origin.x < label.bounds.origin.x),
+            "{selector}"
+        );
+        Ok(())
+    }
+
     #[test]
-    fn tablet_copy_preserves_position_and_receives_results_after_closing() -> Result<(), String> {
+    fn copy_link_works_on_phone_and_tablet_without_bvid_or_redundant_items() -> Result<(), String> {
         let mut ui = open_cards(false, 800, true, true)?;
+        assert!(!ui.shows("复制 BV 号"));
+        assert!(!ui.shows("进入 UP 主空间"));
+        assert!(!ui.shows("播放列表"));
+        assert!(!ui.shows("从这里连播"));
         ui.set_viewport(Size {
             width: px(390.),
             height: px(780.),
         })?;
+        assert_leading_icon(&ui, "text:复制链接")?;
         ui.press("text:复制链接")?;
         assert_eq!(ui.screen().clipboard(), Some(LINK));
         assert!(ui.screen().id("id:card-actions").is_err());
@@ -627,7 +1129,7 @@ mod tests {
         for key in ["pageDown", "ok"] {
             ui.send_host_event("giligili.key", json!(key))?;
         }
-        assert_eq!(ui.screen().clipboard(), Some("BV17x411w7KC"));
+        assert_eq!(ui.screen().clipboard(), Some(LINK));
         assert!(ui.screen().accessibility_state("id:video-card-0")?.selected);
         answer(&ui, false);
         ui.wait_for("text:无法复制")?;
@@ -635,15 +1137,22 @@ mod tests {
     }
 
     #[test]
-    fn copy_requires_a_tablet_clipboard_and_reports_unconfirmed_requests() -> Result<(), String> {
-        for (tv, width, clipboard) in [(true, 800, true), (false, 390, true), (false, 800, false)] {
-            let ui = open_cards(tv, width, clipboard, false)?;
-            assert!(!ui.shows("复制链接") && !ui.shows("复制 BV 号"));
+    fn copy_requires_touch_clipboard_and_reports_unconfirmed_requests() -> Result<(), String> {
+        let tv_ui = open_cards(true, 800, true, false)?;
+        assert!(tv_ui.shows("进入 UP 主空间") && tv_ui.shows("播放列表"));
+        assert!(!tv_ui.shows("复制链接") && !tv_ui.shows("复制 BV 号"));
+
+        let no_clip = open_cards(false, 800, false, false)?;
+        assert!(!no_clip.shows("复制链接") && !no_clip.shows("复制 BV 号"));
+
+        for width in [390u16, 800] {
+            let mut ui = open_cards(false, width, true, false)?;
+            assert!(!ui.shows("复制 BV 号"));
+            assert!(!ui.shows("进入 UP 主空间"));
+            ui.press("text:复制链接")?;
+            ui.wait_for("text:已请求复制")?;
+            assert_eq!(ui.screen().clipboard(), Some(LINK));
         }
-        let mut ui = open_cards(false, 800, true, false)?;
-        ui.press("text:复制 BV 号")?;
-        ui.wait_for("text:已请求复制")?;
-        assert_eq!(ui.screen().clipboard(), Some("BV17x411w7KC"));
         Ok(())
     }
 
@@ -655,8 +1164,10 @@ mod tests {
             let mut first = super::super::tests::sample_page(1).items.remove(0);
             let mut second = first.clone();
             first.title = "待看视频一".into();
+            first.owner_id = Some(NonZeroU64::MIN);
             first.target = Target::Online(catalog::direct(LINK).unwrap());
             second.title = "待看视频二".into();
+            second.owner_id = NonZeroU64::new(2);
             second.target =
                 Target::Online(catalog::direct("https://www.bilibili.com/video/av170002").unwrap());
             b.display(
@@ -742,15 +1253,25 @@ mod tests {
         for width in [800u16, 390] {
             let (_dir, mut ui) = open_watch_later(false, width)?;
             assert!(ui.screen().id("id:watch-later-remove-0").is_err());
+            ui.wait_for("id:watch-later-toggle-0")?;
+            ui.press("id:watch-later-toggle-0")?;
+            ui.wait_for("id:account-prompt")?;
+            ui.press("id:account-prompt")?;
+            ui.wait_for_gone("id:account-prompt", std::time::Duration::from_secs(2))?;
             assert!(ui.screen().id("id:card-more-0").is_err());
             ui.long_press("id:video-card-0")?;
             ui.wait_for("text:加入稍后再看")?;
+            assert!(ui.shows("收藏"));
             assert!(!ui.shows("移出稍后再看"));
-            ui.back()?;
-            ui.wait_for_gone("id:card-actions", std::time::Duration::from_secs(2))?;
+            assert!(!ui.shows("从这里连播") && !ui.shows("播放列表"));
+            ui.press("text:收藏")?;
+            ui.wait_for("id:account-prompt")?;
+            ui.press("id:account-prompt")?;
+            ui.wait_for_gone("id:account-prompt", std::time::Duration::from_secs(2))?;
 
             ui.send_host_event("giligili.testWatchLaterRoute", json!(true))?;
             ui.wait_for("id:watch-later-remove-0")?;
+            assert!(ui.screen().id("id:watch-later-toggle-0").is_err());
             let remove_layout = ui
                 .screen()
                 .layout("id:watch-later-remove-0")?
@@ -760,6 +1281,9 @@ mod tests {
             assert!(ui.screen().id("id:card-more-0").is_err());
             ui.long_press("id:video-card-0")?;
             ui.wait_for("text:移出稍后再看")?;
+            assert!(ui.shows("从这里连播"));
+            assert!(ui.shows("收藏"));
+            assert!(!ui.shows("播放列表"));
             assert!(!ui.shows("加入稍后再看"));
             ui.back()?;
             ui.wait_for_gone("id:card-actions", std::time::Duration::from_secs(2))?;
@@ -779,10 +1303,13 @@ mod tests {
         }
 
         let (_dir, mut tv_ui) = open_watch_later(true, 1280)?;
+        assert!(tv_ui.screen().id("id:watch-later-toggle-0").is_err());
         tv_ui.send_host_event("giligili.testWatchLaterRoute", json!(true))?;
         assert!(tv_ui.screen().id("id:watch-later-remove-0").is_err());
         tv_ui.long_press("id:video-card-0")?;
         tv_ui.wait_for("text:移出稍后再看")?;
+        assert!(tv_ui.shows("播放列表"));
+        assert!(tv_ui.shows("进入 UP 主空间"));
         Ok(())
     }
 
@@ -817,6 +1344,7 @@ mod tests {
                     ],
                 }),
                 aid: Some(aid),
+                categories: vec!["音乐".into()],
             },
         );
 
@@ -829,7 +1357,7 @@ mod tests {
             ui.wait_for("text:选择不感兴趣的原因")?;
             ui.wait_for("text:UP 主不感兴趣")?;
             ui.back()?;
-            ui.wait_for("text:播放列表")?;
+            ui.wait_for("text:屏蔽与过滤")?;
             ui.back()?;
             ui.wait_for_gone("id:card-actions", std::time::Duration::from_secs(2))?;
 
@@ -857,6 +1385,126 @@ mod tests {
         tv_ui.long_press("id:video-card-0")?;
         tv_ui.wait_for("text:播放列表")?;
         assert!(!tv_ui.shows("不感兴趣"));
+        Ok(())
+    }
+
+    #[allow(clippy::unwrap_used)]
+    #[component]
+    fn FilterCards() -> impl IntoElement {
+        crate::with_shell(|shell| {
+            let b = browser(shell);
+            let mut first = super::super::tests::sample_page(1).items.remove(0);
+            let mut second = first.clone();
+            first.title = "钢琴曲一".into();
+            first.owner_id = Some(NonZeroU64::MIN);
+            first.target =
+                Target::Online(catalog::direct("https://www.bilibili.com/video/av170011").unwrap());
+            second.title = "科技视频二".into();
+            second.owner_id = NonZeroU64::new(2);
+            second.target =
+                Target::Online(catalog::direct("https://www.bilibili.com/video/av170012").unwrap());
+            b.display(
+                catalog::Page {
+                    items: vec![first, second],
+                    next: None,
+                }
+                .into(),
+                Load::Open,
+            );
+            view()
+                .size_full()
+                .child(b.grid(false, false))
+                .child(text(move || {
+                    format!("count:{} focus:{:?}", b.count.get(), b.focus.get())
+                }))
+                .child(text(move || b.banner.get().unwrap_or_default()))
+                .child(dynamic(move || match b.sheet.get()? {
+                    Sheet::Card(i) => Some(untracked(|| page(b, i))),
+                    _ => None,
+                }))
+        })
+    }
+
+    #[test]
+    fn filter_submenu_adds_title_keyword_and_category_and_hides_matching_cards()
+    -> Result<(), String> {
+        let first_link =
+            catalog::direct("https://www.bilibili.com/video/av170011").ok_or("first link")?;
+        let second_link =
+            catalog::direct("https://www.bilibili.com/video/av170012").ok_or("second link")?;
+        feed_api::remember_feedback(
+            Target::Online(first_link).key(),
+            feed_api::CardFeedback {
+                app: None,
+                aid: None,
+                categories: vec!["音乐".into()],
+            },
+        );
+        feed_api::remember_feedback(
+            Target::Online(second_link).key(),
+            feed_api::CardFeedback {
+                app: None,
+                aid: None,
+                categories: vec!["科技".into()],
+            },
+        );
+
+        let private = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let dir = crate::fixture_storage();
+        let root = windowed_root::<FilterCards>()
+            .app_id("io.github.giligili.card-filter")
+            .capabilities_json(r#"{"host":["giligili.secure","giligili.environment","giligili.getEnvironment","giligili.key","giligili.codecs"]}"#);
+        let mut cfg = EngineConfig::new(root);
+        cfg.environment.os = Os::Android;
+        cfg.viewport = Size {
+            width: px(390.),
+            height: px(640.),
+        };
+        cfg.support_dir = Some(private.path().join("runtime"));
+        cfg.data_dir = Some(private.path().join("state"));
+        cfg.host.send(
+            "giligili.environment",
+            json!({
+                "tv": false,
+                "smallest_width_dp": 390,
+                "clipboard": false,
+                "secure_storage": true,
+                "files": dir.join("files"),
+                "cache": dir.join("cache")
+            }),
+        )?;
+        cfg.host
+            .handle("giligili.secure", |call| call.resolve(json!(true)));
+        cfg.host
+            .handle("giligili.codecs", |call| call.resolve(json!(["video/avc"])));
+        let mut ui = Headless::start(cfg).map_err(|err| err.to_string())?;
+        ui.first_render()?;
+        ui.wait_for("id:video-card-0")?;
+
+        ui.long_press("id:video-card-0")?;
+        ui.wait_for("text:屏蔽与过滤")?;
+        assert_leading_icon(&ui, "text:屏蔽与过滤")?;
+        ui.press("text:屏蔽与过滤")?;
+        ui.wait_for("text:按标题关键词过滤")?;
+        assert_leading_icon(&ui, "text:屏蔽这位 UP 主")?;
+        assert_leading_icon(&ui, "text:按标题关键词过滤")?;
+        assert!(ui.shows("过滤「音乐」分区"));
+        ui.press("text:按标题关键词过滤")?;
+        ui.wait_for("id:card-filter-input")?;
+        ui.type_text("id:card-filter-input", "钢琴")?;
+        ui.submit("id:card-filter-input")?;
+        ui.wait_for("text:已添加标题过滤词")?;
+        ui.wait_for("text:count:1 focus:Card(0)")?;
+        assert!(!ui.shows("钢琴曲一"));
+        assert!(ui.shows("科技视频二"));
+
+        ui.long_press("id:video-card-0")?;
+        ui.wait_for("text:屏蔽与过滤")?;
+        ui.press("text:屏蔽与过滤")?;
+        ui.wait_for("text:过滤「科技」分区")?;
+        ui.press("text:过滤「科技」分区")?;
+        ui.wait_for("text:已过滤「科技」分区")?;
+        ui.wait_for("text:count:0 focus:Filter(0)")?;
         Ok(())
     }
 }

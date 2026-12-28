@@ -26,6 +26,23 @@ fn desktop_filters_and_history_survive_tablet_split_screen() -> Result<(), Strin
         width: px(1280.),
         height: px(800.),
     })?;
+    expect(&mut ui, "id:social-compose")?;
+    expect(&mut ui, "id:grid-left")?;
+    expect(&mut ui, "id:grid-right")?;
+    let topics_bounds = ui
+        .screen()
+        .layout("id:social-topics")?
+        .ok_or("topics")?
+        .bounds;
+    let compose_bounds = ui
+        .screen()
+        .layout("id:social-compose")?
+        .ok_or("compose")?
+        .bounds;
+    assert!(
+        compose_bounds.origin.x.0 > topics_bounds.origin.x.0,
+        "compose icon should sit after topics icon in right toolbar"
+    );
     ui.press("id:social-topics")?;
     expect(&mut ui, "id:topic-search")?;
     key(&mut ui, "back")?;

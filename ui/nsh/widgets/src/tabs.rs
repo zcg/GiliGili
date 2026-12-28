@@ -7,6 +7,7 @@ use crate::{
     tokens::{self, ControlContext, ControlLayout, ControlStyle},
 };
 use nsh_core::{TouchEvent, prelude::*};
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TabStyle {
@@ -66,6 +67,11 @@ impl TabItem {
     }
 }
 
+struct TabSelection {
+    selected: Reactive<Option<usize>>,
+    focused: Reactive<Option<usize>>,
+}
+
 type TabTouch = Stored<Box<dyn Fn(usize, &TouchEvent)>>;
 
 #[derive(Clone, Copy)]
@@ -73,6 +79,7 @@ pub struct ScrollableTabs {
     items: Stored<Vec<ElementRef>>,
     touch: Option<TabTouch>,
     leading: bool,
+    tinted: bool,
     keyboard_taps: KeyboardTaps,
 }
 
@@ -88,6 +95,7 @@ impl ScrollableTabs {
             items: stored(Vec::new()),
             touch: None,
             leading: false,
+            tinted: false,
             keyboard_taps: KeyboardTaps::default(),
         }
     }
@@ -99,6 +107,11 @@ impl ScrollableTabs {
 
     pub fn keyboard_taps(mut self, taps: KeyboardTaps) -> Self {
         self.keyboard_taps = taps;
+        self
+    }
+
+    pub fn tinted(mut self) -> Self {
+        self.tinted = true;
         self
     }
 
@@ -145,6 +158,22 @@ impl ScrollableTabs {
                 None
             }
         };
+        let selection = stored(Rc::new(TabSelection {
+            selected: selected.into_reactive(),
+            focused: focused.into_reactive(),
+        }));
+        self.view_inner(ctx, items.into_reactive(), selection, Rc::new(on_select))
+    }
+
+    fn view_inner(
+        self,
+        ctx: Memo<impl ControlContext>,
+        items: Reactive<Vec<TabItem>>,
+        selection: Stored<Rc<TabSelection>>,
+        on_select: Rc<dyn Fn(usize)>,
+    ) -> View {
+        let selected = move || selection.get().selected.get();
+        let focused = move || selection.get().focused.get();
         let target = move || focused().or_else(selected).unwrap_or_default();
         effect(move || {
             self.scroll_to(
@@ -180,7 +209,8 @@ impl ScrollableTabs {
                         .gap(gap)
                         .px(px(if self.leading { 0. } else { tokens::space::XS }))
                         .child(dynamic(move || {
-                            let tabs = items();
+                            let tabs = items.get();
+                            let on_select = on_select.clone();
                             let sliding = layout == ControlLayout::Desktop;
                             let count = tabs.len().max(1) as f32;
                             self.items
@@ -195,36 +225,27 @@ impl ScrollableTabs {
                                             self.items.with(|refs| refs.get(index).copied())
                                         })
                                     };
-                                    row.p(px(3.))
-                                        .rounded(move || px(ctx.get().controls().radii.medium))
-                                        .bg(tokens::SEGMENT_TROUGH)
-                                        .child(dynamic(move || {
-                                            let shadow = tokens::segment_thumb_shadow();
-                                            view()
-                                                .absolute()
-                                                .pointer_events(PointerEvents::None)
-                                                .follow(target)
-                                                .follow_transition(move || {
-                                                    (!reduce_motion()).then(|| {
-                                                        nsh_core::LayoutTransition::new(
-                                                            nsh_core::LayoutCurve::EaseOut,
-                                                            160.,
-                                                        )
-                                                    })
+                                    row.py(px(3.)).child(
+                                        view()
+                                            .absolute()
+                                            .pointer_events(PointerEvents::None)
+                                            .follow(target)
+                                            .follow_transition(move || {
+                                                (!reduce_motion()).then(|| {
+                                                    nsh_core::LayoutTransition::new(
+                                                        nsh_core::LayoutCurve::EaseOut,
+                                                        160.,
+                                                    )
                                                 })
-                                                .top(px(3.))
-                                                .bottom(px(3.))
-                                                .rounded(move || {
-                                                    px(ctx.get().controls().radii.small)
-                                                })
-                                                .bg(tokens::SEGMENT_THUMB)
-                                                .border(move || px(1. / pixel_ratio().max(1.)))
-                                                .border_color(tokens::SEGMENT_THUMB_BORDER)
-                                                .shadow([shadow])
-                                        }))
+                                            })
+                                            .top(px(3.))
+                                            .bottom(px(3.))
+                                            .rounded(move || px(ctx.get().controls().radii.small))
+                                            .bg(tokens::SELECTION),
+                                    )
                                 })
                                 .children(tabs.into_iter().enumerate().map(move |(index, item)| {
-                                    self.render_tab(ctx, index, item, selected, focused, on_select)
+                                    self.render_tab(ctx, index, item, selection, on_select.clone())
                                         .when(self.touch.is_some(), |tab| {
                                             tab.px(move || {
                                                 px(if ctx.get().tabs().fit_touch_tabs {
@@ -236,7 +257,7 @@ impl ScrollableTabs {
                                             })
                                         })
                                 }))
-                                .when(sliding && self.leading, |row| {
+                                .when(sliding && self.leading && !self.tinted, |row| {
                                     let target = move || {
                                         selected().and_then(|index| {
                                             self.items.with(|refs| refs.get(index).copied())
@@ -271,10 +292,11 @@ impl ScrollableTabs {
         ctx: Memo<impl ControlContext>,
         index: usize,
         item: TabItem,
-        selected: impl Fn() -> Option<usize> + Copy + 'static,
-        focused: impl Fn() -> Option<usize> + Copy + 'static,
-        on_select: impl Fn(usize) + Copy + 'static,
+        state: Stored<Rc<TabSelection>>,
+        on_select: Rc<dyn Fn(usize)>,
     ) -> View {
+        let selected = move || state.get().selected.get();
+        let focused = move || state.get().focused.get();
         let policy = ctx.get_untracked();
         let layout = policy.controls().layout;
         let is_selected = move || selected() == Some(index);
@@ -323,6 +345,8 @@ impl ScrollableTabs {
                     .bg(move || {
                         if is_focused() {
                             tokens::FOCUS_SURFACE.rgba()
+                        } else if self.tinted && is_selected() {
+                            tokens::active_fill_rgba()
                         } else {
                             tokens::transparent()
                         }
@@ -365,12 +389,13 @@ impl ScrollableTabs {
                         text(label_text.clone())
                             .text_size(move || px(ctx.get().tabs().font))
                             .text_color(move || {
-                                (if (layout == ControlLayout::Tv
+                                (if (self.tinted
+                                    || layout == ControlLayout::Tv
                                     || (layout == ControlLayout::Desktop && !self.leading))
                                     && is_selected()
                                 {
                                     tokens::ACCENT
-                                } else if is_selected() || is_focused() {
+                                } else if self.tinted || is_selected() || is_focused() {
                                     tokens::INK
                                 } else {
                                     tokens::MUTED
@@ -407,7 +432,8 @@ impl ScrollableTabs {
             )
             .child(when(
                 move || {
-                    layout != ControlLayout::Desktop
+                    !self.tinted
+                        && layout != ControlLayout::Desktop
                         && (layout == ControlLayout::Phone || self.leading)
                         && is_selected()
                 },

@@ -114,16 +114,25 @@ impl Discussion {
         };
         let open: CommentAction = (
             if root.is_none() && self.has_thread(row) {
-                "查看回复"
+                Choice::new("查看回复", "", false).icon(icons::COMMENT)
             } else {
-                "查看全文"
+                Choice::new("查看全文", "", false).icon(icons::KEYWORD)
             },
             Rc::new(press),
         );
+        let prose = if row.folded {
+            prose::Prose::default()
+        } else {
+            prose::Prose::comment(
+                row,
+                self.topic.is_some_and(Topic::supports_timestamps),
+                self.links.follow,
+            )
+        };
         let mut extra = self.copy_actions(row, root);
         extra.extend(self.management_actions(row, root, login));
         self.links.content_menu(
-            &[],
+            &prose.choices,
             row.author.id.map(|uid| (uid, row.author.name.as_str())),
             &photos,
             Some(open),
@@ -145,17 +154,22 @@ impl Discussion {
         let child = root.is_some_and(|root| root != id);
         let writable = panel.is_none_or(Panel::writable);
         let ctx = self.shell.ui_ctx;
+        let desktop = ctx.get_untracked().is_tablet();
         let scale = tokens::TypeScale::for_distance(ctx.get_untracked().distance);
-        let body = scale.body.max(15.);
+        let body = if desktop { 14. } else { scale.body.max(15.) };
         let vote = row.vote;
         let author = row.author.name.clone();
-        let posted = relative(
-            row.posted_at,
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-        );
+        let posted = if desktop {
+            prose::posted(row.posted_at)
+        } else {
+            relative(
+                row.posted_at,
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+            )
+        };
         let posted = match row
             .ip_location
             .as_deref()
@@ -189,7 +203,7 @@ impl Discussion {
         card.meta = posted;
         card.quote = panel.and_then(|p| p.quote(row));
         if writable {
-            card = Self::actions(card, row, root.is_none());
+            card = Self::actions(card, row, root.is_none(), desktop);
         } else {
             card.meta.push_str(&format!(" · {} 赞", number(row.likes)));
         }
@@ -245,12 +259,21 @@ impl Discussion {
                 _ => press(),
             },
         )
-        .child(
+        .child(if desktop {
+            view()
+                .absolute()
+                .bottom_0()
+                .left(px(if child { 50. } else { 58. }))
+                .right(px(14.))
+                .h(move || px(1. / pixel_ratio().max(1.)))
+                .bg(tokens::hairline)
+                .pointer_events(PointerEvents::None)
+        } else {
             crate::kit::controls::divider()
                 .absolute()
                 .bottom_0()
                 .h(move || px(1. / pixel_ratio().max(1.)))
-                .pointer_events(PointerEvents::None),
-        )
+                .pointer_events(PointerEvents::None)
+        })
     }
 }

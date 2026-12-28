@@ -174,7 +174,7 @@ pub fn adaptive_sheet_with_height(
         ctx,
         config,
         layout,
-        crate::kit::transition::panel(ctx),
+        crate::kit::transition::sheet(ctx, layout.get_untracked().presentation),
         on_dismiss,
         body,
     )
@@ -243,6 +243,7 @@ pub fn confirmation_dialog(
     .justify_center()
     .child(
         view()
+            .map(crate::kit::transition::dialog(ctx))
             .on_press(|| {})
             .w_full()
             .max_w(move || px(if ctx.get().is_tv() { 504. } else { 420. }))

@@ -9,16 +9,18 @@ else
 fi
 prefix=$PWD/deps
 jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-$(getconf _NPROCESSORS_ONLN || nproc)}
-revision=b0841e8c4d156b8403dc1876c4cbd9011eb583f3
-export SOURCE_DATE_EPOCH=1793835221
-meson_version=1.11.0
-glad_version=2.0.8
 gl=enabled
 placebo=(-Ddovi=enabled -Dlcms=enabled)
 cxx=stdc++
 link_flags="-Wl,--exclude-libs,ALL -Wl,--gc-sections"
 
 source "$scripts/fetch-source"
+if [[ -f "$scripts/libmpv-sources" ]]; then
+    source "$scripts/libmpv-sources"
+else
+    source "$scripts/../libmpv-sources"
+fi
+export SOURCE_DATE_EPOCH
 
 case $(uname -s) in
     Darwin)
@@ -69,12 +71,11 @@ case $(uname -s) in
     *) exit 1 ;;
 esac
 
-meson_wheel="meson-$meson_version-py3-none-any.whl"
-fetch_file "$meson_wheel" "https://files.pythonhosted.org/packages/08/84/1ae2022a3562ac011c80c090e387a07e189d077b01fe58a266759b8fc2ff/$meson_wheel" 9774eb62bbf2cb8043aa3feb771c09b510d112c0c382221e29aea7453ecce753
+fetch_file "$MESON_WHEEL" "$MESON_URL" "$MESON_SHA256"
 if [[ $OSTYPE != darwin* ]]; then
-    glad_wheel="glad2-$glad_version-py3-none-any.whl"
     if [[ $gl == enabled ]]; then
-        fetch_file "$glad_wheel" "https://files.pythonhosted.org/packages/5b/a1/17b55d9c36f05bfa9225f5f1d75c1abd4e0fa992110a5d5e6545df96ea4f/$glad_wheel" cfe84018233043554710aa747d0bf4be55015154f8bcd451765d1984bcc9d70b
+        glad_wheel=$GLAD_WHEEL
+        fetch_file "$glad_wheel" "$GLAD_URL" "$GLAD_SHA256"
     else
         glad_wheel=
     fi
@@ -83,27 +84,27 @@ if [[ $OSTYPE != darwin* ]]; then
         mpv+=(-Dcuda-hwaccel=enabled -Dcuda-interop=enabled)
     fi
 fi
-fetch dav1d https://codeload.github.com/videolan/dav1d/tar.gz/refs/tags/1.5.3 cbe212b02faf8c6eed5b6d55ef8a6e363aaab83f15112e960701a9c3df813686
-fetch ffmpeg https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz 8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac
-fetch libplacebo https://codeload.github.com/haasn/libplacebo/tar.gz/refs/tags/v7.387.0 f9e62d3774a9c4cfd198ec3abaa88294aaade2e31c04d5ab02bcf4abc98b1df5
+fetch dav1d "$DAV1D_URL" "$DAV1D_SHA256"
+fetch ffmpeg "$FFMPEG_URL" "$FFMPEG_SHA256"
+fetch libplacebo "$LIBPLACEBO_URL" "$LIBPLACEBO_SHA256"
 if [[ $OSTYPE == darwin* || $OSTYPE == linux* ]]; then
-    fetch libass https://codeload.github.com/libass/libass/tar.gz/refs/tags/0.17.4 c287d180d93dc9c9021872574b618ac49027e84cc90e1289318b1ee68bb42251
+    fetch libass "$LIBASS_URL" "$LIBASS_SHA256"
 fi
 if [[ $OSTYPE == darwin* ]]; then
     fetch openssl https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
-    fetch freetype https://download.savannah.gnu.org/releases/freetype/freetype-2.14.3.tar.xz 36bc4f1cc413335368ee656c42afca65c5a3987e8768cc28cf11ba775e785a5f
-    fetch fribidi https://codeload.github.com/fribidi/fribidi/tar.gz/refs/tags/v1.0.16 5a1d187a33daa58fcee2ad77f0eb9d136dd6fa4096239199ba31e850d397e8a8
-    fetch harfbuzz https://codeload.github.com/harfbuzz/harfbuzz/tar.gz/refs/tags/14.2.0 c652d5d94971031654ab3989891a490a895d3e3f2b71171c62692b28e94b1b93
+    fetch freetype "$FREETYPE_URL" "$FREETYPE_SHA256"
+    fetch fribidi "$FRIBIDI_URL" "$FRIBIDI_SHA256"
+    fetch harfbuzz "$HARFBUZZ_URL" "$HARFBUZZ_SHA256"
     fetch lcms2 https://codeload.github.com/mm2/Little-CMS/tar.gz/refs/tags/lcms2.18 4f52a4459a93ac02b88e49b04dc0679e52fc92d36d3b722e5a1a44dbe8118236
     fetch zimg https://codeload.github.com/sekrit-twc/zimg/tar.gz/refs/tags/release-3.0.6 be89390f13a5c9b2388ce0f44a5e89364a20c1c57ce46d382b1fcc3967057577
     fetch libplacebo/3rdparty/Vulkan-Headers https://codeload.github.com/KhronosGroup/Vulkan-Headers/tar.gz/refs/tags/v1.4.341 8876aad926b2e72bdefddc34885472d5332e2d20aa3ed57313466f0bc982cf3f
-    fetch libplacebo/3rdparty/fast_float https://codeload.github.com/fastfloat/fast_float/tar.gz/97b54ca9e75f5303507699d27c6b4f4efe4641a1 2b132274539286e41f37857cac22aa8441d21bd86d55de825a3342b149f66801
+    fetch libplacebo/3rdparty/fast_float "$FAST_FLOAT_URL" "$FAST_FLOAT_SHA256"
 elif [[ ${MSYSTEM:-} != CLANGARM64 ]]; then
     fetch nv-codec-headers https://codeload.github.com/FFmpeg/nv-codec-headers/tar.gz/refs/tags/n12.2.72.0 dbeaec433d93b850714760282f1d0992b1254fc3b5a6cb7d76fc1340a1e47563
 fi
 if [[ $OSTYPE == linux* || $OSTYPE == darwin* ]]; then
-    fetch jinja2 https://files.pythonhosted.org/packages/source/j/jinja2/jinja2-3.1.6.tar.gz 0137fb05990d35f1275a587e9aee6d56da821fc83491a0fb838183be43f66d6d
-    fetch markupsafe https://files.pythonhosted.org/packages/source/m/markupsafe/markupsafe-3.0.3.tar.gz 722695808f4b6457b320fdc131280796bdceb04ab50fe1795cd540799ebe1698
+    fetch jinja2 "$JINJA2_URL" "$JINJA2_SHA256"
+    fetch markupsafe "$MARKUPSAFE_URL" "$MARKUPSAFE_SHA256"
     export PYTHONPATH="$PWD/jinja2/src:$PWD/markupsafe/src${PYTHONPATH:+:$PYTHONPATH}"
 fi
 if [[ $OSTYPE == linux* ]]; then
@@ -120,15 +121,15 @@ if [[ -n ${GILIGILI_MPV_SOURCE:-} ]]; then
         exit 1
     fi
     git init -q mpv
-    git -C mpv fetch --depth 1 "$GILIGILI_MPV_SOURCE" "$revision"
-    git -C mpv checkout -q --detach "$revision"
+    git -C mpv fetch --depth 1 "$GILIGILI_MPV_SOURCE" "$MPV_REVISION"
+    git -C mpv checkout -q --detach "$MPV_REVISION"
 else
-    fetch mpv "https://codeload.github.com/mpv-player/mpv/tar.gz/$revision" a4a79fa6ca728762ac407734b0f93dbcbba250c3bb3bf97b77a342042be802e4
+    fetch mpv "$MPV_URL" "$MPV_SHA256"
 fi
 if [[ ${fetch_only:-} == 1 ]]; then
     exit 0
 fi
-python3 -m zipfile -e "$meson_wheel" python
+python3 -m zipfile -e "$MESON_WHEEL" python
 if [[ -n ${glad_wheel:-} ]]; then
     python3 -m zipfile -e "$glad_wheel" python
 fi

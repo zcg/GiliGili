@@ -1,7 +1,17 @@
-use gpui_kit::{Div, FontWeight, SharedString, Stateful, div, prelude::*, px, rgb, rgba};
+use gpui_kit::{Div, ElementId, FontWeight, SharedString, Stateful, div, prelude::*, px, rgb, rgba};
 use media_core::playback::SubtitleOptions;
 
 pub fn caption(
+    text: SharedString,
+    style: SubtitleOptions,
+    fullscreen: bool,
+    scale: f32,
+) -> Stateful<Div> {
+    caption_with_id("subtitle-caption", text, style, fullscreen, scale)
+}
+
+pub fn caption_with_id(
+    id: impl Into<ElementId>,
     text: SharedString,
     style: SubtitleOptions,
     fullscreen: bool,
@@ -15,7 +25,7 @@ pub fn caption(
     let radius = f32::from(style.outline) * scale;
     let label = || div().px_2().py(px(1.)).child(text.clone());
     div()
-        .id("subtitle-caption")
+        .id(id)
         .relative()
         .min_w_0()
         .max_w_full()

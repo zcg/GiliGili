@@ -15,6 +15,7 @@ use ui_model::navigation::Placement;
 pub(super) enum Group {
     Tabs,
     Rail,
+    PhoneBar,
 }
 
 impl Group {
@@ -22,23 +23,31 @@ impl Group {
         match self {
             Self::Tabs => "settings-home-tabs",
             Self::Rail => "settings-rail-order",
+            Self::PhoneBar => "settings-phone-bar",
         }
     }
 
     pub(super) fn summary(self, prefs: &Preferences, shell: Shell) -> String {
-        format!(
-            "显示 {} 个",
-            self.entries(&prefs.navigation, shell)
+        let count = match self {
+            Self::PhoneBar => {
+                2 + prefs
+                    .navigation
+                    .phone_visible_count(|item| shell.supports_phone(item))
+            }
+            Self::Tabs | Self::Rail => self
+                .entries(&prefs.navigation, shell)
                 .iter()
                 .filter(|item| item.visible)
-                .count()
-        )
+                .count(),
+        };
+        format!("显示 {count} 个")
     }
 
     pub(super) fn title(self) -> &'static str {
         match self {
             Self::Tabs => "首页栏目",
             Self::Rail => "导航栏入口",
+            Self::PhoneBar => "底部栏入口",
         }
     }
 
@@ -65,6 +74,17 @@ impl Group {
                     startup: e.item.section() == Some(nav.home_start),
                 })
                 .collect(),
+            Self::PhoneBar => nav
+                .phone_destinations
+                .iter()
+                .filter(|e| shell.supports_phone(e.item))
+                .map(|e| Entry {
+                    item: Item::Link(e.item),
+                    visible: e.visible,
+                    can_toggle: e.item.phone_can_hide(),
+                    startup: false,
+                })
+                .collect(),
         }
     }
 
@@ -76,6 +96,7 @@ impl Group {
                 nav.home_start = defaults.home_start;
             }
             Self::Rail => nav.destinations = defaults.destinations,
+            Self::PhoneBar => nav.reset_phone_destinations(),
         }
     }
 }
@@ -95,9 +116,11 @@ enum Item {
 }
 
 impl Item {
-    fn label(self) -> &'static str {
+    fn label(self, group: Group) -> &'static str {
         match self {
             Self::Tab(tab) => tab.label(),
+            Self::Link(Primary::Social) if group == Group::PhoneBar => "动态",
+            Self::Link(Primary::Downloads) if group == Group::PhoneBar => "离线缓存",
             Self::Link(item) => item.label(),
         }
     }
@@ -241,10 +264,10 @@ impl Editor {
                             Choice::new("取消", "", false),
                             Choice::new(
                                 "恢复默认",
-                                if group == Group::Tabs {
-                                    "包含启动页"
-                                } else {
-                                    "不改变导航位置"
+                                match group {
+                                    Group::Tabs => "包含启动页",
+                                    Group::Rail => "不改变导航位置",
+                                    Group::PhoneBar => "首页、动态、搜索、我的",
                                 },
                                 false,
                             ),
@@ -351,14 +374,23 @@ impl Editor {
                 );
                 return;
             }
-            match entry.item {
-                Item::Tab(tab) => nav.toggle_home(tab),
-                Item::Link(item) => nav.toggle_destination(item),
+            match (group, entry.item) {
+                (Group::PhoneBar, Item::Link(item)) => {
+                    if !nav.toggle_phone_destination(item, |p| self.shell.supports_phone(p)) {
+                        self.message.set("底部栏最多显示 5 项".into());
+                        return;
+                    }
+                }
+                (_, Item::Tab(tab)) => nav.toggle_home(tab),
+                (_, Item::Link(item)) => nav.toggle_destination(item),
             }
         } else {
-            match (entry.item, other.item) {
-                (Item::Tab(source), Item::Tab(target)) => nav.move_home(source, target),
-                (Item::Link(source), Item::Link(target)) => nav.move_destination(source, target),
+            match (group, entry.item, other.item) {
+                (Group::PhoneBar, Item::Link(source), Item::Link(target)) => {
+                    nav.move_phone_destination(source, target)
+                }
+                (_, Item::Tab(source), Item::Tab(target)) => nav.move_home(source, target),
+                (_, Item::Link(source), Item::Link(target)) => nav.move_destination(source, target),
                 _ => return,
             }
         }

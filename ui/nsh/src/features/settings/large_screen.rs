@@ -115,12 +115,6 @@ impl Editor {
             .filter(move |section| *section != Section::Accounts || self.shell.secure_storage)
     }
 
-    pub(super) fn has_rail(self) -> bool {
-        let ctx = self.shell.ui_ctx.get();
-        self.shell.policy_untracked().is_tablet()
-            && self.rail.content_width(ctx) >= settings::WIDTH + 180.
-    }
-
     pub(super) fn categories(self, rail: bool) -> View {
         let index = move |section| self.sections().position(|s| s == section);
         settings::categories(
@@ -185,10 +179,17 @@ impl Editor {
             .map(crate::kit::transition::changes(
                 ctx,
                 move || self.category.get(),
-                |old, new| match (old, new) {
-                    (_, Category::Detail(_)) => 12.,
-                    (Category::Detail(_), _) => -10.,
-                    _ => 0.,
+                move |old, new| {
+                    let position = |category: &Category| {
+                        let page = category.page();
+                        let section = page.category();
+                        (
+                            self.sections().position(|s| s == section),
+                            self.section_tabs(section).iter().position(|p| *p == page),
+                            matches!(category, Category::Detail(_)),
+                        )
+                    };
+                    crate::kit::transition::ordered(&position(old), &position(new))
                 },
             ))
             .flex_1()
@@ -235,20 +236,6 @@ impl Editor {
                 }
             }
         }
-        let key = if matches!(focus, FocusArea::Category(_)) && self.has_rail() {
-            match key {
-                "up" => "left",
-                "down" => "right",
-                "right" => "down",
-                "left" => {
-                    self.focus.set(FocusArea::Back);
-                    return true;
-                }
-                _ => key,
-            }
-        } else {
-            key
-        };
         match (focus, key) {
             (FocusArea::Item(Setting::Visual(Visual::Wallpaper)), "right")
                 if self.visuals.get_untracked().wallpaper().is_some() =>

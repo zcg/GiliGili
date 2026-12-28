@@ -158,6 +158,103 @@ pub(in crate::perf) fn parse_memory(text: &str) -> Value {
     result
 }
 
+pub(in crate::perf) fn parse_bitmap_memory(text: &str) -> Value {
+    let entry = |label: &str| -> Option<(u64, u64)> {
+        text.lines().find_map(|line| {
+            let trimmed = line.trim();
+            let rest = trimmed.strip_prefix(label)?.strip_prefix(':')?.trim();
+            let mut parts = rest.split_ascii_whitespace();
+            let count = parts.next()?.replace(',', "").parse::<u64>().ok()?;
+            let kib = parts.next()?.replace(',', "").parse::<u64>().ok()?;
+            Some((count, kib))
+        })
+    };
+    let malloced = entry("Bitmap (malloced)");
+    let nonmalloced = entry("Bitmap (nonmalloced)");
+    let total_kib = match (malloced, nonmalloced) {
+        (Some((_, a)), Some((_, b))) => Some(a + b),
+        (Some((_, a)), None) | (None, Some((_, a))) => Some(a),
+        (None, None) => None,
+    };
+    let total_count = match (malloced, nonmalloced) {
+        (Some((a, _)), Some((b, _))) => Some(a + b),
+        (Some((a, _)), None) | (None, Some((a, _))) => Some(a),
+        (None, None) => None,
+    };
+    json!({
+        "malloced_count": malloced.map(|(c, _)| c),
+        "malloced_kib": malloced.map(|(_, k)| k),
+        "nonmalloced_count": nonmalloced.map(|(c, _)| c),
+        "nonmalloced_kib": nonmalloced.map(|(_, k)| k),
+        "total_count": total_count,
+        "total_kib": total_kib,
+    })
+}
+
+fn parse_byte_size(amount: f64, unit: &str) -> Option<u64> {
+    if !amount.is_finite() || amount < 0.0 {
+        return None;
+    }
+    let scale = match unit {
+        "B" | "bytes" | "byte" => 1.0,
+        "KB" | "KiB" => 1024.0,
+        "MB" | "MiB" => 1024.0 * 1024.0,
+        "GB" | "GiB" => 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((amount * scale).round() as u64)
+}
+
+pub(in crate::perf) fn parse_gpu_image_bytes(text: &str) -> Option<u64> {
+    let mut in_gpu = false;
+    let mut in_image = false;
+    let mut total: u64 = 0;
+    let mut found = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == "GPU Caches:" {
+            in_gpu = true;
+            in_image = false;
+            continue;
+        }
+        if !in_gpu {
+            continue;
+        }
+        if trimmed.starts_with("Total GPU memory usage:") || trimmed.starts_with("Profile data") {
+            break;
+        }
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if indent <= 2 && trimmed.ends_with(':') {
+            in_image = trimmed == "Image:";
+            continue;
+        }
+        if in_image
+            && let Some((_, rest)) = trimmed.split_once(':')
+            && let Some(m) =
+                captures!(r"^\s*([0-9]+(?:\.[0-9]+)?)\s+(bytes|byte|B|KiB|KB|MiB|MB|GiB|GB)\b", rest)
+            && let Ok(amount) = m[1].parse::<f64>()
+            && let Some(bytes) = parse_byte_size(amount, &m[2])
+        {
+            total = total.saturating_add(bytes);
+            found = true;
+        }
+    }
+    found.then_some(total)
+}
+
+pub(in crate::perf) fn parse_display_size(text: &str) -> Option<(u32, u32)> {
+    let extract = |prefix: &str| {
+        text.lines().find_map(|line| {
+            let rest = line.trim().strip_prefix(prefix)?.trim();
+            let (w, h) = rest.split_once('x')?;
+            let w = w.trim().parse::<u32>().ok()?;
+            let h = h.trim().parse::<u32>().ok()?;
+            (w > 0 && h > 0 && w <= 16384 && h <= 16384).then_some((w, h))
+        })
+    };
+    extract("Override size:").or_else(|| extract("Physical size:"))
+}
+
 pub(in crate::perf) fn parse_thermal(text: &str) -> Value {
     let status =
         captures!(r"(?i)Thermal Status\s*[:=]\s*([0-6])\b", text).and_then(|m| m[1].parse::<u8>().ok());

@@ -524,7 +524,7 @@ impl MessagesView {
                         .text_color(rgb(palette.muted))
                         .font_features(ui::tabular_numbers())
                         .icon(Icon::new(IconName::Heart).size(px(14.)))
-                        .label(ui::grouped_count(notice.likes))
+                        .label(ui::abbreviated_count(notice.likes))
                         .accessibility_label(format!("点赞详情 {}", notice.likes))
                         .on_click(cx.listener(move |view, _, _, cx| {
                             cx.stop_propagation();

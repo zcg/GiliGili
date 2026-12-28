@@ -39,6 +39,17 @@ fn sample() -> PostPreview {
     }
 }
 
+#[test]
+fn social_actions_use_distinct_icons_from_playback_controls() {
+    for desktop in [false, true] {
+        let card = model(&sample(), desktop, true);
+        let glyphs: Vec<_> = card.actions.iter().filter_map(|tool| tool.glyph).collect();
+        assert_eq!(glyphs, [THUMB, REPOST, COMMENT]);
+        assert_ne!(REPOST, REPEAT);
+        assert_ne!(COMMENT, CHAT);
+    }
+}
+
 fn media(label: &str, target: Target) -> PostMedia {
     PostMedia {
         label: label.into(),
@@ -47,6 +58,7 @@ fn media(label: &str, target: Target) -> PostMedia {
         duration: None,
         views: None,
         danmaku: None,
+        detail: None,
     }
 }
 
@@ -119,22 +131,27 @@ fn Fixture() -> impl IntoElement {
                             ctx,
                             &i.to_string(),
                             item,
+                            ctx.get_untracked().content_width().min(748.),
+                            false,
+                            false,
                             activate,
                             move |id, video| {
                                 assert_eq!(video, &VideoId::Av(NonZeroU64::MIN));
-                                Some(d::watch_later_button(
-                                    id,
-                                    move || saved.get(),
-                                    || false,
-                                    move || {
-                                        saved.update(|value| *value = !*value);
-                                        selected.set(if saved.get_untracked() {
-                                            "已加入"
-                                        } else {
-                                            "已移出"
-                                        });
-                                    },
-                                ))
+                                Some(
+                                    ui_nsh_widgets::VideoCard::watch_later_button(
+                                        move || saved.get(),
+                                        || false,
+                                        move || {
+                                            saved.update(|value| *value = !*value);
+                                            selected.set(if saved.get_untracked() {
+                                                "已加入"
+                                            } else {
+                                                "已移出"
+                                            });
+                                        },
+                                    )
+                                    .test_id(&format!("social-later-{id}")),
+                                )
                             },
                         ))
                 }),
@@ -344,8 +361,16 @@ fn InteractiveDynamicCardFixture() -> impl IntoElement {
         .p(px(12.))
         .gap(px(8.))
         .child(text(move || selected.get()))
-        .child(post_view(ctx, "0", &post, activate, |_, _| None))
-        .child(inline_attachments("0", &post, false, activate))
+        .child(post_view(
+            ctx,
+            "0",
+            &post,
+            ctx.get_untracked().content_width().min(748.),
+            false,
+            false,
+            activate,
+            |_, _| None,
+        ))
 }
 
 #[test]
@@ -368,5 +393,429 @@ fn social_card_exposes_pinned_badge_vote_reservation_and_more_actions() -> Resul
     assert!(!ui.shows("更多"));
     ui.long_press("id:social-author-0")?;
     assert!(ui.shows("menu"));
+    Ok(())
+}
+
+#[component]
+fn TabletDesktopParityFixture() -> impl IntoElement {
+    let ctx = crate::policy::reactive_context(
+        crate::policy::DeviceKind::Handheld,
+        signal(false),
+        Some(800.),
+    );
+    let selected = signal("none");
+    let activate = move |action| {
+        selected.set(match action {
+            Action::Read => "detail",
+            Action::Menu => "menu",
+            Action::Topic(_) => "topic",
+            Action::Like => "like",
+            _ => "other",
+        });
+    };
+    let mut quoted = sample();
+    quoted.pictures = vec![Picture {
+        url: "https://i0.hdslb.com/tall.jpg".into(),
+        size: Some((400, 1600)),
+    }];
+    let mut post = sample();
+    post.pinned = true;
+    post.private = true;
+    post.topic = Some(app_core::dynamics::Topic {
+        id: NonZeroU64::new(7).unwrap(),
+        name: "鸣潮".into(),
+    });
+    post.media = Some(PostMedia {
+        label: "桌面对齐测试视频".into(),
+        target: Some(Target::Online(VideoLink {
+            id: VideoId::Av(NonZeroU64::MIN),
+            part: None,
+            start: None,
+        })),
+        cover: Some("https://i0.hdslb.com/cover.jpg".into()),
+        duration: Some(std::time::Duration::from_secs(95)),
+        views: Some("1.7万播放".into()),
+        danmaku: Some("20弹幕".into()),
+        detail: None,
+    });
+    post.original = Some(Box::new(quoted));
+    view()
+        .size_full()
+        .p(px(16.))
+        .child(text(move || selected.get()))
+        .child(post_view(
+            ctx,
+            "0",
+            &post,
+            748.,
+            false,
+            false,
+            activate,
+            |_, _| None,
+        ))
+}
+
+#[test]
+fn tablet_dynamics_card_matches_desktop_header_stacked_video_quote_and_footer() -> Result<(), String>
+{
+    let mut cfg = EngineConfig::new(windowed_root::<TabletDesktopParityFixture>());
+    cfg.environment.os = Os::Android;
+    cfg.viewport = Size {
+        width: px(780.),
+        height: px(1200.),
+    };
+    let mut ui = Headless::start(cfg).map_err(|e| e.to_string())?;
+    ui.first_render()?;
+    for want in [
+        "置顶",
+        "仅自己可见",
+        "鸣潮",
+        "桌面对齐测试视频",
+        "1.7万",
+        "弹幕 20",
+        "原动态",
+        "长图",
+        "详情",
+    ] {
+        assert!(ui.shows(want), "missing {want}");
+    }
+    assert!(!ui.shows("弹幕 20弹幕"));
+    assert!(!ui.shows("1.7万播放"));
+    let cover = ui
+        .screen()
+        .layout("id:social-cover-0")?
+        .ok_or("social-cover-0")?
+        .bounds;
+    assert!(
+        cover.size.width.0 > 350.,
+        "single-column tablet video cover should stack wide like desktop: {:?}",
+        cover
+    );
+    ui.press("id:social-topic-0")?;
+    assert!(ui.shows("topic"));
+    ui.press("id:social-more-0")?;
+    assert!(ui.shows("menu"));
+    ui.press("id:social-detail-0")?;
+    assert!(ui.shows("detail"));
+    Ok(())
+}
+
+#[component]
+fn TwoColumnDesktopParityFixture() -> impl IntoElement {
+    let ctx = crate::policy::reactive_context(
+        crate::policy::DeviceKind::Handheld,
+        signal(false),
+        Some(800.),
+    );
+    let activate = move |_action| {};
+
+    let mut video_post = sample();
+    video_post.title = String::new();
+    video_post.text = String::new();
+    video_post.media = Some(PostMedia {
+        label: "【TOP100】2026中文说唱年度个人推荐100首".into(),
+        target: Some(Target::Online(VideoLink {
+            id: VideoId::Av(NonZeroU64::MIN),
+            part: None,
+            start: None,
+        })),
+        cover: Some("https://i0.hdslb.com/video.jpg".into()),
+        duration: Some(std::time::Duration::from_secs(4109)),
+        views: Some("462".into()),
+        danmaku: Some("1".into()),
+        detail: None,
+    });
+
+    let mut game_post = sample();
+    game_post.title = String::new();
+    game_post.text = "#鸣潮#\n“起始，亦是终焉。”\n下载游戏：网页链接".into();
+    game_post.pictures = vec![Picture {
+        url: "https://i0.hdslb.com/wuwa.jpg".into(),
+        size: Some((1080, 1080)),
+    }];
+    game_post.media = Some(PostMedia {
+        label: "鸣潮".into(),
+        target: None,
+        cover: Some("https://i0.hdslb.com/game.jpg".into()),
+        duration: None,
+        views: None,
+        danmaku: None,
+        detail: Some("游戏"),
+    });
+
+    let card = |id: &'static str, post: &PostPreview| {
+        view()
+            .test_id(&format!("grid-card-{id}"))
+            .flex_1()
+            .min_w_0()
+            .flex_col()
+            .border_1()
+            .border_color(tokens::hairline_strong)
+            .bg(tokens::SURFACE)
+            .rounded(px(tokens::radius::MD))
+            .px(px(14.))
+            .py(px(12.))
+            .child(post_view(
+                ctx,
+                id,
+                post,
+                593.,
+                true,
+                false,
+                activate,
+                |_, _| None,
+            ))
+    };
+
+    view().size_full().p(px(16.)).child(
+        view()
+            .w_full()
+            .flex_row()
+            .items_stretch()
+            .gap(px(14.))
+            .child(card("left", &video_post))
+            .child(card("right", &game_post)),
+    )
+}
+
+#[test]
+fn two_column_dynamics_aligns_card_heights_pairs_photo_beside_text_and_keeps_game_card_compact()
+-> Result<(), String> {
+    let mut cfg = EngineConfig::new(windowed_root::<TwoColumnDesktopParityFixture>());
+    cfg.environment.os = Os::Android;
+    cfg.viewport = Size {
+        width: px(1232.),
+        height: px(900.),
+    };
+    let mut ui = Headless::start(cfg).map_err(|e| e.to_string())?;
+    ui.first_render()?;
+
+    let left_card = ui
+        .screen()
+        .layout("id:grid-card-left")?
+        .ok_or("left card")?
+        .bounds;
+    let right_card = ui
+        .screen()
+        .layout("id:grid-card-right")?
+        .ok_or("right card")?
+        .bounds;
+    assert!(
+        (left_card.size.height.0 - right_card.size.height.0).abs() < 1.,
+        "left and right cards in the same row must have equal height: left={:?}, right={:?}",
+        left_card,
+        right_card
+    );
+    assert!(
+        right_card.size.height.0 < 360.,
+        "paired photo + compact game card must stay compact like desktop: {:?}",
+        right_card
+    );
+
+    let left_detail = ui
+        .screen()
+        .layout("id:social-detail-left")?
+        .ok_or("left detail")?
+        .bounds;
+    let right_detail = ui
+        .screen()
+        .layout("id:social-detail-right")?
+        .ok_or("right detail")?
+        .bounds;
+    assert!(
+        (left_detail.origin.y.0 - right_detail.origin.y.0).abs() < 2.,
+        "action bars should align at the bottom of stretched cards: left={:?}, right={:?}",
+        left_detail,
+        right_detail
+    );
+
+    let game_cover = ui
+        .screen()
+        .layout("id:social-cover-right")?
+        .ok_or("game cover")?
+        .bounds;
+    assert!(
+        game_cover.size.width.0 <= 121. && game_cover.size.height.0 <= 70.,
+        "game promotion attachment cover must stay compact 120x68 like desktop: {:?}",
+        game_cover
+    );
+    assert!(ui.shows("游戏"));
+
+    let body = ui
+        .screen()
+        .layout("id:social-body-right")?
+        .ok_or("right body")?
+        .bounds;
+    let photo = ui
+        .screen()
+        .layout("id:social-picture-right-0")?
+        .ok_or("right photo")?
+        .bounds;
+    assert!(
+        photo.origin.x.0 > body.origin.x.0 + 100.,
+        "photo should pair beside text/game card in 2-column grid: body={:?}, photo={:?}",
+        body,
+        photo
+    );
+    assert!(
+        photo.size.height.0 <= 181.,
+        "paired single photo height should stay <= 180dp like desktop: {:?}",
+        photo
+    );
+    Ok(())
+}
+
+#[test]
+fn single_photo_url_preserves_landscape_aspect_ratio_without_square_crop() {
+    let landscape = Picture {
+        url: "https://i0.hdslb.com/bfs/new_dyn/demo.jpg".into(),
+        size: Some((1920, 1080)),
+    };
+    let single = photo_url(&landscape, true);
+    assert!(
+        single.contains("@960w_540h_1c.webp"),
+        "single 16:9 photo should request proportional thumbnail, got: {single}"
+    );
+    let album = photo_url(&landscape, false);
+    assert!(
+        album.contains("@320w_320h_1c.webp"),
+        "album tile should still request 320x320 square thumbnail, got: {album}"
+    );
+    let tall = Picture {
+        url: "https://i0.hdslb.com/bfs/new_dyn/tall.jpg".into(),
+        size: Some((400, 2000)),
+    };
+    assert_eq!(photo_url(&tall, true), tall.url);
+}
+
+#[component]
+fn StretchedVideoAndReservationFixture() -> impl IntoElement {
+    let ctx = crate::policy::reactive_context(
+        crate::policy::DeviceKind::Handheld,
+        signal(false),
+        Some(800.),
+    );
+    let activate = move |_action| {};
+
+    let mut left_post = sample();
+    left_post.title = "视频预告".into();
+    left_post.text = "“你确定24号的平安夜 25号圣诞节 31号跨年 1号元旦 还有14号的情人节 你都是一个人过吗 你不会孤单吗”\n\n“我只是没有对象 我又不是没有班上”".into();
+    left_post.pictures = vec![Picture {
+        url: "https://i0.hdslb.com/rance.jpg".into(),
+        size: Some((1920, 1080)),
+    }];
+    left_post.reservation = Some(app_core::dynamics::Reservation {
+        id: NonZeroU64::new(33).unwrap(),
+        title: "视频预约：兰斯3③ | 决战霍霍峡".into(),
+        time: Some("2027年1月2日 11:30发布".into()),
+        participation: Some("114人预约".into()),
+        total: Some(114),
+        control: app_core::dynamics::ReservationControl::Toggle(
+            app_core::dynamics::ReservationToggle {
+                status: 0,
+                checked_status: 1,
+                check_label: "已预约".into(),
+                uncheck_label: "预约".into(),
+            },
+        ),
+    });
+
+    let mut right_post = sample();
+    right_post.title = String::new();
+    right_post.text = String::new();
+    right_post.media = Some(PostMedia {
+        label: "西格莉卡 Sakuranbo 【鸣潮MMD】".into(),
+        target: Some(Target::Online(VideoLink {
+            id: VideoId::Av(NonZeroU64::MIN),
+            part: None,
+            start: None,
+        })),
+        cover: Some("https://i0.hdslb.com/video.jpg".into()),
+        duration: Some(std::time::Duration::from_secs(25)),
+        views: Some("2.6万".into()),
+        danmaku: Some("21".into()),
+        detail: None,
+    });
+
+    let card = |id: &'static str, post: &PostPreview| {
+        view()
+            .test_id(&format!("stretch-card-{id}"))
+            .flex_1()
+            .min_w_0()
+            .flex_col()
+            .border_1()
+            .border_color(tokens::hairline_strong)
+            .bg(tokens::SURFACE)
+            .rounded(px(tokens::radius::MD))
+            .px(px(14.))
+            .py(px(12.))
+            .child(post_view(
+                ctx,
+                id,
+                post,
+                593.,
+                true,
+                false,
+                activate,
+                |_, _| None,
+            ))
+    };
+
+    view().size_full().p(px(16.)).child(
+        view()
+            .w_full()
+            .flex_row()
+            .items_stretch()
+            .gap(px(14.))
+            .child(card("left", &left_post))
+            .child(card("right", &right_post)),
+    )
+}
+
+#[test]
+fn reservation_sits_above_actions_short_post_does_not_expand_and_sibling_video_grows()
+-> Result<(), String> {
+    let mut cfg = EngineConfig::new(windowed_root::<StretchedVideoAndReservationFixture>());
+    cfg.environment.os = Os::Android;
+    cfg.viewport = Size {
+        width: px(1232.),
+        height: px(900.),
+    };
+    let mut ui = Headless::start(cfg).map_err(|e| e.to_string())?;
+    ui.first_render()?;
+
+    assert!(
+        !ui.shows("展开全文"),
+        "5-line post should not show false expand button"
+    );
+    assert!(ui.shows("播放 2.6万 · 弹幕 21"));
+
+    let res_bounds = ui
+        .screen()
+        .layout("id:dynamic-reservation-card-left")?
+        .ok_or("reservation card")?
+        .bounds;
+    let detail_bounds = ui
+        .screen()
+        .layout("id:social-detail-left")?
+        .ok_or("left detail")?
+        .bounds;
+    assert!(
+        res_bounds.origin.y.0 + res_bounds.size.height.0 <= detail_bounds.origin.y.0 + 1.,
+        "reservation card must sit above the action bar: res={:?}, detail={:?}",
+        res_bounds,
+        detail_bounds
+    );
+
+    let video_cover = ui
+        .screen()
+        .layout("id:social-cover-right")?
+        .ok_or("right video cover")?
+        .bounds;
+    assert!(
+        video_cover.size.width.0 > 240.,
+        "sibling video cover should scale up inside stretched slot like desktop: {:?}",
+        video_cover
+    );
     Ok(())
 }

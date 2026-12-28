@@ -607,7 +607,7 @@ fn film_season_uses_film_follow_copy() -> Result<(), String> {
     ui.wait_for("text:已追剧 · 在看")?;
     ui.press("id:detail-subscribe")?;
     ui.wait_for("id:detail-actions-menu")?;
-    assert!(ui.shows("取消追剧"));
+    ui.wait_for("text:取消追剧")?;
     Ok(())
 }
 

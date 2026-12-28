@@ -197,7 +197,10 @@ impl QueueStore for Queue {
         let tx = self.connection.transaction().map_err(database_error)?;
         let mut update = tx.prepare(UPDATE_SQL).map_err(database_error)?;
         for (index, entry) in &changes {
-            if !entry.has_key(&self.entries[*index].key()) {
+            let Some(existing) = self.entries.get(*index) else {
+                return Err("离线缓存索引状态异常。".into());
+            };
+            if !entry.has_key(&existing.key()) {
                 return Err("不能在批量操作中改变离线任务标识。".into());
             }
             persist(&mut update, entry)?;
@@ -205,7 +208,9 @@ impl QueueStore for Queue {
         drop(update);
         tx.commit().map_err(database_error)?;
         for (index, entry) in changes {
-            self.entries[index] = entry;
+            if let Some(slot) = self.entries.get_mut(index) {
+                *slot = entry;
+            }
         }
         Ok(())
     }

@@ -5,6 +5,7 @@ pub mod navigation;
 pub mod subtitles;
 pub use ui_model::grid::{CardDensity, CardList, CardWidths, GridKind, GridWidth, GridWidths};
 pub use ui_model::layout::{PlaybackLayout, PlaybackLayouts, PlaybackSurface, SidebarWidths};
+pub use ui_model::player_sidebar::PlayerSidebarTab;
 pub use ui_model::split_sidebar::SidebarMemory;
 
 use app_core::{
@@ -203,6 +204,7 @@ pub struct LayoutPrefs {
     pub grid_widths: GridWidths,
     pub playback_layouts: PlaybackLayouts,
     pub theater_sidebar_open: bool,
+    pub theater_sidebar_tab: PlayerSidebarTab,
     pub split_sidebar: SidebarMemory,
 }
 
@@ -235,6 +237,7 @@ pub struct Preferences {
     pub grid_widths: GridWidths,
     pub playback_layouts: PlaybackLayouts,
     pub theater_sidebar_open: bool,
+    pub theater_sidebar_tab: PlayerSidebarTab,
     pub split_sidebar: SidebarMemory,
     pub autoplay: bool,
     pub enter_fullscreen: bool,
@@ -301,6 +304,7 @@ impl Default for Preferences {
             grid_widths: GridWidths::default(),
             playback_layouts: PlaybackLayouts::default(),
             theater_sidebar_open: false,
+            theater_sidebar_tab: PlayerSidebarTab::default(),
             split_sidebar: SidebarMemory::default(),
             autoplay: player.autoplay,
             enter_fullscreen: player.enter_fullscreen,
@@ -414,6 +418,7 @@ impl Preferences {
             grid_widths: self.grid_widths,
             playback_layouts: self.playback_layouts,
             theater_sidebar_open: self.theater_sidebar_open,
+            theater_sidebar_tab: self.theater_sidebar_tab,
             split_sidebar: self.split_sidebar,
         }
     }
@@ -424,6 +429,7 @@ impl Preferences {
         self.grid_widths = layout.grid_widths;
         self.playback_layouts = layout.playback_layouts;
         self.theater_sidebar_open = layout.theater_sidebar_open;
+        self.theater_sidebar_tab = layout.theater_sidebar_tab;
         self.split_sidebar = layout.split_sidebar;
     }
 
@@ -591,6 +597,7 @@ impl Preferences {
             grid_widths: field(&map, "grid_widths", default.grid_widths),
             playback_layouts: field(&map, "playback_layouts", default.playback_layouts),
             theater_sidebar_open: field(&map, "theater_sidebar_open", default.theater_sidebar_open),
+            theater_sidebar_tab: field(&map, "theater_sidebar_tab", default.theater_sidebar_tab),
             split_sidebar: field(&map, "split_sidebar", default.split_sidebar),
             autoplay: field(&map, "autoplay", default.autoplay),
             enter_fullscreen: field(&map, "enter_fullscreen", default.enter_fullscreen),

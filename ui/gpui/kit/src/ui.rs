@@ -132,7 +132,7 @@ pub fn inline_text(
         .with_inline_widths(widths)
 }
 
-pub use ui_core::format::{abbreviated_count, format_bytes, grouped_count, reaction_count};
+pub use ui_core::format::{abbreviated_count, format_bytes, grouped_count};
 
 pub fn virtual_list<V: 'static>(
     id: &'static str,

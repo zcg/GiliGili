@@ -112,6 +112,7 @@ pub(super) enum ControlPanel {
     DanmakuSettings,
     DanmakuOptions,
     Picture,
+    AudioDelay,
     OtherTools,
     Seek,
     Info,
@@ -167,6 +168,7 @@ impl MenuPanel for ControlPanel {
             | Self::DanmakuOptions
             | Self::DanmakuList
             | Self::Picture
+            | Self::AudioDelay
             | Self::OtherTools
             | Self::Timer
             | Self::Queue

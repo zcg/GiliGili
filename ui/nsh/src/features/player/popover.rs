@@ -158,7 +158,13 @@ impl Player {
     pub(super) fn option_rows(self, menu: Menu) -> usize {
         match menu {
             Menu::Sound if self.shell.tv => 2,
-            Menu::AudioDelay => 3,
+            Menu::AudioDelay => {
+                if self.shell.tv {
+                    3
+                } else {
+                    4
+                }
+            }
             Menu::Sound => 1 + usize::from(self.light_available()),
             Menu::Comments(None) if !self.shell.tv => {
                 9 + usize::from(!self.danmaku.get_untracked().enabled())
@@ -181,6 +187,7 @@ impl Player {
             Menu::Speed if tv => 194.,
             Menu::Sound if tv => 300.,
             Menu::AudioDelay if tv => 380.,
+            Menu::AudioDelay => 300.,
             _ if tv => 352.,
             Menu::Comments(_) => 332.,
             _ if tool == Tool::More => 276.,
@@ -304,9 +311,6 @@ impl Player {
     }
 
     pub(super) fn set_audio_delay(self, ms: i32) {
-        if !self.shell.tv {
-            return;
-        }
         let next = media_core::playback::normalize_audio_delay_ms(ms);
         if self.shell.preferences.with_untracked(|p| p.audio_delay_ms) == next {
             return;
@@ -344,11 +348,61 @@ impl Player {
         use crate::kit::sheet::step_slider;
         use crate::tokens::TypeScale;
         use media_core::playback::{
-            AUDIO_DELAY_MAX_MS, AUDIO_DELAY_MIN_MS, AUDIO_DELAY_STEP_MS, format_audio_delay_ms,
+            AUDIO_DELAY_COARSE_STEP_MS, AUDIO_DELAY_MAX_MS, AUDIO_DELAY_MIN_MS,
+            AUDIO_DELAY_STEP_MS, format_audio_delay_ms, normalize_audio_delay_ms,
         };
         let ctx = self.shell.ui_ctx;
         let steps = ((AUDIO_DELAY_MAX_MS - AUDIO_DELAY_MIN_MS) / AUDIO_DELAY_STEP_MS) as u16;
         let current = move || self.shell.preferences.with(|p| p.audio_delay_ms);
+        let step_buttons = (!self.shell.tv).then(|| {
+            let btn = |id: &'static str, label: &'static str, delta: i32| {
+                kit::controls::button(
+                    ctx,
+                    None,
+                    label,
+                    kit::controls::ButtonVariant::Ghost,
+                    || false,
+                    || false,
+                    move || {
+                        let cur = current();
+                        normalize_audio_delay_ms(cur.saturating_add(delta)) != cur
+                    },
+                    move || {
+                        self.shell.note_touch_input();
+                        self.step_audio_delay(delta);
+                    },
+                )
+                .test_id(id)
+                .h(px(32.))
+            };
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(4.))
+                .px(px(12.))
+                .pb(px(6.))
+                .child(btn(
+                    "player-audio-delay-minus-100",
+                    "-100",
+                    -AUDIO_DELAY_COARSE_STEP_MS,
+                ))
+                .child(btn(
+                    "player-audio-delay-minus-25",
+                    "-25",
+                    -AUDIO_DELAY_STEP_MS,
+                ))
+                .child(btn(
+                    "player-audio-delay-plus-25",
+                    "+25",
+                    AUDIO_DELAY_STEP_MS,
+                ))
+                .child(btn(
+                    "player-audio-delay-plus-100",
+                    "+100",
+                    AUDIO_DELAY_COARSE_STEP_MS,
+                ))
+        });
         view()
             .px(px(4.))
             .child(
@@ -371,10 +425,11 @@ impl Player {
                 )
                 .test_id("player-audio-delay"),
             )
+            .children(step_buttons)
             .child(
                 view().px(px(12.)).pb(px(6.)).child(
                     text("声音偏慢调负值 (−)，声音偏快调正值 (+)")
-                        .text_size(px(TypeScale::TEN_FOOT.meta))
+                        .text_size(move || px(TypeScale::for_distance(ctx.get().distance).meta))
                         .text_color(tokens::MUTED),
                 ),
             )

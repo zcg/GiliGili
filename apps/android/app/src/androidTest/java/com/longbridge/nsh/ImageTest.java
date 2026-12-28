@@ -2,11 +2,13 @@ package com.longbridge.nsh;
 
 import android.app.Instrumentation;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.os.Bundle;
 import android.os.Looper;
 import android.os.SystemClock;
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -26,6 +28,7 @@ public final class ImageTest {
         runCase(runner, "shared_read_variant_and_cache", () -> sharedRead(runner, landscape));
         runCase(runner, "cancel_one_subscriber", () -> cancelSubscriber(runner, landscape));
         runCase(runner, "cancel_scroll_batch", () -> cancelBatch(runner, landscape));
+        runCase(runner, "hardware_opaque_and_compat", () -> hardwareOpaqueAndCompat(runner));
         ImageTestQueue.run(runner, imageTrace);
     }
 
@@ -179,6 +182,84 @@ public final class ImageTest {
         } finally {
             release.countDown();
             runner.runOnMainSync(() -> { for (Ticket ticket : old) ticket.close(); visible.close(); });
+        }
+    }
+
+    private static byte[] jpegGradient(int width, int height) {
+        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        try {
+            int[] row = new int[width];
+            for (int x = 0; x < width; x++) {
+                int v = (x * 255) / Math.max(1, width - 1);
+                row[x] = 0xff000000 | (v << 16) | ((255 - v) << 8) | 0x80;
+            }
+            for (int y = 0; y < height; y++) bitmap.setPixels(row, 0, width, 0, y, width, 1);
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            require(bitmap.compress(Bitmap.CompressFormat.JPEG, 95, bytes));
+            return bytes.toByteArray();
+        } finally {
+            bitmap.recycle();
+        }
+    }
+
+    private static void hardwareOpaqueAndCompat(Instrumentation runner) throws Exception {
+        byte[] jpeg = jpegGradient(640, 360);
+        Images images = loader(runner, uri -> jpeg);
+        String uri = source();
+        Ticket cover = new Ticket(images, uri, 240, 240, 135);
+        CountDownLatch blurReady = new CountDownLatch(1);
+        AtomicReference<Images.Image> blurred = new AtomicReference<>();
+        Images.Callback blurCb = (img, err) -> {
+            if (img != null) blurred.set(img.retain());
+            blurReady.countDown();
+        };
+        try {
+            runner.runOnMainSync(cover::start);
+            cover.await();
+            Bitmap bitmap = cover.bitmap();
+            if (ImageTestProbe.bounded()) {
+                require(bitmap.getConfig() == Bitmap.Config.HARDWARE);
+            }
+            Bitmap soft = bitmap.getConfig() == Bitmap.Config.HARDWARE
+                    ? bitmap.copy(Bitmap.Config.ARGB_8888, false) : bitmap;
+            require(soft != null);
+            try {
+                int left = soft.getPixel(4, soft.getHeight() / 2);
+                int right = soft.getPixel(soft.getWidth() - 5, soft.getHeight() / 2);
+                require(((left >> 16) & 0xff) < 32 && ((right >> 16) & 0xff) > 220);
+            } finally {
+                if (soft != bitmap) soft.recycle();
+            }
+            Bitmap rendered = Bitmap.createBitmap(120, 68, Bitmap.Config.ARGB_8888);
+            try {
+                runner.runOnMainSync(() -> {
+                    ImageBox box = new ImageBox(runner.getTargetContext(), 1, (img, err) -> {}, (img, err) -> {});
+                    Arrays.fill(box.decor.radii, 12f);
+                    box.layout(0, 0, 120, 68);
+                    box.setImage(cover.image, 0, false);
+                    box.draw(new Canvas(rendered));
+                    box.setImage(null, 0, false);
+                });
+                require((rendered.getPixel(60, 34) >>> 24) == 0xff);
+            } finally {
+                rendered.recycle();
+            }
+            runner.runOnMainSync(() -> {
+                Images.Image cached = images.request(uri, 240, 240, 135, 8, false, blurCb);
+                if (cached != null) blurCb.done(cached, null);
+            });
+            await(blurReady);
+            Images.Image blurImg = blurred.get();
+            require(blurImg != null && blurImg.content instanceof Bitmap);
+            require(((Bitmap) blurImg.content).getConfig() == Bitmap.Config.ARGB_8888);
+            metric(runner, "hardware_opaque_and_compat", bitmap, -1, 1);
+        } finally {
+            runner.runOnMainSync(() -> {
+                cover.close();
+                images.cancel(uri, 240, 240, 135, 8, false, blurCb);
+                Images.Image blurImg = blurred.getAndSet(null);
+                if (blurImg != null) blurImg.release();
+            });
         }
     }
 

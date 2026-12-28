@@ -1,6 +1,7 @@
 use super::*;
 use app_core::links::{Bvid, VideoId};
 use mobile_client::catalog::engagement;
+use std::num::NonZeroU64;
 
 #[derive(Clone)]
 enum Membership {
@@ -64,10 +65,6 @@ impl Later {
                 if shell.identity_epoch.get_untracked() != epoch {
                     return;
                 }
-                if !b.route.with_untracked(posts) {
-                    self.membership.set(None);
-                    return;
-                }
                 match page {
                     Ok((uid, keys, next)) => {
                         ids.extend(keys);
@@ -78,7 +75,7 @@ impl Later {
                     }
                     Err(error) if error.needs_sign_in() => break Membership::Guest,
                     Err(error) => {
-                        log::warn!("dynamic watch later: {}", error.diagnostic());
+                        log::warn!("watch later: {}", error.diagnostic());
                         break Membership::Failed;
                     }
                 }
@@ -157,53 +154,35 @@ impl Later {
             });
         });
     }
-}
 
-impl Header {
-    pub(in crate::features::feed) fn invalidate_later(self) {
-        self.later.invalidate();
+    pub(super) fn saved(self, epoch: u64, key: &Bvid) -> bool {
+        self.membership.with(|state| {
+            matches!(state, Some((loaded, Membership::Ready(_, ids))) if *loaded == epoch && ids.contains(key))
+        })
     }
 
-    pub(in crate::features::feed) fn later_button(
-        self,
-        b: Browser,
-        index: usize,
-        id: &str,
-        video: &VideoId,
-    ) -> Option<View> {
+    pub(super) fn button(self, b: Browser, index: usize, video: &VideoId) -> Option<View> {
         if !b.shell.secure_storage {
             return None;
         }
         let key = stored(video.bvid()?.into_owned());
         let video = video.clone();
-        let later = self.later;
-        effect(move || {
-            if b.route.with(posts) {
-                later.load(b);
-            }
-        });
-        let saved = move || {
-            later.membership.with(|state| match state {
-                Some((_, Membership::Ready(_, ids))) => key.with(|id| ids.contains(id)),
-                _ => false,
-            })
-        };
+        effect(move || self.load(b));
+        let saved = move || key.with(|id| self.saved(b.shell.identity_epoch.get(), id));
         let busy = move || {
-            later
-                .membership
+            self.membership
                 .with(|state| matches!(state, None | Some((_, Membership::Loading))))
-                || later
+                || self
                     .pending
                     .with(|keys| keys.contains(&(b.shell.identity_epoch.get(), key.get())))
         };
-        Some(ui_nsh_widgets::dynamics::watch_later_button(
-            id,
+        Some(ui_nsh_widgets::VideoCard::watch_later_button(
             saved,
             busy,
             move || {
                 b.shell.note_touch_input();
                 b.focus.set(Focus::Card(index));
-                later.toggle(b, video.clone(), key.get());
+                self.toggle(b, video.clone(), key.get());
             },
         ))
     }

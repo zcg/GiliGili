@@ -3,8 +3,11 @@ use gpui_kit::{
     div, prelude::*, px,
 };
 use media_core::playback::SubtitleOptions;
+use ui_kit::ui::player::subtitles::caption_with_id;
 
 use super::{DetailView, caption};
+
+const SECONDARY_CAPTION_SCALE: f32 = 0.85;
 
 struct Drag {
     origin: Pixels,
@@ -15,6 +18,7 @@ struct Drag {
 #[derive(Clone, Default, PartialEq, Eq)]
 struct OverlayState {
     text: Option<SharedString>,
+    secondary_text: Option<SharedString>,
     style: SubtitleOptions,
     fullscreen: bool,
     draggable: bool,
@@ -37,7 +41,7 @@ impl SubtitleOverlay {
 
     fn sync_from(
         &mut self,
-        text: Option<&str>,
+        (text, secondary_text): (Option<&str>, Option<&str>),
         style: SubtitleOptions,
         fullscreen: bool,
         draggable: bool,
@@ -45,8 +49,10 @@ impl SubtitleOverlay {
         cx: &mut Context<Self>,
     ) -> bool {
         let text_changed = self.state.text.as_deref() != text;
+        let secondary_changed = self.state.secondary_text.as_deref() != secondary_text;
         let drag_invalidated = !draggable && self.drag.take().is_some();
         let changed = text_changed
+            || secondary_changed
             || self.state.style != style
             || self.state.fullscreen != fullscreen
             || self.state.draggable != draggable
@@ -54,6 +60,10 @@ impl SubtitleOverlay {
         if changed {
             if text_changed {
                 self.state.text = text.map(|text| SharedString::from(text.to_owned()));
+            }
+            if secondary_changed {
+                self.state.secondary_text =
+                    secondary_text.map(|text| SharedString::from(text.to_owned()));
             }
             self.state.style = style;
             self.state.fullscreen = fullscreen;
@@ -67,8 +77,9 @@ impl SubtitleOverlay {
 
     fn clear(&mut self, cx: &mut Context<Self>) {
         let had_text = self.state.text.take().is_some();
+        let had_secondary = self.state.secondary_text.take().is_some();
         let had_drag = self.drag.take().is_some();
-        if had_text || had_drag {
+        if had_text || had_secondary || had_drag {
             cx.notify();
         }
     }
@@ -110,14 +121,32 @@ impl SubtitleOverlay {
 
 impl Render for SubtitleOverlay {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(text) = self.state.text.clone() else {
+        let primary = self.state.text.clone();
+        let secondary = self.state.secondary_text.clone();
+        if primary.is_none() && secondary.is_none() {
             return div();
-        };
+        }
         let style = self.state.style;
         let margin = self.margin();
-        let caption =
-            caption(text, style, self.state.fullscreen, 1.).when(self.state.draggable, |caption| {
-                caption
+        let stack = div()
+            .id("subtitle-stack")
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(4.))
+            .max_w_full()
+            .children(primary.map(|text| caption(text, style, self.state.fullscreen, 1.)))
+            .children(secondary.map(|text| {
+                caption_with_id(
+                    "subtitle-secondary-caption",
+                    text,
+                    style,
+                    self.state.fullscreen,
+                    SECONDARY_CAPTION_SCALE,
+                )
+            }))
+            .when(self.state.draggable, |stack| {
+                stack
                     .debug_selector(|| "drag-caption".into())
                     .cursor(CursorStyle::ResizeUpDown)
                     .on_mouse_down(
@@ -134,25 +163,32 @@ impl Render for SubtitleOverlay {
             .justify_center()
             .mx(px(f32::from(style.side_margin)))
             .mb(px(f32::from(margin)))
-            .child(caption)
+            .child(stack)
     }
 }
 
 impl DetailView {
     fn sync_subtitle_overlay_inner(&self, window: &Window, notify: bool, cx: &mut Context<Self>) {
-        let text = if self.subtitles.active.is_some() && !self.media.audio_only {
+        let cues = if self.subtitles.active.is_some() && !self.media.audio_only {
             self.playback
                 .active()
                 .and_then(|active| self.subtitles.status(&active.status))
-                .and_then(|status| status.subtitle_text.as_deref())
+                .map_or((None, None), |status| {
+                    (
+                        status.subtitle_text.as_deref(),
+                        self.subtitles
+                            .active_secondary
+                            .and(status.secondary_subtitle_text.as_deref()),
+                    )
+                })
         } else {
-            None
+            (None, None)
         };
         let style = self.options.subtitles;
         let fullscreen = self.is_player_fullscreen(window);
         let draggable = style.draggable && !self.controls_locked(window);
         self.subtitle_overlay.update(cx, |overlay, cx| {
-            overlay.sync_from(text, style, fullscreen, draggable, notify, cx);
+            overlay.sync_from(cues, style, fullscreen, draggable, notify, cx);
         });
     }
 
@@ -224,7 +260,14 @@ mod tests {
         let mut app = TestAppContext::build(TestDispatcher::new(0), None);
         let (overlay, cx) = app.add_window_view(|_, cx| {
             let mut overlay = SubtitleOverlay::default();
-            overlay.sync_from(Some("字幕"), SubtitleOptions::default(), false, true, false, cx);
+            overlay.sync_from(
+                (Some("字幕"), Some("Subtitle")),
+                SubtitleOptions::default(),
+                false,
+                true,
+                false,
+                cx,
+            );
             overlay
         });
         let started = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -278,10 +321,16 @@ mod tests {
             draggable: true,
             ..SubtitleOptions::default()
         };
-        for text in [Some("第一句"), Some("第一句"), Some("第一句\n第二行"), None] {
+        for cues in [
+            (Some("第一句"), None),
+            (Some("第一句"), None),
+            (Some("第一句"), Some("Line 1")),
+            (Some("第一句\n第二行"), Some("Line 1")),
+            (None, None),
+        ] {
             cx.update(|_, cx| {
                 overlay.update(cx, |overlay, cx| {
-                    overlay.sync_from(text, style, false, true, true, cx);
+                    overlay.sync_from(cues, style, false, true, true, cx);
                 });
             });
             cx.run_until_parked();
@@ -290,13 +339,13 @@ mod tests {
             let host = host.read(cx);
             assert_eq!(host.panel_draws, baseline_draws);
             assert_eq!(host.strip_draws, baseline_strip_draws);
-            assert_eq!(host.overlay_updates, 3);
+            assert_eq!(host.overlay_updates, 4);
             host.overlay_updates
         });
 
         cx.update(|_, cx| {
             overlay.update(cx, |overlay, cx| {
-                overlay.sync_from(Some("拖拽测试"), style, true, true, true, cx);
+                overlay.sync_from((Some("拖拽测试"), Some("Drag test")), style, true, true, true, cx);
                 overlay.begin_drag(px(200.));
                 assert!(overlay.dragging());
                 assert!(overlay.drag_to(px(180.), cx));
@@ -326,7 +375,14 @@ mod tests {
             overlay.update(cx, |overlay, cx| {
                 overlay.begin_drag(px(100.));
                 assert!(overlay.dragging());
-                assert!(overlay.sync_from(Some("拖拽测试"), style, true, false, true, cx));
+                assert!(overlay.sync_from(
+                    (Some("拖拽测试"), Some("Drag test")),
+                    style,
+                    true,
+                    false,
+                    true,
+                    cx,
+                ));
                 assert!(!overlay.dragging());
             });
         });

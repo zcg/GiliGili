@@ -55,14 +55,18 @@ pub fn statistics_with_online(
                 )
             })
         }))
-        .child(warning.filter(|s| !s.trim().is_empty()).map(|message| {
-            view()
-                .rounded(px(tokens::radius::XS))
-                .px(px(6.))
-                .py(px(2.))
-                .bg(tokens::ACCENT.rgba().opacity(0.09))
-                .child(label(message, 11., tokens::ACCENT).test_id("detail-warning"))
-        }))
+        .child(self::warning(warning))
+}
+
+pub fn warning(warning: Option<String>) -> Option<View> {
+    warning.filter(|s| !s.trim().is_empty()).map(|message| {
+        view()
+            .rounded(px(tokens::radius::XS))
+            .px(px(6.))
+            .py(px(2.))
+            .bg(tokens::ACCENT.rgba().opacity(0.09))
+            .child(label(message, 11., tokens::ACCENT).test_id("detail-warning"))
+    })
 }
 
 pub fn selectable_description(
@@ -198,14 +202,23 @@ impl Action {
             Self::Share => ("detail-share", "分享", SHARE),
         }
     }
+
+    pub fn glyph(self, active: bool) -> &'static str {
+        if self == Self::Like && active {
+            LIKED
+        } else {
+            self.info().2
+        }
+    }
 }
+
 pub fn reaction(
     button: Action,
     selected: impl Fn() -> bool + Copy + 'static,
     caption: impl Fn() -> String + 'static,
     tablet: bool,
 ) -> View {
-    let (id, name, glyph) = button.info();
+    let (id, name, _) = button.info();
     let tint = move || {
         (if selected() {
             tokens::ACCENT
@@ -218,17 +231,29 @@ pub fn reaction(
         .test_id(id)
         .flex_1()
         .min_w_0()
-        .h(px(60.))
+        .h(px(if tablet { 52. } else { 60. }))
         .items_center()
         .justify_center()
         .gap(px(if tablet { 2. } else { 4. }))
         .role(AccessibilityRole::Button)
         .label(name)
         .accessibility_state(move || selection(selected()))
-        .child(icon(glyph, 22., tint))
+        .child(dynamic(move || {
+            icon(
+                button.glyph(selected()),
+                if tablet { 18. } else { 22. },
+                move || {
+                    if tablet && !selected() {
+                        tokens::INK.rgba()
+                    } else {
+                        tint()
+                    }
+                },
+            )
+        }))
         .child(
             text(caption)
-                .text_size(px(if tablet { 13. } else { 11. }))
+                .text_size(px(if tablet { 12. } else { 11. }))
                 .text_color(tint)
                 .number_of_lines(1),
         )

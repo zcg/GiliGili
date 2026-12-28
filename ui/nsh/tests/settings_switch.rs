@@ -87,6 +87,10 @@ fn phone_settings_switch_commits_once_and_restores_saved_state() -> Result<(), S
     ui.back()?;
     ui.press("id:settings-cat-1")?;
     ui.press("id:settings-navigation")?;
+    expect(&mut ui, "id:settings-home-start")?;
+    expect(&mut ui, "id:settings-phone-bar")?;
+    assert!(ui.screen().id("id:settings-home-tabs").is_err());
+    ui.press("id:settings-home-start")?;
     expect(&mut ui, "text:启动时打开")?;
     assert!(ui.screen().id("id:nav-tab-1").is_err());
     ui.press("text:热门")?;

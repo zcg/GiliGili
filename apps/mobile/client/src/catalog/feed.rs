@@ -13,6 +13,7 @@ const MAX_FEEDBACK_CACHE: usize = app_core::feed::MAX_FEED_CARDS * 2;
 pub struct CardFeedback {
     pub app: Option<AppFeedback>,
     pub aid: Option<NonZeroU64>,
+    pub categories: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,7 +43,7 @@ fn feedback_cache() -> &'static Mutex<VecDeque<(String, CardFeedback)>> {
 }
 
 pub fn remember_feedback(key: String, feedback: CardFeedback) {
-    if feedback.app.is_none() && feedback.aid.is_none() {
+    if feedback.app.is_none() && feedback.aid.is_none() && feedback.categories.is_empty() {
         return;
     }
     let mut cache = feedback_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -199,14 +200,13 @@ pub(super) fn list(
         if !filters.allows(&card, scope) {
             continue;
         }
-        let meta = record_feedback.then(|| CardFeedback {
-            app: card.app_feedback.clone(),
-            aid: card.aid,
-        });
+        let meta = CardFeedback {
+            app: record_feedback.then(|| card.app_feedback.clone()).flatten(),
+            aid: record_feedback.then_some(card.aid).flatten(),
+            categories: card.categories.clone(),
+        };
         if let Some(mapped) = Card::feed(card) {
-            if let Some(meta) = meta {
-                remember_feedback(mapped.target.key(), meta);
-            }
+            remember_feedback(mapped.target.key(), meta);
             items.push(mapped);
         }
     }
@@ -278,11 +278,13 @@ mod tests {
             CardFeedback {
                 app: Some(app_menu.clone()),
                 aid: Some(aid),
+                categories: vec!["音乐".into()],
             },
         );
         let found = card_feedback(&card);
         assert_eq!(found.app, Some(app_menu));
         assert_eq!(found.aid, Some(aid));
+        assert_eq!(found.categories, vec!["音乐".to_owned()]);
 
         let av_card = Card {
             target: Target::Online(direct("av998877").ok_or("av link")?),

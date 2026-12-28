@@ -6,7 +6,7 @@ use ui_core::{
     snapshot::Load,
 };
 
-use super::{CommentsView, Id, Panel, scroll_to, thread};
+use super::{CommentsView, Id, scroll_to, thread};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -98,7 +98,7 @@ impl CommentsView {
     }
 
     pub fn command_available(&self, command: CommentCommand, window: &Window) -> bool {
-        if !self.keyboard_focus.is_focused(window) || matches!(self.panel, Panel::Blocked) {
+        if !self.keyboard_focus.is_focused(window) {
             return false;
         }
         let idle = self.work.is_none();
@@ -146,9 +146,6 @@ impl CommentsView {
     }
 
     fn keyboard_rows(&self) -> Vec<(Row, thread::Row<'_>)> {
-        if matches!(self.panel, Panel::Blocked) {
-            return Vec::new();
-        }
         let mut rows = Vec::new();
         let thread = self.inline_thread();
         for comment in self.displayed_feed() {
@@ -234,7 +231,7 @@ impl CommentsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.keyboard_focus.is_focused(window) || matches!(self.panel, Panel::Blocked) {
+        if !self.keyboard_focus.is_focused(window) {
             cx.propagate();
             return;
         }

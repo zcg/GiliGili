@@ -743,6 +743,16 @@ impl LiveView {
                 let (width, body) = match page {
                     ToolPage::Menu => (224., self.live_tools(fullscreen, palette, cx)),
                     ToolPage::Picture => (224., self.picture_panel(palette, cx)),
+                    ToolPage::AudioDelay => (
+                        260.,
+                        player::audio_delay_panel(
+                            "live-audio-delay",
+                            self.prefs.audio_delay_ms,
+                            palette,
+                            Self::set_audio_delay,
+                            cx,
+                        ),
+                    ),
                     ToolPage::Timer => (300., div().child(self.timer.clone())),
                     ToolPage::Info => (player::statistics::WIDTH, self.info_panel(palette, cx)),
                     ToolPage::Share => (330., self.share_panel(palette, cx)),
@@ -814,6 +824,19 @@ impl LiveView {
                             })),
                     )
                     .child(self.tool_page(ToolPage::Picture, "resize-corner", "画面比例", palette, cx))
+                    .child(
+                        self.tool_page(ToolPage::AudioDelay, "sound-high", "音画同步", palette, cx)
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(palette.muted))
+                                    .child(media_core::playback::format_audio_delay_ms(
+                                        self.prefs.audio_delay_ms,
+                                    )),
+                            ),
+                    )
             })
             .when(!self.audio_only && show_screenshot, |tools| {
                 tools.child(

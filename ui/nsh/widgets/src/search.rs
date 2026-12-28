@@ -46,17 +46,26 @@ pub fn words(
     render: impl Fn(usize, String) -> View,
 ) -> View {
     if group == Group::Hot && two_columns && !terms.is_empty() {
-        let half = terms.len().div_ceil(2);
         return view()
-            .flex_row()
-            .gap(px(10.))
-            .children(terms.chunks(half).enumerate().map(|(column, chunk)| {
-                view().flex_1().min_w_0().children(
-                    chunk
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| render(column * half + i, s.clone())),
-                )
+            .w_full()
+            .children(terms.chunks(2).enumerate().map(|(row, pair)| {
+                let base = row * 2;
+                view()
+                    .w_full()
+                    .flex_row()
+                    .gap(px(10.))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w_0()
+                            .child(render(base, pair[0].clone())),
+                    )
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w_0()
+                            .children(pair.get(1).map(|s| render(base + 1, s.clone()))),
+                    )
             }));
     }
     view()

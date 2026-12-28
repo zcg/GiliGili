@@ -1,8 +1,21 @@
 use ui_core::services::DataWork;
 
 use app_core::{history::PlaybackSettings, system_media::MediaTrackButtons};
-use gpui_kit::{App, Context, Div, Window, assets::IconName, component::ActiveTheme, div, prelude::*, rems};
-use media_core::playback::{DEFAULT_RATES, HoldRate, PlayerOptions};
+use gpui_kit::{
+    App, Context, Div, Window,
+    assets::IconName,
+    component::{
+        ActiveTheme, Disableable, Sizable,
+        button::{Button, ButtonVariants},
+    },
+    div,
+    prelude::*,
+    px, rems, rgb,
+};
+use media_core::playback::{
+    AUDIO_DELAY_COARSE_STEP_MS, AUDIO_DELAY_STEP_MS, DEFAULT_RATES, HoldRate, PlayerOptions,
+    format_audio_delay_ms, normalize_audio_delay_ms,
+};
 
 use ui_core::playlist::END_BEHAVIORS;
 use ui_core::preferences::media::OnlineViewersPosition;
@@ -40,6 +53,7 @@ const ONLINE_VIEWERS_POSITIONS: [(OnlineViewersPosition, &str); 5] = [
     (OnlineViewersPosition::BottomRight, "右下角"),
     (OnlineViewersPosition::Off, "关闭"),
 ];
+pub(super) const AUDIO_DELAY_TITLE: &str = "音画同步偏移";
 
 const LAYOUT_TITLE: &str = "默认播放布局";
 const LAYOUTS: [PlaybackLayout; 2] = [PlaybackLayout::Standard, PlaybackLayout::Theater];
@@ -201,7 +215,16 @@ impl SettingsView {
                     ),
                     cx,
                 );
-                rows.interaction_details(|| [self.volume_limit_row(cx), self.balance_row(cx)], cx);
+                rows.interaction_details(
+                    || {
+                        [
+                            self.volume_limit_row(cx),
+                            self.balance_row(cx),
+                            self.audio_delay_row(palette, cx),
+                        ]
+                    },
+                    cx,
+                );
                 return;
             }
         };
@@ -266,7 +289,11 @@ impl SettingsView {
                     "",
                     ui::notice(palette, "无法读取播放器偏好", Some(&error)).into_any_element(),
                 )],
-                vec![self.volume_limit_row(cx), self.balance_row(cx)],
+                vec![
+                    self.volume_limit_row(cx),
+                    self.balance_row(cx),
+                    self.audio_delay_row(palette, cx),
+                ],
             ],
         };
         let group = |title, rows: Vec<Row>| {
@@ -294,6 +321,87 @@ impl SettingsView {
                 cx,
             )
             .into_any_element(),
+        )
+    }
+
+    fn audio_delay_row(&self, palette: Palette, cx: &Context<Self>) -> Row {
+        let current = normalize_audio_delay_ms(self.settings.media.audio_delay_ms);
+        let adjusted = current != 0;
+        let step = |id: &'static str, label: &'static str, delta: i32| {
+            let next = normalize_audio_delay_ms(current.saturating_add(delta));
+            let name = if delta < 0 {
+                format!("音频提前 {} ms", delta.unsigned_abs())
+            } else {
+                format!("音频延后 {delta} ms")
+            };
+            Button::new(id)
+                .ghost()
+                .small()
+                .label(label)
+                .tooltip(name.clone())
+                .accessibility_label(name)
+                .disabled(next == current)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.edit_settings(window, cx, |settings| {
+                        settings.media.audio_delay_ms = next;
+                    });
+                }))
+        };
+        let readout = if adjusted {
+            format_audio_delay_ms(current)
+        } else {
+            "0 ms（同步）".into()
+        };
+        let control = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .rounded(CONTROL_RADIUS)
+                    .border_1()
+                    .border_color(cx.theme().input)
+                    .bg(ui::settings::control_surface(cx))
+                    .p(px(1.))
+                    .child(step("audio-delay-minus-100", "-100", -AUDIO_DELAY_COARSE_STEP_MS))
+                    .child(step("audio-delay-minus-25", "-25", -AUDIO_DELAY_STEP_MS))
+                    .child(
+                        div()
+                            .min_w(rems(6.5))
+                            .px_2()
+                            .text_sm()
+                            .text_center()
+                            .whitespace_nowrap()
+                            .font_features(ui::tabular_numbers())
+                            .when(adjusted, |label| label.text_color(rgb(palette.accent)))
+                            .child(readout),
+                    )
+                    .child(step("audio-delay-plus-25", "+25", AUDIO_DELAY_STEP_MS))
+                    .child(step("audio-delay-plus-100", "+100", AUDIO_DELAY_COARSE_STEP_MS)),
+            )
+            .child(
+                Button::new("audio-delay-reset")
+                    .ghost()
+                    .small()
+                    .icon(IconName::RotateCcw)
+                    .tooltip("恢复同步 (0 ms)")
+                    .accessibility_label("恢复同步")
+                    .disabled(!adjusted)
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.edit_settings(window, cx, |settings| {
+                            settings.media.audio_delay_ms = 0;
+                        });
+                    })),
+            );
+        (
+            Card::PlaybackBehavior,
+            AUDIO_DELAY_TITLE,
+            "微调音频相对画面的延迟，适配蓝牙耳机、音响与回音壁。声音偏慢调负值，偏快调正值，实时生效。",
+            control.into_any_element(),
         )
     }
 
@@ -332,6 +440,7 @@ impl SettingsView {
             online_viewers,
             self.volume_limit_row(cx),
             self.balance_row(cx),
+            self.audio_delay_row(palette, cx),
             flag(
                 "最小化时暂停，恢复窗口后继续播放（仅音频除外）",
                 options.pause_hidden,

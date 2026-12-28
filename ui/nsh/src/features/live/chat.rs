@@ -923,7 +923,12 @@ impl Chat {
             }
         });
         let side = move || drawer || r.split();
-        let body = view()
+        let body = if drawer {
+            crate::kit::transition::sheet(ctx, crate::kit::sheet::SheetPresentation::RightDrawer)
+        } else {
+            view()
+        };
+        let body = body
             .absolute()
             .right(px(0.))
             .bottom(px(0.))
@@ -956,7 +961,13 @@ impl Chat {
                 move || keyboard_height().0 <= ctx.get().safe_area.bottom,
                 move || self.interaction_strip(r),
             ))
-            .child(widgets::chat_panel(style, model, self.draft, send));
+            .child(widgets::chat_panel(style, model, self.draft, send).map(
+                crate::kit::transition::changes(
+                    ctx,
+                    move || self.tab.get() as usize,
+                    crate::kit::transition::ordered,
+                ),
+            ));
         if drawer {
             view()
                 .absolute()

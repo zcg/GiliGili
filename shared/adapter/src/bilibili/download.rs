@@ -551,7 +551,7 @@ fn online_error(episode: Option<PlaybackEpisode>, code: i32, message: Option<Str
 
 fn pgc_catalog(season: PgcSeason) -> Option<Catalog> {
     let (group, index) = season.selected?;
-    let selected = &season.sections[group].episodes[index];
+    let selected = season.sections.get(group)?.episodes.get(index)?;
     let bvid = selected.bvid.clone()?;
     let cid = selected.cid?;
     let mut order = 0_u32;
@@ -645,7 +645,9 @@ fn collection_groups(season: &Season) -> Vec<(String, Vec<Episode>)> {
                 archives.push(Vec::new());
                 archives.len() - 1
             });
-            archives[index].push(episode);
+            if let Some(slot) = archives.get_mut(index) {
+                slot.push(episode);
+            }
         }
         for archive in &mut archives {
             archive.sort_by_key(|episode| episode.part);
@@ -660,8 +662,8 @@ fn collection_groups(season: &Season) -> Vec<(String, Vec<Episode>)> {
             if archive.len() == 1 {
                 single_group_index.get_or_insert(groups.len());
                 singles.extend(archive);
-            } else {
-                groups.push((archive[0].video_title.clone(), archive));
+            } else if let Some(first) = archive.first() {
+                groups.push((first.video_title.clone(), archive));
             }
         }
         if let Some(index) = single_group_index {

@@ -915,7 +915,12 @@ fn run(shared: Arc<Shared>, app: Application) {
                         }
                         Ok(None) => {}
                         Err(message) => {
-                            queue.notice = Some(safe_error(message));
+                            let safe = safe_error(message);
+                            crate::maintenance::warn(
+                                "mobile_client::downloads",
+                                format!("start failed ({safe})"),
+                            );
+                            queue.notice = Some(safe);
                             queue.background_active = false;
                             queue.lifecycle.set_foreground(false);
                         }
@@ -929,22 +934,34 @@ fn run(shared: Arc<Shared>, app: Application) {
         };
         emit_background(start_note);
         let key = entry.key();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            app.download_offline(&entry, None, &cancelled, |progress| {
-                let note = if let Ok(mut queue) = shared.state.lock() {
-                    let Queue {
-                        scheduler, store, ..
-                    } = &mut *queue;
-                    scheduler.report_progress(store.as_mut(), &key, progress);
-                    queue.take_notification(true)
-                } else {
-                    None
-                };
-                emit_background(note);
+        let result = {
+            let _scope = crate::maintenance::enter_diagnostic_scope("download_offline");
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                app.download_offline(&entry, None, &cancelled, |progress| {
+                    let note = if let Ok(mut queue) = shared.state.lock() {
+                        let Queue {
+                            scheduler, store, ..
+                        } = &mut *queue;
+                        scheduler.report_progress(store.as_mut(), &key, progress);
+                        queue.take_notification(true)
+                    } else {
+                        None
+                    };
+                    emit_background(note);
+                })
+            }))
+            .unwrap_or_else(|payload| {
+                crate::maintenance::record_caught_panic("download_offline", payload.as_ref());
+                Err("离线工作线程意外终止，请重试。".into())
             })
-        }))
-        .unwrap_or_else(|_| Err("离线工作线程意外终止，请重试。".into()))
-        .map_err(safe_error);
+            .map_err(safe_error)
+        };
+        if let Err(error) = &result {
+            crate::maintenance::warn(
+                "mobile_client::downloads",
+                format!("transfer failed ({error})"),
+            );
+        }
         let (finish_note, shutdown) = {
             let Ok(mut queue) = shared.state.lock() else {
                 return;
@@ -953,7 +970,12 @@ fn run(shared: Arc<Shared>, app: Application) {
                 scheduler, store, ..
             } = &mut *queue;
             if let Err(message) = scheduler.finish(store.as_mut(), &key, result) {
-                queue.notice = Some(safe_error(message));
+                let safe = safe_error(message);
+                crate::maintenance::warn(
+                    "mobile_client::downloads",
+                    format!("finish failed ({safe})"),
+                );
+                queue.notice = Some(safe);
                 queue.background_active = false;
                 queue.lifecycle.set_foreground(false);
             }

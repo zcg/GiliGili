@@ -28,7 +28,10 @@ impl SegmentedItem {
 }
 
 pub fn segment_thumb_layer(radius: impl IntoReactive<f32> + Copy + 'static) -> View {
-    let radius = radius.into_reactive();
+    segment_thumb_inner(radius.into_reactive())
+}
+
+fn segment_thumb_inner(radius: Reactive<f32>) -> View {
     view()
         .absolute()
         .inset_0()
@@ -50,14 +53,15 @@ pub fn segment_thumb_layer(radius: impl IntoReactive<f32> + Copy + 'static) -> V
 fn sliding_thumb(
     ctx: Memo<impl ControlContext>,
     count: usize,
-    selected: impl Fn() -> Option<usize> + Copy + 'static,
+    selected: Reactive<Option<usize>>,
 ) -> View {
     let stride = signal(0.);
     let offset = animated_value(0.);
     let previous = stored(None);
+    let index = selected.clone();
     effect(move || {
         let width = stride.get();
-        let index = selected();
+        let index = index.get();
         let last = previous.replace(index.map(|i| (i, width)));
         let Some(index) = index else { return };
         let x = width * index as f32;
@@ -81,7 +85,7 @@ fn sliding_thumb(
                 .w(relative(1. / count as f32))
                 .bind_translate_x(&offset)
                 .opacity(move || {
-                    if selected().is_some() && stride.get() > 0. {
+                    if selected.get().is_some() && stride.get() > 0. {
                         1_f32
                     } else {
                         0_f32
@@ -156,6 +160,25 @@ impl SegmentedControl {
         on_select: impl Fn(usize) + Copy + 'static,
     ) -> View {
         let selected = move || selected().into();
+        self.view_inner(ctx, items, selected.into_reactive(), &|index| {
+            let state = Control::new(
+                ctx,
+                move || focused(index),
+                move || selected() == Some(index),
+                enabled,
+            );
+            let press = state.press(move || on_select(index));
+            (state, press)
+        })
+    }
+
+    fn view_inner(
+        self,
+        ctx: Memo<impl ControlContext>,
+        items: Vec<SegmentedItem>,
+        selected: Reactive<Option<usize>>,
+        option: &dyn Fn(usize) -> (Control, Listener<PressEvent>),
+    ) -> View {
         let compact = self.compact;
         let equal_width = self.equal_width;
         let role = self.role;
@@ -210,11 +233,11 @@ impl SegmentedControl {
             .bg(tokens::SEGMENT_TROUGH)
             .child(slide.then(|| sliding_thumb(ctx, items.len(), selected)))
             .children(items.into_iter().enumerate().map(move |(index, item)| {
-                let is_selected = move || selected() == Some(index);
-                let is_focused = move || enabled() && shows_focus(ctx.get(), focused(index));
-                let border = move || {
-                    if is_focused() {
-                        focus_border_width(ctx.get())
+                let (state, press) = option(index);
+                let focused = |s: &dyn ControlState| s.enabled() && s.ring();
+                let border = move |s: &dyn ControlState| {
+                    if focused(s) {
+                        focus_border_width(s.style())
                     } else {
                         0.
                     }
@@ -230,64 +253,60 @@ impl SegmentedControl {
                     .when(equal_width, |v| v.flex_1().min_w_0())
                     .when(!equal_width, |v| v.flex_none())
                     .when_some(max_item_width, |v, max| v.max_w(px(max)))
-                    .px(move || {
+                    .px(state.bind(move |s| {
                         let layout = ctx.get().controls().layout;
                         px(match layout {
                             ControlLayout::Tv => 12.,
                             _ if equal_width => 6.,
                             _ if compact => 8.,
                             _ => 10.,
-                        } - border())
-                    })
+                        } - border(s))
+                    }))
                     .rounded(move || px(ctx.get().controls().radii.small))
-                    .border(move || px(border()))
-                    .border_color(move || {
-                        if is_focused() {
+                    .border(state.bind(move |s| px(border(s))))
+                    .border_color(state.bind(move |s| {
+                        if focused(s) {
                             tokens::FOCUS_RING.rgba()
                         } else {
                             tokens::transparent()
                         }
-                    })
-                    .bg(move || {
-                        if is_focused() && !is_selected() {
+                    }))
+                    .bg(state.bind(move |s| {
+                        if focused(s) && !s.active() {
                             tokens::FOCUS_SURFACE.rgba()
                         } else {
                             tokens::transparent()
                         }
-                    })
-                    .hover(move |s| {
-                        s.bg(move || {
-                            if is_selected() {
+                    }))
+                    .hover(|v| {
+                        v.bg(state.bind(move |s| {
+                            if s.active() {
                                 tokens::transparent()
                             } else {
                                 tokens::INK.rgba().opacity(0.04)
                             }
-                        })
+                        }))
                     })
                     .active(|s| s.opacity(0.76))
                     .hit_slop(move || touch_insets(ctx.get(), height() - 2. * padding(), Some(1.)))
                     .role(role)
                     .label(move || a11y_label.clone().unwrap_or_else(|| label_for_a11y.get()))
-                    .disabled(move || !enabled())
-                    .opacity(move || if enabled() { 1. } else { 0.45_f32 })
-                    .accessibility_state(move || AccessibilityState {
-                        disabled: !enabled(),
-                        ..selection(is_selected() || is_focused())
-                    })
-                    .on_press(move || {
-                        if enabled() {
-                            on_select(index);
-                        }
-                    })
+                    .disabled(state.bind(|s| !s.enabled()))
+                    .opacity(state.bind(|s| if s.enabled() { 1. } else { 0.45_f32 }))
+                    .accessibility_state(state.bind(move |s| AccessibilityState {
+                        disabled: !s.enabled(),
+                        ..selection(s.active() || focused(s))
+                    }))
+                    .on_press(press)
                     .when(!slide, |v| {
-                        v.child(when(is_selected, move || {
+                        v.child(when(state.bind(|s| s.active()), move || {
                             segment_thumb_layer(move || ctx.get().controls().radii.small)
                         }))
                     })
-                    .child(dynamic(move || {
+                    .child(dynamic(state.bind(move |s| {
                         let style = ctx.get().controls();
-                        let active = is_selected();
-                        let focused_now = is_focused();
+                        let active = s.active();
+                        let focused_now = focused(s);
                         let weight = if active {
                             if style.layout == ControlLayout::Tv {
                                 FontWeight::SEMIBOLD
@@ -317,7 +336,7 @@ impl SegmentedControl {
                                 })
                                 .rgba()
                             })
-                    }));
+                    })));
                 if let Some(id) = item.test_id {
                     option = option.test_id(&id);
                 }

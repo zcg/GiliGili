@@ -1,4 +1,5 @@
 use super::*;
+use crate::theme::icons;
 use crate::{
     picker::{Choice, Picker},
     tokens,
@@ -62,26 +63,32 @@ pub(super) fn page(b: Browser, anchor: Option<usize>) -> View {
     if let Some(i) = entries.anchor() {
         options.push((
             Start::Here,
-            Choice::new("从这里连播", format!("第 {} 条", i + 1), false),
+            Choice::new("从这里连播", format!("第 {} 条", i + 1), false).icon(icons::PLAYLIST),
         ));
     }
-    options.push((Start::First, Choice::new("顺序播放", "从第一条开始", false)));
+    options.push((
+        Start::First,
+        Choice::new("顺序播放", "从第一条开始", false).icon(icons::PLAYLIST),
+    ));
     if remember {
         options.push((
             Start::Continue,
-            Choice::new("继续播放", "从上次观看处继续", false),
+            Choice::new("继续播放", "从上次观看处继续", false).icon(icons::PLAY),
         ));
     }
     options.push((
         Start::Reverse,
-        Choice::new("倒序播放", "从最后一条开始", false),
+        Choice::new("倒序播放", "从最后一条开始", false).icon(icons::REVERSE),
     ));
     options.push((
         Start::Shuffle,
-        Choice::new("随机连播", "当前条目之后打乱", false),
+        Choice::new("随机连播", "当前条目之后打乱", false).icon(icons::SHUFFLE),
     ));
     if b.shell.online_audio {
-        options.push((Start::Audio, Choice::new("仅听音频", "从第一条开始", false)));
+        options.push((
+            Start::Audio,
+            Choice::new("听视频", "从第一条开始", false).icon(icons::SOUND),
+        ));
     }
     let title = format!(
         "{}  ·  {} 条投稿",

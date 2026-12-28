@@ -76,6 +76,7 @@ impl Player {
         } else {
             PlayerSurface::None
         });
+        let sidebar_open = signal(false);
         let p = Self {
             shell,
             playlist,
@@ -119,7 +120,7 @@ impl Player {
                 presentation,
             ),
             layers: layers::Layers::new(),
-            reader: transcript::Reader::new(surface),
+            reader: transcript::Reader::new(surface, sidebar_open),
             stall: Task::new(),
             request: Task::new(),
             source: signal(Value::Null),
@@ -185,6 +186,10 @@ impl Player {
             watch_later_auto_removed: stored(false),
             compose: stored(None),
             reactions: stored(None),
+            theater_toggle: stored(None),
+            sidebar_toggle: stored(None),
+            sidebar_open,
+            open_subtitles: stored(None),
             danmaku: signal(options.map_or(prefs.danmaku, |s| s.danmaku.clone())),
             hint: signal(None),
             clear_hint: Task::new(),
@@ -1724,7 +1729,7 @@ impl Player {
             ),
             Some(MoreToolAction::Sound),
         );
-        if policy.is_tv() {
+        if !audio {
             let delay = self
                 .shell
                 .preferences

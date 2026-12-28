@@ -21,6 +21,32 @@ enum Action {
     Refresh,
 }
 
+impl Action {
+    fn icon(self) -> &'static str {
+        use crate::theme::icons::*;
+        match self {
+            Self::Play(Order::Forward, _) => PLAYLIST,
+            Self::Play(Order::Reverse, _) => REVERSE,
+            Self::Play(Order::Shuffle, _) => SHUFFLE,
+            Self::Pause => PAUSE,
+            Self::Resume => PLAY,
+            Self::ClearPositions => HISTORY,
+            Self::ClearCompleted => ERASE,
+            Self::ClearFilter => CLOSE,
+            Self::UpdateKind(kind) | Self::BatchUpdate(kind) => match kind {
+                UpdateKind::Danmaku => CHAT,
+                UpdateKind::PlayInfo => SUBTITLE,
+                UpdateKind::Sponsor => SKIP,
+                UpdateKind::Group => FOLDER,
+                UpdateKind::Volume => SOUND,
+            },
+            Self::StartSelect => CHECKBOX,
+            Self::ToggleWifiOnly => WIFI,
+            Self::Refresh => REFRESH,
+        }
+    }
+}
+
 pub(super) struct Menu {
     queue: Option<LocalEntries>,
     selected: Option<Key>,
@@ -52,9 +78,9 @@ impl Manager {
         });
         let mut actions = vec![];
         let mut choices = vec![];
-        let mut push = |action, title: &str, note: String| {
+        let mut push = |action: Action, title: &str, note: String| {
             actions.push(action);
-            choices.push(Choice::new(title, note, false));
+            choices.push(Choice::new(title, note, false).icon(action.icon()));
         };
         let mut title = "离线管理".to_owned();
         let audio = selected
@@ -201,7 +227,10 @@ impl Manager {
             }
             if actions.is_empty() {
                 actions.push(Action::Refresh);
-                choices.push(Choice::new("刷新离线任务", "暂无已完成的内容", false));
+                choices.push(
+                    Choice::new("刷新离线任务", "暂无已完成的内容", false)
+                        .icon(Action::Refresh.icon()),
+                );
             }
         }
         self.picker.set(title, choices, None);
@@ -223,16 +252,20 @@ impl Manager {
         if count == 0 {
             return;
         }
-        let actions = vec![
-            Action::BatchUpdate(UpdateKind::Sponsor),
-            Action::BatchUpdate(UpdateKind::Group),
-            Action::BatchUpdate(UpdateKind::Volume),
-        ];
-        let choices = vec![
-            Choice::new("批量更新空降片段", format!("已选 {count} 项已完成"), false),
-            Choice::new("批量更新合集信息", format!("已选 {count} 项已完成"), false),
-            Choice::new("批量更新音量均衡", format!("已选 {count} 项已完成"), false),
-        ];
+        let (actions, choices) = [
+            (UpdateKind::Sponsor, "批量更新空降片段"),
+            (UpdateKind::Group, "批量更新合集信息"),
+            (UpdateKind::Volume, "批量更新音量均衡"),
+        ]
+        .into_iter()
+        .map(|(kind, title)| {
+            let action = Action::BatchUpdate(kind);
+            (
+                action,
+                Choice::new(title, format!("已选 {count} 项已完成"), false).icon(action.icon()),
+            )
+        })
+        .unzip();
         self.picker.set("批量更新离线资料", choices, Some(0));
         self.modal
             .set(ManagerModal::ActionMenu(Rc::new(RefCell::new(Some(

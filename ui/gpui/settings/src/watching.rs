@@ -71,6 +71,19 @@ pub(super) fn matches_setting(card: Card, title: &str, query: &str) -> bool {
                         "右下角",
                         "角标",
                     ])
+                || title == playback::AUDIO_DELAY_TITLE
+                    && any(&[
+                        "音频延迟",
+                        "唇音同步",
+                        "回音壁",
+                        "蓝牙",
+                        "音响",
+                        "耳机",
+                        "毫秒",
+                        "audio delay",
+                        "sync",
+                        "ms",
+                    ])
         }
         Card::AutoSkip => title == segments::SPONSOR_BLOCK_TITLE && segments::matches(query),
         Card::Screenshot => screenshot::matches_setting(title, query),
@@ -90,6 +103,7 @@ pub(super) fn matches_setting(card: Card, title: &str, query: &str) -> bool {
         Card::DanmakuDefaults => {
             title == danmaku::STYLE
                 && any(&["弹幕渲染", "精致", "标准", "醒目", Detail::Danmaku.label()])
+                || title == danmaku::SCROLL_SPEED && any(&["滚动弹幕时长", "弹幕速度", "倍速", "秒"])
         }
         Card::DanmakuFilters => {
             title == danmaku::RULES_TITLE
@@ -282,7 +296,12 @@ mod tests {
             (Card::PlaybackBehavior, playback::SPEED, "自定义倍速"),
             (Card::PlaybackBehavior, playback::ONLINE_VIEWERS, "在看人数"),
             (Card::PlaybackBehavior, playback::ONLINE_VIEWERS, "右上角"),
+            (Card::PlaybackBehavior, playback::AUDIO_DELAY_TITLE, "音频延迟"),
+            (Card::PlaybackBehavior, playback::AUDIO_DELAY_TITLE, "回音壁"),
+            (Card::PlaybackBehavior, playback::AUDIO_DELAY_TITLE, "audio delay"),
             (Card::DanmakuDefaults, danmaku::STYLE, "自定义弹幕样式"),
+            (Card::DanmakuDefaults, danmaku::SCROLL_SPEED, "滚动弹幕时长"),
+            (Card::DanmakuDefaults, danmaku::SCROLL_SPEED, "倍速"),
             (Card::SubtitleStyle, "字体大小", "字幕精细排版"),
             (Card::AutoSkip, segments::SPONSOR_BLOCK_TITLE, "服务器地址"),
             (Card::Screenshot, "保存目录", "截图目录"),

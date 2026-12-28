@@ -12,6 +12,7 @@ use media_core::{
     },
     source::MediaCandidate,
 };
+#[cfg(feature = "cdn-diagnostics")]
 use url::Url;
 
 use super::external_audio_selected;
@@ -284,6 +285,12 @@ fn pixel_depth(format: &str) -> Option<u8> {
     }
 }
 
+#[cfg(not(feature = "cdn-diagnostics"))]
+pub(super) fn cdn_endpoint(_: &str) -> Option<CdnEndpoint> {
+    None
+}
+
+#[cfg(feature = "cdn-diagnostics")]
 pub(super) fn cdn_endpoint(source: &str) -> Option<CdnEndpoint> {
     let source = if let Some(edl) = source.strip_prefix("edl://") {
         if let Some(length) = edl.strip_prefix('%') {

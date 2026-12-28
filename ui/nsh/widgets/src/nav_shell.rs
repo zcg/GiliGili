@@ -243,10 +243,18 @@ pub fn destinations<T: Copy + 'static>(
                             .label(label)
                             .accessibility_state(move || selection(active()))
                             .on_press(move || press(value))
+                            .child(icon_slot)
+                            .child(
+                                text(label)
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tint)
+                                    .number_of_lines(1),
+                            )
                             .child(when(active, || {
                                 view()
                                     .absolute()
-                                    .top(px(-1.))
+                                    .bottom(px(0.))
                                     .left_0()
                                     .right_0()
                                     .items_center()
@@ -259,25 +267,7 @@ pub fn destinations<T: Copy + 'static>(
                                             .rounded(px(1.))
                                             .bg(tokens::ACCENT),
                                     )
-                            }))
-                            .child((glyph == icons::SEARCH).then(|| {
-                                view()
-                                    .absolute()
-                                    .left(px(-4.))
-                                    .top(px(12.))
-                                    .w(px(1.))
-                                    .h(px(22.))
-                                    .bg(tokens::hairline)
-                                    .pointer_events(PointerEvents::None)
-                            }))
-                            .child(icon_slot)
-                            .child(
-                                text(label)
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(tint)
-                                    .number_of_lines(1),
-                            );
+                            }));
                         focus_chrome(button, ctx, focused, active, tokens::radius::SM)
                     })),
             );

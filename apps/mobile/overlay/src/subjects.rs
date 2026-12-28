@@ -32,9 +32,13 @@ struct Crop {
 
 impl Crop {
     fn read(batch: &[f64]) -> Option<Self> {
-        let (x, y, width, height) = (batch[2], batch[3], batch[4], batch[5]);
-        let matrix = if batch[0] == 4. {
-            let [a, b, c, d] = [batch[6], batch[7], batch[8], batch[9]];
+        let &[version, _, x, y, width, height, ..] = batch else {
+            return None;
+        };
+        let matrix = if version == 4. {
+            let &[_, _, _, _, _, _, a, b, c, d, ..] = batch else {
+                return None;
+            };
             if ![a, b, c, d].iter().all(|v| matches!(v, -1. | 0. | 1.))
                 || a * a + b * b != 1.
                 || c * c + d * d != 1.
@@ -133,17 +137,24 @@ impl Window {
                 let (a, b) = (x(at), x(until));
                 mask.overlaps(crop.picture_rect([a.min(b), top, a.max(b) + width, bottom]))
             }) {
-                // Avoid flashing through very short holes. Bound pathological
-                // alternating masks to fifteen hidden intervals per comment.
-                if edges == 0 || (edges + 2 < STRIDE && at > row[edges] as u64 + BRIDGE_GAP_MS) {
-                    row[edges + 1] = at as f64;
+                let previous_end = row.get(edges).copied().unwrap_or(0.) as u64;
+                if edges == 0
+                    || (edges + 2 < STRIDE && at > previous_end.saturating_add(BRIDGE_GAP_MS))
+                {
+                    if let Some(slot) = row.get_mut(edges + 1) {
+                        *slot = at as f64;
+                    }
                     edges += 2;
                 }
-                row[edges] = until as f64;
+                if let Some(slot) = row.get_mut(edges) {
+                    *slot = until as f64;
+                }
             }
             at = until;
         }
-        row[0] = edges as f64;
+        if let Some(slot) = row.first_mut() {
+            *slot = edges as f64;
+        }
         true
     }
 }
@@ -174,7 +185,10 @@ pub(super) fn plan(values: &mut [f64]) -> bool {
         Some(4.) => ORIENTED,
         _ => return false,
     };
-    if !valid_size(values.len()) || values.len() % STRIDE != header || values[1].fract() != 0. {
+    let Some(&key_raw) = values.get(1) else {
+        return false;
+    };
+    if !valid_size(values.len()) || values.len() % STRIDE != header || key_raw.fract() != 0. {
         return false;
     }
     let Some(crop) = Crop::read(values) else {
@@ -183,12 +197,14 @@ pub(super) fn plan(values: &mut [f64]) -> bool {
     let snapshot = WINDOWS
         .lock()
         .ok()
-        .and_then(|windows| windows.get(&(values[1] as u64)).and_then(Weak::upgrade));
+        .and_then(|windows| windows.get(&(key_raw as u64)).and_then(Weak::upgrade));
     let Some(snapshot) = snapshot else {
         return false;
     };
-    values[header..]
-        .as_chunks_mut::<STRIDE>()
+    let Some(rows) = values.get_mut(header..) else {
+        return false;
+    };
+    rows.as_chunks_mut::<STRIDE>()
         .0
         .iter_mut()
         .all(|row| snapshot.hidden(row, crop))

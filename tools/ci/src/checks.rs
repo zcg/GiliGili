@@ -26,16 +26,16 @@ pub fn check(group: &str, mode: &str, snapshot: Option<&Snapshot<'_>>) -> Result
             for key in snapshot.git_vars.lines() {
                 command.env_remove(key);
             }
-            for (name, dir) in [
-                ("PATH", "bin"),
-                #[cfg(target_os = "macos")]
-                ("DYLD_FALLBACK_LIBRARY_PATH", "lib"),
-            ] {
+            let prepend_path = |command: &mut Command, name: &str, dir: &str| -> Result<()> {
                 let existing = env::var_os(name);
                 let paths = std::iter::once(snapshot.toolchain.join(dir))
                     .chain(existing.iter().flat_map(env::split_paths));
                 command.env(name, env::join_paths(paths)?);
-            }
+                Ok(())
+            };
+            prepend_path(&mut command, "PATH", "bin")?;
+            #[cfg(target_os = "macos")]
+            prepend_path(&mut command, "DYLD_FALLBACK_LIBRARY_PATH", "lib")?;
             command
                 .current_dir(snapshot.work)
                 .env("CARGO_TARGET_DIR", snapshot.cache.join(group));
@@ -82,7 +82,12 @@ pub fn check(group: &str, mode: &str, snapshot: Option<&Snapshot<'_>>) -> Result
                 "native-overlay",
             ])?;
         } else {
-            for args in [&[mpv][..], &[mobile, "-p", "ui-nsh-widgets"], &[mobile, "--workspace"]] {
+            for args in [
+                &[mpv][..],
+                &[mobile, "-p", "ui-nsh-widgets"],
+                &[mobile, "--workspace"],
+                &[mobile, "-p", "ui-nsh", "--features", "screenshots"],
+            ] {
                 cargo(
                     &[
                         &["--manifest-path"][..],
@@ -91,6 +96,38 @@ pub fn check(group: &str, mode: &str, snapshot: Option<&Snapshot<'_>>) -> Result
                     ]
                     .concat(),
                 )?;
+            }
+            if has_target("aarch64-linux-android", snapshot) {
+                for args in [
+                    &[mpv, "--target", "aarch64-linux-android"][..],
+                    &[
+                        mobile,
+                        "-p",
+                        "giligili-android",
+                        "-p",
+                        "native-overlay",
+                        "--target",
+                        "aarch64-linux-android",
+                    ],
+                    &[
+                        mobile,
+                        "-p",
+                        "giligili-android",
+                        "--features",
+                        "screenshots",
+                        "--target",
+                        "aarch64-linux-android",
+                    ],
+                ] {
+                    cargo(
+                        &[
+                            &["--manifest-path"][..],
+                            args,
+                            &["--locked", "--no-deps", "--", "-D", "warnings"],
+                        ]
+                        .concat(),
+                    )?;
+                }
             }
         }
     }
@@ -110,6 +147,17 @@ pub fn check(group: &str, mode: &str, snapshot: Option<&Snapshot<'_>>) -> Result
         }
     }
     Ok(())
+}
+
+fn has_target(target: &str, snapshot: Option<&Snapshot<'_>>) -> bool {
+    let rustc = snapshot.map_or_else(|| PathBuf::from("rustc"), |s| s.toolchain.join("bin/rustc"));
+    let Ok(bytes) = output(Command::new(rustc).args(["--print", "sysroot"])) else {
+        return false;
+    };
+    let Ok(sysroot) = String::from_utf8(bytes) else {
+        return false;
+    };
+    Path::new(sysroot.trim()).join("lib/rustlib").join(target).is_dir()
 }
 
 fn git(args: &[&str]) -> Result<String> {
@@ -155,6 +203,7 @@ fn prepare_mobile(root: &Path, work: &Path, git_vars: &str) -> Result<()> {
         .current_dir(runtime)
         .args(["apply", "--no-index"])
         .arg(work.join("patches/nsh/core-test-id.patch"))
+        .arg(work.join("patches/nsh/android-bridge-diagnostics.patch"))
         .arg(work.join("patches/nsh/android-wheel.patch")))
 }
 

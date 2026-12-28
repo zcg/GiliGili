@@ -46,6 +46,7 @@ use app_core::{
     network::{Priority, ReadScope},
 };
 use async_channel::{Sender, bounded};
+use futures_channel::oneshot;
 use storage::{backup::MobileWebDav, cache::Cache, offline::LocalFiles, snapshots::PageSnapshots};
 
 type Job = Box<dyn FnOnce(&Application) + Send>;
@@ -193,14 +194,14 @@ impl BackgroundDownloadStream {
 
 impl Client {
     pub async fn open(files: PathBuf, cache: PathBuf, offline: bool) -> Result<Self, RequestError> {
-        let (tx, rx) = bounded(1);
+        let (tx, rx) = oneshot::channel();
         thread::Builder::new()
             .name("giligili-open".to_owned())
             .spawn(move || {
-                let _ = tx.try_send(Self::connect(files, cache, offline));
+                let _ = tx.send(Self::connect(files, cache, offline));
             })
             .map_err(|_| failure())?;
-        rx.recv().await.map_err(|_| failure())?
+        rx.await.map_err(|_| failure())?
     }
 
     fn connect(files: PathBuf, cache: PathBuf, offline: bool) -> Result<Self, RequestError> {
@@ -418,13 +419,13 @@ impl Client {
         &self,
         write: impl FnOnce(&Application) -> Result<T, RequestError> + Send + 'static,
     ) -> Result<T, RequestError> {
-        let (tx, rx) = bounded(1);
+        let (tx, rx) = oneshot::channel();
         self.writes
             .try_send(Box::new(move |app| {
-                let _ = tx.try_send(write(app));
+                let _ = tx.send(write(app));
             }))
             .map_err(|_| failure())?;
-        rx.recv().await.map_err(|_| failure())?
+        rx.await.map_err(|_| failure())?
     }
 
     pub fn downloads(&self) -> Option<downloads::Downloads> {
@@ -539,16 +540,16 @@ impl Client {
         };
         let scope = ReadScope::default();
         let context = scope.context(priority);
-        let (tx, rx) = bounded(1);
+        let (tx, rx) = oneshot::channel();
         queue
             .try_send(Box::new(move |app| {
                 if !context.cancelled() {
                     let result = context.run(|| load(app));
-                    let _ = tx.try_send(result);
+                    let _ = tx.send(result);
                 }
             }))
             .map_err(|_| failure())?;
-        let result = rx.recv().await.map_err(|_| failure())?;
+        let result = rx.await.map_err(|_| failure())?;
         drop(scope);
         result
     }

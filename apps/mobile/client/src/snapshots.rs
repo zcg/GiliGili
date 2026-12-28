@@ -6,7 +6,7 @@ use std::{
 use crate::catalog::{self, Cursor, Home, Loaded, Page, Target};
 use app_core::{
     Application, RequestError,
-    accounts::{Identity, Purpose},
+    accounts::{AccountReader, Identity, Purpose},
     feed::{Source, preferences::FeedPrefs},
     snapshots::{
         SnapshotLoad, SnapshotLookup, SnapshotPolicy, SnapshotScope, SnapshotStore, SnapshotWrite,
@@ -116,9 +116,16 @@ impl Ticket {
         {
             return Err(changed());
         }
-        let current = app
-            .accounts()
-            .map_err(|_| changed())?
+        let accounts = app.accounts().map_err(|_| changed())?;
+        self.check_selection(app, accounts.as_ref())
+    }
+
+    fn check_selection(
+        self,
+        app: &Application,
+        accounts: &dyn AccountReader,
+    ) -> Result<(), RequestError> {
+        let current = accounts
             .selected(Purpose::Recommendations)
             .map_err(|_| changed())?;
         if self.matches(
@@ -161,7 +168,8 @@ pub fn open(
         revision: app.snapshots().revision(),
         epoch,
     };
-    ticket.check(app)?;
+    ticket.check_selection(app, accounts.as_ref())?;
+    drop(accounts);
     let mut opening = read(app.snapshots(), ticket, mode);
     if let Some(page) = &mut opening.cached {
         page.page.hide_blocked(app)?;

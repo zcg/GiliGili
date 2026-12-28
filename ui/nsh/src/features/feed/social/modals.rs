@@ -93,6 +93,7 @@ pub(in crate::features) fn toggle_vote_selection(
 pub(in crate::features) fn vote_card(
     id: &str,
     title: Option<&str>,
+    desktop: bool,
     open: impl Fn() + 'static,
 ) -> View {
     let heading = title
@@ -106,11 +107,22 @@ pub(in crate::features) fn vote_card(
         .flex_row()
         .items_center()
         .gap(px(10.))
-        .p(px(10.))
-        .rounded(px(8.))
-        .bg(tokens::SURFACE)
+        .px(px(if desktop { 12. } else { 10. }))
+        .py(px(if desktop { 8. } else { 10. }))
+        .rounded(px(if desktop { tokens::radius::SM } else { 8. }))
+        .bg(move || {
+            if desktop {
+                tokens::SURFACE.rgba().opacity(0.42)
+            } else {
+                tokens::SURFACE.rgba()
+            }
+        })
         .border_1()
-        .border_color(tokens::BORDER)
+        .border_color(if desktop {
+            tokens::hairline_strong
+        } else {
+            || tokens::BORDER.rgba()
+        })
         .role(AccessibilityRole::Button)
         .label(format!("投票 {heading}"))
         .on_press(open)
@@ -149,6 +161,7 @@ pub(in crate::features) fn reservation_card(
     id: &str,
     reservation: &Reservation,
     busy: bool,
+    desktop: bool,
     on_toggle: impl Fn() + 'static,
     on_link: impl Fn(String) + 'static,
 ) -> View {
@@ -165,10 +178,11 @@ pub(in crate::features) fn reservation_card(
     } else if let Some(total) = reservation.total {
         meta.push(format!("{} 人预约", number(total)));
     }
-    let subtitle = meta.join("  ·  ");
+    let subtitle = meta.join(if desktop { "  " } else { "  ·  " });
     let control = match &reservation.control {
         ReservationControl::Toggle(toggle) => {
             let reserved = toggle.reserved();
+            let active = !reserved;
             let label = if reserved {
                 if toggle.check_label.trim().is_empty() {
                     "已预约".to_owned()
@@ -182,17 +196,26 @@ pub(in crate::features) fn reservation_card(
             };
             view()
                 .test_id(&format!("dynamic-reservation-toggle-{id}"))
+                .flex_none()
                 .role(AccessibilityRole::Button)
                 .label(label.clone())
-                .px(px(12.))
-                .h(px(32.))
+                .px(px(if desktop { 10. } else { 12. }))
+                .when(desktop, |v| v.py(px(4.)).rounded(px(tokens::radius::PILL)))
+                .when(!desktop, |v| v.h(px(32.)).rounded(px(6.)))
                 .items_center()
                 .justify_center()
-                .rounded(px(6.))
-                .bg(if reserved {
-                    tokens::SELECTION
-                } else {
-                    tokens::ACCENT
+                .bg(move || {
+                    if desktop {
+                        if active {
+                            tokens::SELECTION.rgba()
+                        } else {
+                            tokens::transparent()
+                        }
+                    } else if reserved {
+                        tokens::SELECTION.rgba()
+                    } else {
+                        tokens::ACCENT.rgba()
+                    }
                 })
                 .disabled(busy)
                 .when(busy, |v| v.opacity(0.6))
@@ -203,9 +226,15 @@ pub(in crate::features) fn reservation_card(
                 })
                 .child(
                     text(if busy { "处理中…".into() } else { label })
-                        .text_size(px(13.))
+                        .text_size(px(if desktop { 12. } else { 13. }))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(if reserved {
+                        .text_color(if desktop {
+                            if active {
+                                tokens::ACCENT
+                            } else {
+                                tokens::MUTED
+                            }
+                        } else if reserved {
                             tokens::ACCENT
                         } else {
                             tokens::ON_ACCENT
@@ -222,17 +251,29 @@ pub(in crate::features) fn reservation_card(
             };
             view()
                 .test_id(&format!("dynamic-reservation-link-{id}"))
+                .flex_none()
                 .role(AccessibilityRole::Button)
                 .label(caption.clone())
                 .px(px(10.))
-                .h(px(32.))
+                .when(desktop, |v| {
+                    v.py(px(4.))
+                        .rounded(px(tokens::radius::PILL))
+                        .bg(tokens::SELECTION)
+                })
+                .when(!desktop, |v| {
+                    v.h(px(32.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(tokens::BORDER)
+                })
                 .items_center()
                 .justify_center()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(tokens::BORDER)
                 .on_press(move || on_link(target_url.clone()))
-                .child(text(caption).text_size(px(13.)).text_color(tokens::ACCENT))
+                .child(
+                    text(caption)
+                        .text_size(px(if desktop { 12. } else { 13. }))
+                        .text_color(tokens::ACCENT),
+                )
                 .into_element()
         }
         ReservationControl::Unavailable(label) => text(if label.trim().is_empty() {
@@ -248,20 +289,41 @@ pub(in crate::features) fn reservation_card(
     view()
         .test_id(&format!("dynamic-reservation-card-{id}"))
         .w_full()
+        .when(desktop, |v| v.min_h(px(56.)).px(px(12.)).py(px(8.)))
+        .when(!desktop, |v| v.p(px(10.)))
         .flex_row()
         .items_center()
         .gap(px(10.))
-        .p(px(10.))
-        .rounded(px(8.))
-        .bg(tokens::SURFACE)
+        .rounded(px(if desktop { tokens::radius::SM } else { 8. }))
+        .bg(move || {
+            if desktop {
+                tokens::SURFACE.rgba().opacity(0.42)
+            } else {
+                tokens::SURFACE.rgba()
+            }
+        })
         .border_1()
-        .border_color(tokens::BORDER)
+        .border_color(if desktop {
+            tokens::hairline_strong
+        } else {
+            || tokens::BORDER.rgba()
+        })
+        .child(desktop.then(|| {
+            ui_nsh_widgets::icons::icon(ui_nsh_widgets::icons::BELL, 16., || tokens::INK.rgba())
+        }))
         .child(
             view()
                 .flex_1()
                 .min_w_0()
-                .gap(px(3.))
-                .child(
+                .gap(px(if desktop { 4. } else { 3. }))
+                .child(if desktop {
+                    text(reservation.title.clone())
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(tokens::INK)
+                        .number_of_lines(1)
+                        .into_element()
+                } else {
                     view()
                         .flex_row()
                         .items_center()
@@ -287,8 +349,9 @@ pub(in crate::features) fn reservation_card(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(tokens::INK)
                                 .number_of_lines(1),
-                        ),
-                )
+                        )
+                        .into_element()
+                })
                 .child((!subtitle.is_empty()).then(|| {
                     text(subtitle)
                         .text_size(px(12.))
@@ -2193,12 +2256,13 @@ mod tests {
             .p(px(16.))
             .gap(px(10.))
             .child(text(move || state.get()))
-            .child(vote_card("c0", Some("周末玩什么"), move || {
+            .child(vote_card("c0", Some("周末玩什么"), false, move || {
                 state.set("vote-opened")
             }))
             .child(reservation_card(
                 "c0",
                 &reservation,
+                false,
                 false,
                 move || state.set("reservation-toggled"),
                 move |_| state.set("reservation-link"),

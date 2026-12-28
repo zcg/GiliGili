@@ -713,26 +713,34 @@ impl Interactions {
                     )
             }))
             .children(actions.into_iter().enumerate().map(move |(i, kind)| {
-                let (title, detail, id) = match kind {
+                use crate::theme::icons;
+                let (icon, title, detail, id) = match kind {
                     MessageActionKind::ShieldUser => (
+                        icons::BLOCK,
                         "屏蔽此用户",
                         "不再显示该用户的直播消息",
                         "live-msg-shield-user",
                     ),
                     MessageActionKind::ShieldText => (
+                        icons::CHAT_OFF,
                         "屏蔽此弹幕文本",
                         "将整条弹幕内容加入屏蔽词",
                         "live-msg-shield-text",
                     ),
                     MessageActionKind::ShieldKeywordDraft => (
+                        icons::KEYWORD,
                         "按关键词屏蔽…",
                         "编辑并添加屏蔽关键词",
                         "live-msg-shield-keyword",
                     ),
-                    MessageActionKind::Report => {
-                        ("举报弹幕", "选择理由向平台举报", "live-msg-report")
-                    }
+                    MessageActionKind::Report => (
+                        icons::FLAG,
+                        "举报弹幕",
+                        "选择理由向平台举报",
+                        "live-msg-report",
+                    ),
                     MessageActionKind::OpenShields => (
+                        icons::FUNNEL,
                         "管理屏蔽列表",
                         "查看或移除已屏蔽规则",
                         "live-msg-open-shields",
@@ -740,7 +748,7 @@ impl Interactions {
                 };
                 sheet_row(
                     ctx,
-                    None,
+                    Some(icon),
                     title,
                     Some(SharedString::from(detail)),
                     move || self.message_focus.get() == i,

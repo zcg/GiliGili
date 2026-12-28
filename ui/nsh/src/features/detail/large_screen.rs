@@ -71,7 +71,7 @@ impl Details {
 
     pub(super) fn toggle_theater(self) {
         self.player
-            .toggle_theater(self.inline.get_untracked().two_pane);
+            .toggle_theater(self.theater_available_untracked());
         self.focus.set(Focus::Player);
     }
 
@@ -163,6 +163,7 @@ impl Details {
                 )
                 .test_id("detail-browser"),
             )
+            .child(self.render_theater_sidebar())
             .child(when(
                 move || {
                     self.split_recommendations()
@@ -425,7 +426,7 @@ impl Details {
                 .map(|v| format!("{} 播放", number(v))),
             stats
                 .and_then(|s| s.danmaku)
-                .map(|v| format!("{} 弹幕", ui_model::format::grouped_count(v))),
+                .map(|v| format!("{} 弹幕", number(v))),
         ]
         .into_iter()
         .flatten()
@@ -549,14 +550,14 @@ impl Details {
             ),
             chrome::actions()
                 .child(when(
-                    move || self.split_available() && self.player.is_theater(),
+                    move || self.theater_active(),
                     move || {
                         chrome::toolbar_button(
                             ctx,
-                            include_str!("../../../../../assets/icons/iconoir/layout-right.svg"),
+                            PANEL_RIGHT,
                             "视频侧栏",
                             || false,
-                            move || self.inspector_open.get(),
+                            move || self.theater.is_open(),
                             move || {
                                 self.shell.note_touch_input();
                                 self.toggle_theater_sidebar();
@@ -565,27 +566,30 @@ impl Details {
                         .test_id("detail-sidebar-toggle")
                     },
                 ))
-                .child(self.shell.policy_untracked().is_tablet().then(|| {
-                    dynamic(move || {
-                        let active = self.player.is_theater();
-                        chrome::toolbar_button(
-                            ctx,
-                            if active { SMALL } else { FRAME },
-                            if active {
-                                "退出影院模式"
-                            } else {
-                                "影院模式"
-                            },
-                            || false,
-                            move || active,
-                            move || {
-                                self.shell.note_touch_input();
-                                self.toggle_theater();
-                            },
-                        )
-                        .test_id("detail-theater")
-                    })
-                }))
+                .child(when(
+                    move || self.theater_available(),
+                    move || {
+                        dynamic(move || {
+                            let active = self.player.is_theater();
+                            chrome::toolbar_button(
+                                ctx,
+                                if active { SMALL } else { FRAME },
+                                if active {
+                                    "退出影院模式"
+                                } else {
+                                    "影院模式"
+                                },
+                                || false,
+                                move || active,
+                                move || {
+                                    self.shell.note_touch_input();
+                                    self.toggle_theater();
+                                },
+                            )
+                            .test_id("detail-theater")
+                        })
+                    },
+                ))
                 .child(self.browser.map(|b| {
                     chrome::toolbar_button(
                         ctx,
@@ -643,11 +647,7 @@ impl Details {
                             .as_ref()
                             .and_then(|v| v.shares)
                             .map(|n| {
-                                label(
-                                    format!("分享 {}", ui_model::format::grouped_count(n)),
-                                    scale.meta,
-                                    tokens::MUTED,
-                                )
+                                label(format!("分享 {}", number(n)), scale.meta, tokens::MUTED)
                             }),
                     )
             },
@@ -696,7 +696,7 @@ impl Details {
                                             view().pt(px(12.)).flex_row().child(
                                                 action_pill(
                                                     ctx,
-                                                    CHAT,
+                                                    COMMENT,
                                                     "加载课程评论",
                                                     || false,
                                                     || false,
@@ -902,10 +902,10 @@ impl Details {
             )
             .child((!is_follow).then(|| {
                 dynamic(move || {
-                    let source = if item == Focus::Description && active() {
-                        CHEVRON_UP
-                    } else {
-                        glyph
+                    let source = match item {
+                        Focus::Description if active() => CHEVRON_UP,
+                        Focus::Action(button) => button.glyph(active()),
+                        _ => glyph,
                     };
                     icon(source, if tv { 20. } else { 16. }, tint)
                 })

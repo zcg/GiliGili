@@ -1155,11 +1155,11 @@ mod tests {
         work.styles = ["动画", "治愈", "剧情", "奇幻"].map(str::to_owned).to_vec();
         assert_eq!(
             season_metadata_text(&work, "第1话", PlaybackTitlePlacement::TitleBar).as_deref(),
-            Some("2.7亿 播放 · 420.0万 弹幕 · 已完结，全8话"),
+            Some("2.7亿 播放 · 420万 弹幕 · 已完结，全8话"),
         );
         assert_eq!(
             season_metadata_text(&work, "第1话", PlaybackTitlePlacement::Page).as_deref(),
-            Some("第1话 · 2.7亿 播放 · 420.0万 弹幕 · 已完结，全8话"),
+            Some("第1话 · 2.7亿 播放 · 420万 弹幕 · 已完结，全8话"),
         );
 
         work.kind = SeasonKind::Film;

@@ -469,6 +469,11 @@ pub(super) fn page(
         .child(
             view()
                 .flex_1()
+                .map(crate::kit::transition::reveal(
+                    ctx,
+                    move || p.account.get(),
+                    move || p.menu.get() || p.contacts_open.get() || p.report_target.get().is_some(),
+                ))
                 .accessibility_elements_hidden(move || p.account.get() || p.menu.get())
                 .child(toolbar(
                     ctx,
@@ -619,6 +624,10 @@ pub(super) fn page(
                                     .flex_1()
                                     .min_h_0()
                                     .justify_center()
+                                    .map(crate::kit::transition::changes(ctx,
+                                        move || (p.tab.get(), p.nested(), single()),
+                                        crate::kit::transition::ordered,
+                                    ))
                                     .child(when(
                                         move || !single(),
                                         move || {
@@ -772,6 +781,10 @@ pub(super) fn page(
                                                             )
                                                             .child(more())
                                                     }))
+                                                    .map(crate::kit::transition::changes(ctx,
+                                                        move || p.selected.get(),
+                                                        |_, _| 0.,
+                                                    ))
                                                     .child(chat.content())
                                                     .child(when(
                                                         move || {
@@ -1260,16 +1273,20 @@ impl Panel {
                 ))),
                 _ => None,
             });
+            let can_pull = ctx.get_untracked().is_tablet() && !history;
+            let pull = animated_value(0.0);
+            let refreshing =
+                move || self.state.get() == State::Loading && self.next.get().is_none();
             let list = workspace::rows(move || self.rows.with(Vec::len), move |at| self.row(at))
                 .element_ref(&self.list)
-                .when(ctx.get_untracked().is_tablet() && !history, |v| {
-                    v.refreshing(move || {
-                        self.state.get() == State::Loading && self.next.get().is_none()
-                    })
-                    .on_refresh(move || self.refresh())
+                .when(can_pull, |v| {
+                    v.refreshing(refreshing)
+                        .pull_value(&pull)
+                        .refresh_indicator(Some(px(ui_nsh_widgets::status::PULL_REFRESH_HEIGHT)))
+                        .on_refresh(move || self.refresh())
                 })
                 .on_scroll_drag_start(move |_: &Point<Points>| self.shell.note_touch_input());
-            if history {
+            let list = if history {
                 list.header(status)
             } else {
                 list.footer(status)
@@ -1282,7 +1299,10 @@ impl Panel {
                             self.load(true);
                         }
                     })
-            }
+            };
+            view().relative().flex_1().min_h_0().child(list).child(
+                can_pull.then(|| ui_nsh_widgets::status::pull_refresh_indicator(pull, refreshing)),
+            )
         })
     }
 

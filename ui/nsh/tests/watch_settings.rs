@@ -36,30 +36,30 @@ fn watch_sync_is_explicit_and_independent_from_local_history() -> Result<(), Str
     let remember = "id:settings-remember";
     assert_eq!(
         ui.screen().accessibility_state(remember)?.checked,
-        Some(Checked::True)
+        Some(Checked::False)
     );
     ui.press(remember)?;
-    ui.wait_until("disabled local history", Duration::from_secs(3), |s| {
+    ui.wait_until("enabled startup incognito", Duration::from_secs(3), |s| {
         s.accessibility_state(remember)
-            .is_ok_and(|v| v.checked == Some(Checked::False))
+            .is_ok_and(|v| v.checked == Some(Checked::True))
     })?;
     let saved = Preferences::load().map_err(|_| "persistent privacy")?;
     assert!(!saved.remember() && !saved.watch_sync);
     ui.press("id:settings-search")?;
     ui.type_text("id:settings-query", "启动 无痕")?;
     let hit = "id:find-settings-remember";
-    ui.wait_for(hit)?;
+    ui.wait_for("id:find-settings-remember >> text:启动时开启无痕模式")?;
     assert_eq!(ui.screen().count(hit)?, 1);
     ui.press(hit)?;
     wait_selected(&mut ui, "id:settings-account")?;
     assert_eq!(
         ui.screen().accessibility_state(remember)?.checked,
-        Some(Checked::False)
+        Some(Checked::True)
     );
     ui.press(remember)?;
-    ui.wait_until("restored local history", Duration::from_secs(3), |s| {
+    ui.wait_until("disabled startup incognito", Duration::from_secs(3), |s| {
         s.accessibility_state(remember)
-            .is_ok_and(|v| v.checked == Some(Checked::True))
+            .is_ok_and(|v| v.checked == Some(Checked::False))
     })?;
     assert!(Preferences::load().map_err(|_| "saved")?.remember());
     Ok(())

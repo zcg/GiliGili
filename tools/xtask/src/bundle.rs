@@ -78,11 +78,41 @@ fn dist_optimizes_all_ui_packages_for_size() -> Result<()> {
         .keys()
         .filter(|name| name.starts_with("ui-") || *name == "app-ui")
     {
+        let level = overrides.get(name).and_then(|package| package.get("opt-level"));
+        if name == "ui-kit" {
+            assert_eq!(level.and_then(toml::Value::as_integer), Some(3), "dist package {name}");
+        } else {
+            assert_eq!(level.and_then(toml::Value::as_str), Some("z"), "dist package {name}");
+        }
+    }
+    for name in [
+        "cosmic-text",
+        "danmaku-core",
+        "fast_image_resize",
+        "fdeflate",
+        "gpui",
+        "gpui_renderer_wgpu",
+        "harfrust",
+        "image",
+        "image-webp",
+        "media-core",
+        "miniz_oxide",
+        "png",
+        "read-fonts",
+        "regex-automata",
+        "skrifa",
+        "swash",
+        "taffy",
+        "tiny-skia",
+        "ui-kit",
+        "zeno",
+        "zune-jpeg",
+    ] {
         let level = overrides
             .get(name)
             .and_then(|package| package.get("opt-level"))
-            .and_then(toml::Value::as_str);
-        assert_eq!(level, Some("z"), "dist package {name}");
+            .and_then(toml::Value::as_integer);
+        assert_eq!(level, Some(3), "dist hot package {name}");
     }
     Ok(())
 }

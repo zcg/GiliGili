@@ -68,8 +68,9 @@ impl Catalog {
                     }
                     Entry::Occupied(entry) => {
                         let index = *entry.get();
-                        let canonical = &mut episodes[index.get()];
-                        if canonical.group.is_none() {
+                        if let Some(canonical) = episodes.get_mut(index.get())
+                            && canonical.group.is_none()
+                        {
                             canonical.group = episode.group;
                         }
                         index

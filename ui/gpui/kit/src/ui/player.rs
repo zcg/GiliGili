@@ -26,7 +26,7 @@ use gpui_kit::{
     base::motion::{Presence, PresenceSample, Transition},
     black, canvas,
     component::{
-        ActiveTheme, Icon, Selectable, Sizable, Size,
+        ActiveTheme, Disableable, Icon, Selectable, Sizable, Size,
         button::{Button, ButtonCustomVariant, ButtonVariants},
         kbd::Kbd,
     },
@@ -968,6 +968,89 @@ pub fn rate_label(rate: u16) -> String {
     format!("{}×", rate.trim_end_matches('0').trim_end_matches('.'))
 }
 
+pub fn audio_delay_panel<V: 'static>(
+    prefix: &'static str,
+    current_ms: i32,
+    palette: Palette,
+    on_set: fn(&mut V, i32, &mut Context<V>),
+    cx: &Context<V>,
+) -> Div {
+    use media_core::playback::{
+        AUDIO_DELAY_COARSE_STEP_MS, AUDIO_DELAY_MAX_MS, AUDIO_DELAY_MIN_MS, AUDIO_DELAY_STEP_MS,
+        format_audio_delay_ms, normalize_audio_delay_ms,
+    };
+
+    let current = normalize_audio_delay_ms(current_ms);
+    let adjusted = current != 0;
+    let step_button = |index: usize, label: &'static str, delta: i32| {
+        let next = normalize_audio_delay_ms(current.saturating_add(delta));
+        let tooltip = if delta < 0 {
+            format!("音频提前 {} ms", delta.unsigned_abs())
+        } else {
+            format!("音频延后 {delta} ms")
+        };
+        Button::new((prefix, index))
+            .ghost()
+            .small()
+            .flex_1()
+            .label(label)
+            .tooltip(tooltip.clone())
+            .accessibility_label(tooltip)
+            .debug_selector(move || format!("{prefix}-{label}"))
+            .disabled(next == current)
+            .on_click(cx.listener(move |view, _, _, cx| on_set(view, next, cx)))
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_2()
+                .text_sm()
+                .text_color(rgb(palette.ink))
+                .child("当前偏移")
+                .child(
+                    div()
+                        .font_features(super::tabular_numbers())
+                        .when(adjusted, |value| value.text_color(rgb(palette.accent)))
+                        .child(format_audio_delay_ms(current)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .p(px(2.))
+                .rounded_md()
+                .bg(rgb(palette.surface))
+                .child(step_button(0, "-100", -AUDIO_DELAY_COARSE_STEP_MS))
+                .child(step_button(1, "-25", -AUDIO_DELAY_STEP_MS))
+                .child(step_button(2, "+25", AUDIO_DELAY_STEP_MS))
+                .child(step_button(3, "+100", AUDIO_DELAY_COARSE_STEP_MS)),
+        )
+        .child(super::caption(palette).px_2().text_xs().child(format!(
+            "声音偏慢调负值 (−)，偏快调正值 (+)，范围 {AUDIO_DELAY_MIN_MS} ~ +{AUDIO_DELAY_MAX_MS} ms"
+        )))
+        .child(
+            div().pt_1().border_t_1().border_color(rgb(palette.border)).child(
+                menu_row(
+                    super::button((prefix, 4_usize), "恢复同步", false)
+                        .debug_selector(move || format!("{prefix}-reset"))
+                        .disabled(!adjusted)
+                        .on_click(cx.listener(move |view, _, _, cx| on_set(view, 0, cx))),
+                    "refresh",
+                )
+                .child(super::caption(palette).text_xs().child("0 ms")),
+            ),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1146,5 +1229,65 @@ mod tests {
         cx.dispatcher.advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
         assert_eq!(cx.update(|_, cx| stage.read(cx).hint.active_volume()), None);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn audio_delay_panel_steps_clamps_and_resets() {
+        use gpui_kit::{Modifiers, TestAppContext, TestDispatcher};
+
+        struct Host {
+            delay: i32,
+        }
+
+        impl Host {
+            fn set_delay(&mut self, ms: i32, cx: &mut Context<Self>) {
+                self.delay = ms;
+                cx.notify();
+            }
+        }
+
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(260.)).child(audio_delay_panel(
+                    "test-delay",
+                    self.delay,
+                    Palette::DARK,
+                    Self::set_delay,
+                    cx,
+                ))
+            }
+        }
+
+        let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+        app.update(gpui_kit::init);
+        let (host, cx) = app.add_window_view(|_, _| Host { delay: 0 });
+        cx.run_until_parked();
+
+        for (selector, expected) in [
+            ("test-delay--100", -100),
+            ("test-delay--25", -125),
+            ("test-delay-+25", -100),
+            ("test-delay-+100", 0),
+            ("test-delay-+100", 100),
+            ("test-delay-reset", 0),
+        ] {
+            let center = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_click(center, Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(cx.update(|_, cx| host.read(cx).delay), expected, "{selector}");
+        }
+
+        cx.update(|_, cx| {
+            host.update(cx, |host, cx| host.set_delay(media_core::playback::AUDIO_DELAY_MAX_MS, cx));
+        });
+        cx.run_until_parked();
+        let plus = cx.debug_bounds("test-delay-+100").unwrap().center();
+        cx.simulate_click(plus, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| host.read(cx).delay),
+            media_core::playback::AUDIO_DELAY_MAX_MS
+        );
     }
 }

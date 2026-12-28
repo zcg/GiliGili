@@ -264,6 +264,7 @@ pub struct MediaPrefs {
     pub vod_buffer: Buffer,
     pub live_buffer: Buffer,
     pub volume: Volume,
+    pub audio_delay_ms: i32,
     pub audio_end: EndBehavior,
     pub playlist_covers: bool,
     pub system_media: SystemMedia,
@@ -407,6 +408,7 @@ impl CdnChoice {
 
 pub enum MediaChange {
     Volume(u16),
+    AudioDelay(i32),
     AnimeRepair(AnimeScope, bool),
     PreferredCdn(CdnKind, Option<String>),
     LiveDisplay(LiveDisplay),
@@ -421,6 +423,9 @@ impl MediaChange {
     pub fn apply(&self, prefs: &mut MediaPrefs) {
         match self {
             Self::Volume(level) => prefs.volume.level = (*level).min(prefs.volume.limit),
+            Self::AudioDelay(ms) => {
+                prefs.audio_delay_ms = media_core::playback::normalize_audio_delay_ms(*ms);
+            }
             Self::AnimeRepair(scope, true) => {
                 prefs.anime_repair.insert(*scope);
             }
@@ -456,6 +461,7 @@ impl Default for MediaPrefs {
             vod_buffer: Buffer::VOD,
             live_buffer: Buffer::LIVE,
             volume: Volume::default(),
+            audio_delay_ms: 0,
             audio_end: EndBehavior::Advance,
             playlist_covers: true,
             system_media: SystemMedia::default(),
@@ -513,7 +519,7 @@ impl MediaPrefs {
             },
             buffer: if live { self.live_buffer } else { self.vod_buffer },
             volume: self.volume,
-            audio_delay_ms: 0,
+            audio_delay_ms: media_core::playback::clamp_audio_delay_ms(self.audio_delay_ms),
         }
     }
 
@@ -523,6 +529,7 @@ impl MediaPrefs {
         self.live_buffer.normalize();
         self.live_display.normalize();
         self.volume.normalize();
+        self.audio_delay_ms = media_core::playback::normalize_audio_delay_ms(self.audio_delay_ms);
         self.screenshot.normalize();
     }
 }
@@ -998,5 +1005,32 @@ mod tests {
             prefs.interpolation
         );
         assert!(!restored.output(true, SuperResolution::Off).interpolation.enabled);
+    }
+
+    #[test]
+    fn audio_delay_normalizes_persists_and_applies_to_vod_and_live_outputs() {
+        use media_core::playback::{AUDIO_DELAY_MAX_MS, AUDIO_DELAY_MIN_MS, SuperResolution};
+
+        let mut prefs: MediaPrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(prefs.audio_delay_ms, 0);
+        assert_eq!(prefs.output(false, SuperResolution::Off).audio_delay_ms, 0);
+        assert_eq!(prefs.output(true, SuperResolution::Off).audio_delay_ms, 0);
+
+        MediaChange::AudioDelay(-163).apply(&mut prefs);
+        assert_eq!(prefs.audio_delay_ms, -175);
+        assert_eq!(prefs.output(false, SuperResolution::Off).audio_delay_ms, -175);
+        assert_eq!(prefs.output(true, SuperResolution::Off).audio_delay_ms, -175);
+
+        let saved = serde_json::to_string(&prefs).unwrap();
+        let mut restored: MediaPrefs = serde_json::from_str(&saved).unwrap();
+        restored.normalize();
+        assert_eq!(restored.audio_delay_ms, -175);
+
+        let mut out_of_range: MediaPrefs = serde_json::from_str(r#"{"audio_delay_ms": 9999}"#).unwrap();
+        out_of_range.normalize();
+        assert_eq!(out_of_range.audio_delay_ms, AUDIO_DELAY_MAX_MS);
+
+        MediaChange::AudioDelay(-9999).apply(&mut out_of_range);
+        assert_eq!(out_of_range.audio_delay_ms, AUDIO_DELAY_MIN_MS);
     }
 }

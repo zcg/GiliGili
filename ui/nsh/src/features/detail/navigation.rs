@@ -17,6 +17,7 @@ pub(super) struct Bookmark {
     pub queue: Option<Queue>,
     pub tab: Tab,
     pub sidebar: Option<SplitSidebar>,
+    pub theater_sidebar: Option<ui_model::player_sidebar::PlayerSidebar>,
     pub before_notes: Tab,
     pub focus: Focus,
     pub drawer: Option<player::DrawerBookmark>,
@@ -143,6 +144,7 @@ pub(crate) struct Navigation {
     path: Stored<ReturnPath>,
     pub(super) plain_collection: Signal<bool>,
     pub(super) playlist: player::Playlist,
+    theater_continuation: Stored<Option<ui_model::player_sidebar::PlayerSidebar>>,
 }
 
 impl Navigation {
@@ -155,7 +157,21 @@ impl Navigation {
             path: stored(ReturnPath::default()),
             plain_collection: signal(false),
             playlist: player::Playlist::new(),
+            theater_continuation: stored(None),
         }
+    }
+
+    pub(super) fn set_theater_continuation(
+        self,
+        sidebar: Option<ui_model::player_sidebar::PlayerSidebar>,
+    ) {
+        self.theater_continuation.replace(sidebar);
+    }
+
+    pub(super) fn take_theater_continuation(
+        self,
+    ) -> Option<ui_model::player_sidebar::PlayerSidebar> {
+        self.theater_continuation.replace(None)
     }
 
     pub fn is_open(self) -> bool {
@@ -171,23 +187,51 @@ impl Navigation {
     }
 
     fn set_route(self, next: DetailRoute) {
+        self.set_route_with_preview(next, None);
+    }
+
+    fn set_route_with_preview(self, next: DetailRoute, preview: Option<strip::AudioPreview>) {
+        let start_audio = matches!(
+            &next,
+            DetailRoute::Open {
+                launch: LaunchMode::Fresh {
+                    start_audio: true,
+                    ..
+                },
+                ..
+            }
+        );
+        let transfer = matches!(
+            &next,
+            DetailRoute::Open {
+                launch: LaunchMode::Transfer(_),
+                ..
+            }
+        );
         if let Some(strip) = self.audio.get_untracked() {
             self.audio_queue_open.set(false);
             self.departure.replace(None);
-            if matches!(
-                &next,
-                DetailRoute::Open {
-                    launch: LaunchMode::Transfer(_),
-                    ..
-                }
-            ) {
-                self.audio.set(Some(strip::Strip::Loading));
+            if transfer {
+                self.audio.set(Some(strip::Strip::Loading {
+                    switching: true,
+                    preview: None,
+                }));
             } else {
                 if let Some(d) = strip.details() {
                     d.player.leave();
                 }
-                self.audio.set(None);
+                self.audio.set(start_audio.then_some(strip::Strip::Loading {
+                    switching: false,
+                    preview,
+                }));
             }
+        } else if start_audio {
+            self.audio_queue_open.set(false);
+            self.departure.replace(None);
+            self.audio.set(Some(strip::Strip::Loading {
+                switching: false,
+                preview,
+            }));
         }
         if self
             .route
@@ -279,12 +323,13 @@ impl Navigation {
         );
     }
 
-    pub fn listen(self, target: Target) {
-        self.begin(
+    pub fn listen(self, target: Target, preview: Option<strip::AudioPreview>) {
+        self.begin_with_preview(
             target,
             LaunchMode::fresh(true, None, false),
             ReturnPath::default(),
             None,
+            preview,
         );
     }
 
@@ -295,13 +340,28 @@ impl Navigation {
     }
 
     fn begin(self, target: Target, launch: LaunchMode, path: ReturnPath, queue: Option<Queue>) {
+        self.begin_with_preview(target, launch, path, queue, None);
+    }
+
+    fn begin_with_preview(
+        self,
+        target: Target,
+        launch: LaunchMode,
+        path: ReturnPath,
+        queue: Option<Queue>,
+        preview: Option<strip::AudioPreview>,
+    ) {
         self.playlist.queue.replace(None);
+        self.theater_continuation.replace(None);
         self.path.replace(path);
-        self.set_route(DetailRoute::Open {
-            target,
-            launch,
-            queue: Rc::new(RefCell::new(queue)),
-        });
+        self.set_route_with_preview(
+            DetailRoute::Open {
+                target,
+                launch,
+                queue: Rc::new(RefCell::new(queue)),
+            },
+            preview,
+        );
     }
 
     pub fn read(self, document: Arc<mobile_client::article::Document>) {
@@ -316,13 +376,21 @@ impl Navigation {
 
     pub fn start_queue(self, queue: Queue) {
         let start_audio = queue.start_audio();
+        let preview = start_audio.then(|| {
+            let current = queue.list().current();
+            strip::AudioPreview {
+                title: current.title().to_owned(),
+                cover: current.cover_url(160),
+            }
+        });
         let watch_later = queue.watch_later;
         let target = queue.target();
-        self.begin(
+        self.begin_with_preview(
             target,
             LaunchMode::fresh(start_audio, None, watch_later),
             ReturnPath::default(),
             Some(queue),
+            preview,
         );
     }
 
@@ -427,6 +495,10 @@ impl Details {
             queue: self.nav.playlist.queue.replace(None),
             tab: self.tab.get_untracked(),
             sidebar: untracked(|| self.split_available().then(|| self.split.layout())),
+            theater_sidebar: self
+                .player
+                .is_theater_untracked()
+                .then(|| self.theater.snapshot()),
             before_notes: self.before_notes.get(),
             focus: if drawer.is_some() {
                 self.focus.get_untracked()
@@ -465,6 +537,8 @@ impl Details {
 
     pub(super) fn play_collection(self, queue: Queue) {
         if let Some(previous) = self.bookmark(Focus::Row(0)) {
+            self.nav
+                .set_theater_continuation(previous.theater_sidebar.clone());
             let target = queue.target();
             let transfer = player::Transfer::manual(
                 previous.player.clone(),
@@ -486,6 +560,8 @@ impl Details {
             Focus::Row(index)
         };
         if let Some(previous) = self.bookmark(focus) {
+            self.nav
+                .set_theater_continuation(previous.theater_sidebar.clone());
             self.nav
                 .path
                 .with(|path| path.push(Previous::Video(Box::new(previous))));

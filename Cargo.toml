@@ -13,6 +13,8 @@ publish = false
 [workspace.lints.clippy]
 expect_used = "deny"
 panic = "deny"
+todo = "deny"
+unimplemented = "deny"
 unwrap_used = "deny"
 
 [workspace.dependencies]
@@ -229,7 +231,7 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.dist.package.ui-kit]
-opt-level = "z"
+opt-level = 3
 
 [profile.dist.package.ui-library]
 opt-level = "z"
@@ -248,3 +250,63 @@ opt-level = "z"
 
 [profile.dist.package.ui-settings]
 opt-level = "z"
+
+[profile.dist.package.cosmic-text]
+opt-level = 3
+
+[profile.dist.package.danmaku-core]
+opt-level = 3
+
+[profile.dist.package.fast_image_resize]
+opt-level = 3
+
+[profile.dist.package.fdeflate]
+opt-level = 3
+
+[profile.dist.package.gpui]
+opt-level = 3
+
+[profile.dist.package.gpui_renderer_wgpu]
+opt-level = 3
+
+[profile.dist.package.harfrust]
+opt-level = 3
+
+[profile.dist.package.image]
+opt-level = 3
+
+[profile.dist.package.image-webp]
+opt-level = 3
+
+[profile.dist.package.media-core]
+opt-level = 3
+
+[profile.dist.package.miniz_oxide]
+opt-level = 3
+
+[profile.dist.package.png]
+opt-level = 3
+
+[profile.dist.package.read-fonts]
+opt-level = 3
+
+[profile.dist.package.regex-automata]
+opt-level = 3
+
+[profile.dist.package.skrifa]
+opt-level = 3
+
+[profile.dist.package.swash]
+opt-level = 3
+
+[profile.dist.package.taffy]
+opt-level = 3
+
+[profile.dist.package.tiny-skia]
+opt-level = 3
+
+[profile.dist.package.zeno]
+opt-level = 3
+
+[profile.dist.package.zune-jpeg]
+opt-level = 3

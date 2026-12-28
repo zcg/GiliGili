@@ -1,6 +1,5 @@
 use crate::{
-    controls::selection,
-    focus::{focus_chrome, shows_focus},
+    controls::{Control, selection},
     icons::{BACK, CHEVRON_RIGHT, CLOSE, DONE, icon},
     tokens::{self, ControlContext, ControlLayout},
 };
@@ -78,6 +77,10 @@ pub fn modal_backdrop(
     color: impl IntoReactive<AdaptiveColor>,
     on_dismiss: impl Fn() + 'static,
 ) -> View {
+    modal_backdrop_inner(color.into_reactive(), on_dismiss.into_listener())
+}
+
+fn modal_backdrop_inner(color: Reactive<AdaptiveColor>, on_dismiss: Listener<PressEvent>) -> View {
     view()
         .absolute()
         .inset_0()
@@ -94,6 +97,25 @@ pub fn sheet(
     on_dismiss: impl Fn() + Copy + 'static,
     body: impl IntoElement + 'static,
 ) -> View {
+    sheet_inner(
+        ctx,
+        config,
+        layout,
+        panel,
+        std::rc::Rc::new(on_dismiss),
+        body.into_element(),
+    )
+}
+
+fn sheet_inner(
+    ctx: Memo<impl ControlContext>,
+    config: SheetConfig,
+    layout: Memo<SheetLayout>,
+    panel: View,
+    on_dismiss: std::rc::Rc<dyn Fn()>,
+    body: AnyElement,
+) -> View {
+    let dismiss = on_dismiss.clone();
     let translucent = config.translucent;
     let show_back = config.show_back;
     let hide_header = config.hide_header;
@@ -145,7 +167,10 @@ pub fn sheet(
                     .label(dismiss_label)
                     .hover(|s| s.bg(tokens::HOVER))
                     .active(|s| s.opacity(0.75))
-                    .on_press(on_dismiss)
+                    .on_press({
+                        let dismiss = dismiss.clone();
+                        move || dismiss()
+                    })
                     .child(dynamic(move || {
                         let size = ctx.get().controls().scale.icon;
                         icon(glyph, size, || tokens::INK.rgba())
@@ -207,7 +232,7 @@ pub fn sheet(
         .children((!hide_header).then_some(header))
         .child(view().flex_1().min_h_0().child(body));
 
-    sheet_backdrop(config.test_id, layout, on_dismiss, panel)
+    sheet_backdrop(config.test_id, layout, move || on_dismiss(), panel)
 }
 
 pub fn sheet_surface(panel: View, layout: Memo<SheetLayout>, drawer_radius: f32) -> View {
@@ -345,20 +370,44 @@ pub fn styled_row(
     compact: bool,
     numeric: bool,
 ) -> View {
-    let detail = detail.into_reactive();
+    let state = Control::new(ctx, focused, selected, enabled);
+    styled_row_inner(
+        &state,
+        leading_icon,
+        title.into_reactive(),
+        detail.into_reactive(),
+        has_submenu,
+        state.press(on_press),
+        compact,
+        numeric,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn styled_row_inner(
+    state: &Control,
+    leading_icon: Option<&'static str>,
+    title: Reactive<SharedString>,
+    detail: Reactive<SharedString>,
+    has_submenu: bool,
+    press: Listener<PressEvent>,
+    compact: bool,
+    numeric: bool,
+) -> View {
     let detail_a11y = detail.clone();
     let has_detail = detail.clone();
-    let title = title.into_reactive();
     let label_a11y = title.clone();
+    let meta = state.bind(|s| px(s.style().typography.meta));
+    let check = state.bind(|s| icon(DONE, s.style().scale.icon * 0.85, || tokens::ACCENT.rgba()));
     let base = view()
         .w_full()
         .flex_row()
         .items_center()
         .gap(px(tokens::space::MD))
-        .min_h(move || px(ctx.get().controls().sheet_row_height))
+        .min_h(state.bind(|s| px(s.style().sheet_row_height)))
         .px(px(tokens::space::MD))
-        .disabled(move || !enabled())
-        .opacity(move || if enabled() { 1. } else { 0.45_f32 })
+        .disabled(state.bind(|s| !s.enabled()))
+        .opacity(state.bind(|s| if s.enabled() { 1. } else { 0.45_f32 }))
         .role(AccessibilityRole::Button)
         .label(move || {
             let summary = detail_a11y.get();
@@ -368,52 +417,35 @@ pub fn styled_row(
                 SharedString::from(format!("{} {}", label_a11y.get(), summary))
             }
         })
-        .accessibility_state(move || AccessibilityState {
-            disabled: !enabled(),
-            ..selection(shows_focus(ctx.get(), focused()) || selected())
-        })
-        .on_press(move || {
-            if enabled() {
-                on_press();
-            }
-        })
-        .children(leading_icon.map(|source| {
-            dynamic(move || {
-                let icon_size = ctx.get().controls().scale.icon * 0.85;
-                icon(source, icon_size, move || {
-                    let is_focused = shows_focus(ctx.get(), focused());
-                    (if is_focused || selected() {
-                        tokens::ACCENT
-                    } else {
-                        tokens::MUTED
-                    })
-                    .rgba()
-                })
-            })
+        .accessibility_state(state.bind(|s| AccessibilityState {
+            disabled: !s.enabled(),
+            ..selection(s.ring() || s.active())
         }))
+        .on_press(press)
+        .children(leading_icon.map(|source| state.leading_icon(source)))
         .child(
             text(title)
                 .when(numeric, |t| t.font_family("monospace"))
                 .flex_1()
                 .min_w_0()
-                .text_size(move || {
+                .text_size(state.bind(move |s| {
                     px(if compact {
                         13.5
                     } else {
-                        ctx.get().controls().typography.body
+                        s.style().typography.body
                     })
-                })
-                .text_color(move || {
-                    let is_focused = shows_focus(ctx.get(), focused());
+                }))
+                .text_color(state.bind(|s| {
+                    let is_focused = s.ring();
                     (if is_focused {
                         tokens::INK
-                    } else if selected() {
+                    } else if s.active() {
                         tokens::ACCENT
                     } else {
                         tokens::INK
                     })
                     .rgba()
-                })
+                }))
                 .number_of_lines(1),
         )
         .child(when(
@@ -424,27 +456,22 @@ pub fn styled_row(
                     .min_w_0()
                     .max_w(relative(0.5))
                     .flex_shrink(1.)
-                    .text_size(move || px(ctx.get().controls().typography.meta))
+                    .text_size(meta.clone())
                     .text_color(tokens::MUTED)
                     .number_of_lines(1)
             },
         ))
-        .child(when(selected, move || {
-            dynamic(move || {
-                let size = ctx.get().controls().scale.icon * 0.85;
-                icon(DONE, size, || tokens::ACCENT.rgba())
-            })
+        .child(when(state.bind(|s| s.active()), move || {
+            dynamic(check.clone())
         }))
         .children(has_submenu.then(|| {
-            dynamic(move || {
-                let size = ctx.get().controls().scale.icon * 0.78;
-                icon(CHEVRON_RIGHT, size, || tokens::MUTED.rgba())
-            })
+            dynamic(state.bind(|s| {
+                icon(CHEVRON_RIGHT, s.style().scale.icon * 0.78, || {
+                    tokens::MUTED.rgba()
+                })
+            }))
         }));
-
-    focus_chrome(base, ctx, focused, selected, move || {
-        ctx.get().controls().radii.small
-    })
+    state.chrome(base, state.bind(|s| s.style().radii.small).into_reactive())
 }
 
 /// Focus-trapped vertical key handler for sheets and drawers.

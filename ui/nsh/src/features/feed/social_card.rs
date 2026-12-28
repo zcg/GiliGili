@@ -15,6 +15,7 @@ mod tests;
 enum Action {
     Read,
     Open(Target),
+    Topic(app_core::dynamics::Topic),
     Pictures(std::rc::Rc<Vec<Picture>>, usize),
     Like,
     Repost,
@@ -25,172 +26,215 @@ enum Action {
 }
 
 impl Browser {
-    pub(super) fn social_card(self, at: Position) -> View {
-        let ctx = self.shell.ui_ctx;
-        let focused = move || self.focused(Focus::Card(at.index()));
-        let card = view().w_full().flex_col().child(dynamic(move || {
+    pub(super) fn social_row(self, at: Position) -> View {
+        view().w_full().flex_col().child(dynamic(move || {
             self.revision.get();
-            let index = at.index();
+            let row = at.index();
             let geometry = self.geometry.get();
-            let card = self.rows.with(|rows| rows.items.get(index).cloned())?;
-            let card_post = stored(card.post.clone());
-            let activate = move |action| {
-                self.shell.note_touch_input();
-                self.focus.set(Focus::Card(index));
-                match action {
-                    Action::Read => self.show(index),
-                    Action::Open(target) => self.open(target),
-                    Action::Pictures(pictures, start) => {
-                        self.gallery.show(pictures.as_ref().clone(), start)
-                    }
-                    Action::Like => {
-                        card_post.with(|p| {
-                            if let Some(p) = p
-                                && let Some(id) = p.source.dynamic_id()
-                            {
-                                self.social.like_post(self, id, !p.stats.liked);
-                            }
-                        });
-                    }
-                    Action::Repost => {
-                        if !self.shell.secure_storage {
-                            self.notify("登录主账号后可转发动态");
-                        } else {
-                            card_post.with(|p| {
-                                if let Some(p) = p
-                                    && let Some(id) = p.source.dynamic_id()
-                                {
-                                    let author = p
-                                        .author
-                                        .as_ref()
-                                        .map(|a| a.name.clone())
-                                        .unwrap_or_default();
-                                    let snippet = if !p.title.is_empty() {
-                                        p.title.clone()
-                                    } else {
-                                        p.text.clone()
-                                    };
-                                    self.social.open_modal(
-                                        self,
-                                        social::modals::DynamicModal::Repost {
-                                            id,
-                                            author,
-                                            snippet,
-                                        },
-                                    );
-                                }
-                            });
+            let columns = geometry.columns.max(1);
+            if columns == 1 {
+                let card = self.social_card_item(row, geometry, false)?;
+                return Some(view().w_full().flex_col().child(card).child(divider()));
+            }
+            let total = self.count.get();
+            let start = row * columns;
+            if start >= total {
+                return None;
+            }
+            Some(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_stretch()
+                    .gap(px(geometry.spacing))
+                    .children((0..columns).map(|col| {
+                        self.social_card_item(start + col, geometry, true)
+                            .unwrap_or_else(|| view().flex_1().min_w_0())
+                    })),
+            )
+        }))
+    }
+
+    fn social_card_item(self, index: usize, geometry: Geometry, grid: bool) -> Option<View> {
+        let ctx = self.shell.ui_ctx;
+        let focused = move || self.focused(Focus::Card(index));
+        let card = self.rows.with(|rows| rows.items.get(index).cloned())?;
+        let card_post = stored(card.post.clone());
+        let activate = move |action| {
+            self.shell.note_touch_input();
+            self.focus.set(Focus::Card(index));
+            match action {
+                Action::Read => self.show(index),
+                Action::Open(target) => self.open(target),
+                Action::Topic(topic) => {
+                    self.go(Browse::Social(
+                        mobile_client::social::Link::Topic(topic.id).query(topic.name),
+                    ));
+                }
+                Action::Pictures(pictures, start) => {
+                    self.gallery.show(pictures.as_ref().clone(), start)
+                }
+                Action::Like => {
+                    card_post.with(|p| {
+                        if let Some(p) = p
+                            && let Some(id) = p.source.dynamic_id()
+                        {
+                            self.social.like_post(self, id, !p.stats.liked);
                         }
-                    }
-                    Action::Menu => self.sheet.set(Some(Sheet::Post(index))),
-                    Action::Vote(vote_id, title) => {
+                    });
+                }
+                Action::Repost => {
+                    if !self.shell.secure_storage {
+                        self.notify("登录主账号后可转发动态");
+                    } else {
                         card_post.with(|p| {
                             if let Some(p) = p
                                 && let Some(id) = p.source.dynamic_id()
                             {
+                                let author = p
+                                    .author
+                                    .as_ref()
+                                    .map(|a| a.name.clone())
+                                    .unwrap_or_default();
+                                let snippet = if !p.title.is_empty() {
+                                    p.title.clone()
+                                } else {
+                                    p.text.clone()
+                                };
                                 self.social.open_modal(
                                     self,
-                                    social::modals::DynamicModal::Vote {
-                                        post: id,
-                                        vote: vote_id,
-                                        title,
+                                    social::modals::DynamicModal::Repost {
+                                        id,
+                                        author,
+                                        snippet,
                                     },
                                 );
                             }
                         });
                     }
-                    Action::Reservation(reservation) => {
-                        card_post.with(|p| {
-                            if let Some(p) = p
-                                && let Some(id) = p.source.dynamic_id()
-                            {
-                                self.social.toggle_reservation(self, id, *reservation);
-                            }
+                }
+                Action::Menu => self.sheet.set(Some(Sheet::Post(index))),
+                Action::Vote(vote_id, title) => {
+                    card_post.with(|p| {
+                        if let Some(p) = p
+                            && let Some(id) = p.source.dynamic_id()
+                        {
+                            self.social.open_modal(
+                                self,
+                                social::modals::DynamicModal::Vote {
+                                    post: id,
+                                    vote: vote_id,
+                                    title,
+                                },
+                            );
+                        }
+                    });
+                }
+                Action::Reservation(reservation) => {
+                    card_post.with(|p| {
+                        if let Some(p) = p
+                            && let Some(id) = p.source.dynamic_id()
+                        {
+                            self.social.toggle_reservation(self, id, *reservation);
+                        }
+                    });
+                }
+                Action::OpenUrl(url) => {
+                    if let Some(target) =
+                        app_core::links::LinkTarget::parse(&url).and_then(Target::from_link)
+                    {
+                        self.open(target);
+                    } else {
+                        spawn(async move {
+                            let _ = open_url(url).await;
                         });
                     }
-                    Action::OpenUrl(url) => {
-                        if let Some(target) =
-                            app_core::links::LinkTarget::parse(&url).and_then(Target::from_link)
-                        {
-                            self.open(target);
-                        } else {
-                            spawn(async move {
-                                let _ = open_url(url).await;
-                            });
-                        }
-                    }
                 }
-            };
-            Some(untracked(|| {
-                let base = view()
-                    .w_full()
-                    .flex_col()
-                    .px(px(tokens::space::LG))
-                    .py(px(15.))
-                    .gap(px(tokens::space::SM))
-                    .test_id(&format!("social-card-{index}"))
-                    .accessibility_state(move || selection(shows_focus(ctx.get(), focused())))
-                    .role(AccessibilityRole::Button)
-                    .label(card.title.clone())
-                    .on_press(move || activate(Action::Read));
-                if let Some(post) = &card.post {
-                    match ctx.get_untracked().is_tv() {
-                        false => {
-                            let busy = post
-                                .source
-                                .dynamic_id()
-                                .is_some_and(|id| self.social.is_card_busy(id));
-                            crate::kit::controls::with_card_menu(base, move || {
-                                activate(Action::Menu)
-                            })
-                            .child(post_view(
-                                ctx,
-                                &index.to_string(),
-                                post,
-                                activate,
-                                move |id, video| self.social.later_button(self, index, id, video),
-                            ))
-                            .child(inline_attachments(
-                                &index.to_string(),
-                                post,
-                                busy,
-                                activate,
-                            ))
-                        }
-                        true => {
-                            let grid = geometry.columns > 1;
+            }
+        };
+        let inner = untracked(|| {
+            let base = view()
+                .w_full()
+                .when(grid, |v| v.flex_1())
+                .flex_col()
+                .px(px(tokens::space::LG))
+                .py(px(15.))
+                .gap(px(tokens::space::SM))
+                .test_id(&format!("social-card-{index}"))
+                .accessibility_state(move || selection(shows_focus(ctx.get(), focused())))
+                .role(AccessibilityRole::Button)
+                .label(card.title.clone())
+                .on_press(move || activate(Action::Read));
+            if let Some(post) = &card.post {
+                match ctx.get_untracked().is_tv() {
+                    false => {
+                        let busy = post
+                            .source
+                            .dynamic_id()
+                            .is_some_and(|id| self.social.is_card_busy(id));
+                        crate::kit::controls::with_card_menu(
                             base.when(grid, |v| {
                                 v.border_1()
-                                    .border_color(tokens::BORDER)
+                                    .border_color(tokens::hairline_strong)
                                     .bg(tokens::SURFACE)
-                                    .rounded(px(tokens::radius::SM))
-                            })
-                            .child(large_post(
-                                &index.to_string(),
-                                post,
-                                ctx,
-                                geometry.width,
-                                activate,
-                            ))
-                        }
+                                    .rounded(px(tokens::radius::MD))
+                                    .px(px(14.))
+                                    .py(px(12.))
+                            }),
+                            move || activate(Action::Menu),
+                        )
+                        .child(post_view(
+                            ctx,
+                            &index.to_string(),
+                            post,
+                            geometry.width,
+                            grid,
+                            busy,
+                            activate,
+                            move |id, video| {
+                                self.later
+                                    .button(self, index, video)
+                                    .map(|button| button.test_id(&format!("social-later-{id}")))
+                            },
+                        ))
                     }
-                } else {
-                    base.when(matches!(card.target, Target::Online(_)), |v| {
-                        v.on_long_press(move || {
-                            self.shell.note_touch_input();
-                            self.options(index);
+                    true => base
+                        .when(grid, |v| {
+                            v.border_1()
+                                .border_color(tokens::BORDER)
+                                .bg(tokens::SURFACE)
+                                .rounded(px(tokens::radius::SM))
                         })
-                    })
-                    .child(label(card.owner.clone(), 13., tokens::MUTED))
-                    .child(body(&card.title, 6))
+                        .child(large_post(
+                            &index.to_string(),
+                            post,
+                            ctx,
+                            geometry.width,
+                            activate,
+                        )),
                 }
-            }))
-        }));
-        view()
-            .w_full()
+            } else {
+                base.when(matches!(card.target, Target::Online(_)), |v| {
+                    v.on_long_press(move || {
+                        self.shell.note_touch_input();
+                        self.options(index);
+                    })
+                })
+                .child(label(card.owner.clone(), 13., tokens::MUTED))
+                .child(body(&card.title, 6))
+            }
+        });
+        let radius = if grid {
+            tokens::radius::MD
+        } else {
+            tokens::radius::SM
+        };
+        let wrapped = view()
+            .when(grid, |v| v.flex_1().min_w_0())
+            .when(!grid, |v| v.w_full())
             .flex_col()
-            .child(focus_ring_only(card, ctx, focused, tokens::radius::SM))
-            .child(when(move || self.geometry.get().columns == 1, divider))
+            .child(inner);
+        Some(focus_ring_only(wrapped, ctx, focused, radius))
     }
 }
 
@@ -202,21 +246,29 @@ fn body(value: &str, lines: u32) -> Text {
         .number_of_lines(lines)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn post_view(
     ctx: Memo<UiContext>,
     id: &str,
     post: &PostPreview,
+    column_width: f32,
+    grid: bool,
+    busy: bool,
     activate: impl Fn(Action) + Copy + 'static,
     later: impl Fn(&str, &app_core::links::VideoId) -> Option<View> + Copy,
 ) -> View {
     let c = ctx.get_untracked();
-    let width = c.content_width().min(748.) - 36.;
-    let show_more = c.card_shows_overflow_button();
-    model(post, show_more).render_with_overlay(
+    let desktop = c.is_tablet();
+    let width = (column_width - if grid { 34. } else { 32. }).max(1.);
+    let show_more = desktop || c.card_shows_overflow_button();
+    let extras = inline_attachments(id, post, busy, desktop, activate);
+    model(post, desktop, show_more).render_with_extras(
         id,
         d::Layout {
             width,
-            horizontal: c.is_tablet() && width >= 524.,
+            horizontal: desktop && grid && width >= 440.,
+            desktop,
+            grid,
             ..Default::default()
         },
         activate,
@@ -225,6 +277,7 @@ fn post_view(
             _ => None,
         },
         (!show_more).then_some(move || activate(Action::Menu)),
+        extras,
     )
 }
 
@@ -236,11 +289,13 @@ fn large_post(
     activate: impl Fn(Action) + Copy + 'static,
 ) -> View {
     let scale = TypeScale::for_distance(ctx.get_untracked().distance);
-    model(post, true).render(
+    model(post, false, true).render(
         id,
         d::Layout {
             width,
             horizontal: true,
+            desktop: false,
+            grid: false,
             font: scale.body,
         },
         activate,
@@ -249,9 +304,8 @@ fn large_post(
 
 use ui_nsh_widgets::{dynamics as d, rich_text::Run};
 
-fn model(post: &PostPreview, show_more: bool) -> d::Card<Action> {
+fn model(post: &PostPreview, desktop: bool, show_more: bool) -> d::Card<Action> {
     let byline = [
-        post.pinned.then_some("置顶"),
         Some(post.published.as_str()),
         post.action.as_deref(),
         post.commercial.then_some("推广"),
@@ -260,7 +314,14 @@ fn model(post: &PostPreview, show_more: bool) -> d::Card<Action> {
     .flatten()
     .filter(|v| !v.trim().is_empty())
     .collect::<Vec<_>>()
-    .join("  ·  ");
+    .join(" · ");
+    let mut badges = Vec::new();
+    if post.pinned {
+        badges.push(("置顶".into(), true));
+    }
+    if post.private {
+        badges.push(("仅自己可见".into(), false));
+    }
     let author = post.author.as_ref().map(|p| {
         (
             if p.name.trim().is_empty() {
@@ -272,8 +333,17 @@ fn model(post: &PostPreview, show_more: bool) -> d::Card<Action> {
             Action::Open(Target::Creator(p.id.into())),
         )
     });
+    let topic = post
+        .topic
+        .as_ref()
+        .filter(|t| !t.name.trim().is_empty())
+        .map(|t| (t.name.clone(), Action::Topic(t.clone())));
     let mut card = d::Card {
         byline,
+        badges,
+        topic,
+        more: show_more.then_some(Action::Menu),
+        detail: desktop.then_some(Action::Read),
         author,
         title: String::new(),
         runs: vec![],
@@ -307,6 +377,14 @@ fn model(post: &PostPreview, show_more: bool) -> d::Card<Action> {
             s => s,
         };
         summary = article && !text.is_empty() && text != caption && text != title;
+        let views = m
+            .views
+            .as_deref()
+            .and_then(|s| strip_metric_unit(s, "播放"));
+        let danmaku = m
+            .danmaku
+            .as_deref()
+            .and_then(|s| strip_metric_unit(s, "弹幕"));
         card.media.push(d::Media {
             kind,
             title: if caption.is_empty() {
@@ -327,7 +405,9 @@ fn model(post: &PostPreview, show_more: bool) -> d::Card<Action> {
             } else {
                 m.duration.map(|d| clock(d.as_secs()))
             },
-            meta: media_meta(m),
+            meta: media_meta(m, desktop),
+            views,
+            danmaku,
             summary: if summary { text.into() } else { String::new() },
             action: m.target.clone().map(Action::Open),
         });
@@ -363,36 +443,31 @@ fn model(post: &PostPreview, show_more: bool) -> d::Card<Action> {
         };
     }
     let photos = std::rc::Rc::new(post.pictures.clone());
+    let single_photo = post.pictures.len() == 1;
     card.pictures = post
         .pictures
         .iter()
         .enumerate()
         .map(|(i, p)| d::Photo {
-            url: mobile_client::rich::thumbnail(
-                &p.url,
-                if post.pictures.len() == 1 { 960 } else { 320 },
-            )
-            .unwrap_or_else(|| p.url.clone()),
+            url: photo_url(p, single_photo),
             size: p.size,
             action: Action::Pictures(photos.clone(), i),
         })
         .collect();
     card.original = post.original.as_ref().map(|p| {
-        let mut original = model(p, false);
+        let mut original = model(p, desktop, false);
         original.open = Some(Action::Open(Target::Reading(p.source)));
+        original.more = None;
+        original.detail = None;
         original.actions.clear();
         Box::new(original)
     });
     let stats = post.stats;
     card.actions = vec![
-        d::Tool::new(number(stats.forwards), Action::Repost).icon(REPEAT, false),
-        d::Tool::new(number(stats.comments), Action::Read).icon(CHAT, false),
         d::Tool::new(number(stats.likes), Action::Like).icon(THUMB, stats.liked),
+        d::Tool::new(number(stats.forwards), Action::Repost).icon(REPOST, false),
+        d::Tool::new(number(stats.comments), Action::Read).icon(COMMENT, false),
     ];
-    if show_more {
-        card.actions
-            .push(d::Tool::new("更多", Action::Menu).icon(MORE_HORIZ, false));
-    }
     card
 }
 
@@ -400,6 +475,7 @@ fn inline_attachments(
     id: &str,
     post: &PostPreview,
     busy: bool,
+    desktop: bool,
     activate: impl Fn(Action) + Copy + 'static,
 ) -> Option<View> {
     let vote = post
@@ -419,7 +495,7 @@ fn inline_attachments(
             .gap(px(8.))
             .child(vote.map(|(vote_id, title)| {
                 let open_title = title.clone();
-                social::modals::vote_card(id, title.as_deref(), move || {
+                social::modals::vote_card(id, title.as_deref(), desktop, move || {
                     activate(Action::Vote(vote_id, open_title.clone()));
                 })
             }))
@@ -429,6 +505,7 @@ fn inline_attachments(
                     id,
                     &res,
                     busy,
+                    desktop,
                     move || activate(Action::Reservation(Box::new(toggle_res.clone()))),
                     move |url| activate(Action::OpenUrl(url)),
                 )
@@ -436,22 +513,60 @@ fn inline_attachments(
     )
 }
 
-fn media_meta(media: &PostMedia) -> String {
-    [
+fn photo_url(picture: &Picture, single: bool) -> String {
+    if !single {
+        return mobile_client::rich::thumbnail(&picture.url, 320)
+            .unwrap_or_else(|| picture.url.clone());
+    }
+    if let Some((w, h)) = picture.size
+        && w > 0
+        && h > 0
+        && w.saturating_mul(2) >= h
+    {
+        let max_side = 960_u64;
+        let (tw, th) = if w >= h {
+            (max_side, (max_side * u64::from(h) / u64::from(w)).max(1))
+        } else {
+            ((max_side * u64::from(w) / u64::from(h)).max(1), max_side)
+        };
+        if let (Ok(tw), Ok(th)) = (u16::try_from(tw), u16::try_from(th))
+            && let Some(url) = mobile_client::rich::thumbnail_size(&picture.url, tw, th)
+        {
+            return url;
+        }
+    }
+    picture.url.clone()
+}
+
+fn strip_metric_unit(raw: &str, unit: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_suffix(unit)
+        .or_else(|| trimmed.strip_prefix(unit))
+        .unwrap_or(trimmed)
+        .trim();
+    (!stripped.is_empty()).then(|| stripped.to_owned())
+}
+
+fn media_meta(media: &PostMedia, desktop: bool) -> String {
+    let stats = [
         (media.views.as_deref(), "播放"),
         (media.danmaku.as_deref(), "弹幕"),
     ]
     .into_iter()
     .filter_map(|(value, unit)| {
-        let value = value?.trim();
-        (!value.is_empty()).then(|| {
-            if value.contains(unit) {
-                value.to_owned()
-            } else {
-                format!("{value} {unit}")
-            }
+        let stripped = strip_metric_unit(value?, unit)?;
+        Some(if desktop {
+            format!("{unit} {stripped}")
+        } else {
+            format!("{stripped} {unit}")
         })
     })
     .collect::<Vec<_>>()
-    .join("  ·  ")
+    .join(if desktop { " · " } else { "  ·  " });
+    if stats.is_empty() {
+        media.detail.unwrap_or_default().to_owned()
+    } else {
+        stats
+    }
 }

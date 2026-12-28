@@ -114,6 +114,18 @@ mod perf_cli_tests {
             vec!["perf", "ios", "--variant", "debug", "--only", "startup,idle"],
             vec!["perf", "tvos", "--runs", "1", "--only", "package", "--out", "-"],
             vec!["perf", "android", "journey", "--ace3", "--history-first-ms", "12000"],
+            vec!["perf", "android", "flow", "--serial", "emulator-5584", "--rounds", "3"],
+            vec![
+                "perf",
+                "android",
+                "flow",
+                "--ace3",
+                "--label",
+                "v0.1.25",
+                "--out",
+                "flow.json",
+            ],
+            vec!["perf", "android", "flow", "compare", "base.json", "cand.json"],
             vec!["perf", "android", "trace", "capture", "--serial", "emulator-5588"],
             vec![
                 "perf",

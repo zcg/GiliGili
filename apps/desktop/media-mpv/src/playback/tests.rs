@@ -183,14 +183,82 @@ fn subtitle_delay_updates_paused_text_and_resets_with_the_track() {
     };
     let zero = SubtitleDelay::default();
     let early = (0..10).fold(zero, |delay, _| delay.step(Direction::Backward));
-    player.send(Command::SetSubtitle { file: Some(file.clone()), delay: zero, revision: 1 });
+    player.send(Command::SetSubtitle {
+        file: Some(file.clone()),
+        secondary: None,
+        delay: zero,
+        revision: 1,
+    });
     expect(1, Some("First"));
     player.send(Command::SetSubtitleDelay(early));
     expect(1, Some("Second"));
     player.send(Command::SetSubtitleDelay(zero.step(Direction::Forward)));
     expect(1, None);
-    player.send(Command::SetSubtitle { file: Some(file), delay: zero, revision: 2 });
+    player.send(Command::SetSubtitle {
+        file: Some(file),
+        secondary: None,
+        delay: zero,
+        revision: 2,
+    });
     expect(2, Some("First"));
+    drop(player);
+    backend.wait_for_stopped_players();
+}
+
+#[test]
+fn dual_subtitles_render_together_share_delay_and_clear_on_primary_off() {
+    use media_core::playback::{Direction, SubtitleDelay};
+
+    let backend = MpvBackend::default();
+    let video = video();
+    let (player, mut updates) = start(&backend, video.path(), true);
+    first_picture(player.as_ref(), &mut updates);
+    let primary = backend
+        .prepare_vtt(
+            "WEBVTT\n\n00:00:00.000 --> 00:00:00.500\n主一\n\n00:00:00.500 --> 00:00:02.000\n主二\n",
+        )
+        .unwrap();
+    let secondary = backend
+        .prepare_vtt(
+            "WEBVTT\n\n00:00:00.000 --> 00:00:00.500\nSub One\n\n00:00:00.500 --> 00:00:02.000\nSub Two\n",
+        )
+        .unwrap();
+    let mut expect = |revision, primary_text: Option<&str>, secondary_text: Option<&str>| {
+        next_matching(&mut updates, |update| {
+            update.status.as_ref().is_some_and(|s| {
+                assert_eq!(s.subtitle_error, None);
+                s.phase == Phase::Paused
+                    && s.subtitle_revision == revision
+                    && s.subtitle_text.as_deref() == primary_text
+                    && s.secondary_subtitle_text.as_deref() == secondary_text
+            })
+        });
+    };
+    let zero = SubtitleDelay::default();
+    let early = (0..10).fold(zero, |delay, _| delay.step(Direction::Backward));
+    player.send(Command::SetSubtitle {
+        file: Some(primary.clone()),
+        secondary: Some(secondary.clone()),
+        delay: zero,
+        revision: 1,
+    });
+    expect(1, Some("主一"), Some("Sub One"));
+    player.send(Command::SetSubtitleDelay(early));
+    expect(1, Some("主二"), Some("Sub Two"));
+    player.send(Command::SetSubtitle {
+        file: Some(primary),
+        secondary: None,
+        delay: zero,
+        revision: 2,
+    });
+    expect(2, Some("主一"), None);
+    player.send(Command::SetSubtitle {
+        file: None,
+        secondary: Some(secondary),
+        delay: zero,
+        revision: 3,
+    });
+    expect(3, None, None);
     drop(player);
     backend.wait_for_stopped_players();
 }
@@ -914,6 +982,7 @@ fn interpolation_keeps_original_pts_and_recovers_from_speed_changes_and_seeks() 
         .unwrap();
     player.send(Command::SetSubtitle {
         file: Some(captions),
+        secondary: None,
         delay: Default::default(),
         revision: 1,
     });

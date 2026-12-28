@@ -84,7 +84,7 @@ fn rail_previews_collapses_and_restores_across_split_screen() -> Result<(), Stri
     assert_eq!(rail(&ui)?, 56.);
     let category = ui.screen().layout(viewing)?.ok_or(viewing)?;
     assert!(!category.hidden && !category.clipped);
-    assert!(category.bounds.origin.y > tab.bounds.origin.y + tab.bounds.size.height);
+    assert_eq!(category.bounds.origin.y, tab.bounds.origin.y);
     assert!(ui.screen().id("id:settings-account").is_err());
     wait_selected(&mut ui, viewing)?;
     ui.press("id:rail-home")?;
