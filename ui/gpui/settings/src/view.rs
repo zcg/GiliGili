@@ -345,10 +345,7 @@ impl SettingsView {
             cx.observe(&ui_core::watch_sync::global(cx).clone(), |_, _, cx| cx.notify()),
             cx.subscribe(&cloud_privacy, |_, _, detail, cx| cx.emit(*detail)),
             cx.subscribe(&message_settings, |_, _, detail, cx| cx.emit(*detail)),
-            cx.observe_global_in::<CurrentSettings>(window, |view, window, cx| {
-                MaterialPreview::set(None);
-                view.settings_synced(window, cx);
-            }),
+            cx.observe_global_in::<CurrentSettings>(window, Self::settings_synced),
             cx.on_release(|view, cx| view.wallpaper.clear_images(cx)),
             cx.observe_global_in::<DataRestored>(window, Self::data_restored),
             cx.observe_global_in::<AccountChanges>(window, |view, window, cx| {
@@ -572,6 +569,9 @@ impl SettingsView {
                     settings.theme.material_effect = Some(effect);
                 }
             });
+        } else {
+            cx.refresh_windows();
+            cx.notify();
         }
         self.sync_material_sliders(window, cx);
     }
