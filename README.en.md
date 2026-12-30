@@ -29,6 +29,8 @@ Since change is the only constant, I care only about the enjoyment of the presen
 
 That is the philosophy behind this software: I do not chase eternal stability; I take the experience of the present seriously.
 
+What is even more absurd is that Windows itself is a colossal pile of legacy baggage, patches and compromises — bugs and problems keep piling up and never really get fixed — yet some people still solemnly care whether an API is "undocumented" or "not explicitly listed as supported by the official docs". On a platform where getting things to run at all is already a small miracle, being usable and pleasant is good enough; fussing over that is genuinely laughable.
+
 ## Differences from the official build
 
 This repository is an independently maintained build of GiliGili. It is not a GitHub fork of the official repository and does not use the official issue tracker or release pipeline. The code is based on the official open-source MIT-licensed version; thanks to the original author and all contributors. This repository focuses only on Windows-related features and fixes and will not contribute code or pull requests back to the upstream project.
