@@ -8,6 +8,7 @@ pub enum BackdropStyle {
     Subtle,
     Rich,
     Translucent,
+    Thin,
 }
 
 impl BackdropStyle {
@@ -25,8 +26,8 @@ impl BackdropStyle {
             match (self, dark) {
                 (Self::Subtle, true) => 62,
                 (Self::Subtle, false) => 70,
-                (Self::Rich | Self::Translucent, true) => 48,
-                (Self::Rich | Self::Translucent, false) => 60,
+                (Self::Rich | Self::Translucent | Self::Thin, true) => 48,
+                (Self::Rich | Self::Translucent | Self::Thin, false) => 60,
             }
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -38,6 +39,8 @@ impl BackdropStyle {
                 (Self::Rich, false) => 60,
                 (Self::Translucent, true) => 32,
                 (Self::Translucent, false) => 42,
+                (Self::Thin, true) => 32,
+                (Self::Thin, false) => 42,
             }
         }
     }
@@ -56,8 +59,8 @@ impl BackdropStyle {
             match (self, dark) {
                 (Self::Subtle, true) => 22,
                 (Self::Subtle, false) => 14,
-                (Self::Rich | Self::Translucent, true) => 45,
-                (Self::Rich | Self::Translucent, false) => 35,
+                (Self::Rich | Self::Translucent | Self::Thin, true) => 45,
+                (Self::Rich | Self::Translucent | Self::Thin, false) => 35,
             }
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -69,6 +72,8 @@ impl BackdropStyle {
                 (Self::Rich, false) => 35,
                 (Self::Translucent, true) => 76,
                 (Self::Translucent, false) => 80,
+                (Self::Thin, true) => 86,
+                (Self::Thin, false) => 88,
             }
         }
     }
@@ -140,6 +145,7 @@ impl BackdropCapabilities {
                 BackdropStyle::Subtle => "云母",
                 BackdropStyle::Rich => "深云母",
                 BackdropStyle::Translucent => "亚克力",
+                BackdropStyle::Thin => "轻薄亚克力",
             }
         }
         #[cfg(target_os = "macos")]
@@ -147,7 +153,7 @@ impl BackdropCapabilities {
             let _ = self;
             match style {
                 BackdropStyle::Subtle => "柔和磨砂",
-                BackdropStyle::Rich | BackdropStyle::Translucent => "通透磨砂",
+                BackdropStyle::Rich | BackdropStyle::Translucent | BackdropStyle::Thin => "通透磨砂",
             }
         }
         #[cfg(target_os = "linux")]
@@ -165,8 +171,12 @@ impl BackdropCapabilities {
     pub fn detect(cx: &App) -> Self {
         #[cfg(windows)]
         {
-            const STYLES: [BackdropStyle; 3] =
-                [BackdropStyle::Subtle, BackdropStyle::Rich, BackdropStyle::Translucent];
+            const STYLES: [BackdropStyle; 4] = [
+                BackdropStyle::Subtle,
+                BackdropStyle::Rich,
+                BackdropStyle::Translucent,
+                BackdropStyle::Thin,
+            ];
             let _ = cx;
             if win32::high_contrast() || !win32::supports_system_backdrop() {
                 Self::default()
@@ -238,6 +248,7 @@ fn appearance_for_style(style: BackdropStyle) -> WindowBackgroundAppearance {
             BackdropStyle::Subtle => WindowBackgroundAppearance::MicaBackdrop,
             BackdropStyle::Rich => WindowBackgroundAppearance::MicaAltBackdrop,
             BackdropStyle::Translucent => WindowBackgroundAppearance::MicaBackdrop,
+            BackdropStyle::Thin => WindowBackgroundAppearance::Blurred,
         }
     }
     #[cfg(target_os = "macos")]
@@ -294,6 +305,7 @@ mod win32 {
     use windows_sys::Win32::{
         Foundation::HWND,
         Graphics::Dwm::DwmSetWindowAttribute,
+        System::LibraryLoader::{GetModuleHandleA, GetProcAddress},
         UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW},
     };
 
@@ -306,6 +318,9 @@ mod win32 {
     const DWMSBT_MAINWINDOW: u32 = 2;
     const DWMSBT_TRANSIENTWINDOW: u32 = 3;
     const DWMSBT_TABBEDWINDOW: u32 = 4;
+    const WCA_ACCENT_POLICY: u32 = 19;
+    const ACCENT_DISABLED: u32 = 0;
+    const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
 
     fn build_number() -> u32 {
         static BUILD: OnceLock<u32> = OnceLock::new();
@@ -384,8 +399,19 @@ mod win32 {
                 WindowBackdrop::Frosted(BackdropStyle::Subtle) => DWMSBT_MAINWINDOW,
                 WindowBackdrop::Frosted(BackdropStyle::Rich) => DWMSBT_TABBEDWINDOW,
                 WindowBackdrop::Frosted(BackdropStyle::Translucent) => DWMSBT_TRANSIENTWINDOW,
+                WindowBackdrop::Frosted(BackdropStyle::Thin) => DWMSBT_NONE,
             };
             unsafe { set_system_backdrop(hwnd, value) };
+        }
+        if matches!(backdrop, WindowBackdrop::Frosted(BackdropStyle::Thin)) {
+            let tint = if dark {
+                accent_color(20, 20, 20, 0x26)
+            } else {
+                accent_color(243, 243, 243, 0x59)
+            };
+            unsafe { set_legacy_accent(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, tint) };
+        } else if style_changed {
+            unsafe { set_legacy_accent(hwnd, ACCENT_DISABLED, 0) };
         }
         if let Ok(mut map) = applied().lock() {
             if backdrop.is_opaque() {
@@ -405,6 +431,53 @@ mod win32 {
                 std::mem::size_of::<u32>() as u32,
             )
         };
+    }
+
+    fn accent_color(r: u8, g: u8, b: u8, a: u8) -> u32 {
+        ((a as u32) << 24) | ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
+    }
+
+    unsafe fn set_legacy_accent(hwnd: HWND, state: u32, gradient_color: u32) {
+        #[repr(C)]
+        struct AccentPolicy {
+            accent_state: u32,
+            accent_flags: u32,
+            gradient_color: u32,
+            animation_id: u32,
+        }
+
+        #[repr(C)]
+        struct WindowCompositionAttribData {
+            attrib: u32,
+            pv_data: *mut core::ffi::c_void,
+            cb_data: usize,
+        }
+
+        type SetWindowCompositionAttribute =
+            unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+
+        let module = unsafe { GetModuleHandleA(c"user32.dll".as_ptr() as *const u8) };
+        if module.is_null() {
+            return;
+        }
+        let Some(proc) =
+            (unsafe { GetProcAddress(module, c"SetWindowCompositionAttribute".as_ptr() as *const u8) })
+        else {
+            return;
+        };
+        let set_attribute: SetWindowCompositionAttribute = unsafe { std::mem::transmute(proc) };
+        let accent = AccentPolicy {
+            accent_state: state,
+            accent_flags: 0,
+            gradient_color,
+            animation_id: 0,
+        };
+        let mut data = WindowCompositionAttribData {
+            attrib: WCA_ACCENT_POLICY,
+            pv_data: &accent as *const _ as *mut core::ffi::c_void,
+            cb_data: std::mem::size_of::<AccentPolicy>(),
+        };
+        let _ = unsafe { set_attribute(hwnd, &mut data) };
     }
 }
 
@@ -608,7 +681,12 @@ mod tests {
 
     #[test]
     fn non_blur_defaults_are_more_opaque_than_blurred_defaults() {
-        for style in [BackdropStyle::Subtle, BackdropStyle::Rich, BackdropStyle::Translucent] {
+        for style in [
+            BackdropStyle::Subtle,
+            BackdropStyle::Rich,
+            BackdropStyle::Translucent,
+            BackdropStyle::Thin,
+        ] {
             for dark in [false, true] {
                 assert!(style.default_opacity(dark, false) <= 100);
                 assert!(style.default_effect(dark, false) <= 100);
