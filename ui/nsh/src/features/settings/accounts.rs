@@ -9,7 +9,7 @@ use app_core::{
     accounts::{Account, Identity, Purpose},
     space::account::{Membership, PrivacySetting, ProfileSummary},
 };
-use mobile_client::{
+use nsh_client::{
     account::{self, AccountSnapshot, notifications},
     creator::Section as SpaceSection,
     history,
@@ -258,7 +258,7 @@ fn privacy_summary(settings: &[PrivacySetting]) -> String {
 
 impl Editor {
     pub(super) fn observe_accounts(self) {
-        if !self.shell.secure_storage {
+        if !self.shell.caps.secure_storage {
             return;
         }
         let request = Task::new();
@@ -302,7 +302,7 @@ impl Editor {
                 request,
                 Priority::Interactive,
                 |app| {
-                    mobile_client::account::snapshot(app)
+                    nsh_client::account::snapshot(app)
                         .map_err(|_| RequestError::Retryable("无法读取账号".into()))
                 },
                 move |result| {
@@ -474,7 +474,7 @@ impl Editor {
     }
 
     fn can_authorize_device(self) -> bool {
-        !self.shell.tv && (self.shell.qr_scan || self.shell.clipboard)
+        !self.shell.tv && (self.shell.caps.qr_scan || self.shell.caps.clipboard)
     }
 
     fn open_account_actions(self, account: Account) {
@@ -503,7 +503,7 @@ impl Editor {
                 false,
             ));
         }
-        if self.shell.clipboard {
+        if self.shell.caps.clipboard {
             actions.push(AccountAction::CopyUid);
             choices.push(
                 Choice::new("复制 UID", format!("UID {}", account.mid), false)
@@ -1589,7 +1589,7 @@ impl Editor {
         self.shell.load(
             panel.folders,
             Priority::Interactive,
-            mobile_client::library::folders,
+            nsh_client::library::folders,
             move |result| {
                 if self.overlay.get_untracked() != Some(Overlay::Folders)
                     || panel.main() != Some(main)

@@ -95,7 +95,7 @@ impl Editor {
     fn sections(self) -> impl Iterator<Item = Section> {
         Section::ALL
             .into_iter()
-            .filter(move |section| *section != Section::Accounts || self.shell.secure_storage)
+            .filter(move |section| *section != Section::Accounts || self.shell.caps.secure_storage)
     }
 
     pub(super) fn categories(self, rail: bool) -> View {

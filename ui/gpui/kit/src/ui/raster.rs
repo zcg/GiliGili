@@ -197,6 +197,7 @@ pub(super) fn webp_bgra_fit(
     webp_bgra(bytes, Region::new(dimensions, size, fit))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn webp_bgra(bytes: &[u8], region: Region) -> Option<RgbaImage> {
     use libwebp_sys::{
         VP8StatusCode::VP8_STATUS_OK, WEBP_CSP_MODE::MODE_BGRA, WebPDecode, WebPDecoderConfig,
@@ -240,6 +241,30 @@ fn webp_bgra(bytes: &[u8], region: Region) -> Option<RgbaImage> {
     let status = unsafe { WebPDecode(bytes.as_ptr(), bytes.len(), &mut config) };
     unsafe { WebPFreeDecBuffer(&mut config.output) };
     (status == VP8_STATUS_OK).then_some(pixels)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn webp_bgra(bytes: &[u8], region: Region) -> Option<RgbaImage> {
+    let image = image::load_from_memory_with_format(bytes, ImageFormat::WebP).ok()?;
+    let (input_width, input_height) = image.dimensions();
+    if region.left.saturating_add(region.width) > input_width
+        || region.top.saturating_add(region.height) > input_height
+    {
+        return None;
+    }
+    let (width, height) = region.output;
+    let cropped = image.crop_imm(region.left, region.top, region.width, region.height);
+    let mut pixels = if (width, height) == (region.width, region.height) {
+        cropped.into_rgba8()
+    } else {
+        cropped
+            .resize_exact(width, height, image::imageops::FilterType::Triangle)
+            .into_rgba8()
+    };
+    for pixel in pixels.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Some(pixels)
 }
 
 pub(crate) fn resize(image: DynamicImage, size: CoverSize, fit: Fit) -> DynamicImage {

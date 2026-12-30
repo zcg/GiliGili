@@ -25,10 +25,20 @@ fn video() -> Video {
     }
 }
 
+fn fixture_context(
+    device: DeviceKind,
+    keyboard: Signal<bool>,
+    smallest_width_dp: Option<f32>,
+) -> Memo<ui_nsh::policy::UiContext> {
+    let show_overflow = !device.is_tv() && try_os() != Some(Os::Android);
+    let base = reactive_context(device, keyboard, smallest_width_dp);
+    computed(move || base.get().with_card_overflow_button(show_overflow))
+}
+
 #[component]
 fn MediaFixture() -> impl IntoElement {
     let keyboard = signal(true);
-    let ctx = reactive_context(DeviceKind::Handheld, keyboard, Some(720.));
+    let ctx = fixture_context(DeviceKind::Handheld, keyboard, Some(720.));
     let pressed = signal("初始");
     let selected = signal(false);
     let metrics =
@@ -183,7 +193,7 @@ fn ios_keeps_the_card_menu_button() -> Result<(), String> {
 
 #[component]
 fn PhoneGridFixture() -> impl IntoElement {
-    let ctx = reactive_context(DeviceKind::Handheld, signal(false), Some(360.));
+    let ctx = fixture_context(DeviceKind::Handheld, signal(false), Some(360.));
     let cover = VideoCover::new(ctx, || Video {
         title: "长标题".repeat(24),
         owner: "很长的作者昵称需要保留".into(),
@@ -334,7 +344,7 @@ fn TvRelatedFixture() -> impl IntoElement {
 }
 
 fn related_fixture_for_device(device: DeviceKind) -> impl IntoElement {
-    let ctx = reactive_context(device, signal(true), Some(720.));
+    let ctx = fixture_context(device, signal(true), Some(720.));
     let opened = signal(false);
     let menu = signal(false);
     let cover = VideoCover::new(ctx, move || {

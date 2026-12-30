@@ -162,10 +162,13 @@ impl<'a> WatchRows<'a> {
         palette: Palette,
         cx: &Context<SettingsView>,
     ) -> Self {
+        let caps = platform::capabilities();
         let playback = self.shows(Section::Playback);
         if playback {
             view.quality_rows(&mut self, cx);
-            view.enhancement_rows(&mut self, cx);
+            if caps.mpv_tuning {
+                view.enhancement_rows(&mut self, cx);
+            }
         }
         if playback || self.selected == Section::Subtitles {
             view.playback_rows(&mut self, palette, cx);
@@ -184,8 +187,12 @@ impl<'a> WatchRows<'a> {
                 let sponsor = view.sponsor_entry(palette, cx);
                 self.push(Card::AutoSkip, sponsor);
             }
-            view.screenshot_rows(&mut self, palette, cx);
-            view.system_media_rows(&mut self, view.settings.media.system_media, cx);
+            if caps.local_filesystem {
+                view.screenshot_rows(&mut self, palette, cx);
+            }
+            if caps.system_media {
+                view.system_media_rows(&mut self, view.settings.media.system_media, cx);
+            }
         }
         if self.shows(Section::Danmaku) {
             view.danmaku_rows(&mut self, palette, cx);

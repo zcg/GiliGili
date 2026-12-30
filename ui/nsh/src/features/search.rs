@@ -13,11 +13,11 @@ use crate::{
     },
     tokens::{self, ControlContext, ControlScale, TypeScale},
 };
-use mobile_client::{
+use navigation::{Item, Tab, step};
+use nsh_client::{
     catalog,
     search::{Destination, Query},
 };
-use navigation::{Item, Tab, step};
 use words::Words;
 
 #[derive(Default)]
@@ -62,7 +62,7 @@ pub(super) enum Area {
 }
 
 pub(super) enum Selection {
-    Link(mobile_client::incoming::Incoming),
+    Link(nsh_client::incoming::Incoming),
     Content(Destination),
     Topics(String),
 }
@@ -172,7 +172,7 @@ fn page(
     };
     if panel.is_global() && options.is_some_and(|o| o.default_word) {
         let owner = shell.identity_epoch.get_untracked();
-        let epoch = mobile_client::snapshots::epoch();
+        let epoch = nsh_client::snapshots::epoch();
         let cached = shell
             .search_cache
             .with(|cache| cache.default.as_ref()?.get(owner).cloned());
@@ -182,7 +182,7 @@ fn page(
             shell.load(
                 panel.default_request,
                 Priority::Background,
-                mobile_client::search::hints::default_word,
+                nsh_client::search::hints::default_word,
                 move |result| {
                     if shell.identity_epoch.get_untracked() == owner
                         && lifecycle() != Lifecycle::Background
@@ -204,7 +204,7 @@ fn page(
         panel.refresh_directory(false);
         if !shell.tv
             && panel.visible(Tab::Suggestions)
-            && mobile_client::search::hints::suggestible(&panel.term.get_untracked())
+            && nsh_client::search::hints::suggestible(&panel.term.get_untracked())
         {
             panel.request_words(Tab::Suggestions);
         }
@@ -297,11 +297,11 @@ impl Search {
     fn auto_focus(self) -> bool {
         self.shell
             .policy_untracked()
-            .search_auto_focus(self.shell.fullscreen_input)
+            .search_auto_focus(self.shell.caps.fullscreen_input)
     }
 
     pub(super) fn can_voice_search(self) -> bool {
-        self.shell.voice_search && self.shell.policy_untracked().is_tv()
+        self.shell.caps.voice_search && self.shell.policy_untracked().is_tv()
     }
 
     fn voice_prompt(self) -> &'static str {
@@ -329,11 +329,9 @@ impl Search {
         self.listening.set(true);
         let prompt = self.voice_prompt();
         self.voice_request.start(async move {
-            let result = nsh_core::element::host_call_with(
-                "giligili.voiceSearch",
+            let result = crate::host::call_unbounded(
+                crate::host::VOICE_SEARCH,
                 serde_json::json!({ "prompt": prompt }),
-                nsh_core::host_channel::HostCallOptions::default()
-                    .timeout(std::time::Duration::ZERO),
             )
             .await;
             self.listening.set(false);
@@ -499,7 +497,7 @@ impl Search {
             _ => term,
         };
         let (mut request, finish) = match self.scope {
-            Scope::Within(Area::Live, _) if mobile_client::live::room_input(term).is_none() => {
+            Scope::Within(Area::Live, _) if nsh_client::live::room_input(term).is_none() => {
                 self.error.set("请输入有效的直播间号或直播链接".into());
                 return;
             }
@@ -519,13 +517,13 @@ impl Search {
         self.input.blur();
         dismiss_keyboard();
         let recording =
-            mobile_client::history::recording(self.shell.preferences.with_untracked(|p| {
+            nsh_client::history::recording(self.shell.preferences.with_untracked(|p| {
                 p.remember() && p.search.is_some_and(|options| options.recording)
             }));
         self.shell.load(
             self.request,
             Priority::Interactive,
-            move |app| mobile_client::search::submit(app, request),
+            move |app| nsh_client::search::submit(app, request),
             move |result| {
                 self.pending.set(false);
                 match result {
@@ -794,7 +792,7 @@ impl Search {
                                     },
                                 )
                                 .otherwise(move || {
-                                    self.shell.clipboard.then(|| {
+                                    self.shell.caps.clipboard.then(|| {
                                         field_action(
                                             ctx,
                                             COPY,

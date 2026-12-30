@@ -1,9 +1,8 @@
 mod color;
 
-use std::{
-    num::NonZeroU32,
-    time::{Duration, Instant},
-};
+use std::{num::NonZeroU32, time::Duration};
+
+use ui_core::time::Instant;
 
 use app_core::{
     accounts::{Buvid, Session},

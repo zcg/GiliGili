@@ -1,5 +1,4 @@
 use crate::common::*;
-use mobile_client::preferences::Preferences;
 use nsh_core::prelude::{Size, px};
 
 fn wait_anchored(ui: &mut nsh_testing::Headless) -> Result<(), String> {
@@ -63,7 +62,7 @@ fn tablet_reply_depth_survives_resizing_and_reopening() -> Result<(), String> {
     assert!(ui.screen().id("id:setting-choice-4").is_err());
     ui.press("id:setting-choice-0")?;
     ui.wait_for("text:已保存")?;
-    let saved = Preferences::load().map_err(|_| "preferences")?;
+    let saved = mobile_client::load_preferences().map_err(|_| "preferences")?;
     assert_eq!(saved.comments.fold_depth, 1);
     assert_eq!(saved.comments.fold_lines, 6);
     ui.set_viewport(Size {
@@ -81,7 +80,7 @@ fn tablet_reply_depth_survives_resizing_and_reopening() -> Result<(), String> {
     ui.press("id:setting-choice-3")?;
     ui.wait_for("id:settings-fold-depth >> text:不折叠")?;
     assert_eq!(
-        Preferences::load()
+        mobile_client::load_preferences()
             .map_err(|_| "preferences")?
             .comments
             .fold_depth,
@@ -126,7 +125,7 @@ fn tablet_reply_depth_survives_resizing_and_reopening() -> Result<(), String> {
                 assert!(ui.screen().id("id:setting-choice-4").is_err());
                 ui.press("id:setting-choice-2")?;
                 ui.wait_for("id:settings-fold-lines >> text:10 行")?;
-                let saved = Preferences::load().map_err(|_| "preferences")?;
+                let saved = mobile_client::load_preferences().map_err(|_| "preferences")?;
                 assert_eq!(saved.comments.fold_lines, 10);
                 assert_eq!(saved.comments.fold_depth, 0);
             }

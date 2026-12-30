@@ -421,7 +421,7 @@ impl Details {
         let data = self.data.get();
         let video = &data.video;
         let stats = video.stats.as_ref();
-        let time = video.published_at.map(mobile_client::rich::posted);
+        let time = video.published_at.map(nsh_client::rich::posted);
         let mut metadata = [
             time,
             stats

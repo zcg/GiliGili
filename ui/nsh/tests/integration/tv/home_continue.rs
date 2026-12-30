@@ -46,6 +46,7 @@ fn launch_app(
     viewport: Size<nsh_core::prelude::Points>,
     smallest_width_dp: u16,
 ) -> Result<Headless, String> {
+    crate::common::install_native_bootstrap();
     let root = windowed_root::<ui_nsh::App>()
         .app_id("io.github.giligili.test")
         .links(ui_nsh::incoming_links())
@@ -92,7 +93,7 @@ fn launch_app(
 fn seed_guest_history(dir: &Path) -> Result<(), String> {
     let files = dir.join("files");
     let cache = dir.join("cache");
-    let client = block_on(mobile_client::Client::open(files, cache, false))
+    let client = block_on(mobile_client::open(files, cache, false))
         .map_err(|e| e.diagnostic().to_owned())?;
     let unfinished_bvid = Bvid::parse("BV1B7411m7LV").ok_or("bvid")?;
     let finished_bvid = Bvid::parse("BV1et411b73Z").ok_or("bvid")?;
@@ -182,7 +183,7 @@ fn seed_guest_history(dir: &Path) -> Result<(), String> {
 fn clear_guest_history(dir: &Path) -> Result<(), String> {
     let files = dir.join("files");
     let cache = dir.join("cache");
-    let client = block_on(mobile_client::Client::open(files, cache, false))
+    let client = block_on(mobile_client::open(files, cache, false))
         .map_err(|e| e.diagnostic().to_owned())?;
     block_on(client.write(|app| mobile_client::history::delete(app, Identity::Guest, None)))
         .map_err(|e| e.diagnostic().to_owned())

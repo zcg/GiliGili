@@ -1,6 +1,5 @@
 use crate::common::*;
 use app_core::segments::{Category, Policy};
-use mobile_client::preferences::Preferences;
 
 #[test]
 fn tv_exposes_only_sponsor_toggle_and_preserves_synced_config_until_webdav_restore()
@@ -47,10 +46,15 @@ fn tv_exposes_only_sponsor_toggle_and_preserves_synced_config_until_webdav_resto
         }
         key(&mut ui, "back")?;
 
-        assert!(!Preferences::load().map_err(|_| "load")?.sponsor.enabled());
+        assert!(
+            !mobile_client::load_preferences()
+                .map_err(|_| "load")?
+                .sponsor
+                .enabled()
+        );
         ui.press("id:settings-sponsor-enabled")?;
         ui.wait_for("text:已保存")?;
-        let saved = Preferences::load().map_err(|_| "load")?;
+        let saved = mobile_client::load_preferences().map_err(|_| "load")?;
         let prefs = saved.segments();
         assert!(prefs.enabled);
         assert_eq!(
@@ -92,7 +96,7 @@ fn tv_exposes_only_sponsor_toggle_and_preserves_synced_config_until_webdav_resto
         ui.wait_for("id:settings-sponsor-enabled")?;
         ui.press("id:settings-sponsor-enabled")?;
         ui.wait_for("text:已保存")?;
-        let disabled = Preferences::load().map_err(|_| "load")?;
+        let disabled = mobile_client::load_preferences().map_err(|_| "load")?;
         assert!(!disabled.sponsor.enabled());
         assert_eq!(disabled.sponsor.address(), "https://custom-sponsor.example");
         assert_eq!(disabled.sponsor.minimum(), 3.5);
@@ -103,7 +107,7 @@ fn tv_exposes_only_sponsor_toggle_and_preserves_synced_config_until_webdav_resto
 
         ui.press("id:settings-sponsor-enabled")?;
         ui.wait_for("text:已保存")?;
-        let reenabled = Preferences::load().map_err(|_| "load")?;
+        let reenabled = mobile_client::load_preferences().map_err(|_| "load")?;
         assert!(reenabled.sponsor.enabled());
         assert_eq!(
             reenabled.sponsor.address(),

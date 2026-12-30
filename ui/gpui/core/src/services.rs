@@ -1,11 +1,14 @@
+#[cfg(any(not(target_arch = "wasm32"), test))]
+use std::thread;
 use std::{
     cell::Cell,
     collections::HashMap,
     future::Future,
     sync::{Arc, Condvar, Mutex, mpsc},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+use crate::time::FrameInstant as Instant;
 
 use app_core::{
     Application,
@@ -63,6 +66,7 @@ impl CachePolicy {
     const IDLE_DELAY: Duration = Duration::from_secs(120);
 
     fn install(cx: &mut App) {
+        #[cfg(not(target_arch = "wasm32"))]
         let monitor = cx.spawn(async move |cx| {
             use platform::memory_pressure::{Monitor, Pressure};
 
@@ -72,6 +76,8 @@ impl CachePolicy {
             }
             cx.update(|cx| Self::set_pressure(false, cx));
         });
+        #[cfg(target_arch = "wasm32")]
+        let monitor = gpui_kit::Task::ready(());
         cx.set_global(Self {
             pressure: false,
             deadline: Cell::default(),
@@ -80,6 +86,7 @@ impl CachePolicy {
         Self::record_activity(cx);
     }
 
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     fn set_pressure(pressure: bool, cx: &mut App) {
         let state = cx.global_mut::<Self>();
         if !std::mem::replace(&mut state.pressure, pressure) && pressure {
@@ -164,9 +171,18 @@ struct HistoryQueue {
 
 impl HistoryQueue {
     fn start(application: Application) -> Option<Self> {
-        Self::start_with(move || application.history())
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = application;
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self::start_with(move || application.history())
+        }
     }
 
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     fn start_with(
         open: impl Fn() -> Result<Box<dyn HistoryRepository>, String> + Send + 'static,
     ) -> Option<Self> {
@@ -341,9 +357,12 @@ impl LocalHistory {
     pub fn pending_wait(cx: &App) -> impl FnOnce() + Send + 'static {
         let done = Self::pending_barrier(cx);
         move || {
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(rx) = done {
                 let _ = rx.recv_blocking();
             }
+            #[cfg(target_arch = "wasm32")]
+            let _ = done;
         }
     }
 

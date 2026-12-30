@@ -2,8 +2,10 @@ use app_core::network::{Priority, ReadContext, ReadScope};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+use ui_core::time::FrameInstant as Instant;
 
 use gpui::BorrowAppContext;
 use gpui_kit::{

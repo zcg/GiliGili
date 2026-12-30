@@ -1,4 +1,5 @@
 use crate::network::{Priority, ReadExecutor};
+use crate::time::Instant;
 use std::{
     collections::{BTreeMap, VecDeque},
     num::NonZeroU64,
@@ -6,7 +7,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use app_core::{

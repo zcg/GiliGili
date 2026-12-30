@@ -2,11 +2,8 @@ use std::num::NonZeroU64;
 
 use crate::picker::{Choice, Picker};
 use app_core::accounts::Purpose;
-use mobile_client::account::{self, AuthorizeError, AuthorizeScene, AuthorizeTarget};
-use nsh_core::{
-    element::{clipboard_image, clipboard_text, host_call_with},
-    host_channel::HostCallOptions,
-};
+use nsh_client::account::{self, AuthorizeError, AuthorizeScene, AuthorizeTarget};
+use nsh_core::element::{clipboard_image, clipboard_text};
 use ui_model::device_login;
 use ui_nsh_widgets::{
     controls::{ButtonVariant, button, check_button},
@@ -92,7 +89,7 @@ fn action_slot(button: View) -> View {
 
 impl AccountPage {
     pub(super) fn can_authorize_device(self) -> bool {
-        !self.shell.tv && (self.shell.qr_scan || self.shell.clipboard)
+        !self.shell.tv && (self.shell.caps.qr_scan || self.shell.caps.clipboard)
     }
 
     fn default_authorize_account(self) -> Option<NonZeroU64> {
@@ -122,7 +119,7 @@ impl AccountPage {
         self.select_authorizer(default_mid);
         self.message.set(String::new());
         self.mode.set(AccountMode::Authorize);
-        if self.shell.qr_scan {
+        if self.shell.caps.qr_scan {
             self.scan_device_qr();
         }
     }
@@ -160,23 +157,19 @@ impl AccountPage {
     }
 
     fn scan_device_qr(self) {
-        if !self.shell.qr_scan {
+        if !self.shell.caps.qr_scan {
             return;
         }
         self.authorize.work.cancel();
         self.authorize.error.set(String::new());
         self.authorize.stage.set(AuthorizeStage::Scanning);
         self.authorize.work.start(async move {
-            let result = host_call_with(
-                "giligili.scanQr",
-                Value::Null,
-                HostCallOptions::default().timeout(Duration::ZERO),
-            )
-            .await;
+            let result = crate::host::call_unbounded(crate::host::SCAN_QR, Value::Null).await;
             match result {
                 Ok(Value::String(raw)) => self.accept_scanned_text(&raw),
                 Ok(Value::Object(action))
-                    if action.get("paste") == Some(&Value::Bool(true)) && self.shell.clipboard =>
+                    if action.get("paste") == Some(&Value::Bool(true))
+                        && self.shell.caps.clipboard =>
                 {
                     self.paste_device_qr()
                 }
@@ -190,7 +183,7 @@ impl AccountPage {
     }
 
     fn paste_device_qr(self) {
-        if !self.shell.clipboard {
+        if !self.shell.caps.clipboard {
             return;
         }
         let client = self.shell.client.get();
@@ -550,12 +543,12 @@ impl AccountPage {
 
     fn authorize_inputs(self) -> View {
         let ctx = self.shell.ui_ctx;
-        let can_scan = self.shell.qr_scan;
+        let can_scan = self.shell.caps.qr_scan;
         view()
             .w_full()
             .flex_row()
             .gap(px(tokens::space::SM))
-            .children(self.shell.clipboard.then(|| {
+            .children(self.shell.caps.clipboard.then(|| {
                 button(
                     ctx,
                     None,

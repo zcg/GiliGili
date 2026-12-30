@@ -1,7 +1,6 @@
 use crate::common::media_controls::*;
 use crate::common::*;
 use app_core::system_media::MediaTrackButtons;
-use mobile_client::preferences::Preferences;
 use std::time::Duration;
 
 #[test]
@@ -13,7 +12,7 @@ fn system_media_children_follow_the_switch_without_resetting_choices() -> Result
         s.id("id:settings-private-title").is_err() && s.id("id:settings-track-buttons").is_err()
     })?;
     assert!(ui.screen().id("id:settings-pause-disconnect").is_ok());
-    let saved = Preferences::load().map_err(|_| "read media preferences")?;
+    let saved = mobile_client::load_preferences().map_err(|_| "read media preferences")?;
     assert_eq!(saved.skip_seconds, 15);
     assert!(!saved.system_media.enabled);
     assert!(!saved.system_media.pause_on_disconnect);

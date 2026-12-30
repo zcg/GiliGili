@@ -1,8 +1,10 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+use ui_core::time::FrameInstant as Instant;
 
 use gpui_kit::{App, AppContext, Bounds, Entity, Pixels, Point, RenderImage, Window};
 

@@ -1,5 +1,5 @@
 use crate::tokens;
-use nsh_core::{GlassEffect, TransformKind, TransformOrigin, platform::Os, prelude::*};
+use nsh_core::{GlassEffect, TransformKind, TransformOrigin, prelude::*};
 
 pub(super) const INSET: f32 = 16.;
 pub(super) const BUTTON_RADIUS: f32 = tokens::MIN_TOUCH_TARGET * 0.5;
@@ -15,18 +15,13 @@ fn reflection(offset: f32, blur: f32, color: u32) -> BoxShadow {
     }
 }
 
-pub(super) fn surface(compact: bool, swipe: impl Fn() + 'static) -> View {
+pub(super) fn surface(fill: u32, compact: bool, swipe: impl Fn() + 'static) -> View {
     let still = untracked(reduce_motion);
     let material = GlassEffect::Regular;
     let glass = if compact && !still {
         material.interactive()
     } else {
         material.into()
-    };
-    let fill = match try_os() {
-        Some(Os::Ios) if os_version().0 >= 26 => 0x060e1b24,
-        Some(Os::Android) if os_version().0 >= 33 => 0x060e1b45,
-        _ => 0x091324ad,
     };
     let [contact, ambient] = tokens::elevated_shadow(!compact);
     let base = view()

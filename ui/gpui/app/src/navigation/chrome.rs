@@ -1,7 +1,6 @@
-use std::{
-    ops::RangeInclusive,
-    time::{Duration, Instant},
-};
+use std::{ops::RangeInclusive, time::Duration};
+
+use ui_core::time::FrameInstant as Instant;
 
 use app_core::{accounts::Purpose, space::account::ProfileSummary};
 use gpui_kit::{
@@ -281,7 +280,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<SidebarLayout> {
-        if self.sidebar.queue.is_none() {
+        if self.sidebar.queue.is_none() && ui_core::capabilities().offline_downloads {
             let queue = crate::downloads::global(cx);
             let pending = |queue: &ui_downloads::Downloads| {
                 use app_core::offline::State;

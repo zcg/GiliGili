@@ -249,12 +249,15 @@ pub struct EmotePanel {
 
 impl EmotePanel {
     pub fn new(packages: Vec<EmotePackage>) -> Self {
-        Self { packages, fetched_at: SystemTime::now() }
+        Self {
+            packages,
+            fetched_at: media_core::time::system_now(),
+        }
     }
 
     pub fn fresh(&self, uid: Option<NonZeroU64>) -> bool {
-        self.fetched_at
-            .elapsed()
+        media_core::time::system_now()
+            .duration_since(self.fetched_at)
             .is_ok_and(|age| age < crate::snapshots::emote_policy(uid).fresh_for)
     }
 }
@@ -810,6 +813,13 @@ pub trait Comments {
     fn upload_comment_picture(
         &self,
         path: &Path,
+        account: &CommentAccount,
+    ) -> Result<Picture, RequestError>;
+
+    fn upload_comment_picture_bytes(
+        &self,
+        filename: &str,
+        bytes: &[u8],
         account: &CommentAccount,
     ) -> Result<Picture, RequestError>;
 

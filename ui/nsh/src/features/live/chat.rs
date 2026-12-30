@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::SystemTime};
 
-use mobile_client::live_chat::{self, Highlight, Row, Status as Connection};
+use nsh_client::live_chat::{self, Highlight, Row, Status as Connection};
 
 use super::*;
 use crate::kit::focus::{focus_border_width, shows_focus};
@@ -11,7 +11,7 @@ use app_core::{
     accounts::Purpose,
     live_interaction::{EmoteAction, OutgoingDanmaku},
 };
-use mobile_client::catalog::engagement::{self, Follow};
+use nsh_client::catalog::engagement::{self, Follow};
 use ui_nsh_widgets::{
     composer::Draft,
     live as widgets,
@@ -19,6 +19,16 @@ use ui_nsh_widgets::{
     rich_text::Run,
     tokens::ControlContext,
 };
+
+fn wall_now() -> SystemTime {
+    let ms = nsh_core::time::unix_ms();
+    if !ms.is_finite() || ms <= 0.0 {
+        return SystemTime::UNIX_EPOCH;
+    }
+    SystemTime::UNIX_EPOCH
+        .checked_add(Duration::try_from_secs_f64(ms / 1000.0).unwrap_or_default())
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Chat {
@@ -89,7 +99,7 @@ impl Chat {
             emote_read: Task::new(),
             related_read: Task::new(),
             cooldown: signal(false),
-            clock: signal(SystemTime::now()),
+            clock: signal(wall_now()),
             generation: stored(0),
             connect_epoch: stored(1),
             sending: signal(false),
@@ -212,19 +222,19 @@ impl Chat {
         if self.highlights.with_untracked(Vec::is_empty) {
             return;
         }
-        self.clock.set(SystemTime::now());
+        self.clock.set(wall_now());
         self.expiry.start(async move {
             while let Some(next) = self
                 .highlights
                 .with_untracked(|items| items.iter().map(|h| h.expires_at).min())
             {
                 timer(
-                    next.duration_since(SystemTime::now())
+                    next.duration_since(wall_now())
                         .unwrap_or_default()
                         .min(Duration::from_secs(1)),
                 )
                 .await;
-                let now = SystemTime::now();
+                let now = wall_now();
                 self.clock.set(now);
                 self.highlights
                     .update(|items| items.retain(|h| h.expires_at > now));
@@ -282,7 +292,7 @@ impl Chat {
         floor: u64,
         actor: Option<NonZeroU64>,
         limit: usize,
-    ) -> Vec<mobile_client::overlay::LiveComment> {
+    ) -> Vec<nsh_client::overlay::LiveComment> {
         let epoch = self.connect_epoch.get();
         self.rows.with(|rows| {
             let mut out: Vec<_> = rows
@@ -291,7 +301,7 @@ impl Chat {
                 .filter_map(|row| {
                     let seq = Self::danmaku_seq(epoch, row.key);
                     (!row.historical && seq > floor && !row.text.trim().is_empty()).then(|| {
-                        mobile_client::overlay::LiveComment {
+                        nsh_client::overlay::LiveComment {
                             seq,
                             text: row.text.clone(),
                             mode: "scroll",
@@ -576,7 +586,7 @@ impl Chat {
         shell.load(
             self.lookup,
             Priority::Interactive,
-            move |app| mobile_client::creator::profile(app, uid),
+            move |app| nsh_client::creator::profile(app, uid),
             move |result| {
                 if let Ok(p) = result {
                     self.details.update(|d| d.description = p.description);
@@ -1064,7 +1074,7 @@ impl Chat {
         let room = r.room.get_untracked();
         let config = SheetConfig::new("live-share-sheet", "分享").translucent();
         let mut body = view().flex_1().gap(px(tokens::space::XS));
-        if !r.shell.tv && r.shell.secure_storage {
+        if !r.shell.tv && r.shell.caps.secure_storage {
             body = body.child(
                 sheet_row(
                     ctx,
@@ -1083,7 +1093,7 @@ impl Chat {
                 .test_id("live-share-dm"),
             );
         }
-        if r.shell.clipboard {
+        if r.shell.caps.clipboard {
             body = body
                 .child(
                     sheet_row(
@@ -1157,8 +1167,7 @@ fn message(row: &Row) -> widgets::Message {
                 app_core::danmaku::Part::Text(t) => Run::Plain(t.clone()),
                 app_core::danmaku::Part::Emote { label, url } => Run::Emote {
                     label: label.clone(),
-                    source: mobile_client::rich::emote_source(url)
-                        .unwrap_or_else(|| url.to_string()),
+                    source: nsh_client::rich::emote_source(url).unwrap_or_else(|| url.to_string()),
                     large: row.parts.len() == 1,
                 },
             })

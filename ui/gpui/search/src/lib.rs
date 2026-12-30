@@ -14,8 +14,10 @@ use std::{
     collections::HashSet,
     num::{NonZeroU32, NonZeroU64},
     rc::Rc,
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+use ui_core::time::Instant;
 
 use gpui_kit::{
     App, Context, EventEmitter, FocusHandle, Pixels, Point, ScrollHandle, Subscription, Task, Window, px,

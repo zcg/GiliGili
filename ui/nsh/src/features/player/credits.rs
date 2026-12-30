@@ -496,7 +496,7 @@ fn supports_community_submission(ctx: crate::policy::UiContext, enabled: bool) -
 }
 
 impl Player {
-    fn community_target(self) -> Option<mobile_client::sponsor::Target> {
+    fn community_target(self) -> Option<nsh_client::sponsor::Target> {
         let detail = self.detail.get();
         self.with_catalog(|session| session?.community_target(&detail))
     }

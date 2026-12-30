@@ -4,7 +4,7 @@ use crate::{
     kit::search::{field_action, search_input},
     tokens::ControlContext,
 };
-use mobile_client::live::{Browse as Section, LiveArea};
+use nsh_client::live::{Browse as Section, LiveArea};
 
 pub(super) fn page(b: Browser) -> View {
     let request = Task::new();
@@ -92,15 +92,15 @@ fn browse(
             Some(Ok(areas)) => areas,
         };
         b.live_home.areas.set(areas.clone());
-        let active =
-            match b.route.get_untracked() {
-                Browse::Live(section, _) => mobile_client::live::discovery::selection(section)
-                    .map_or(section, |a| Section::Area {
-                        parent: a.parent,
-                        child: a.child,
-                    }),
-                _ => Section::Hot,
-            };
+        let active = match b.route.get_untracked() {
+            Browse::Live(section, _) => {
+                nsh_client::live::discovery::selection(section).map_or(section, |a| Section::Area {
+                    parent: a.parent,
+                    child: a.child,
+                })
+            }
+            _ => Section::Hot,
+        };
         let search = view()
             .flex_row()
             .items_center()

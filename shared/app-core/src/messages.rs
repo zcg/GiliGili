@@ -5,13 +5,7 @@ use crate::{
     links::LinkTarget,
     dynamics::{AlbumId, Person},
 };
-use std::{
-    collections::BTreeMap,
-    num::NonZeroU64,
-    path::PathBuf,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{collections::BTreeMap, num::NonZeroU64, path::PathBuf, sync::Arc, time::UNIX_EPOCH};
 mod notice;
 mod settings;
 pub use notice::*;
@@ -303,6 +297,7 @@ impl MessageBody {
 pub enum Outgoing {
     Text(String),
     Image(PathBuf),
+    ImageBytes(Vec<u8>),
     Share(ShareCard),
 }
 
@@ -358,7 +353,7 @@ pub struct InboxOffset {
 }
 
 fn timestamp() -> u64 {
-    SystemTime::now()
+    media_core::time::system_now()
         .duration_since(UNIX_EPOCH)
         .map(|time| time.as_secs())
         .unwrap_or_default()

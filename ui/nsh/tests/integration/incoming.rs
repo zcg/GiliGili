@@ -1,7 +1,6 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use crate::common::*;
-use mobile_client::preferences::Preferences;
 use nsh_core::prelude::{Size, point, px};
 use nsh_testing::{DragOptions, Headless};
 use serde_json::json;
@@ -154,7 +153,7 @@ fn foreground_links_are_opt_in_and_never_replace_an_explicit_share() -> Result<(
         nsh_core::Checked::True,
     )?;
     assert!(
-        Preferences::load()
+        mobile_client::load_preferences()
             .map_err(|_| "read preferences")?
             .clipboard_links
     );

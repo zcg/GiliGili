@@ -1,6 +1,6 @@
 use super::*;
 use crate::kit::controls::{ButtonVariant, button};
-use mobile_client::social::{self, Link, Query, Stream};
+use nsh_client::social::{self, Link, Query, Stream};
 use ui_nsh_widgets::relations::Author as FollowedAuthor;
 
 #[derive(Clone, Copy)]
@@ -9,7 +9,7 @@ pub(super) struct Following {
     has_more: Signal<bool>,
     request: Task,
     pending: Stored<bool>,
-    updated: Stored<Option<std::time::Instant>>,
+    updated: Stored<Option<nsh_core::time::Instant>>,
     mine: Task,
 }
 
@@ -77,10 +77,10 @@ impl Following {
     pub(super) fn load(self, b: Browser, refresh: bool) {
         if !refresh
             && (self.pending.get()
-                || self
-                    .updated
-                    .get()
-                    .is_some_and(|at| at.elapsed() < app_core::snapshots::FOLLOW_POLICY.fresh_for))
+                || self.updated.get().is_some_and(|at| {
+                    nsh_core::time::now().saturating_duration_since(at)
+                        < app_core::snapshots::FOLLOW_POLICY.fresh_for
+                }))
         {
             return;
         }
@@ -94,7 +94,7 @@ impl Following {
             }
             match result {
                 Ok(strip) => {
-                    self.updated.replace(Some(std::time::Instant::now()));
+                    self.updated.replace(Some(nsh_core::time::now()));
                     self.apply(b, strip);
                 }
                 Err(e) if e.needs_sign_in() => {
@@ -216,7 +216,7 @@ impl Following {
                 i if has_more && i == authors.len() + 1 => {
                     b.go(Browse::Social(Stream::Authors.into()))
                 }
-                i if i == mine_index => self.own_space(b, mobile_client::creator::Shelf::Posts),
+                i if i == mine_index => self.own_space(b, nsh_client::creator::Shelf::Posts),
                 i => {
                     if let Some(author) = authors.get(i - 1) {
                         b.go(Browse::Social(
@@ -365,15 +365,15 @@ pub(super) fn guest(b: Browser) -> View {
 }
 
 impl Following {
-    fn own_space(self, b: Browser, shelf: mobile_client::creator::Shelf) {
+    fn own_space(self, b: Browser, shelf: nsh_client::creator::Shelf) {
         use app_core::accounts::{Identity, Purpose};
-        use mobile_client::creator::{Location, Query, Shelf};
+        use nsh_client::creator::{Location, Query, Shelf};
         let epoch = b.shell.identity_epoch.get_untracked();
         let route = b.route.get_untracked();
         b.shell.load_local(
             self.mine,
             |app| {
-                mobile_client::account::snapshot(app)
+                nsh_client::account::snapshot(app)
                     .map(|snapshot| snapshot.selected[Purpose::Main.index()].1)
                     .map_err(|_| RequestError::Retryable("无法读取主账号".into()))
             },

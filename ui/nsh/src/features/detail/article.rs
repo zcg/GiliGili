@@ -6,7 +6,7 @@ use app_core::{
     article::TextKind,
     dynamics::{DynamicAction, Reservation, plain_text},
 };
-use mobile_client::{
+use nsh_client::{
     article::{self as service, Block, Document, Run},
     catalog::engagement,
     social,
@@ -291,13 +291,13 @@ impl Reader {
         if let Some(comments) = document.get().comments {
             this.discussion.total.set(Some(comments));
         }
-        if !shell.tv && shell.secure_storage && document.get().author.is_some() {
+        if !shell.tv && shell.caps.secure_storage && document.get().author.is_some() {
             effect(move || {
                 shell.identity_epoch.get();
                 untracked(move || this.load_follow());
             });
         }
-        if shell.incoming {
+        if shell.caps.incoming {
             nav.article_departure(move || this.location());
         }
         if let Some(anchor) = document.get().source.anchor {
@@ -308,18 +308,18 @@ impl Reader {
             this.discussion.show();
         }
         links.bind(move |action| match action {
-            mobile_client::rich::Action::Open(target) => this.follow(target),
-            mobile_client::rich::Action::Search(term) => {
+            nsh_client::rich::Action::Open(target) => this.follow(target),
+            nsh_client::rich::Action::Search(term) => {
                 this.nav
                     .search_article(this.location(), term, this.grid_link);
             }
-            mobile_client::rich::Action::Web(url) => {
+            nsh_client::rich::Action::Web(url) => {
                 if !this.shell.tv {
                     this.shell
                         .open_web(crate::features::web::WebRequest::link(url));
                 }
             }
-            mobile_client::rich::Action::Jump(_) => {}
+            nsh_client::rich::Action::Jump(_) => {}
         });
         on_back_press(move || {
             this.key("back");
@@ -391,11 +391,13 @@ impl Reader {
                 if !self.shell.tv {
                     if let Some(meta) = &doc.dynamic {
                         add(Entry::Reactions, "赞转名单".into(), "", false);
-                        if self.shell.secure_storage {
+                        if self.shell.caps.secure_storage {
                             add(Entry::Repost, "转发动态".into(), "", false);
                         }
-                        add(Entry::ExportImage, "保存动态长图".into(), "", false);
-                        if meta.owned && self.shell.secure_storage {
+                        if self.shell.caps.media_export {
+                            add(Entry::ExportImage, "保存动态长图".into(), "", false);
+                        }
+                        if meta.owned && self.shell.caps.secure_storage {
                             add(Entry::Edit, "编辑动态".into(), "", false);
                             let pinned = self.pinned.get_untracked();
                             add(
@@ -410,14 +412,14 @@ impl Reader {
                                 false,
                             );
                             add(Entry::Delete, "删除动态".into(), "", false);
-                        } else if doc.author.is_some() && self.shell.secure_storage {
+                        } else if doc.author.is_some() && self.shell.caps.secure_storage {
                             add(Entry::Report, "举报动态".into(), "", false);
                         }
                     }
-                    if self.shell.secure_storage && doc.share_card.is_some() {
+                    if self.shell.caps.secure_storage && doc.share_card.is_some() {
                         add(Entry::ShareDm, "通过私信分享".into(), "", false);
                     }
-                    if self.shell.clipboard {
+                    if self.shell.caps.clipboard {
                         add(Entry::Copy, "复制链接".into(), "", false);
                     }
                     add(Entry::Web, "网页打开".into(), "", false);
@@ -1270,7 +1272,7 @@ impl Reader {
     }
 
     fn open_repost(self) {
-        if !self.shell.secure_storage {
+        if !self.shell.caps.secure_storage {
             self.feedback.set("登录主账号后可转发动态".into());
             return;
         }
@@ -1295,7 +1297,7 @@ impl Reader {
     }
 
     fn open_edit(self) {
-        if !self.shell.secure_storage {
+        if !self.shell.caps.secure_storage {
             self.feedback.set("登录主账号后可编辑动态".into());
             return;
         }
@@ -1308,7 +1310,7 @@ impl Reader {
     }
 
     fn open_report(self) {
-        if !self.shell.secure_storage {
+        if !self.shell.caps.secure_storage {
             self.feedback.set("登录主账号后可举报动态".into());
             return;
         }
@@ -1368,7 +1370,7 @@ impl Reader {
     }
 
     fn toggle_reservation(self, reservation: Reservation) {
-        if !self.shell.secure_storage {
+        if !self.shell.caps.secure_storage {
             self.feedback.set("登录主账号后可预约直播".into());
             return;
         }
@@ -1499,7 +1501,7 @@ impl Reader {
                         Command::Comments,
                     ));
                 }
-                if self.shell.tv && self.shell.clipboard {
+                if self.shell.tv && self.shell.caps.clipboard {
                     items.push(Action::Share.tool(None, false, Command::Copy));
                 }
                 let more = (!self.shell.tv).then_some(move || self.open_menu(Menu::Contents));
@@ -1706,7 +1708,7 @@ impl Reader {
             }
             Some(&Block::Image(i)) => {
                 let picture = &doc.body.images[i];
-                let display = mobile_client::rich::width_thumbnail(&picture.url, 960)
+                let display = nsh_client::rich::width_thumbnail(&picture.url, 960)
                     .unwrap_or_else(|| picture.url.clone());
                 reader::picture(
                     i,

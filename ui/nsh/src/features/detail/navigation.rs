@@ -2,7 +2,7 @@
 use std::{cell::RefCell, collections::VecDeque, num::NonZeroU64, rc::Rc};
 
 use app_core::pgc_browse::FollowResume;
-use mobile_client::playlist::Queue;
+use nsh_client::playlist::Queue;
 
 use super::*;
 
@@ -243,7 +243,7 @@ impl Navigation {
             .route
             .with_untracked(DetailRoute::unconsumed_fullscreen_transfer)
         {
-            host_post("giligili.fullscreen", Value::Bool(false));
+            crate::host::post(crate::host::FULLSCREEN, Value::Bool(false));
         }
         if matches!(next, DetailRoute::Open { .. }) {
             self.clear_forward();
@@ -429,7 +429,7 @@ impl Navigation {
         );
     }
 
-    pub fn read(self, document: Arc<mobile_client::article::Document>) {
+    pub fn read(self, document: Arc<nsh_client::article::Document>) {
         let source = document.source;
         self.playlist.queue.replace(None);
         self.path.replace(ReturnPath::default());
@@ -496,7 +496,7 @@ impl Navigation {
         path.push(Previous::Article(location));
         self.set_route(DetailRoute::Closed);
         grid_link.get()(
-            catalog::Browse::Search(mobile_client::search::Query {
+            catalog::Browse::Search(nsh_client::search::Query {
                 term,
                 ..Default::default()
             }),
@@ -673,12 +673,12 @@ impl Details {
         }
     }
 
-    pub(super) fn text_action(self, action: mobile_client::rich::Action) {
+    pub(super) fn text_action(self, action: nsh_client::rich::Action) {
         match action {
-            mobile_client::rich::Action::Jump(seconds) => {
+            nsh_client::rich::Action::Jump(seconds) => {
                 self.player.seek_to(seconds as f64);
             }
-            mobile_client::rich::Action::Open(target) => {
+            nsh_client::rich::Action::Open(target) => {
                 let Some(previous) = self.bookmark(self.focus.get_untracked()) else {
                     return;
                 };
@@ -687,10 +687,10 @@ impl Details {
                     .with(|path| path.push(Previous::Video(Box::new(previous))));
                 self.nav.follow_target(target, self.grid_link);
             }
-            mobile_client::rich::Action::Search(term) => {
+            nsh_client::rich::Action::Search(term) => {
                 self.search_tag(term);
             }
-            mobile_client::rich::Action::Web(url) => {
+            nsh_client::rich::Action::Web(url) => {
                 if !self.shell.tv {
                     self.shell
                         .open_web(crate::features::web::WebRequest::link(url));
@@ -705,7 +705,7 @@ impl Details {
             path.push(Previous::Video(Box::new(previous)));
             self.nav.set_route(DetailRoute::Closed);
             self.grid_link.get()(
-                catalog::Browse::Search(mobile_client::search::Query {
+                catalog::Browse::Search(nsh_client::search::Query {
                     term,
                     ..Default::default()
                 }),

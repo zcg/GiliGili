@@ -5,8 +5,10 @@ use std::{
     pin::pin,
     sync::Arc,
     task::Poll,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
+
+use ui_core::time::{Instant, system_now};
 
 use app_core::{
     accounts::PlaybackAccount,
@@ -198,7 +200,7 @@ impl LiveView {
             self.messages.super_chat_tick = None;
             return;
         }
-        let now = SystemTime::now();
+        let now = system_now();
         self.messages.super_chat_tick = self
             .messages
             .super_chats
@@ -276,7 +278,7 @@ impl LiveView {
             return None;
         }
         let prefs = self.prefs.live_display;
-        self.visible_chats(SystemTime::now()).next_back().map(|chat| {
+        self.visible_chats(system_now()).next_back().map(|chat| {
             div()
                 .absolute()
                 .right_3()

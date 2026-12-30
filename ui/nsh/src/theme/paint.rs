@@ -1,4 +1,4 @@
-use mobile_client::preferences::{Preferences, appearance::AppearanceMode};
+use nsh_client::preferences::{Preferences, appearance::AppearanceMode};
 use nsh_core::prelude::*;
 use ui_model::design::theme::{AccentChoice, DarkTheme, LightTheme, Palette, shade, wallpaper};
 
@@ -167,7 +167,7 @@ mod tests {
 
     #[test]
     fn widget_fallback_matches_default_dark_theme() {
-        let settings = mobile_client::preferences::appearance::Appearance::default();
+        let settings = nsh_client::preferences::appearance::Appearance::default();
         assert_eq!(
             UiPalette::default(),
             widget_palette(

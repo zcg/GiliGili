@@ -1,5 +1,4 @@
 use crate::common::*;
-use mobile_client::preferences::Preferences;
 
 #[test]
 fn sponsor_private_user_id_supports_generate_copy_edit_and_regenerate() -> Result<(), String> {
@@ -14,7 +13,7 @@ fn sponsor_private_user_id_supports_generate_copy_edit_and_regenerate() -> Resul
     ui.press("id:settings-sponsor")?;
     ui.wait_for("id:sponsor-settings")?;
 
-    let initial = Preferences::load().map_err(|_| "load")?;
+    let initial = mobile_client::load_preferences().map_err(|_| "load")?;
     assert!(!initial.sponsor.enabled());
     assert!(initial.sponsor.user_id().is_empty());
 
@@ -27,7 +26,7 @@ fn sponsor_private_user_id_supports_generate_copy_edit_and_regenerate() -> Resul
 
     ui.press("id:settings-sponsor-regenerate-user-id")?;
     ui.wait_for("text:已生成私人用户 ID")?;
-    let first = Preferences::load().map_err(|_| "load")?;
+    let first = mobile_client::load_preferences().map_err(|_| "load")?;
     assert!(!first.sponsor.enabled());
     let first_id = first.sponsor.user_id().to_owned();
     assert!(app_core::segments::valid_user_id(&first_id));
@@ -50,7 +49,7 @@ fn sponsor_private_user_id_supports_generate_copy_edit_and_regenerate() -> Resul
 
     ui.press("id:settings-sponsor-regenerate-user-id")?;
     ui.wait_for("text:已重新生成私人用户 ID")?;
-    let second = Preferences::load().map_err(|_| "load")?;
+    let second = mobile_client::load_preferences().map_err(|_| "load")?;
     let second_id = second.sponsor.user_id().to_owned();
     assert!(app_core::segments::valid_user_id(&second_id));
     assert_ne!(second_id, first_id);
@@ -68,7 +67,7 @@ fn sponsor_private_user_id_supports_generate_copy_edit_and_regenerate() -> Resul
     ui.type_text(input, manual)?;
     ui.submit(input)?;
     ui.wait_for("text:已保存")?;
-    let edited = Preferences::load().map_err(|_| "load")?;
+    let edited = mobile_client::load_preferences().map_err(|_| "load")?;
     assert_eq!(edited.sponsor.user_id(), manual);
 
     ui.press("id:settings-sponsor-user-id")?;
@@ -77,7 +76,7 @@ fn sponsor_private_user_id_supports_generate_copy_edit_and_regenerate() -> Resul
     ui.submit(input)?;
     ui.wait_for("text:已保存")?;
     ui.wait_for("id:settings-sponsor-user-id >> text:未生成")?;
-    let cleared = Preferences::load().map_err(|_| "load")?;
+    let cleared = mobile_client::load_preferences().map_err(|_| "load")?;
     assert!(cleared.sponsor.user_id().is_empty());
     Ok(())
 }

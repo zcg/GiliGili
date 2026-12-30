@@ -7,7 +7,7 @@ use app_core::{
         PICTURE_LIMIT, Post, Reservation, ReservationControl, TITLE_LIMIT, Topic, Vote, plain_text,
     },
 };
-use mobile_client::{
+use nsh_client::{
     article::Source as ArticleSource,
     catalog::Target,
     social::{self, ReactionItem, ReactionKind},
@@ -385,14 +385,14 @@ pub(in crate::features) fn export_long_image(
     post: Arc<Post>,
     on_status: impl Fn(String) + Copy + 'static,
 ) {
+    if !shell.caps.media_export {
+        on_status("当前平台不支持保存动态长图。".into());
+        return;
+    }
     on_status("正在生成动态长图…".into());
     let client = shell.client.get();
     crate::spawn_in(owner, async move {
-        let result = client
-            .read(Priority::Background, move |app| {
-                mobile_client::article::export::export_dynamic_long_image(app, &post)
-            })
-            .await;
+        let result = client.export_dynamic_long_image(post).await;
         match result {
             Ok(saved) => {
                 let opened = open_path(saved.path.clone()).await.is_ok();
@@ -519,7 +519,7 @@ fn reactions_modal(
         close();
         true
     });
-    on_host_event("giligili.key", move |event| {
+    crate::host::on_event(crate::host::KEY, move |event| {
         if event.as_str() == Some("back") {
             close();
         }
@@ -759,7 +759,7 @@ fn vote_modal(
         close();
         true
     });
-    on_host_event("giligili.key", move |event| {
+    crate::host::on_event(crate::host::KEY, move |event| {
         if event.as_str() == Some("back") {
             close();
         }
@@ -996,7 +996,7 @@ fn repost_modal(
         close();
         true
     });
-    on_host_event("giligili.key", move |event| {
+    crate::host::on_event(crate::host::KEY, move |event| {
         if event.as_str() == Some("back") {
             close();
         }
@@ -1206,7 +1206,7 @@ fn compose_modal(
         close();
         true
     });
-    on_host_event("giligili.key", move |event| {
+    crate::host::on_event(crate::host::KEY, move |event| {
         if event.as_str() == Some("back") {
             close();
         }
@@ -1606,7 +1606,7 @@ fn compose_modal(
                             }
                             Some(view().flex_row().flex_wrap().gap(px(8.)).children(
                                 list.into_iter().enumerate().map(|(i, pic)| {
-                                    let thumb = mobile_client::rich::thumbnail(&pic.url, 160)
+                                    let thumb = nsh_client::rich::thumbnail(&pic.url, 160)
                                         .unwrap_or(pic.url);
                                     view()
                                         .test_id(&format!("compose-picture-{i}"))
@@ -1777,7 +1777,7 @@ fn report_modal(
         close();
         true
     });
-    on_host_event("giligili.key", move |event| {
+    crate::host::on_event(crate::host::KEY, move |event| {
         if event.as_str() == Some("back") {
             close();
         }
@@ -1988,7 +1988,7 @@ fn delete_confirm_modal(shell: Shell, id: DynamicId, cb: DynamicCallbacks) -> Vi
         });
     };
 
-    on_host_event("giligili.key", move |event| {
+    crate::host::on_event(crate::host::KEY, move |event| {
         if let Some(key) = event.as_str() {
             confirmation_key(key, focus, choose);
         }

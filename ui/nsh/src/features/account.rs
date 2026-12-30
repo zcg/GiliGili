@@ -6,15 +6,10 @@ mod tests;
 
 use authorize::Authorize;
 use login::Form;
-use std::{
-    collections::HashMap,
-    num::NonZeroU64,
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, num::NonZeroU64, rc::Rc, time::Duration};
 
 use app_core::accounts::{Identity, LoginRequest, Purpose};
-use mobile_client::account::{self, AccountSnapshot, QrForeground, QrLogin, QrStatus};
+use nsh_client::account::{self, AccountSnapshot, QrForeground, QrLogin, QrStatus};
 use ui_nsh_widgets::login::{Matrix, Method, Progress};
 
 use super::feed::{Browser, PageRail};
@@ -88,7 +83,7 @@ impl ProfileState {
             Ok(avatar) => {
                 self.avatar = avatar
                     .as_deref()
-                    .and_then(|raw| mobile_client::rich::thumbnail(raw, 96));
+                    .and_then(|raw| nsh_client::rich::thumbnail(raw, 96));
                 LoginHealth::Valid
             }
             Err(error) => {
@@ -372,7 +367,7 @@ fn open_page(
         });
     }
     spawn(async move {
-        let ready = match host_call("giligili.secure", Value::Bool(true)).await {
+        let ready = match crate::host::call(crate::host::SECURE, Value::Bool(true)).await {
             Ok(Value::Bool(true)) => true,
             Ok(Value::String(mode)) if mode == "privacy-shield" => true,
             #[cfg(any(debug_assertions, feature = "emulator-preview"))]
@@ -395,7 +390,7 @@ fn open_page(
         }
     });
     cleanup(move || {
-        host_post("giligili.secure", Value::Bool(false));
+        crate::host::post(crate::host::SECURE, Value::Bool(false));
     });
     shell.on_key(move |key| {
         let key = step_key(key, false);
@@ -815,7 +810,7 @@ impl AccountPage {
                     let mut profile = previous.remove(&mid).unwrap_or_else(|| ProfileState {
                         avatar: account::cached_avatar(app, mid)
                             .as_deref()
-                            .and_then(|raw| mobile_client::rich::thumbnail(raw, 96)),
+                            .and_then(|raw| nsh_client::rich::thumbnail(raw, 96)),
                         ..Default::default()
                     });
                     if refresh_profiles || profile.health == LoginHealth::Pending {
@@ -1053,7 +1048,7 @@ impl AccountPage {
     fn begin(self) {
         if lifecycle() != Lifecycle::Active
             || !self.display_ready.get_untracked()
-            || !self.shell.secure_storage
+            || !self.shell.caps.secure_storage
         {
             self.message
                 .set("安全凭据存储或画面保护不可用，请稍后重试。".into());
@@ -1093,7 +1088,7 @@ impl AccountPage {
                     self.mode
                         .set(AccountMode::Login(LoginState::Qr(QrStage::Waiting)));
                     self.expiry.start(async move {
-                        timer(deadline.saturating_duration_since(Instant::now())).await;
+                        timer(deadline.saturating_duration_since(crate::media_now())).await;
                         self.stop_qr();
                         if matches!(
                             self.mode.get_untracked(),

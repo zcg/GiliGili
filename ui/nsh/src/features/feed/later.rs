@@ -1,6 +1,6 @@
 use super::*;
 use app_core::links::{Bvid, VideoId};
-use mobile_client::catalog::engagement;
+use nsh_client::catalog::engagement;
 use std::num::NonZeroU64;
 
 #[derive(Clone)]
@@ -53,7 +53,7 @@ impl Later {
             }
             let page = client
                 .read(Priority::Background, move |app| {
-                    mobile_client::library::watch_later_index(app, refresh)
+                    nsh_client::library::watch_later_index(app, refresh)
                 })
                 .await;
             if shell.identity_epoch.get_untracked() != epoch {
@@ -154,7 +154,7 @@ impl Later {
         active_index: Option<usize>,
         video: &VideoId,
     ) -> Option<View> {
-        if !b.shell.secure_storage {
+        if !b.shell.caps.secure_storage {
             return None;
         }
         let key = stored(video.bvid()?.into_owned());

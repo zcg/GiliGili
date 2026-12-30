@@ -2,8 +2,10 @@ use std::{
     collections::{HashMap, HashSet},
     io::Cursor,
     sync::{Arc, Weak},
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+use ui_core::time::FrameInstant as Instant;
 
 use gpui_kit::{
     AnyWindowHandle, App, Bounds, Element, ElementId, Entity, EntityId, Global, GlobalElementId,

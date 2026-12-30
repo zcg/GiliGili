@@ -73,11 +73,11 @@ impl Form {
     }
 
     fn countdown(self) {
-        let end = Instant::now() + Duration::from_secs(60);
+        let end = nsh_core::time::now() + Duration::from_secs(60);
         self.timer.start(async move {
             loop {
                 let left = end
-                    .saturating_duration_since(Instant::now())
+                    .saturating_duration_since(nsh_core::time::now())
                     .as_secs_f32()
                     .ceil() as u64;
                 self.cooldown.set(left);

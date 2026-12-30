@@ -4,8 +4,8 @@ use crate::kit::{
     focus::{reveal_focused, shows_focus},
     media::{TileState, Video, VideoCover, VideoTile},
 };
-use mobile_client::continue_watching::{self as source, Item, LocalData, RemoteData, ResumeAction};
-use std::time::Instant;
+use nsh_client::continue_watching::{self as source, Item, LocalData, RemoteData, ResumeAction};
+use nsh_core::time::{Instant, now};
 
 #[derive(Clone, Copy)]
 pub(super) struct ContinueWatching {
@@ -136,14 +136,13 @@ impl ContinueWatching {
                 Err(error) => log::warn!("continue watching local: {}", error.diagnostic()),
             }
         });
-        if !shell.secure_storage {
+        if !shell.caps.secure_storage {
             return;
         }
         if !force_remote
-            && self
-                .remote_loaded
-                .get()
-                .is_some_and(|t| t.elapsed() < app_core::snapshots::FOLLOW_POLICY.fresh_for)
+            && self.remote_loaded.get().is_some_and(|t| {
+                now().saturating_duration_since(t) < app_core::snapshots::FOLLOW_POLICY.fresh_for
+            })
         {
             return;
         }
@@ -157,7 +156,7 @@ impl ContinueWatching {
                 }
                 match result {
                     Ok(data) => {
-                        self.remote_loaded.replace(Some(Instant::now()));
+                        self.remote_loaded.replace(Some(now()));
                         self.remote.replace(Some(data));
                         self.recompute(b);
                     }
@@ -447,7 +446,7 @@ mod tests {
                 Load::Open,
             );
             b.continue_watching.apply_items(b, sample_items());
-            on_host_event("giligili.key", move |value| {
+            crate::host::on_event(crate::host::KEY, move |value| {
                 let key = value.as_str().unwrap();
                 if key == "reorder" {
                     let mut list = sample_items();

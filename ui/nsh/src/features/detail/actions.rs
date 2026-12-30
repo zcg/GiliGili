@@ -3,7 +3,7 @@ use crate::picker::{Choice, Picker};
 use app_core::danmaku::{Draft, SendColor, SendMode, SendSize};
 use app_core::pgc_reviews::{OwnShortReview, ReviewScore, SHORT_REVIEW_LIMIT, ShortReviewAction};
 use app_core::{pgc::FollowStatus, video::CoinAmount};
-use mobile_client::catalog::engagement::{self, Edit, Follow, Status};
+use nsh_client::catalog::engagement::{self, Edit, Follow, Status};
 use reviews::Reviews;
 
 pub(super) fn season_verb(data: &Detail) -> &'static str {
@@ -494,7 +494,7 @@ impl Panel {
         let rows = d.player.danmaku_rows();
         let Some(row) = rows.get(index) else { return };
         let mut items = Vec::new();
-        if d.shell.clipboard {
+        if d.shell.caps.clipboard {
             items.push((
                 Choice::new("复制弹幕", row.text.clone(), false),
                 Action::CopyRow(row.text.clone()),
@@ -560,13 +560,7 @@ impl Panel {
         self.commit(
             d,
             move |app| {
-                mobile_client::comments::recall_danmaku(
-                    app,
-                    &data.video.bvid,
-                    key.cid,
-                    key.id,
-                    actor,
-                )
+                nsh_client::comments::recall_danmaku(app, &data.video.bvid, key.cid, key.id, actor)
             },
             move |_| {
                 d.player.recall_danmaku_local(key.id);
@@ -686,7 +680,7 @@ impl Panel {
         };
         let mut rows = vec![];
         if !d.shell.tv
-            && d.shell.secure_storage
+            && d.shell.caps.secure_storage
             && let Some(card) = Self::share_card_for_detail(d, &address)
         {
             rows.push((
@@ -694,7 +688,7 @@ impl Panel {
                 Action::ShareDm(card),
             ));
         }
-        if d.shell.clipboard {
+        if d.shell.caps.clipboard {
             rows.push((
                 Choice::new("复制链接", "", false),
                 Action::Copy(address.clone()),
@@ -1826,10 +1820,10 @@ impl Panel {
                 }
             },
             Some(Action::Edit(status, edit)) => self.edit_video(d, status, edit),
-            Some(Action::Play(target)) => d.text_action(mobile_client::rich::Action::Open(target)),
-            Some(Action::Author(id)) => d.text_action(mobile_client::rich::Action::Open(
-                Target::Creator(id.into()),
-            )),
+            Some(Action::Play(target)) => d.text_action(nsh_client::rich::Action::Open(target)),
+            Some(Action::Author(id)) => {
+                d.text_action(nsh_client::rich::Action::Open(Target::Creator(id.into())))
+            }
             _ => {}
         }
     }
@@ -2435,7 +2429,7 @@ impl Panel {
         d.shell.load(
             self.folders,
             Priority::Interactive,
-            move |app| mobile_client::series::own_short_review(app, media),
+            move |app| nsh_client::series::own_short_review(app, media),
             move |result| {
                 if epoch != d.shell.identity_epoch.get_untracked() {
                     return;
@@ -2496,7 +2490,7 @@ impl Panel {
         self.write.start(async move {
             let result = client
                 .write(move |app| {
-                    mobile_client::series::submit_short_review(app, media, action, score, content)
+                    nsh_client::series::submit_short_review(app, media, action, score, content)
                 })
                 .await;
             if epoch != d.shell.identity_epoch.get_untracked() {
@@ -2787,7 +2781,7 @@ impl Panel {
 impl Details {
     pub(in crate::features::detail) fn action_login(self) {
         if let Some(panel) = self.workspace.actions() {
-            if !self.shell.secure_storage {
+            if !self.shell.caps.secure_storage {
                 return self.player.message("当前设备不支持账号登录");
             }
             self.player.key("pause");

@@ -1,5 +1,5 @@
 use crate::common::guest_with_device;
-use mobile_client::{comments::Control, preferences::Preferences};
+use mobile_client::comments::Control;
 use nsh_core::{
     EventKind, EventPayload, PayloadValue,
     prelude::{Size, px},
@@ -20,7 +20,7 @@ fn phone_numeric_editor_cancels_snaps_and_resets_without_moving_the_track() -> R
     let reset = "id:settings-danmaku-reset";
     let row_reset = "id:settings-dm-opacity-reset";
     let saved = || {
-        Preferences::load()
+        mobile_client::load_preferences()
             .map(|p| Control::Opacity.slider_value(&p.danmaku))
             .map_err(|_| "read preferences")
     };

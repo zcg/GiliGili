@@ -1,7 +1,7 @@
 use super::*;
 use crate::layouts::detail::Layout;
 use media_core::playback::HoldRate;
-use mobile_client::preferences::{HOLD_RATES, format_rate, rate_number};
+use nsh_client::preferences::{HOLD_RATES, format_rate, rate_number};
 use ui_model::settings::{nearest_numeric, numeric_value};
 use ui_nsh_widgets::settings::{THUMB_SIZE, numeric_readout};
 

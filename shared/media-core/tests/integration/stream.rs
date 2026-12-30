@@ -1,10 +1,13 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use media_core::playback::{
-    Phase, Status,
-    stream::{
-        PositionSample, RecoveryStep, Retry, RouteRecovery, StreamError, StreamEvent, StreamState,
+use media_core::{
+    playback::{
+        Phase, Status,
+        stream::{
+            PositionSample, RecoveryStep, Retry, RouteRecovery, StreamError, StreamEvent, StreamState,
+        },
     },
+    time::Instant,
 };
 
 #[test]
@@ -527,14 +530,17 @@ fn rapid_seek_burst_across_states_and_reopen_recovers_latest_revision() {
 }
 
 mod property_tests {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
-    use media_core::playback::{
-        Phase, Status,
-        stream::{
-            PositionSample, RecoveryStep, Retry, RouteRecovery, START_TIMEOUT, StreamError, StreamEvent,
-            StreamState, VOD_TIMEOUT,
+    use media_core::{
+        playback::{
+            Phase, Status,
+            stream::{
+                PositionSample, RecoveryStep, Retry, RouteRecovery, START_TIMEOUT, StreamError,
+                StreamEvent, StreamState, VOD_TIMEOUT,
+            },
         },
+        time::Instant,
     };
     use proptest::prelude::*;
 

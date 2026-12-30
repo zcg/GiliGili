@@ -2,16 +2,12 @@ mod chat;
 mod interactions;
 mod large_screen;
 mod phone;
-use crate::policy::UiFamily;
+use crate::{MediaInstant as Instant, media_now as now, policy::UiFamily};
 
-use std::{
-    num::NonZeroU64,
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::{num::NonZeroU64, rc::Rc, time::Duration};
 
 use media_core::playback::PictureFit;
-use mobile_client::live::{self, Playback, Transport};
+use nsh_client::live::{self, Playback, Transport};
 use nsh_core::{TouchEvent, TouchPhase};
 use serde_json::json;
 
@@ -864,7 +860,7 @@ pub(super) fn page(
             }
             list.extend([Tool::Chat, Tool::Quality, Tool::Sound, Tool::More]);
             if !policy.is_tv() {
-                if shell.pip {
+                if shell.caps.pip {
                     list.push(Tool::Picture);
                 }
                 if shell.can_rotate.get() {
@@ -948,7 +944,7 @@ pub(super) fn page(
         r.sync_live_danmaku();
     });
     spawn(async move {
-        host_post("giligili.fullscreen", Value::Bool(true));
+        crate::host::post(crate::host::FULLSCREEN, Value::Bool(true));
         r.load(saved.autoplay);
     });
     on_leave(Rc::new(move || r.leave()));
@@ -966,7 +962,7 @@ pub(super) fn page(
         {
             return;
         }
-        let action = mobile_client::preferences::keyboard::resolve(key);
+        let action = nsh_client::preferences::keyboard::resolve(key);
         if current_overlay == LiveOverlay::Locked
             && !action.is_some_and(Shortcut::allowed_while_locked)
         {
@@ -988,7 +984,7 @@ pub(super) fn page(
             Some(Shortcut::Danmaku) => r.activate(Tool::Chat),
             Some(Shortcut::Quality) => r.activate(Tool::Quality),
             Some(Shortcut::RefreshPage) => r.activate(Tool::Refresh),
-            Some(Shortcut::Pip) if shell.pip => r.activate(Tool::Picture),
+            Some(Shortcut::Pip) if shell.caps.pip => r.activate(Tool::Picture),
             Some(Shortcut::PreviousEpisode) => r.activate(Tool::Previous),
             Some(Shortcut::NextEpisode) => r.activate(Tool::Next),
             _ => {}
@@ -1168,7 +1164,7 @@ impl Room {
     }
 
     fn toggle_background_audio(self) {
-        if self.shell.tv || !self.shell.background_audio || !self.audio_only.get_untracked() {
+        if self.shell.tv || !self.shell.caps.background_audio || !self.audio_only.get_untracked() {
             return;
         }
         if let Some(id) = self.stream.with_untracked(LiveStreamState::session_id)
@@ -1319,7 +1315,7 @@ impl Room {
         let codecs = shell
             .preferences
             .with_untracked(|p| p.codecs(&shell.codecs.get()));
-        let flv = shell.flv;
+        let flv = shell.caps.flv;
         shell.load(
             self.info_request,
             Priority::Interactive,
@@ -1371,7 +1367,7 @@ impl Room {
                     self.quality.set(actual);
                     let format = preferred_transport
                         .filter(|v| catalog.transports().contains(v))
-                        .or_else(|| catalog.preferred(shell.flv));
+                        .or_else(|| catalog.preferred(shell.caps.flv));
                     let playback = Rc::new(catalog);
                     match format {
                         Some(format) => {
@@ -1421,7 +1417,7 @@ impl Room {
         let codecs = shell
             .preferences
             .with_untracked(|p| p.codecs(&shell.codecs.get()));
-        let flv = shell.flv;
+        let flv = shell.caps.flv;
         shell.load(
             self.request,
             Priority::Playback,
@@ -1444,7 +1440,7 @@ impl Room {
                          playback, policy, ..
                      }| {
                         let stream = playback?;
-                        let format = stream.preferred(shell.flv)?;
+                        let format = stream.preferred(shell.caps.flv)?;
                         let quality = stream.quality();
                         Some(((stream, format), policy, quality))
                     },
@@ -1515,7 +1511,7 @@ impl Room {
             "id": id, "video": source.urls, "audio": [], "videoMimeType": source.mime,
             "referer": source.referer, "userAgent": shell.client.get().user_agent(),
             "live": true, "playing": play, "audioOnly": audio_only,
-            "hardwareDecode": mobile_client::preferences::hardware_decode_wire(hardware_decode),
+            "hardwareDecode": nsh_client::preferences::hardware_decode_wire(hardware_decode),
             "superResolution": "off",
             "hdr": !audio_only,
             "muted": self.levels.muted.get_untracked(),
@@ -1633,7 +1629,7 @@ impl Room {
             if !self.shell.in_pip.get_untracked()
                 && let Some(fallback) = self
                     .stream
-                    .with_untracked(|state| state.auto_fallback_transport(self.shell.flv))
+                    .with_untracked(|state| state.auto_fallback_transport(self.shell.caps.flv))
             {
                 self.start(
                     playback,
@@ -1667,7 +1663,7 @@ impl Room {
             && matches!(next.phase, LiveNativePhase::Buffering)
             && !self.overlay.get_untracked().blocks_downgrade()
             && !self.shell.in_pip.get_untracked()
-            && let Some(delay) = self.policy.with(|state| state.grace(Instant::now()))
+            && let Some(delay) = self.policy.with(|state| state.grace(now()))
         {
             let id = next.id;
             self.stall.start(async move {
@@ -1827,12 +1823,12 @@ impl Room {
                     rows.push(("自动".into(), "画质与兼容性".into(), committed.automatic()));
                 }
                 let mut transports = catalog.transports();
-                if self.shell.flv {
+                if self.shell.caps.flv {
                     transports.sort_by_key(|format| *format != Transport::Flv);
                 }
                 let mut line_number = 0usize;
                 for format in transports {
-                    if format == Transport::Flv && !self.shell.flv {
+                    if format == Transport::Flv && !self.shell.caps.flv {
                         continue;
                     }
                     let Ok(source) = catalog.source(format) else {
@@ -2128,7 +2124,7 @@ impl Room {
         self.video.command("stop", Value::Null);
         self.source.set(Value::Null);
         self.shell.release_orientation();
-        host_post("giligili.fullscreen", Value::Bool(false));
+        crate::host::post(crate::host::FULLSCREEN, Value::Bool(false));
     }
 
     fn activate(self, tool: Tool) {
@@ -2787,7 +2783,7 @@ impl Room {
             self.danmaku_floor.replace(latest);
             Vec::new()
         };
-        if let Ok(json) = mobile_client::overlay::live_frame(id, &comments, &prefs, true) {
+        if let Ok(json) = nsh_client::overlay::live_frame(id, &comments, &prefs, true) {
             let next = Value::String(json);
             if self
                 .danmaku_overlay
@@ -2842,7 +2838,7 @@ impl Room {
                 .policy_untracked()
                 .auto_landscape_fullscreen(self.shell.can_rotate.get_untracked(), aspect)
             {
-                host_post("giligili.rotate", Value::String("landscape".into()));
+                crate::host::post(crate::host::ROTATE, Value::String("landscape".into()));
             }
         }
         self.reveal();
@@ -3246,7 +3242,7 @@ impl Room {
                                 .test_id("live-restore-video"),
                             )
                             .child(when(
-                                move || self.shell.background_audio,
+                                move || self.shell.caps.background_audio,
                                 move || {
                                     crate::kit::controls::pill_button(
                                         ctx,
@@ -3287,14 +3283,13 @@ impl Room {
                     .right(move || px(self.sidebar()))
                     .h(move || px(self.stage_height()))
                     .child(
-                        native("giligili.video")
-                            .test_id("live-player")
-                            .prop("prepareSurface", move || json!(!self.audio_only.get()))
-                            .prop("volume", move || json!(self.levels.volume.get().fraction()))
-                            .prop("audioDelayMs", move || {
+                        crate::stage::MediaStage::new("live-player")
+                            .prepare_surface(move || json!(!self.audio_only.get()))
+                            .volume(move || json!(self.levels.volume.get().fraction()))
+                            .audio_delay_ms(move || {
                                 json!(self.shell.preferences.with(|p| p.audio_delay_ms))
                             })
-                            .prop("windowBrightness", move || {
+                            .window_brightness(move || {
                                 let override_level = !ctx.get().is_tv()
                                     && !self.audio_only.get()
                                     && !self.shell.in_pip.get();
@@ -3304,14 +3299,15 @@ impl Room {
                                     0
                                 })
                             })
-                            .prop("pictureFit", move || json!(self.active_fit()))
-                            .prop("overlay", self.danmaku_overlay)
-                            .prop("danmaku", move || Value::Bool(self.danmaku_active()))
-                            .element_ref(&self.video)
+                            .picture_fit(move || json!(self.active_fit()))
+                            .overlay(self.danmaku_overlay)
+                            .danmaku(move || Value::Bool(self.danmaku_active()))
+                            .handle(&self.video)
+                            .source(self.source)
+                            .on_event(move |e: &NativeEvent| self.event(e))
+                            .build()
                             .absolute()
-                            .inset_0()
-                            .prop("source", self.source)
-                            .on_native_event(move |e: &NativeEvent| self.event(e)),
+                            .inset_0(),
                     )
                     .child(when(
                         move || !self.shell.in_pip.get() && self.audio_only.get(),
@@ -3738,7 +3734,7 @@ impl Room {
                                         ))
                                         .child(self.shell.sleep.badge(ctx))
                                         .child(when(
-                                            move || self.shell.pip && !ctx.get().is_tv(),
+                                            move || self.shell.caps.pip && !ctx.get().is_tv(),
                                             move || self.control(Tool::Picture),
                                         )),
                                 ),
@@ -3973,13 +3969,13 @@ mod tests {
         assert_eq!(target.requested(), Some(250));
         assert_eq!(state.committed(), initial);
         assert_eq!(state.pending_target(), Some(target));
-        assert_eq!(state.grace(Instant::now()), None);
+        assert_eq!(state.grace(now()), None);
         assert_eq!(state.begin_downgrade(7, &stream_10k), None);
 
         assert!(state.finish_downgrade::<()>(7, true, None).is_none());
         assert_eq!(state.committed(), initial);
         assert_eq!(state.pending_target(), None);
-        assert!(state.grace(Instant::now()).is_some());
+        assert!(state.grace(now()).is_some());
 
         let retried = state.begin_downgrade(7, &stream_10k).unwrap();
         assert_eq!(retried.requested(), Some(250));
@@ -4154,13 +4150,12 @@ mod tests {
                 audio_delay_save: Task::new(),
                 audio_delay_dirty: stored(None),
             };
-            r.chat
-                .seed_follow(mobile_client::catalog::engagement::Follow {
-                    actor: NonZeroU64::MIN,
-                    owner: NonZeroU64::new(2).unwrap(),
-                    following: false,
-                    blocked: false,
-                });
+            r.chat.seed_follow(nsh_client::catalog::engagement::Follow {
+                actor: NonZeroU64::MIN,
+                owner: NonZeroU64::new(2).unwrap(),
+                following: false,
+                blocked: false,
+            });
             on_back_press(move || {
                 r.back();
                 true
@@ -4237,13 +4232,11 @@ mod tests {
     fn wait_live_volume_saved(ui: &mut nsh_testing::Headless, expected: u16) -> Result<(), String> {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {
-            if mobile_client::preferences::Preferences::load()
-                .is_ok_and(|p| p.volume_level == expected)
-            {
+            if mobile_client::load_preferences().is_ok_and(|p| p.volume_level == expected) {
                 return Ok(());
             }
             if std::time::Instant::now() >= deadline {
-                let actual = mobile_client::preferences::Preferences::load()
+                let actual = mobile_client::load_preferences()
                     .map(|p| p.volume_level)
                     .ok();
                 return Err(format!(
@@ -4563,7 +4556,7 @@ mod tests {
             drag_volume(&mut phone, 80., TouchAction::Cancel)?;
             assert_eq!(live_volume(&phone)?, 1.);
             assert_eq!(
-                mobile_client::preferences::Preferences::load()
+                mobile_client::load_preferences()
                     .map_err(|e| e.to_string())?
                     .volume_level,
                 100

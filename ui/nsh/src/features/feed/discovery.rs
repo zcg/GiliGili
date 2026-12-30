@@ -8,14 +8,15 @@ use futures_util::{
     future::{LocalBoxFuture, WeakShared},
     stream::{self, FuturesUnordered},
 };
-use mobile_client::live::{
+use nsh_client::live::{
     self, Browse as Section, LiveArea, LiveRoomCard, LiveSort,
     discovery::{self as model, Area, Layout, Source},
 };
+use nsh_core::time::{Instant, now};
 use std::{
     num::{NonZeroU32, NonZeroU64},
     ops::Range,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 type Directory = LocalBoxFuture<'static, Result<Rc<Vec<LiveArea>>, String>>;
@@ -27,6 +28,7 @@ pub(super) struct Home {
     hidden: Stored<HashSet<NonZeroU64>>,
     write: Task,
     saving: Signal<bool>,
+    wake: modular::DemandWake,
 }
 
 #[derive(Clone, Default)]
@@ -64,7 +66,12 @@ impl Snapshot {
         self.demand().next().is_some()
     }
 
-    fn demand(&self) -> impl Iterator<Item = Source> + '_ {
+    #[cfg(test)]
+    pub(super) fn window(&self) -> Range<usize> {
+        self.window.clone()
+    }
+
+    pub(super) fn demand(&self) -> impl Iterator<Item = Source> + '_ {
         self.blocks
             .iter()
             .take(self.window.end)
@@ -77,36 +84,38 @@ impl Snapshot {
         if self.ranking {
             return false;
         }
-        let block_at = |index| {
-            self.blocks.iter().position(|block| match lines.get(index) {
-                Some(Line::Heading(s) | Line::Notice(Some(s), _)) => *s == block.source,
-                Some(Line::Cards(i, _)) => block.range.contains(i),
-                _ => false,
-            })
-        };
-        let start = block_at(first).unwrap_or(0);
-        let end = block_at(last.min(lines.len().saturating_sub(1))).unwrap_or(start);
-        self.lookahead = self
-            .blocks
-            .get(end + 1)
-            .filter(|block| {
-                forward
-                    && lines
-                        .iter()
-                        .skip(last + 1)
-                        .take(2)
-                        .any(|line| *line == Line::Heading(block.source))
-            })
-            .map(|block| block.source);
-        let jumped = start >= self.window.end || end < self.window.start;
-        self.window = start..end + 1 + usize::from(self.lookahead.is_some());
-        jumped
+        let blocks = &self.blocks;
+        let update = modular::viewport_window(
+            self.window.clone(),
+            blocks.len(),
+            lines,
+            (first, last),
+            forward,
+            |line| {
+                blocks.iter().position(|block| match line {
+                    Line::Heading(s) | Line::Notice(Some(s), _) => *s == block.source,
+                    Line::Cards(i, _) => block.range.contains(i),
+                    _ => false,
+                })
+            },
+            |line, idx| {
+                blocks
+                    .get(idx)
+                    .is_some_and(|b| *line == Line::Heading(b.source))
+            },
+        );
+        self.lookahead = update
+            .lookahead
+            .and_then(|idx| blocks.get(idx))
+            .map(|b| b.source);
+        self.window = update.window;
+        update.jumped
     }
 
     fn reuse_popular(&mut self, home: &Self) -> bool {
         let Some(loaded) = home
             .popular_at
-            .filter(|t| t.elapsed() < Duration::from_secs(60))
+            .filter(|t| now().saturating_duration_since(*t) < Duration::from_secs(60))
         else {
             return false;
         };
@@ -141,36 +150,38 @@ impl Snapshot {
         (!matching).then(|| b.live_home.label(area))
     }
 
-    fn new(layout: &Layout, ranking: bool) -> Self {
+    pub(super) fn new(layout: &Layout, ranking: bool) -> Self {
         let sources = if ranking {
             vec![(Source::Popular, MAX_CARDS)]
         } else {
             layout.visible().collect()
         };
+        let blocks: Vec<Block> = sources
+            .into_iter()
+            .map(|(source, limit)| Block {
+                source,
+                limit: if source == Source::Platform {
+                    MAX_CARDS
+                } else {
+                    limit
+                },
+                pool: vec![],
+                offset: 0,
+                range: 0..0,
+                status: Status::Pending,
+            })
+            .collect();
+        let initial_window = if ranking { 1 } else { modular::INITIAL_BLOCKS }.min(blocks.len());
         Self {
             ranking,
             balanced: !ranking,
-            window: 0..1,
-            blocks: sources
-                .into_iter()
-                .map(|(source, limit)| Block {
-                    source,
-                    limit: if source == Source::Platform {
-                        MAX_CARDS
-                    } else {
-                        limit
-                    },
-                    pool: vec![],
-                    offset: 0,
-                    range: 0..0,
-                    status: Status::Pending,
-                })
-                .collect(),
+            window: 0..initial_window,
+            blocks,
             ..Default::default()
         }
     }
 
-    fn set(
+    pub(super) fn set(
         &mut self,
         source: Source,
         rooms: impl Iterator<Item = LiveRoomCard>,
@@ -237,6 +248,7 @@ impl Home {
             hidden: stored(HashSet::new()),
             write: Task::new(),
             saving: signal(false),
+            wake: modular::DemandWake::new(),
         }
     }
 
@@ -403,12 +415,45 @@ impl Home {
             b.list.scroll_to_offset(px(0.), false);
             b.scrolled(0.);
             b.visible.replace(None);
+            modular::reset_viewable_to_top(b.viewable_lines);
+            if !reused {
+                b.load.set(FeedLoad::Loading {
+                    mode,
+                    refreshing: mode == Load::Refresh,
+                });
+                if let Some((first, last)) = b.viewable_lines.get() {
+                    let current = untracked(|| lines(b));
+                    b.rows.with(|r| {
+                        if let Some(snapshot) = r.discovery.as_mut() {
+                            snapshot.viewport(&current, first, last, true);
+                            modular::keep_top_floor(
+                                &mut snapshot.window,
+                                first,
+                                snapshot.blocks.len(),
+                            );
+                        }
+                    });
+                }
+            }
             self.apply(b);
             if reused {
                 return;
             }
         }
         self.resume(b, mode)
+    }
+
+    pub fn sync(self, b: Browser, lines: &[Line], first: usize, last: usize) {
+        let Some(pending) = b.rows.with(|r| {
+            let snapshot = r.discovery.as_mut()?;
+            snapshot.viewport(lines, first, last, true);
+            modular::keep_top_floor(&mut snapshot.window, first, snapshot.blocks.len());
+            Some(snapshot.pending())
+        }) else {
+            return;
+        };
+        self.wake
+            .schedule(b, pending, false, || self.resume(b, Load::Open));
     }
 
     pub fn visible(self, b: Browser, lines: &[Line], first: usize, last: usize, forward: bool) {
@@ -419,23 +464,8 @@ impl Home {
         }) else {
             return;
         };
-        if jumped
-            && b.load.with_untracked(|load| {
-                matches!(
-                    load,
-                    FeedLoad::Loading {
-                        mode: Load::Open,
-                        ..
-                    }
-                )
-            })
-        {
-            b.request.cancel();
-            b.load.set(FeedLoad::Idle);
-        }
-        if pending && !b.load.with_untracked(FeedLoad::is_loading) {
-            self.resume(b, Load::Open)
-        }
+        self.wake
+            .schedule(b, pending, jumped, || self.resume(b, Load::Open));
     }
 
     pub fn resume(self, b: Browser, mode: Load) {
@@ -460,6 +490,7 @@ impl Home {
             let mut active = HashSet::new();
             let mut requests = FuturesUnordered::new();
             loop {
+                let seen = self.wake.version();
                 while requests.len() < 2 {
                     let job = b.rows.with(|r| {
                         let snapshot = r.discovery.as_ref()?;
@@ -476,8 +507,11 @@ impl Home {
                         mode == Load::Refresh,
                     ));
                 }
-                let Some((source, result)) = requests.next().await else {
+                if requests.is_empty() {
                     break;
+                }
+                let Some((source, result)) = self.wake.next(&mut requests, seen, 2).await else {
+                    continue;
                 };
                 active.remove(&source);
                 b.rows.with(|r| {
@@ -490,7 +524,7 @@ impl Home {
                         }
                         s.set(source, data.rooms.into_iter(), &areas, false);
                         if source == Source::Popular {
-                            s.popular_at = Some(Instant::now());
+                            s.popular_at = Some(now());
                             if s.ranking {
                                 s.balanced_order = s.blocks[0].pool.clone();
                                 s.order(s.balanced);
@@ -1088,6 +1122,7 @@ fn notice(b: Browser, source: Option<Source>) -> View {
             return view()
                 .flex_row()
                 .gap(px(geo.spacing))
+                .pb(px(geo.spacing))
                 .children((0..geo.columns).map(|_| {
                     view()
                         .w(px(geo.width))
@@ -1145,9 +1180,9 @@ fn notice(b: Browser, source: Option<Source>) -> View {
                         }
                     }) {
                         b.revision.update(|v| *v += 1);
-                        if !b.load.with_untracked(FeedLoad::is_loading) {
-                            b.live_home.resume(b, Load::Open)
-                        }
+                        b.live_home
+                            .wake
+                            .schedule(b, true, false, || b.live_home.resume(b, Load::Open));
                     } else {
                         b.fetch(Load::Refresh)
                     }
@@ -1284,6 +1319,18 @@ mod tests {
     }
 
     #[test]
+    fn initial_window_covers_first_two_blocks_on_live_home() {
+        let layout = Layout::default();
+        let home = Snapshot::new(&layout, false);
+        assert_eq!(
+            home.demand().collect::<Vec<_>>(),
+            vec![Source::Popular, Source::Area(layout.pins[0])]
+        );
+        let ranking = Snapshot::new(&layout, true);
+        assert_eq!(ranking.demand().collect::<Vec<_>>(), vec![Source::Popular]);
+    }
+
+    #[test]
     fn viewport_skips_distant_blocks_and_anticipates_downward_scroll() {
         let layout = Layout::default();
         let mut page = Snapshot::new(&layout, false);
@@ -1318,7 +1365,7 @@ mod tests {
         let layout = Layout::default();
         let mut home = Snapshot::new(&layout, false);
         home.set(Source::Popular, rooms(1..=8), &[], false);
-        home.popular_at = Some(Instant::now());
+        home.popular_at = Some(now());
         let mut ranking = Snapshot::new(&layout, true);
         assert!(ranking.reuse_popular(&home));
         assert!(!ranking.pending());
@@ -1333,7 +1380,7 @@ mod tests {
             &ranking.blocks[0].pool[0],
             &home.blocks[0].pool[0]
         ));
-        home.popular_at = Instant::now().checked_sub(Duration::from_secs(61));
+        home.popular_at = now().checked_sub(Duration::from_secs(61));
         assert!(!Snapshot::new(&layout, true).reuse_popular(&home));
     }
 

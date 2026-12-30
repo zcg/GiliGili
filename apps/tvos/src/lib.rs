@@ -106,6 +106,13 @@ pub unsafe extern "C" fn giligili_install(
         log::set_max_level(log::LevelFilter::Info);
         storage::error_log::mark_logger_persisting();
     }
+    ui_nsh::set_bootstrap(|req| {
+        Box::pin(mobile_client::open_from_launch(
+            req.params,
+            req.offline,
+            req.offline_replay,
+        ))
+    });
     let mut options = SurfaceOptions::default();
     options.support_dir = Some(cache.join("giligili").join("runtime"));
     options.limits = nsh_engine::Limits::standalone();
@@ -429,7 +436,7 @@ pub extern "C" fn giligili_clear_app_data_result(request: u64, ok: bool) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn giligili_suspend_background_downloads() {
-    ui_nsh::suspend_background_downloads();
+    mobile_client::suspend_background_downloads();
 }
 
 #[unsafe(no_mangle)]

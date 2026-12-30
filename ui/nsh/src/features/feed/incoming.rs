@@ -1,5 +1,5 @@
-use mobile_client::incoming::{Incoming, Preview, ShortLink, parse};
 use nsh_base::alert_dialog;
+use nsh_client::incoming::{Incoming, Preview, ShortLink, parse};
 use nsh_core::element::{DialogCloser, next_open_text, next_url_scheme_open};
 
 use super::*;
@@ -42,7 +42,7 @@ pub(super) fn listen(browser: Browser) -> impl IntoElement {
     });
     if browser.shell.supports_clipboard_links() {
         let enabled = computed(move || browser.shell.preferences.with(|p| p.clipboard_links));
-        on_host_event("giligili.clipboardSuggestion", move |value| {
+        crate::host::on_event(crate::host::CLIPBOARD_SUGGESTION, move |value| {
             if enabled.get_untracked()
                 && available.get_untracked()
                 && inbox.pending.with_untracked(Option::is_none)
@@ -51,7 +51,7 @@ pub(super) fn listen(browser: Browser) -> impl IntoElement {
                 inbox.offer(Some(link), true);
             }
         });
-        effect(move || host_post("giligili.clipboardLinks", Value::Bool(enabled.get())));
+        effect(move || crate::host::post(crate::host::CLIPBOARD_LINKS, Value::Bool(enabled.get())));
     }
     effect(move || {
         if let Some(link) = browser.pasted_link.get() {
@@ -105,9 +105,7 @@ pub(super) fn listen(browser: Browser) -> impl IntoElement {
 fn supported_on_tv(target: &Target) -> bool {
     !matches!(
         target,
-        Target::Reading(_)
-            | Target::Note(_)
-            | Target::Social(mobile_client::social::Link::Topic(_))
+        Target::Reading(_) | Target::Note(_) | Target::Social(nsh_client::social::Link::Topic(_))
     )
 }
 
@@ -197,7 +195,7 @@ impl Inbox {
                 let preview = if tv {
                     None
                 } else {
-                    mobile_client::incoming::preview(app, &target)
+                    nsh_client::incoming::preview(app, &target)
                 };
                 Ok((target, preview))
             },

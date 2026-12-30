@@ -19,16 +19,18 @@ screenshots = [
 [dependencies]
 app-core.workspace = true
 async-channel.workspace = true
-dirs.workspace = true
 futures-util.workspace = true
 gpui-kit.workspace = true
 media-core.workspace = true
-resvg.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+url.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+dirs.workspace = true
+resvg.workspace = true
 sysinfo = { version = "0.31.4", default-features = false, features = ["system"] }
 tempfile.workspace = true
-url.workspace = true
 
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
 interprocess.workspace = true
@@ -62,16 +64,23 @@ objc2-media-player = { version = "0.3.2", default-features = false, features = [
 ] }
 dispatch2 = { version = "0.3.1", default-features = false, features = ["alloc", "block2"] }
 objc2-app-kit = { workspace = true, features = [
+    "NSAccessibility",
     "NSAnimation",
     "NSAnimationContext",
+    "NSAppearance",
+    "NSGraphics",
     "NSHapticFeedback",
     "NSImage",
     "NSResponder",
     "NSScreen",
+    "NSUserInterfaceItemIdentification",
+    "NSVisualEffectView",
+    "NSWorkspace",
     "block2",
     "objc2-quartz-core",
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "NSArray",
     "NSBundle",
     "NSData",
     "NSDictionary",
@@ -98,7 +107,7 @@ windows = { version = "0.62.2", features = [
 raw-window-handle.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Storage_Packaging_Appx",
-    "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_UI_Shell",
+    "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_Shell",
     "Win32_System_Memory", "Win32_Security", "Win32_UI_WindowsAndMessaging",
 ] }
 winreg.workspace = true

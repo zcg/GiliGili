@@ -1,7 +1,6 @@
-use std::{
-    collections::HashSet,
-    time::{Duration, Instant},
-};
+use std::{collections::HashSet, time::Duration};
+
+use media_core::time::Instant;
 
 use crate::motion::{
     COVER_REVEAL_COLUMN_DELAY_MS, COVER_REVEAL_ENTRANCE_MS, COVER_REVEAL_MAX_WAIT_MS,

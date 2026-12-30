@@ -1,6 +1,6 @@
 //! The same actions are reachable by touching a span and by using the
 //! remote's list of links. Keep the gallery outside the scrollable panel.
-use mobile_client::rich::{self, Action, Picture, Prose, Run};
+use nsh_client::rich::{self, Action, Picture, Prose, Run};
 use nsh_core::ResizeMode;
 use std::{num::NonZeroU64, rc::Rc};
 
@@ -9,7 +9,7 @@ use crate::{
     features::gallery::Gallery,
     picker::{Choice, Picker},
 };
-use mobile_client::catalog::Target;
+use nsh_client::catalog::Target;
 use nsh_core::element::ImageSrc;
 use std::sync::Arc;
 
@@ -346,7 +346,7 @@ pub(super) fn post_grid(
                 grid = grid.max_w(px((ratio * 420.).min(480.)));
             }
             let source = if columns > 1 {
-                mobile_client::rich::thumbnail(&picture.url, 320)
+                nsh_client::rich::thumbnail(&picture.url, 320)
             } else {
                 rich::thumbnail_size(
                     &picture.url,

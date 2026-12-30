@@ -16,6 +16,7 @@ use std::{
 #[test]
 fn missed_push_recovers_via_get_environment_pull_fallback_single_shot() -> Result<(), &'static str>
 {
+    crate::common::install_native_bootstrap();
     let private = mobile_client::IsolatedProcessGuard::new().map_err(|_| "temporary root")?;
     let dir = private.path();
     let root = windowed_root::<ui_nsh::App>()

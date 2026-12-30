@@ -32,7 +32,7 @@ fn user_rules_require_a_positive_uid_and_round_trip_in_the_editor() -> Result<()
     ui.wait_for("id:rule-mode >> text:UID")?;
     submit(&mut ui, "200200")?;
     ui.wait_for("id:rule-0 >> text:200200")?;
-    let prefs = mobile_client::preferences::Preferences::load().map_err(|_| "load")?;
+    let prefs = mobile_client::load_preferences().map_err(|_| "load")?;
     assert!(
         matches!(prefs.danmaku.rules(), [mobile_client::comments::Rule::User(id)] if id.get()==200200)
     );
@@ -64,7 +64,7 @@ fn user_rules_require_a_positive_uid_and_round_trip_in_the_editor() -> Result<()
     ui.wait_for("text:没有匹配的规则")?;
     key(&mut ui, "back")?;
     ui.wait_for("id:rule-1 >> text:^alpha$")?;
-    let prefs = mobile_client::preferences::Preferences::load().map_err(|_| "load")?;
+    let prefs = mobile_client::load_preferences().map_err(|_| "load")?;
     use mobile_client::comments::Rule;
     assert!(
         matches!(prefs.danmaku.rules(), [Rule::User(uid), Rule::Regex(regex)]

@@ -94,7 +94,7 @@ fn tablet_menus_adjust_multiple_times_without_leaking_controls_or_exiting_fullsc
     ui.press("text:顶部")?;
     ui.press("text:设为全局默认")?;
     ui.wait_for("text:✓ 已设为全局")?;
-    let prefs = mobile_client::preferences::Preferences::load().map_err(|_| "defaults")?;
+    let prefs = mobile_client::load_preferences().map_err(|_| "defaults")?;
     assert!(mobile_client::comments::Control::Opacity.slider_value(&prefs.danmaku) < 100);
     assert_eq!(
         mobile_client::comments::Control::Top.selected(&prefs.danmaku),

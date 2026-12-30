@@ -3,7 +3,7 @@ use crate::kit::controls::switch_row;
 use crate::kit::sheet::{SheetConfig, adaptive_sheet, styled_row};
 use app_core::streams::AudioTranslation;
 use media_core::playback::SuperResolution;
-use mobile_client::preferences::SuperResolutionMode;
+use nsh_client::preferences::SuperResolutionMode;
 
 impl Player {
     pub(super) fn active_super_resolution_mode(self) -> SuperResolutionMode {

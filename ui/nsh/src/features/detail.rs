@@ -22,7 +22,7 @@ mod workflow;
 use std::sync::Arc;
 
 use app_core::{comments::Sort, pgc::SeasonLink};
-use mobile_client::catalog::{self, Card, Detail, Target};
+use nsh_client::catalog::{self, Card, Detail, Target};
 use nsh_core::element::ImageSrc;
 
 use super::*;
@@ -100,6 +100,12 @@ enum RelatedState {
     Failed,
 }
 
+#[derive(Clone, Copy, Default)]
+struct AboutScroll {
+    y: f32,
+    position: Option<ListScrollPosition>,
+}
+
 #[derive(Clone, Copy)]
 struct Details {
     browser: Option<feed::Browser>,
@@ -136,6 +142,8 @@ struct Details {
     read_comments: Signal<bool>,
     phone_stage: phone::PhoneStage,
     scroll: Stored<ScrollEvent>,
+    about_scroll: Stored<AboutScroll>,
+    about_measure: Task,
     related: Signal<Vec<Card>>,
     related_state: Signal<RelatedState>,
     get_related: Task,
@@ -332,14 +340,13 @@ pub(super) fn page(
         {
             match key {
                 "pageUp" | "previous" => {
-                    if let Some(target) =
-                        nav.playlist.change(mobile_client::playlist::Move::Previous)
+                    if let Some(target) = nav.playlist.change(nsh_client::playlist::Move::Previous)
                     {
                         nav.replace(target);
                     }
                 }
                 "pageDown" | "next" => {
-                    if let Some(target) = nav.playlist.change(mobile_client::playlist::Move::Next) {
+                    if let Some(target) = nav.playlist.change(nsh_client::playlist::Move::Next) {
                         nav.replace(target);
                     }
                 }
@@ -576,7 +583,7 @@ impl Details {
             {
                 return;
             }
-            let app_action = mobile_client::preferences::keyboard::resolve_app(key);
+            let app_action = nsh_client::preferences::keyboard::resolve_app(key);
             if app_action == Some(Shortcut::ToggleSidebar)
                 && self.shell.policy_untracked().is_tablet()
                 && !untracked(|| {
@@ -593,7 +600,7 @@ impl Details {
                 self.shell.sidebars.toggle_navigation(self.shell);
                 return;
             }
-            let player_action = mobile_client::preferences::keyboard::resolve(key);
+            let player_action = nsh_client::preferences::keyboard::resolve(key);
             if player_action == Some(Shortcut::PlayerSidebar)
                 && self.player.is_fullscreen_untracked()
                 && self.player.drawer_tab_untracked().is_some()
@@ -760,7 +767,7 @@ impl Details {
         };
         let phone = workspace.phone();
         let links = rich::Links::new(shell, data.get().is_upload(), move || {
-            if try_os() != Some(nsh_core::platform::Os::Android) {
+            if shell.caps.pause_on_link_open {
                 player.key("pause");
             }
         });
@@ -773,9 +780,9 @@ impl Details {
             if !comments_enabled {
                 None
             } else if !shell.tv && workspace.actions().is_some() {
-                mobile_client::replies::Topic::phone_video(&data.get().video)
+                nsh_client::replies::Topic::phone_video(&data.get().video)
             } else {
-                mobile_client::replies::Topic::video(&data.get().video)
+                nsh_client::replies::Topic::video(&data.get().video)
             },
             links,
         )
@@ -841,9 +848,9 @@ impl Details {
         });
         let switchable_layout = shell.policy_untracked().is_tablet() && !player.theater_only;
         let surface = if data.get().series().is_some() {
-            mobile_client::preferences::PlaybackSurface::Bangumi
+            nsh_client::preferences::PlaybackSurface::Bangumi
         } else {
-            mobile_client::preferences::PlaybackSurface::Video
+            nsh_client::preferences::PlaybackSurface::Video
         };
         if switchable_layout
             && resume.is_none()
@@ -1067,6 +1074,8 @@ impl Details {
             read_comments,
             phone_stage,
             scroll,
+            about_scroll: stored(AboutScroll::default()),
+            about_measure: Task::new(),
             related,
             related_state: signal(RelatedState::Idle),
             get_related: Task::new(),
@@ -1466,7 +1475,7 @@ impl Details {
         );
     }
 
-    pub(super) fn description_body(self, prose: &mobile_client::rich::Prose, size: f32) -> View {
+    pub(super) fn description_body(self, prose: &nsh_client::rich::Prose, size: f32) -> View {
         widgets::selectable_description(
             self.links.prose(prose, size),
             !self.shell.tv,
@@ -1490,7 +1499,7 @@ impl Details {
             self.get_related,
             Priority::Interactive,
             move |app| match data.series() {
-                Some(series) => mobile_client::series::related(app, series.info.id),
+                Some(series) => nsh_client::series::related(app, series.info.id),
                 None => catalog::related(app, &data.video, &filters),
             },
             move |result| match result {
@@ -1523,7 +1532,10 @@ impl Details {
             }
             self.scroll.replace(ScrollEvent::default());
             if self.shell.family == UiFamily::Phone {
-                self.phone_stage.reset_for_tab();
+                self.phone_stage.reset_for_tab(
+                    tab == Tab::About
+                        && self.about_scroll.get().y > phone::STAGE_SCROLL_COLLAPSE_THRESHOLD,
+                );
             }
             self.tab.set(tab);
         }
@@ -1677,8 +1689,7 @@ impl Details {
                     .queue_position()
                     .is_some_and(|(current, _)| current != index)
                 {
-                    self.player
-                        .step(mobile_client::playlist::Move::Select(index));
+                    self.player.step(nsh_client::playlist::Move::Select(index));
                 } else {
                     self.focus.set(Focus::Player);
                     self.player.key("play");
@@ -1757,7 +1768,7 @@ impl Details {
 
     fn can_download(self) -> bool {
         !self.shell.tv
-            && self.shell.offline
+            && self.shell.caps.offline
             && self
                 .data
                 .with(|data| data.local().is_none() && !data.video.interactive && !data.is_course())
@@ -2405,7 +2416,8 @@ impl Details {
                     if drawer {
                         self.drawer_list(tab, list)
                     } else {
-                        list.element_ref(&self.panel)
+                        self.discussion
+                            .remember_scroll(self.panel, list.element_ref(&self.panel))
                     }
                 },
                 focused,
@@ -2726,9 +2738,9 @@ impl Details {
                             move || {
                                 self.shell.note_touch_input();
                                 self.player.step(if forward {
-                                    mobile_client::playlist::Move::Next
+                                    nsh_client::playlist::Move::Next
                                 } else {
-                                    mobile_client::playlist::Move::Previous
+                                    nsh_client::playlist::Move::Previous
                                 });
                             },
                         )
@@ -3562,7 +3574,7 @@ impl Details {
                             .and_then(|staff| staff.mid)
                         {
                             self.shell.note_touch_input();
-                            self.text_action(mobile_client::rich::Action::Open(Target::Creator(
+                            self.text_action(nsh_client::rich::Action::Open(Target::Creator(
                                 mid.into(),
                             )));
                         }
@@ -3587,10 +3599,10 @@ impl Details {
     }
 
     fn bvid(self, value: String, font: f32) -> View {
-        widgets::identifier(value.clone(), font, self.shell.clipboard, move || {
+        widgets::identifier(value.clone(), font, self.shell.caps.clipboard, move || {
             self.bvid_copied.get()
         })
-        .when(self.shell.clipboard, |row| {
+        .when(self.shell.caps.clipboard, |row| {
             row.role(AccessibilityRole::Button)
                 .label(move || {
                     if self.bvid_copied.get() {
@@ -3624,6 +3636,73 @@ impl Details {
         })
     }
 
+    pub(super) fn remember_about_list(self, panel: ElementRef, list: List) -> List {
+        let saved = self.about_scroll.get();
+        let has_related = self.related.with_untracked(|rows| !rows.is_empty());
+        let restore_pos = saved
+            .position
+            .filter(|pos| has_related && (pos.index > 0 || pos.offset.0 > 0.5));
+        let restore_y = (restore_pos.is_none() && saved.y > 0.5).then_some(saved.y);
+        let restoring = stored(restore_pos.is_some() || restore_y.is_some());
+        let restore_task = Task::new();
+        let applied = stored(false);
+        let list = if let Some(pos) = restore_pos {
+            if pos.index > 0 {
+                list.initial_scroll_index(pos.index as usize)
+            } else {
+                list.content_offset(point(px(0.), px(saved.y.max(0.))))
+            }
+        } else if let Some(y) = restore_y {
+            list.content_offset(point(px(0.), px(y)))
+        } else {
+            list
+        };
+        let list = list.on_layout(move |_: &Bounds<Points>| {
+            if applied.replace(true) || !restoring.get() {
+                return;
+            }
+            if let Some(pos) = restore_pos {
+                let offset = pos.offset.0.max(0.);
+                if offset > 0.5 {
+                    panel.scroll_to_index(pos.index, Percentage(0.), px(-offset), false);
+                }
+            }
+            restore_task.start(async move {
+                let _ = panel.measure_scroll_position().await;
+                restoring.replace(false);
+            });
+        });
+        let measure = move || {
+            if restoring.get() {
+                return;
+            }
+            self.about_measure.start(async move {
+                let pos = panel.measure_scroll_position().await;
+                if !restoring.get() {
+                    self.about_scroll.with(|s| s.position = pos);
+                }
+            });
+        };
+        list.on_scroll_drag_start(move |_: &Point<Points>| {
+            restoring.replace(false);
+            restore_task.cancel();
+        })
+        .on_scroll(move |event: &ScrollEvent| {
+            if restoring.get() {
+                return;
+            }
+            let y = event.offset.y.0.max(0.);
+            self.about_scroll.with(|s| {
+                s.y = y;
+                if y <= 0.5 {
+                    s.position = None;
+                }
+            });
+            measure();
+        })
+        .on_scroll_end(move |_: &Point<Points>| measure())
+    }
+
     fn about_detail(self) -> impl IntoElement {
         let ctx = self.shell.ui_ctx;
         let data = self.data.get();
@@ -3646,18 +3725,26 @@ impl Details {
         let mut meta = Vec::new();
         if let Some(date) = v
             .published_at
-            .map(mobile_client::rich::posted)
+            .map(nsh_client::rich::posted)
             .filter(|date| !date.is_empty())
         {
             meta.push(date);
         }
+        let saved_y = self.about_scroll.get().y;
         let size = TypeScale::for_distance(ctx.get_untracked().distance).body;
         scroll()
             .flex_1()
             .scrollable(move || !self.modal_open())
+            .when(saved_y > 0.5, |s| {
+                s.content_offset(point(px(0.), px(saved_y)))
+            })
             .element_ref(&self.panel)
             .on_scroll(move |event: &ScrollEvent| {
                 self.scroll.replace(*event);
+                self.about_scroll.with(|s| {
+                    s.y = event.offset.y.0.max(0.);
+                    s.position = None;
+                });
             })
             .on_scroll_drag_start(move |_: &Point<Points>| self.shell.note_touch_input())
             .border(move || px(focus_border_width(ctx.get())))

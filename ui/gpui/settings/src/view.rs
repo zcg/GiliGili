@@ -16,8 +16,7 @@ use ui_core::{
     accounts::AccountChanges, incognito::Incognito, playback::CdnSample,
     preferences::changes::DataRestored,
 };
-use ui_kit::ui::theme::MaterialPreview;
-use ui_kit::ui::{Palette, wallpaper::PreparedWallpaper};
+use ui_kit::ui::{Palette, theme::BackdropPreview, wallpaper::PreparedWallpaper};
 
 use crate::{
     CurrentSettings, DataSettings, FavoritePicker, MessageSettings, Section, PlaybackPanel, Settings,
@@ -195,8 +194,10 @@ pub struct SettingsView {
     width: f32,
     pub(crate) settings: Settings,
     pub(crate) toolbar_height: Entity<gpui_kit::base::slider::SliderState>,
-    pub(crate) material_opacity: Entity<gpui_kit::base::slider::SliderState>,
-    pub(crate) material_effect: Entity<gpui_kit::base::slider::SliderState>,
+    pub(crate) backdrop_opacity: Entity<gpui_kit::base::slider::SliderState>,
+    pub(crate) backdrop_effect: Entity<gpui_kit::base::slider::SliderState>,
+    pub(crate) backdrop_preview: Option<BackdropPreview>,
+    pub(crate) backdrop_expanded: bool,
     pub(crate) settings_error: Option<String>,
     pub(crate) persistence: SettingsPersistence,
     pub(crate) account_view: Entity<AccountView>,
@@ -240,11 +241,12 @@ impl Render for SettingsView {
             return div().into_any_element();
         };
         let palette = Palette::current(window, cx);
-        self.wallpaper.sync_opacity_slider(palette, window, cx);
-        self.sync_material_sliders(window, cx);
+        self.wallpaper
+            .sync_opacity_slider(self.backdrop_expanded, palette, window, cx);
+        self.sync_backdrop_sliders(window, cx);
         ui_kit::ui::page::scaled_content(
             self.content_scale(),
-            self.settings_page(active, self.width, palette, cx),
+            self.settings_page(active, self.width, palette, window, cx),
         )
     }
 }
@@ -271,46 +273,25 @@ impl SettingsView {
                 .step(1.)
                 .default_value(f32::from(settings.window.toolbar_height))
         });
-        let effective_material = settings.theme.material.effective();
-        let window_dark =
+        let backdrop_caps = crate::preferences::BackdropCapabilities::for_window(window, cx);
+        let backdrop_dark =
             settings.theme.effective_mode(window.appearance()) == gpui_kit::component::ThemeMode::Dark;
-        let material_opacity_value = settings
-            .theme
-            .material_opacity
-            .unwrap_or_else(|| effective_material.default_opacity(window_dark))
-            .min(100);
-        let material_effect_value = settings
-            .theme
-            .material_effect
-            .unwrap_or_else(|| effective_material.default_effect(window_dark))
-            .min(100);
-        let material_opacity = cx.new(|_| {
-            SliderState::new()
-                .min(0.)
-                .max(100.)
-                .step(1.)
-                .default_value(f32::from(material_opacity_value))
+        let resolved_backdrop = settings.backdrop.with_style(
+            backdrop_caps
+                .resolve_style(settings.backdrop.style)
+                .unwrap_or(settings.backdrop.style),
+        );
+        let backdrop_opacity = cx.new(|_| {
+            SliderState::new().min(0.).max(100.).step(1.).default_value(f32::from(
+                resolved_backdrop.opacity_value(backdrop_dark, backdrop_caps.system_blur),
+            ))
         });
-        let material_effect = cx.new(|_| {
-            SliderState::new()
-                .min(0.)
-                .max(100.)
-                .step(1.)
-                .default_value(f32::from(material_effect_value))
+        let backdrop_effect = cx.new(|_| {
+            SliderState::new().min(0.).max(100.).step(1.).default_value(f32::from(
+                resolved_backdrop.effect_value(backdrop_dark, backdrop_caps.system_blur),
+            ))
         });
         let subscriptions = vec![
-            cx.subscribe_in(&material_opacity, window, |view, _, event, window, cx| match event {
-                SliderEvent::Change(_) => view.preview_material_sliders(window, cx),
-                SliderEvent::Release(value) => {
-                    view.persist_material_sliders(Some(value.end()), None, window, cx);
-                }
-            }),
-            cx.subscribe_in(&material_effect, window, |view, _, event, window, cx| match event {
-                SliderEvent::Change(_) => view.preview_material_sliders(window, cx),
-                SliderEvent::Release(value) => {
-                    view.persist_material_sliders(None, Some(value.end()), window, cx);
-                }
-            }),
             cx.subscribe_in(&toolbar_height, window, |view, _, event, window, cx| match event {
                 SliderEvent::Change(value) => {
                     cx.emit(SettingsEvent::PreviewToolbarHeight(Some(value.end().round() as u8)));
@@ -319,6 +300,18 @@ impl SettingsView {
                 SliderEvent::Release(value) => {
                     view.set_toolbar_height(value.end().round() as u8, window, cx);
                     cx.emit(SettingsEvent::PreviewToolbarHeight(None));
+                }
+            }),
+            cx.subscribe_in(&backdrop_opacity, window, |view, _, event, window, cx| match event {
+                SliderEvent::Change(_) => view.preview_backdrop_sliders(window, cx),
+                SliderEvent::Release(value) => {
+                    view.persist_backdrop_sliders(Some(value.end()), None, window, cx);
+                }
+            }),
+            cx.subscribe_in(&backdrop_effect, window, |view, _, event, window, cx| match event {
+                SliderEvent::Change(_) => view.preview_backdrop_sliders(window, cx),
+                SliderEvent::Release(value) => {
+                    view.persist_backdrop_sliders(None, Some(value.end()), window, cx);
                 }
             }),
             cx.observe(&ui_core::watch_sync::global(cx).clone(), |_, _, cx| cx.notify()),
@@ -354,8 +347,10 @@ impl SettingsView {
             custom_density: false,
             subpages_open: false,
             toolbar_height,
-            material_opacity,
-            material_effect,
+            backdrop_opacity,
+            backdrop_effect,
+            backdrop_preview: None,
+            backdrop_expanded: false,
             wallpaper: crate::appearance::WallpaperEditor::new(
                 settings.wallpaper.clone(),
                 wallpaper,
@@ -405,6 +400,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         crate::desktop_shortcut::refresh_on_entry(section, cx);
+        crate::cli_default::refresh_on_entry(section, cx);
         if visit.section.replace(section) != section {
             self.theme_editor = None;
             visit.reset_search(window, cx);
@@ -450,10 +446,14 @@ impl SettingsView {
     }
 
     pub fn deactivate(&mut self) {
-        MaterialPreview::set(None);
+        self.backdrop_preview = None;
         self.active = None;
         self.theme_editor = None;
         self.shortcut_editor.cancel_capture();
+    }
+
+    pub fn backdrop_preview(&self) -> Option<BackdropPreview> {
+        self.backdrop_preview
     }
 
     pub(crate) fn content_scale(&self) -> f32 {
@@ -505,6 +505,93 @@ impl SettingsView {
         Ok(())
     }
 
+    pub(crate) fn reset_backdrop_effects(
+        &self,
+        cx: &Context<Self>,
+    ) -> Option<gpui_kit::component::button::Button> {
+        let active = self.settings.backdrop_mode() == crate::preferences::BackdropMode::Frosted;
+        let customized =
+            self.settings.backdrop.opacity.is_some() || self.settings.backdrop.effect.is_some();
+        (active && self.backdrop_expanded && customized).then(|| {
+            crate::controls::group_reset("恢复默认背景效果").on_click(cx.listener(
+                |view, _, window, cx| {
+                    view.backdrop_preview = None;
+                    view.edit_settings(window, cx, |settings| {
+                        settings.backdrop.opacity = None;
+                        settings.backdrop.effect = None;
+                    });
+                    view.sync_backdrop_sliders(window, cx);
+                    window.refresh();
+                },
+            ))
+        })
+    }
+
+    fn preview_backdrop_sliders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let opacity = self.backdrop_opacity.read(cx).value().end().round().clamp(0., 100.) as u8;
+        let effect = self.backdrop_effect.read(cx).value().end().round().clamp(0., 100.) as u8;
+        let next = Some(BackdropPreview { opacity: Some(opacity), effect: Some(effect) });
+        if self.backdrop_preview != next {
+            self.backdrop_preview = next;
+            window.refresh();
+        }
+        cx.notify();
+    }
+
+    fn persist_backdrop_sliders(
+        &mut self,
+        opacity: Option<f32>,
+        effect: Option<f32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.backdrop_preview = None;
+        let opacity = opacity.map(|value| value.round().clamp(0., 100.) as u8);
+        let effect = effect.map(|value| value.round().clamp(0., 100.) as u8);
+        let changed = opacity.is_some_and(|next| self.settings.backdrop.opacity != Some(next))
+            || effect.is_some_and(|next| self.settings.backdrop.effect != Some(next));
+        if changed {
+            self.edit_settings(window, cx, |settings| {
+                if let Some(opacity) = opacity {
+                    settings.backdrop.opacity = Some(opacity);
+                }
+                if let Some(effect) = effect {
+                    settings.backdrop.effect = Some(effect);
+                }
+            });
+        } else {
+            cx.refresh_windows();
+            cx.notify();
+        }
+        self.sync_backdrop_sliders(window, cx);
+    }
+
+    pub(crate) fn sync_backdrop_sliders(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.backdrop_preview.is_some() {
+            return;
+        }
+        if self.settings.backdrop_mode() != crate::preferences::BackdropMode::Frosted {
+            return;
+        }
+        let caps = crate::preferences::BackdropCapabilities::for_window(window, cx);
+        let Some(style) = caps.resolve_style(self.settings.backdrop.style) else {
+            return;
+        };
+        let dark = self.settings.theme.effective_mode(window.appearance())
+            == gpui_kit::component::ThemeMode::Dark;
+        let resolved = self.settings.backdrop.with_style(style);
+        let opacity = f32::from(resolved.opacity_value(dark, caps.system_blur));
+        let effect = f32::from(resolved.effect_value(dark, caps.system_blur));
+        if (self.backdrop_opacity.read(cx).value().end() - opacity).abs() > f32::EPSILON {
+            self.backdrop_opacity
+                .update(cx, |slider, cx| slider.set_value(opacity, window, cx));
+        }
+        if (self.backdrop_effect.read(cx).value().end() - effect).abs() > f32::EPSILON {
+            self.backdrop_effect
+                .update(cx, |slider, cx| slider.set_value(effect, window, cx));
+        }
+    }
+
     pub(crate) fn set_toolbar_height(
         &mut self,
         height: u8,
@@ -515,77 +602,6 @@ impl SettingsView {
             self.edit_settings(window, cx, |settings| settings.window.toolbar_height = height);
         }
         self.sync_toolbar_height(window, cx);
-    }
-
-    fn preview_material_sliders(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let opacity = self.material_opacity.read(cx).value().end().round().clamp(0., 100.) as u8;
-        let effect = self.material_effect.read(cx).value().end().round().clamp(0., 100.) as u8;
-        if MaterialPreview::set(Some(MaterialPreview { opacity: Some(opacity), effect: Some(effect) })) {
-            window.refresh();
-        }
-        cx.notify();
-    }
-
-    fn persist_material_sliders(
-        &mut self,
-        opacity: Option<f32>,
-        effect: Option<f32>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        MaterialPreview::set(None);
-        let opacity = opacity.map(|value| value.round().clamp(0., 100.) as u8);
-        let effect = effect.map(|value| value.round().clamp(0., 100.) as u8);
-        let changed = opacity.is_some_and(|next| self.settings.theme.material_opacity != Some(next))
-            || effect.is_some_and(|next| self.settings.theme.material_effect != Some(next));
-        if changed {
-            self.edit_settings(window, cx, |settings| {
-                if let Some(opacity) = opacity {
-                    settings.theme.material_opacity = Some(opacity);
-                }
-                if let Some(effect) = effect {
-                    settings.theme.material_effect = Some(effect);
-                }
-            });
-        } else {
-            cx.refresh_windows();
-            cx.notify();
-        }
-        self.sync_material_sliders(window, cx);
-    }
-
-    fn sync_material_sliders(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if MaterialPreview::read().is_some() {
-            return;
-        }
-        let material = self.settings.theme.material.effective();
-        if material.is_solid() {
-            return;
-        }
-        let dark = self.settings.theme.effective_mode(window.appearance())
-            == gpui_kit::component::ThemeMode::Dark;
-        let opacity = f32::from(
-            self.settings
-                .theme
-                .material_opacity
-                .unwrap_or_else(|| material.default_opacity(dark))
-                .min(100),
-        );
-        let effect = f32::from(
-            self.settings
-                .theme
-                .material_effect
-                .unwrap_or_else(|| material.default_effect(dark))
-                .min(100),
-        );
-        if (self.material_opacity.read(cx).value().end() - opacity).abs() > f32::EPSILON {
-            self.material_opacity
-                .update(cx, |slider, cx| slider.set_value(opacity, window, cx));
-        }
-        if (self.material_effect.read(cx).value().end() - effect).abs() > f32::EPSILON {
-            self.material_effect
-                .update(cx, |slider, cx| slider.set_value(effect, window, cx));
-        }
     }
 
     fn sync_toolbar_height(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -616,16 +632,18 @@ impl SettingsView {
         if self.wallpaper_changed() {
             self.sync_wallpaper(window, cx);
         }
-        self.sync_material_sliders(window, cx);
+        self.sync_backdrop_sliders(window, cx);
         cx.notify();
     }
 
     fn data_restored(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let restored = *cx.global::<DataRestored>();
         if restored.settings {
+            self.backdrop_preview = None;
             self.theme_editor = None;
             self.settings = cx.global::<CurrentSettings>().0.clone();
             self.sync_toolbar_height(window, cx);
+            self.sync_backdrop_sliders(window, cx);
             self.settings_error = None;
             self.danmaku_rule_editor = RuleEditor::default();
             self.sync_rule_lists(window, cx);

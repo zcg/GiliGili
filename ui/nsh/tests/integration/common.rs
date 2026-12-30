@@ -1,6 +1,6 @@
 pub use crate::shared::{
-    accept_incoming, card_widths, expect, key, media_controls, media_id, navigation, open_cdn,
-    open_setting, wait_checked, wait_selected,
+    accept_incoming, card_widths, expect, install_native_bootstrap, key, media_controls, media_id,
+    navigation, open_cdn, open_setting, wait_checked, wait_selected,
 };
 use nsh_testing::Headless;
 

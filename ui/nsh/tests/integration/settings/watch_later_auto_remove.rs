@@ -1,5 +1,4 @@
 use crate::common::*;
-use mobile_client::preferences::Preferences;
 use nsh_core::Checked;
 use std::time::Duration;
 
@@ -38,7 +37,7 @@ fn watch_later_auto_remove_settings_require_tv_and_secure_storage() -> Result<()
             },
         )?;
         assert!(
-            Preferences::load()
+            mobile_client::load_preferences()
                 .map_err(|_| "load enabled")?
                 .watch_later_auto_remove
         );
@@ -53,7 +52,7 @@ fn watch_later_auto_remove_settings_require_tv_and_secure_storage() -> Result<()
             },
         )?;
         assert!(
-            !Preferences::load()
+            !mobile_client::load_preferences()
                 .map_err(|_| "load disabled")?
                 .watch_later_auto_remove
         );

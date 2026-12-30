@@ -4,6 +4,7 @@ pub mod backup;
 pub mod cache;
 pub mod cast;
 mod catalog;
+pub mod cli;
 pub mod comments;
 pub mod danmaku;
 pub mod download;
@@ -38,7 +39,8 @@ pub mod watch_sync;
 
 pub use catalog::{
     Assets, Catalog, Collection, CoverSize, Episode, RequestError, SupporterAccess, VideoCard,
-    VideoDetail, VideoPart, bili_image_host, https_url, image_url, original_image_url,
+    VideoDetail, VideoPart, bili_image_host, https_url, image_url, original_image_url, sized_cover_url,
+    width_cover_url,
 };
 pub use network::{NetworkPrefs, ProxyUrl};
 pub use sessions::Sessions;

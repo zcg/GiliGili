@@ -15,6 +15,7 @@ fn selected(ui: &Headless, id: &str) -> bool {
 
 #[test]
 fn apple_tv_home_chrome_and_immediate_search_tab_switching() -> Result<(), String> {
+    crate::common::install_native_bootstrap();
     let private = mobile_client::IsolatedProcessGuard::new().map_err(|e| e.to_string())?;
     let dir = private.path();
     let root = windowed_root::<ui_nsh::App>()

@@ -33,8 +33,8 @@ use app_core::streams::{
     AudioQuality, AudioQualityPreference, Codec, LiveQuality, LiveQualityPreference, VideoQuality,
     VideoQualityPreference,
 };
-use mobile_client::comments::Control;
-use mobile_client::preferences::{
+use nsh_client::comments::Control;
+use nsh_client::preferences::{
     CAPTION_SCALES, CaptionPosition, CardDensity, CardList, HOLD_RATES, HistoryMode, Preferences,
     SKIP_SECONDS, format_rate,
 };
@@ -325,9 +325,9 @@ impl Category {
                 (
                     "个人空间",
                     &[
-                        Space(mobile_client::creator::Section::Profile),
-                        Space(mobile_client::creator::Section::Privacy),
-                        Space(mobile_client::creator::Section::Security),
+                        Space(nsh_client::creator::Section::Profile),
+                        Space(nsh_client::creator::Section::Privacy),
+                        Space(nsh_client::creator::Section::Security),
                     ],
                 ),
             ],
@@ -436,8 +436,8 @@ struct Editor {
     messages: messages::Panel,
     effects: Signal<bool>,
     typography: Signal<bool>,
-    visuals: Memo<mobile_client::preferences::appearance::Local>,
-    colors: Memo<mobile_client::preferences::appearance::Source>,
+    visuals: Memo<nsh_client::preferences::appearance::Local>,
+    colors: Memo<nsh_client::preferences::appearance::Source>,
     system_controls: Memo<bool>,
     custom_buffers: Memo<bool>,
     backup: backup::Panel,
@@ -632,7 +632,7 @@ pub(super) fn page_for(
     };
     if browser.is_none() {
         editor.select(viewing_page(Category::Danmaku));
-    } else if shell.policy_untracked().is_tablet() && shell.secure_storage {
+    } else if shell.policy_untracked().is_tablet() && shell.caps.secure_storage {
         editor.select(Category::Accounts);
     }
     let root = if browser.is_none() {
@@ -644,7 +644,7 @@ pub(super) fn page_for(
     #[cfg(feature = "screenshots")]
     let root = if let Some(route) = shell.screenshot_route.get() {
         let category = match route.as_str() {
-            "settings-account" if shell.secure_storage => Some(Category::Accounts),
+            "settings-account" if shell.caps.secure_storage => Some(Category::Accounts),
             "settings-appearance" => Some(Category::Appearance),
             "settings-playback" => Some(Category::Playback),
             "settings-danmaku" => Some(viewing_page(Category::Danmaku)),
@@ -909,13 +909,20 @@ impl Editor {
                 | Detail::Blacklist
                 | Detail::Sponsor
                 | Detail::Interaction
-                | Detail::Backup
                 | Detail::Navigation,
             ) => !self.shell.tv,
+            Setting::More(Detail::Backup) | Setting::Export | Setting::Import => {
+                self.shell.caps.local_backup
+            }
+            Setting::Proxy => self.shell.caps.network_proxy,
+            Setting::ErrorLog | Setting::ClearErrorLog => self.shell.caps.error_log,
+            Setting::ClearAllData => self.shell.caps.clear_app_data,
+            Setting::AppUpdate | Setting::UpdateChannel | Setting::AutoCheckUpdates => {
+                self.shell.caps.update_check
+            }
             Setting::Badge(_)
             | Setting::CdnVideo
             | Setting::CdnStart
-            | Setting::Proxy
             | Setting::Rules
             | Setting::Exempt
             | Setting::Related
@@ -944,36 +951,31 @@ impl Editor {
             | Setting::Width(_) => self.shell.policy_untracked().is_tablet(),
 
             Setting::MineStart | Setting::DynamicsStart => {
-                self.shell.policy_untracked().is_tablet() && self.shell.secure_storage
+                self.shell.policy_untracked().is_tablet() && self.shell.caps.secure_storage
             }
             Setting::SearchStart
             | Setting::LiveStart
             | Setting::AnimeStart
             | Setting::FilmStart => self.shell.policy_untracked().is_tablet(),
-            Setting::Export
-            | Setting::Import
-            | Setting::ErrorLog
-            | Setting::ClearErrorLog
-            | Setting::ClearAllData => !self.shell.tv,
             Setting::RecordSent | Setting::CheckVisibility => {
-                !self.shell.tv && self.shell.secure_storage
+                !self.shell.tv && self.shell.caps.secure_storage
             }
             Setting::QuickFavorite
             | Setting::FavoriteFolder
             | Setting::WatchSync
             | Setting::More(Detail::Cloud)
-            | Setting::ManageAccounts => self.shell.secure_storage,
-            Setting::WatchLaterAutoRemove => self.shell.tv && self.shell.secure_storage,
-            Setting::Remember => page == Category::Accounts || !self.shell.secure_storage,
+            | Setting::ManageAccounts => self.shell.caps.secure_storage,
+            Setting::WatchLaterAutoRemove => self.shell.tv && self.shell.caps.secure_storage,
+            Setting::Remember => page == Category::Accounts || !self.shell.caps.secure_storage,
             Setting::SupportLinks => !self.shell.tv,
-            Setting::CopyInfo => self.shell.clipboard,
-            Setting::SponsorCopyUserId => !self.shell.tv && self.shell.clipboard,
+            Setting::CopyInfo => self.shell.caps.clipboard,
+            Setting::SponsorCopyUserId => !self.shell.tv && self.shell.caps.clipboard,
             Setting::CardWidth(_)
             | Setting::FoldDepth
             | Setting::EnterFullscreen
             | Setting::ExitFullscreen
             | Setting::ProgressStyle => self.shell.policy_untracked().is_tablet(),
-            Setting::DragCaptions => self.shell.caption_drag && !self.shell.tv,
+            Setting::DragCaptions => self.shell.caps.caption_drag && !self.shell.tv,
             Setting::CellularQuality => !self.shell.tv,
             Setting::More(Detail::Engine) => self.shell.can_tune_buffers(),
             Setting::More(Detail::Decoding) => !self.shell.can_tune_buffers(),
@@ -984,30 +986,29 @@ impl Editor {
                 self.shell.can_tune_buffers()
             }
             Setting::ResetBuffers => self.shell.can_tune_buffers() && self.custom_buffers.get(),
-            Setting::PauseDisconnect => self.shell.audio_disconnect,
-            Setting::SystemControls => self.shell.system_media,
+            Setting::PauseDisconnect => self.shell.caps.audio_disconnect,
+            Setting::SystemControls => self.shell.caps.system_media,
             Setting::ClipboardLinks => self.shell.supports_clipboard_links(),
             Setting::PrivateTitle | Setting::TrackButtons => {
-                self.shell.system_media && self.system_controls.get()
+                self.shell.caps.system_media && self.system_controls.get()
             }
-            Setting::OfflineMedia => self.shell.offline,
-            Setting::WifiOnlyDownload => self.shell.offline && !self.shell.tv,
+            Setting::OfflineMedia => self.shell.caps.offline,
+            Setting::WifiOnlyDownload => self.shell.caps.offline && !self.shell.tv,
             Setting::ClearOfflineFiles => {
-                !self.shell.offline && self.network.has_residual_offline()
+                !self.shell.caps.offline && self.network.has_residual_offline()
             }
             Setting::Blocked(blocks::Kind::Platform)
             | Setting::AddBlock(blocks::Kind::Platform) => {
-                !self.shell.tv && self.shell.secure_storage
+                !self.shell.tv && self.shell.caps.secure_storage
             }
             Setting::Blocked(_) | Setting::AddBlock(_) => !self.shell.tv,
             Setting::DayTheme | Setting::NightTheme | Setting::AccentColor => {
                 !self.shell.tv
-                    && self.colors.get() == mobile_client::preferences::appearance::Source::Preset
+                    && self.colors.get() == nsh_client::preferences::appearance::Source::Preset
             }
             Setting::Visual(Visual::Seed | Visual::Random) => {
                 !self.shell.tv
-                    && self.colors.get()
-                        == mobile_client::preferences::appearance::Source::Generated
+                    && self.colors.get() == nsh_client::preferences::appearance::Source::Generated
             }
 
             Setting::Visual(item) => !self.shell.tv && item.available(self.visuals.get()),
@@ -1016,7 +1017,7 @@ impl Editor {
             }
             Setting::Shortcuts => self.shell.supports_shortcuts(),
             Setting::Space(_) => {
-                self.shell.secure_storage && !self.shell.tv && self.rail.has_browser()
+                self.shell.caps.secure_storage && !self.shell.tv && self.rail.has_browser()
             }
             _ => true,
         }
@@ -1820,7 +1821,7 @@ impl Editor {
         requested: &'static str,
         failed: &'static str,
     ) {
-        if !self.shell.clipboard {
+        if !self.shell.caps.clipboard {
             return;
         }
         let answer = set_clipboard_text(data);
@@ -2319,7 +2320,7 @@ mod tests {
                 if setting == Setting::Visual(Visual::Colors) && choice != 0 {
                     assert_eq!(
                         edited.normalized().appearance.source,
-                        mobile_client::preferences::appearance::Source::Preset
+                        nsh_client::preferences::appearance::Source::Preset
                     );
                 } else {
                     assert_eq!(edited.clone().normalized(), edited);

@@ -1,4 +1,6 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use ui_core::time::FrameInstant as Instant;
 
 use gpui_kit::{
     App, Context, Div, ElementId, HoverListenerMode, Pixels, Size, Stateful, Task, Window,

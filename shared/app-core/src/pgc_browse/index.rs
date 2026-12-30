@@ -1,6 +1,7 @@
 use super::{CardPage, IndexFilters, NonZeroU32, PgcCard, RequestError};
+use std::collections::{HashSet, VecDeque};
+#[cfg(not(target_arch = "wasm32"))]
 use std::{
-    collections::{HashSet, VecDeque},
     sync::{Mutex, PoisonError},
     thread,
 };
@@ -68,44 +69,63 @@ impl IndexFilters {
             let parent = crate::network::ReadContext::current();
             let scope = parent.child_scope();
             let context = scope.context(parent.priority);
-            let queries: Vec<_> =
-                requests.iter().map(|&(i, page)| (self.combination(i), page)).collect();
-            let first_error = Mutex::new(None);
-            let run = |slot: usize, query: &Self, page: NonZeroU32| {
-                let result = context.run(|| fetch(query, page));
-                if result.is_err() {
-                    let mut failed = first_error.lock().unwrap_or_else(PoisonError::into_inner);
-                    if failed.is_none() {
-                        *failed = Some(slot);
-                        scope.cancel();
+            #[cfg(not(target_arch = "wasm32"))]
+            let fetched = {
+                let queries: Vec<_> =
+                    requests.iter().map(|&(i, page)| (self.combination(i), page)).collect();
+                let first_error = Mutex::new(None);
+                let run = |slot: usize, query: &Self, page: NonZeroU32| {
+                    let result = context.run(|| fetch(query, page));
+                    if result.is_err() {
+                        let mut failed = first_error.lock().unwrap_or_else(PoisonError::into_inner);
+                        if failed.is_none() {
+                            *failed = Some(slot);
+                            scope.cancel();
+                        }
+                    }
+                    result
+                };
+                let results: Vec<_> = thread::scope(|threads| {
+                    let mut handles = Vec::with_capacity(queries.len().saturating_sub(1));
+                    for (offset, (query, page)) in queries[1..].iter().enumerate() {
+                        let run = &run;
+                        handles.push(threads.spawn(move || run(offset + 1, query, *page)));
+                    }
+                    let mut results = Vec::with_capacity(queries.len());
+                    if let Some((query, page)) = queries.first() {
+                        results.push(run(0, query, *page));
+                    }
+                    for handle in handles {
+                        results.push(handle.join().unwrap_or_else(|_| {
+                            Err(RequestError::Retryable("索引请求执行失败，请重试。".into()))
+                        }));
+                    }
+                    results
+                });
+                if let Some(index) = first_error.into_inner().unwrap_or_else(PoisonError::into_inner) {
+                    return Err(match results.into_iter().nth(index) {
+                        Some(Err(error)) => error,
+                        _ => RequestError::Retryable("索引请求执行失败，请重试。".into()),
+                    });
+                }
+                results.into_iter().collect::<Result<Vec<_>, _>>()?
+            };
+            #[cfg(target_arch = "wasm32")]
+            let fetched = {
+                let mut results = Vec::with_capacity(requests.len());
+                for &(i, page) in &requests {
+                    let query = self.combination(i);
+                    match context.run(|| fetch(&query, page)) {
+                        Ok(result) => results.push(result),
+                        Err(error) => {
+                            scope.cancel();
+                            return Err(error);
+                        }
                     }
                 }
-                result
-            };
-            let results: Vec<_> = thread::scope(|threads| {
-                let mut handles = Vec::with_capacity(queries.len().saturating_sub(1));
-                for (offset, (query, page)) in queries[1..].iter().enumerate() {
-                    let run = &run;
-                    handles.push(threads.spawn(move || run(offset + 1, query, *page)));
-                }
-                let mut results = Vec::with_capacity(queries.len());
-                if let Some((query, page)) = queries.first() {
-                    results.push(run(0, query, *page));
-                }
-                for handle in handles {
-                    results.push(handle.join().unwrap_or_else(|_| {
-                        Err(RequestError::Retryable("索引请求执行失败，请重试。".into()))
-                    }));
-                }
                 results
-            });
-            if let Some(index) = first_error.into_inner().unwrap_or_else(PoisonError::into_inner) {
-                return Err(match results.into_iter().nth(index) {
-                    Some(Err(error)) => error,
-                    _ => RequestError::Retryable("索引请求执行失败，请重试。".into()),
-                });
-            }
-            results.into_iter().collect::<Result<Vec<_>, _>>()?
+            };
+            fetched
         };
         let mut pages = Vec::with_capacity(fetched.len());
         for ((i, page), result) in requests.into_iter().zip(fetched) {

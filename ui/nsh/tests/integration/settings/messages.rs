@@ -44,7 +44,7 @@ fn guests_reach_the_main_account_without_seeing_unavailable_preferences() -> Res
             .bounds,
         like
     );
-    let saved = mobile_client::preferences::Preferences::load().map_err(|_| "badge settings")?;
+    let saved = mobile_client::load_preferences().map_err(|_| "badge settings")?;
     assert!(
         !saved.badges.like && saved.badges.private && saved.badges.reply && saved.badges.system
     );

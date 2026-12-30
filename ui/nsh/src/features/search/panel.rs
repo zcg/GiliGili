@@ -118,10 +118,10 @@ impl Search {
                 self.error.set("未读取到剪贴板文字".into());
             } else if term.chars().count() > 2048 {
                 self.error.set("剪贴板文字超过 2048 字".into());
-            } else if self.shell.incoming
+            } else if self.shell.caps.incoming
                 && !self.shell.tv
                 && let Scope::Global(_, finish) = self.scope
-                && let Some(link) = mobile_client::incoming::parse(term)
+                && let Some(link) = nsh_client::incoming::parse(term)
             {
                 self.input.blur();
                 dismiss_keyboard();
@@ -339,7 +339,7 @@ impl Search {
             (current, Item::Field),
             (current, Item::Submit),
         ];
-        if self.shell.clipboard && self.term.with_untracked(String::is_empty) {
+        if self.shell.caps.clipboard && self.term.with_untracked(String::is_empty) {
             stops.push((current, Item::Paste));
         }
         if self.shell.policy_untracked().is_tablet() {

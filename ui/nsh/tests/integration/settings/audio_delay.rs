@@ -1,5 +1,4 @@
 use crate::common::*;
-use mobile_client::preferences::Preferences;
 use nsh_core::prelude::{Size, px};
 use std::time::Duration;
 
@@ -27,7 +26,7 @@ fn settings_audio_delay_persists_across_tv_tablet_and_phone() -> Result<(), Stri
         key(&mut ui, "ok")?;
         ui.wait_for("text:已保存")?;
         ui.wait_until("audio delay persisted", Duration::from_secs(3), |_| {
-            Preferences::load().is_ok_and(|p| p.audio_delay_ms == -100)
+            mobile_client::load_preferences().is_ok_and(|p| p.audio_delay_ms == -100)
         })?;
         assert!(ui.shows("-100 ms"));
     }
@@ -39,7 +38,9 @@ fn settings_audio_delay_persists_across_tv_tablet_and_phone() -> Result<(), Stri
         restarted.wait_for("id:settings-audio-delay")?;
         assert!(restarted.shows("-100 ms"));
         assert_eq!(
-            Preferences::load().map_err(|_| "load")?.audio_delay_ms,
+            mobile_client::load_preferences()
+                .map_err(|_| "load")?
+                .audio_delay_ms,
             -100
         );
     }
@@ -68,7 +69,7 @@ fn settings_audio_delay_persists_across_tv_tablet_and_phone() -> Result<(), Stri
         tablet.wait_until(
             "tablet audio delay persisted",
             Duration::from_secs(3),
-            |_| Preferences::load().is_ok_and(|p| p.audio_delay_ms == 100),
+            |_| mobile_client::load_preferences().is_ok_and(|p| p.audio_delay_ms == 100),
         )?;
         assert!(tablet.shows("+100 ms"));
     }
@@ -96,12 +97,19 @@ fn settings_audio_delay_persists_across_tv_tablet_and_phone() -> Result<(), Stri
         phone.submit("id:settings-audio-delay-input")?;
         phone.wait_for("id:settings-audio-delay >> text:-125 ms")?;
         assert_eq!(
-            Preferences::load().map_err(|_| "load")?.audio_delay_ms,
+            mobile_client::load_preferences()
+                .map_err(|_| "load")?
+                .audio_delay_ms,
             -125
         );
         phone.press("id:settings-audio-delay-reset")?;
         phone.wait_for("id:settings-audio-delay >> text:0 ms（同步）")?;
-        assert_eq!(Preferences::load().map_err(|_| "load")?.audio_delay_ms, 0);
+        assert_eq!(
+            mobile_client::load_preferences()
+                .map_err(|_| "load")?
+                .audio_delay_ms,
+            0
+        );
     }
 
     Ok(())

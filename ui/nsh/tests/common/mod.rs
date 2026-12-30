@@ -108,6 +108,16 @@ pub fn guest_with_mode(
     Ok((private, ui))
 }
 
+pub fn install_native_bootstrap() {
+    ui_nsh::set_bootstrap(|req| {
+        Box::pin(mobile_client::open_from_launch(
+            req.params,
+            req.offline,
+            req.offline_replay,
+        ))
+    });
+}
+
 pub fn guest_in_with_mode(
     dir: &std::path::Path,
     tv: bool,
@@ -117,6 +127,7 @@ pub fn guest_in_with_mode(
     smallest_width_dp: Option<u16>,
     offline_replay: bool,
 ) -> Result<Headless, &'static str> {
+    install_native_bootstrap();
     let root = windowed_root::<ui_nsh::App>()
         .app_id("io.github.giligili.test")
         .links(ui_nsh::incoming_links())

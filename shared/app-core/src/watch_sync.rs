@@ -1,10 +1,13 @@
 use std::{
     num::{NonZeroU32, NonZeroU64},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use http::HeaderValue;
-use media_core::playback::{Phase, Status};
+use media_core::{
+    playback::{Phase, Status},
+    time::Instant,
+};
 
 use crate::{
     Application, RequestError, VideoPart,

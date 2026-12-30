@@ -193,7 +193,7 @@ impl SettingsView {
         let prefs = &self.settings.media;
         let card = Card::PlaybackQuality;
         rows.extend(stream_rows(&prefs.stream, cx), cx);
-        if rows.matches(card, ENGINE) {
+        if platform::capabilities().mpv_tuning && rows.matches(card, ENGINE) {
             let entry =
                 crate::SettingsDetail::Engine.entry(hint(engine_summary(prefs), cx).truncate(), cx);
             rows.push(card, div().id("playback-engine").child(entry));

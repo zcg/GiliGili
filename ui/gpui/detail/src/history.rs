@@ -245,7 +245,8 @@ impl DetailView {
     }
 
     pub fn can_detach(&self, cx: &App) -> bool {
-        !self.media.audio_only
+        ui_core::capabilities().multi_window
+            && !self.media.audio_only
             && !self.player_window.in_pip()
             && !self.previewing_segment()
             && !self.media.access().is_limited()

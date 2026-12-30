@@ -1,5 +1,4 @@
 use crate::common::*;
-use mobile_client::preferences::Preferences;
 use nsh_core::Checked;
 use std::time::Duration;
 
@@ -28,7 +27,7 @@ fn watch_sync_is_explicit_and_independent_from_local_history() -> Result<(), Str
                     })
             })
         })?;
-        let saved = Preferences::load().map_err(|_| "policy")?;
+        let saved = mobile_client::load_preferences().map_err(|_| "policy")?;
         assert_eq!(saved.watch_sync, enabled);
         assert!(saved.remember());
     }
@@ -42,7 +41,7 @@ fn watch_sync_is_explicit_and_independent_from_local_history() -> Result<(), Str
         s.accessibility_state(remember)
             .is_ok_and(|v| v.checked == Some(Checked::True))
     })?;
-    let saved = Preferences::load().map_err(|_| "persistent privacy")?;
+    let saved = mobile_client::load_preferences().map_err(|_| "persistent privacy")?;
     assert!(!saved.remember() && !saved.watch_sync);
     ui.press("id:settings-search")?;
     ui.type_text("id:settings-query", "启动 无痕")?;
@@ -60,6 +59,10 @@ fn watch_sync_is_explicit_and_independent_from_local_history() -> Result<(), Str
         s.accessibility_state(remember)
             .is_ok_and(|v| v.checked == Some(Checked::False))
     })?;
-    assert!(Preferences::load().map_err(|_| "saved")?.remember());
+    assert!(
+        mobile_client::load_preferences()
+            .map_err(|_| "saved")?
+            .remember()
+    );
     Ok(())
 }

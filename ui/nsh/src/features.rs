@@ -23,7 +23,7 @@ use crate::*;
 struct Recent<T> {
     owner: u64,
     epoch: u64,
-    loaded: std::time::Instant,
+    loaded: nsh_core::time::Instant,
     value: T,
 }
 
@@ -32,20 +32,21 @@ impl<T> Recent<T> {
         Self {
             owner,
             epoch,
-            loaded: std::time::Instant::now(),
+            loaded: nsh_core::time::now(),
             value,
         }
     }
 
     fn get(&self, owner: u64) -> Option<&T> {
         (self.owner == owner
-            && self.epoch == mobile_client::snapshots::epoch()
-            && self.loaded.elapsed() < std::time::Duration::from_secs(60))
+            && self.epoch == nsh_client::snapshots::epoch()
+            && nsh_core::time::now().saturating_duration_since(self.loaded)
+                < std::time::Duration::from_secs(60))
         .then_some(&self.value)
     }
 }
 
-fn video_item(card: &mobile_client::catalog::Card, cover: Option<String>) -> kit::media::Video {
+fn video_item(card: &nsh_client::catalog::Card, cover: Option<String>) -> kit::media::Video {
     use kit::media::Video;
     Video {
         title: card.display_title().into_owned(),
@@ -69,7 +70,7 @@ mod tests {
 
     #[test]
     fn recent_values_expire_and_stay_bound_to_the_reader_and_cache_epoch() {
-        let epoch = mobile_client::snapshots::epoch();
+        let epoch = nsh_client::snapshots::epoch();
         let mut entry = Recent::new(3, epoch, 42);
         assert_eq!(entry.get(3), Some(&42));
         assert_eq!(entry.get(4), None);

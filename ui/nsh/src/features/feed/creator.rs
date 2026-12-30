@@ -7,7 +7,7 @@ use crate::{
     tokens::{self, ControlScale, TypeScale},
 };
 use app_core::space::content::{ContentKind, SpaceTab, Tab as SpaceSection};
-use mobile_client::creator::{self, Location, Query, Shelf};
+use nsh_client::creator::{self, Location, Query, Shelf};
 
 #[derive(Default, Clone, PartialEq, Eq)]
 struct Profile {
@@ -216,7 +216,7 @@ impl Header {
         done: impl FnOnce(Result<Rc<creator::Profile>, RequestError>) + 'static,
     ) {
         let owner = shell.identity_epoch.get_untracked();
-        let epoch = mobile_client::snapshots::epoch();
+        let epoch = nsh_client::snapshots::epoch();
         if !refresh
             && let Some(profile) = self.recent.with(|cache| {
                 cache
@@ -289,7 +289,7 @@ impl Header {
         let avatar = profile
             .avatar
             .as_deref()
-            .and_then(|url| mobile_client::rich::thumbnail(url, 160));
+            .and_then(|url| nsh_client::rich::thumbnail(url, 160));
         let name = profile.name.clone();
         let room = profile
             .live
@@ -323,7 +323,7 @@ impl Header {
             banner: profile
                 .banner
                 .as_deref()
-                .and_then(|url| mobile_client::rich::width_thumbnail(url, 1280)),
+                .and_then(|url| nsh_client::rich::width_thumbnail(url, 1280)),
             level: profile.level.and_then(crate::kit::user_level),
             avatar,
             stats,
@@ -418,9 +418,9 @@ impl Header {
     ) -> Option<View> {
         let ctx = browser.shell.ui_ctx;
         let other = browser.main_uid() != Some(uid);
-        let show_follow = !top && other && browser.shell.secure_storage;
-        let show_whisper = !browser.shell.tv && other && browser.shell.secure_storage;
-        let show_more = browser.shell.clipboard || browser.shell.secure_storage;
+        let show_follow = !top && other && browser.shell.caps.secure_storage;
+        let show_whisper = !browser.shell.tv && other && browser.shell.caps.secure_storage;
+        let show_more = browser.shell.caps.clipboard || browser.shell.caps.secure_storage;
         if !(show_follow || show_whisper || room.is_some() || show_more) {
             return None;
         }
@@ -505,6 +505,8 @@ impl Header {
         let ctx = browser.shell.ui_ctx;
         let primary_tabs = crate::kit::tabs::ScrollableTabs::new().leading(true);
         let margin = move || ctx.get().grid_margin();
+        let right_margin = move || space_nav_right_margin(ctx.get());
+        let row_width = signal(0.0_f32);
         let available_width = move || {
             let policy = ctx.get();
             policy.content_width()
@@ -516,6 +518,30 @@ impl Header {
         };
         let narrow = computed(move || available_width() < 650.);
         let attached = computed(move || narrow.get() && ctx.get().content_height() > 460.);
+        let inline_subfilters = computed(move || {
+            let Browse::Creator(q) = browser.route.get() else {
+                return false;
+            };
+            let inner =
+                space_nav_inner_width(ctx.get(), browser.geometry.get().bottom, row_width.get());
+            let has_queue = q.at.shelf.playable() && browser.count.get() > 0;
+            let trailing: &[&str] = if has_queue { &["连播"] } else { &[] };
+            self.data.with(|p| {
+                let tabs = Tabs::new(&p.tabs, q.at.shelf, browser.shell.tv);
+                if tabs.items.len() <= tabs.primary {
+                    return false;
+                }
+                let primary_labels: Vec<&str> = tabs.items[..tabs.primary]
+                    .iter()
+                    .map(|&(_, label, _)| label)
+                    .collect();
+                let filter_labels: Vec<&str> = tabs.items[tabs.primary..]
+                    .iter()
+                    .map(|&(_, label, _)| label)
+                    .collect();
+                subfilter_fits_inline(ctx.get(), inner, &primary_labels, &filter_labels, trailing)
+            })
+        });
         let uid = computed(move || match browser.route.get() {
             Browse::Creator(q) => Some(q.at.uid),
             _ => None,
@@ -538,11 +564,18 @@ impl Header {
         view()
             .w_full()
             .flex_none()
+            .on_layout(move |bounds: &Bounds<Points>| {
+                if bounds.size.width.0 > 0.
+                    && (row_width.get_untracked() - bounds.size.width.0).abs() > 0.5
+                {
+                    row_width.set(bounds.size.width.0);
+                }
+            })
             .test_id("creator-section")
             .child(view().px(move || px(margin())).pt(px(12.)).child(when(
                 move || uid.with(Option::is_some),
                 move || {
-                    let can_copy = browser.shell.clipboard;
+                    let can_copy = browser.shell.caps.clipboard;
                     let uid_meta =
                         view()
                             .flex_row()
@@ -724,8 +757,9 @@ impl Header {
                     .flex_row()
                     .items_center()
                     .min_w_0()
+                    .gap(px(8.))
                     .pl(move || px(margin()))
-                    .pr(move || px(margin() + ctx.get().overscan_padding().right))
+                    .pr(move || px(right_margin()))
                     .border_b_1()
                     .border_color(tokens::hairline)
                     .test_id("creator-primary-tabs")
@@ -779,9 +813,13 @@ impl Header {
                         let tabs = self
                             .data
                             .with(|p| Tabs::new(&p.tabs, q.at.shelf, browser.shell.tv));
-                        (tabs.items.len() == tabs.primary
-                            && q.at.shelf.playable()
-                            && browser.count.get() > 0)
+                        if tabs.items.len() > tabs.primary {
+                            if !inline_subfilters.get() {
+                                return None;
+                            }
+                            return Some(self.subfilters_group(browser, &tabs, q.at.shelf, true));
+                        }
+                        (q.at.shelf.playable() && browser.count.get() > 0)
                             .then(|| playlist::button(browser, tabs.items.len()))
                     })),
             )
@@ -789,49 +827,58 @@ impl Header {
                 let Browse::Creator(q) = browser.route.get() else {
                     return None;
                 };
+                if inline_subfilters.get() {
+                    return None;
+                }
                 let tabs = self
                     .data
                     .with(|p| Tabs::new(&p.tabs, q.at.shelf, browser.shell.tv));
                 if tabs.items.len() <= tabs.primary {
                     return None;
                 }
-                let filter_items: Vec<_> = tabs
-                    .items
-                    .iter()
-                    .enumerate()
-                    .skip(tabs.primary)
-                    .map(|(i, &(_, title, active))| SubfilterItem {
-                        id: format!("space-tab-{i}").into(),
-                        label: title,
-                        active,
-                        focus_index: i,
-                    })
-                    .collect();
-                let filters = subfilter_bar(
-                    ctx,
-                    filter_items,
-                    move |index| browser.focused(Focus::Filter(index)),
-                    move |index| {
-                        browser.shell.note_touch_input();
-                        self.activate(browser, index);
-                    },
-                );
-                let queue = (q.at.shelf.playable() && browser.count.get() > 0)
-                    .then(|| playlist::button(browser, tabs.items.len()));
                 Some(
-                    view()
-                        .flex_none()
-                        .flex_row()
-                        .items_center()
-                        .min_w_0()
-                        .gap(px(6.))
+                    self.subfilters_group(browser, &tabs, q.at.shelf, false)
                         .pl(move || px(margin()))
-                        .pr(move || px(margin() + ctx.get().overscan_padding().right))
-                        .test_id("creator-subfilters")
-                        .child(filters)
-                        .child(queue),
+                        .pr(move || px(right_margin())),
                 )
             }))
+    }
+
+    fn subfilters_group(self, browser: Browser, tabs: &Tabs, shelf: Shelf, inline: bool) -> View {
+        let ctx = browser.shell.ui_ctx;
+        let filter_items: Vec<_> = tabs
+            .items
+            .iter()
+            .enumerate()
+            .skip(tabs.primary)
+            .map(|(i, &(_, title, active))| SubfilterItem {
+                id: format!("space-tab-{i}").into(),
+                label: title,
+                active,
+                focus_index: i,
+            })
+            .collect();
+        let filters = subfilter_bar(
+            ctx,
+            filter_items,
+            inline,
+            move |index| browser.focused(Focus::Filter(index)),
+            move |index| {
+                browser.shell.note_touch_input();
+                self.activate(browser, index);
+            },
+        );
+        let queue = (shelf.playable() && browser.count.get() > 0)
+            .then(|| playlist::button(browser, tabs.items.len()));
+        view()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .when(!inline, |v| v.min_w_0())
+            .gap(px(6.))
+            .test_id("creator-subfilters")
+            .child(filters)
+            .child(queue)
     }
 
     pub(super) fn view(self, browser: Browser) -> View {
@@ -926,8 +973,8 @@ impl Header {
                                         .gap(px(4.))
                                         .child(browser.follows.button(browser, q.at.uid))
                                         .child(
-                                            (browser.shell.clipboard
-                                                || browser.shell.secure_storage)
+                                            (browser.shell.caps.clipboard
+                                                || browser.shell.caps.secure_storage)
                                                 .then(|| {
                                                     crate::kit::controls::icon_button(
                                                         ctx,
@@ -1066,9 +1113,112 @@ pub(in crate::features::feed) struct SubfilterItem {
     pub(in crate::features::feed) focus_index: usize,
 }
 
+const SPACE_SUBFILTER_INLINE_GAP: f32 = 20.;
+
+fn measured_label_width(font: &str, size: f32, label: &str) -> f32 {
+    let floor: f32 = label
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii() {
+                0.58 * size
+            } else {
+                1.08 * size
+            }
+        })
+        .sum();
+    measure_text(font, label).0.max(floor)
+}
+
+pub(in crate::features::feed) fn space_nav_right_margin(ctx: crate::policy::UiContext) -> f32 {
+    ctx.grid_margin()
+        + if ctx.is_phone() {
+            0.
+        } else {
+            ctx.overscan_padding().right
+        }
+}
+
+pub(in crate::features::feed) fn space_nav_inner_width(
+    ctx: crate::policy::UiContext,
+    bottom_nav: bool,
+    measured_width: f32,
+) -> f32 {
+    let width = if measured_width > 0. {
+        measured_width
+    } else {
+        ctx.content_width() - if bottom_nav { 0. } else { ctx.rail_width() }
+    };
+    (width - ctx.grid_margin() - space_nav_right_margin(ctx)).max(0.)
+}
+
+pub(in crate::features::feed) fn subfilter_fits_inline(
+    ctx: crate::policy::UiContext,
+    inner_width: f32,
+    primary_labels: &[&str],
+    filter_labels: &[&str],
+    trailing_labels: &[&str],
+) -> bool {
+    use ui_nsh_widgets::tokens::{ControlContext, ControlLayout};
+    if filter_labels.is_empty() || ctx.is_tv() || inner_width <= 0. {
+        return false;
+    }
+    let style = ctx.controls();
+    let tab_style = ctx.tabs();
+    let scale = font_scale().max(0.5);
+    let tab_size = tab_style.font * scale;
+    let tab_font = format!("{} {tab_size}px sans-serif", tab_style.selected_weight.0);
+    let (tab_pad, tab_gap) = match style.layout {
+        ControlLayout::Desktop => (20., 3.),
+        _ => (tokens::space::MD * 2., tokens::space::XS),
+    };
+    let primary_width: f32 = primary_labels
+        .iter()
+        .map(|label| measured_label_width(&tab_font, tab_size, label) + tab_pad)
+        .sum::<f32>()
+        + tab_gap * primary_labels.len().saturating_sub(1) as f32;
+
+    let filter_width = if (2..=4).contains(&filter_labels.len()) {
+        let seg_size = 12.5 * scale;
+        let seg_font = format!("500 {seg_size}px sans-serif");
+        4. + filter_labels
+            .iter()
+            .map(|label| measured_label_width(&seg_font, seg_size, label) + 16.)
+            .sum::<f32>()
+            + 2. * filter_labels.len().saturating_sub(1) as f32
+    } else {
+        let chip_size = tokens::TypeScale::HANDHELD.label * scale;
+        let chip_font = format!("500 {chip_size}px sans-serif");
+        let chip_pad = if style.layout == ControlLayout::Desktop {
+            16.
+        } else {
+            20.
+        };
+        filter_labels
+            .iter()
+            .map(|label| measured_label_width(&chip_font, chip_size, label) + chip_pad)
+            .sum::<f32>()
+            + tokens::space::XS * filter_labels.len().saturating_sub(1) as f32
+    };
+
+    let trailing_width: f32 = if trailing_labels.is_empty() {
+        0.
+    } else {
+        let btn_size = style.typography.label * scale;
+        let btn_font = format!("500 {btn_size}px sans-serif");
+        let icon_and_pad = style.scale.icon * 0.82 + tokens::space::SM + tokens::space::MD * 2.;
+        trailing_labels
+            .iter()
+            .map(|label| 6. + measured_label_width(&btn_font, btn_size, label) + icon_and_pad)
+            .sum()
+    };
+
+    primary_width + SPACE_SUBFILTER_INLINE_GAP + filter_width + trailing_width <= inner_width
+}
+
 pub(in crate::features::feed) fn subfilter_bar(
     ctx: Memo<crate::policy::UiContext>,
     items: Vec<SubfilterItem>,
+    inline: bool,
     focused: impl Fn(usize) -> bool + Copy + 'static,
     on_select: impl Fn(usize) + Copy + 'static,
 ) -> View {
@@ -1090,6 +1240,21 @@ pub(in crate::features::feed) fn subfilter_bar(
             .into_iter()
             .map(|item| crate::kit::controls::SegmentedItem::new(item.label).with_test_id(item.id))
             .collect();
+        let control = crate::kit::controls::SegmentedControl::new()
+            .compact(inline)
+            .role(AccessibilityRole::Tab)
+            .view(
+                ctx,
+                seg_items,
+                move || selected,
+                item_focused,
+                || true,
+                select,
+            )
+            .test_id("space-subfilters-segmented");
+        if inline {
+            return control;
+        }
         return view().flex_1().min_w_0().child(
             scroll().horizontal().scrollbar(false).w_full().child(
                 view()
@@ -1097,19 +1262,7 @@ pub(in crate::features::feed) fn subfilter_bar(
                     .items_center()
                     .min_h(px(tokens::MIN_TOUCH_TARGET))
                     .py(px(tokens::space::XS))
-                    .child(
-                        crate::kit::controls::SegmentedControl::new()
-                            .role(AccessibilityRole::Tab)
-                            .view(
-                                ctx,
-                                seg_items,
-                                move || selected,
-                                item_focused,
-                                || true,
-                                select,
-                            )
-                            .test_id("space-subfilters-segmented"),
-                    ),
+                    .child(control),
             ),
         );
     }
@@ -1118,21 +1271,27 @@ pub(in crate::features::feed) fn subfilter_bar(
         .map(|item| crate::kit::controls::FilterItem::new(item.label).with_test_id(item.id))
         .collect();
     let filter_items = stored(filter_items);
+    let strip = crate::kit::controls::FilterStrip::new()
+        .inline(inline)
+        .role(AccessibilityRole::Tab)
+        .view(
+            ctx,
+            move || filter_items.with(|items| items.clone()),
+            move || selected,
+            item_focused,
+            select,
+        );
+    if inline {
+        return view()
+            .flex_none()
+            .test_id("space-subfilters-strip")
+            .child(strip);
+    }
     view()
         .flex_1()
         .min_w_0()
         .test_id("space-subfilters-strip")
-        .child(
-            crate::kit::controls::FilterStrip::new()
-                .role(AccessibilityRole::Tab)
-                .view(
-                    ctx,
-                    move || filter_items.with(|items| items.clone()),
-                    move || selected,
-                    item_focused,
-                    select,
-                ),
-        )
+        .child(strip)
 }
 
 impl Browser {
@@ -1286,7 +1445,7 @@ pub(super) fn more(b: Browser) -> View {
                     );
                 }
             }
-            if b.shell.secure_storage {
+            if b.shell.caps.secure_storage {
                 push(Choice::new("发私信", "", false), SpaceChoice::Chat);
             }
             if signed_in {
@@ -1310,7 +1469,7 @@ pub(super) fn more(b: Browser) -> View {
                 SpaceChoice::MineShelf(Shelf::Blacklist),
             );
         }
-        if b.shell.clipboard {
+        if b.shell.caps.clipboard {
             push(
                 Choice::new("分享主页", "复制链接", false),
                 SpaceChoice::CopyHome,

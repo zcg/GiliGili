@@ -259,7 +259,6 @@ mod tests {
     #[test]
     fn select_with_cloud_matches_literal_metacharacters_unicode_and_cloud_rules() {
         use app_core::danmaku::{AccountRule, BlockRule, BlockRules};
-        use std::time::SystemTime;
 
         let filter = Filter::compile(&[
             Rule::Keyword("[vip]+".into()),
@@ -278,7 +277,7 @@ mod tests {
                     value: BlockRule::Regex("/spam/i".into()),
                 },
             ],
-            synced_at: SystemTime::now(),
+            synced_at: media_core::time::system_now(),
             valid_for: Duration::from_hours(1),
         });
         let rows = [
@@ -405,7 +404,7 @@ mod tests {
             AccountRule, Advanced, BlockRule, BlockRules, Coordinate, Layer, Trajectory,
         };
         use proptest::prelude::*;
-        use std::{collections::BTreeSet, sync::Arc, time::SystemTime};
+        use std::{collections::BTreeSet, sync::Arc};
 
         fn arb_mode() -> impl Strategy<Value = Mode> {
             prop_oneof![
@@ -553,7 +552,7 @@ mod tests {
                 CloudRules::compile(BlockRules {
                     owner: NonZeroU64::MIN,
                     rules: rules.into_iter().map(|value| AccountRule { id: None, value }).collect(),
-                    synced_at: SystemTime::now(),
+                    synced_at: media_core::time::system_now(),
                     valid_for: Duration::from_secs(3600),
                 })
             })

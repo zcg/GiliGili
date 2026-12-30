@@ -1,5 +1,4 @@
 use crate::common::*;
-use mobile_client::preferences::Preferences;
 use nsh_core::{
     Checked,
     prelude::{Size, point, px},
@@ -38,7 +37,11 @@ fn phone_settings_switch_commits_once_and_restores_saved_state() -> Result<(), S
         s.accessibility_state(autoplay)
             .is_ok_and(|a| a.checked == Some(Checked::False))
     })?;
-    assert!(!Preferences::load().map_err(|_| "load autoplay")?.autoplay);
+    assert!(
+        !mobile_client::load_preferences()
+            .map_err(|_| "load autoplay")?
+            .autoplay
+    );
     key(&mut ui, "down")?;
     key(&mut ui, "ok")?;
     assert_eq!(
@@ -50,7 +53,11 @@ fn phone_settings_switch_commits_once_and_restores_saved_state() -> Result<(), S
         s.accessibility_state(muted)
             .is_ok_and(|a| a.checked == Some(Checked::True))
     })?;
-    assert!(Preferences::load().map_err(|_| "load mute")?.muted);
+    assert!(
+        mobile_client::load_preferences()
+            .map_err(|_| "load mute")?
+            .muted
+    );
     ui.back()?;
     ui.press("id:mine-settings")?;
     expect(&mut ui, autoplay)?;
@@ -88,7 +95,7 @@ fn phone_settings_switch_commits_once_and_restores_saved_state() -> Result<(), S
         s.accessibility_state(keep)
             .is_ok_and(|a| a.checked.is_some_and(|value| value != before))
     })?;
-    let prefs = Preferences::load().map_err(|_| "load recommendations")?;
+    let prefs = mobile_client::load_preferences().map_err(|_| "load recommendations")?;
     assert_eq!(prefs.feed.source, Some(app_core::feed::Source::Desktop));
     assert_eq!(prefs.feed.keep_on_refresh, before == Checked::False);
     ui.press("id:settings-feed")?;
@@ -105,7 +112,7 @@ fn phone_settings_switch_commits_once_and_restores_saved_state() -> Result<(), S
     assert!(ui.screen().id("id:nav-tab-1").is_err());
     ui.press("text:热门")?;
     ui.wait_until("save popular as startup", Duration::from_secs(4), |_| {
-        Preferences::load()
+        mobile_client::load_preferences()
             .is_ok_and(|prefs| prefs.navigation.home_start == mobile_client::catalog::Home::Popular)
     })?;
     Ok(())

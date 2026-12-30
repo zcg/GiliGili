@@ -4,11 +4,9 @@ use crate::kit::{
     media::{CardPreview, Video, VideoCover},
     reveal::CoverReveal,
 };
-use mobile_client::live::{self, Browse as Section};
-use std::{
-    num::{NonZeroU32, NonZeroU64},
-    time::Instant,
-};
+use nsh_client::live::{self, Browse as Section};
+use nsh_core::time::{Instant, now};
+use std::num::{NonZeroU32, NonZeroU64};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Entry {
@@ -142,12 +140,12 @@ impl Following {
     }
 
     pub(super) fn load(self, b: Browser, refresh: bool) {
-        if !b.shell.secure_storage
+        if !b.shell.caps.secure_storage
             || (!refresh
-                && self
-                    .loaded
-                    .get()
-                    .is_some_and(|t| t.elapsed() < app_core::snapshots::FOLLOW_POLICY.fresh_for))
+                && self.loaded.get().is_some_and(|t| {
+                    now().saturating_duration_since(t)
+                        < app_core::snapshots::FOLLOW_POLICY.fresh_for
+                }))
         {
             return;
         }
@@ -206,7 +204,7 @@ impl Following {
         self.rooms.update(|rooms| {
             if replace {
                 rooms.clear();
-                self.loaded.replace(Some(Instant::now()));
+                self.loaded.replace(Some(now()));
             }
             let before = rooms.len();
             let mut seen: HashSet<_> = rooms.iter().map(|(id, _)| *id).collect();

@@ -409,7 +409,7 @@ impl Player {
                     ))
                     .child(when(
                         move || {
-                            self.shell.pip
+                            self.shell.caps.pip
                                 && !self.audio_only()
                                 && (!self.shell.policy().is_tablet()
                                     || is_full()

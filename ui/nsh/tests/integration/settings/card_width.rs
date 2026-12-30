@@ -1,6 +1,6 @@
 use crate::common::card_widths::*;
 use crate::common::*;
-use mobile_client::preferences::{CardDensity, CardList, Preferences};
+use mobile_client::preferences::{CardDensity, CardList};
 
 #[test]
 fn tablet_widths_have_separate_values_and_reset_to_the_selected_preset() -> Result<(), String> {
@@ -18,7 +18,7 @@ fn tablet_widths_have_separate_values_and_reset_to_the_selected_preset() -> Resu
     ui.submit(INPUT)?;
     ui.wait_for("id:settings-density >> text:自定义")?;
     change(&mut ui, SEARCH, "160")?;
-    let saved = Preferences::load().map_err(|_| "custom widths")?;
+    let saved = mobile_client::load_preferences().map_err(|_| "custom widths")?;
     assert_eq!(saved.card_width(CardList::Browse), 520);
     assert_eq!(saved.card_width(CardList::Search), 160);
     change(&mut ui, BROWSE, "")?;
@@ -27,7 +27,7 @@ fn tablet_widths_have_separate_values_and_reset_to_the_selected_preset() -> Resu
     ui.press("id:settings-density")?;
     ui.press("id:setting-choice-0")?;
     wait_selected(&mut ui, "id:settings-density-option-0")?;
-    let saved = Preferences::load().map_err(|_| "preset widths")?;
+    let saved = mobile_client::load_preferences().map_err(|_| "preset widths")?;
     assert!(!saved.card_widths.custom());
     assert_eq!(saved.card_density, CardDensity::Compact);
     Ok(())

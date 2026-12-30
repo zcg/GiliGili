@@ -38,11 +38,12 @@ mod watch;
 mod watched;
 
 use ui_core::network::{Priority, ReadExecutor};
+use ui_core::time::Instant;
 use std::{
     num::{NonZeroU32, NonZeroU64},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use gpui_kit::{

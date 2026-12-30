@@ -1,6 +1,5 @@
 use crate::common::*;
 use media_core::playback::Buffer;
-use mobile_client::preferences::Preferences;
 use nsh_core::{
     Checked,
     prelude::{Size, px},
@@ -21,7 +20,7 @@ fn phone_playback_loudness_buffers_reset_search_and_rotation() -> Result<(), Str
 
     ui.press("id:settings-player")?;
     ui.wait_for("id:player-settings")?;
-    let defaults = Preferences::load().map_err(|_| "load defaults")?;
+    let defaults = mobile_client::load_preferences().map_err(|_| "load defaults")?;
     assert!(defaults.volume_balance);
     assert_eq!(defaults.vod_buffer, Buffer::VOD);
     assert_eq!(defaults.live_buffer, Buffer::LIVE);
@@ -47,7 +46,7 @@ fn phone_playback_loudness_buffers_reset_search_and_rotation() -> Result<(), Str
         Some(Checked::False)
     );
     assert!(
-        !Preferences::load()
+        !mobile_client::load_preferences()
             .map_err(|_| "load volume")?
             .volume_balance
     );
@@ -96,7 +95,7 @@ fn phone_playback_loudness_buffers_reset_search_and_rotation() -> Result<(), Str
         ui.wait_for("text:已保存")?;
     }
 
-    let custom = Preferences::load().map_err(|_| "load custom buffers")?;
+    let custom = mobile_client::load_preferences().map_err(|_| "load custom buffers")?;
     assert!(!custom.volume_balance);
     assert_eq!(
         custom.vod_buffer,
@@ -138,7 +137,7 @@ fn phone_playback_loudness_buffers_reset_search_and_rotation() -> Result<(), Str
     ui.wait_until("reset buffers row hidden", Duration::from_secs(4), |s| {
         s.id(reset).is_err()
     })?;
-    let restored = Preferences::load().map_err(|_| "load restored buffers")?;
+    let restored = mobile_client::load_preferences().map_err(|_| "load restored buffers")?;
     assert_eq!(restored.vod_buffer, Buffer::VOD);
     assert_eq!(restored.live_buffer, Buffer::LIVE);
     assert!(!restored.has_custom_buffers());

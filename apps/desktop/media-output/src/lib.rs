@@ -1,12 +1,21 @@
 use std::{io, pin::Pin, sync::Arc};
+#[cfg(not(target_arch = "wasm32"))]
+use media_core::playback::session;
 use media_core::{
     playback::{
         self, EnhancementPipeline, FrameBackend, HdrOutput, SubtitleFile, VideoCapabilities,
-        interpolation, session,
+        interpolation,
     },
     source::Source,
 };
+#[cfg(not(target_arch = "wasm32"))]
 pub use media_core::playback::session::OutputGate;
+#[cfg(target_arch = "wasm32")]
+mod wasm_session;
+#[cfg(target_arch = "wasm32")]
+pub use wasm_session::OutputGate;
+#[cfg(target_arch = "wasm32")]
+use wasm_session as session;
 pub use video_frame::{BgraImage, SharedFrame, Target};
 use video_frame::{Presentation, VideoRange};
 

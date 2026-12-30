@@ -41,7 +41,7 @@ impl Manager {
         let notice = move || {
             if self.waiting_for_wifi.get() {
                 Some("仅 Wi-Fi 下载已开启，等待 Wi-Fi 连接")
-            } else if running() && self.shell.background_download {
+            } else if running() && self.shell.caps.background_download {
                 Some("支持后台继续下载")
             } else if running() {
                 Some("离开应用会暂停下载")

@@ -28,12 +28,13 @@ mod time;
 mod timeline;
 mod transcript;
 
+use nsh_core::time::{Instant, now};
 use std::{
     cell::RefCell,
     num::NonZeroU32,
     rc::Rc,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use app_core::{offline::Kind, streams::PlaybackAccess};
@@ -41,7 +42,7 @@ use media_core::{
     playback::{Mode, Picture},
     playlist::{EndBehavior, Order},
 };
-use mobile_client::{
+use nsh_client::{
     captions::Selection as CaptionChoice,
     catalog::{Card, Clip, Detail},
     comments::{Comments, Control},
@@ -53,7 +54,7 @@ use nsh_core::{TouchEvent, TouchPhase};
 use serde_json::json;
 
 use super::*;
-use crate::policy::UiFamily;
+use crate::{policy::UiFamily, stage::MediaStage};
 
 #[derive(Default, Clone, PartialEq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -1079,7 +1080,7 @@ pub(super) struct Transfer {
     locked: bool,
     intent: Intent,
     // While the new page loads, neither player may own the alarm.
-    pause_by: Option<Instant>,
+    pause_by: Option<crate::MediaInstant>,
 }
 
 impl Transfer {
@@ -1136,7 +1137,7 @@ pub(super) struct Launch {
 
 type ExitCallback = Stored<Option<Rc<dyn Fn()>>>;
 type WatchLaterCompleteCallback = Stored<Option<Rc<dyn Fn(bool)>>>;
-type ReplaceCallback = Stored<Rc<dyn Fn(mobile_client::catalog::Target, Option<Transfer>)>>;
+type ReplaceCallback = Stored<Rc<dyn Fn(nsh_client::catalog::Target, Option<Transfer>)>>;
 
 #[derive(Clone, Copy)]
 pub(super) struct Player {
@@ -1177,11 +1178,11 @@ pub(super) struct Player {
     reviewing: Stored<bool>,
     resume_notice: Signal<Option<u64>>,
     notice_timer: Task,
-    watch: Stored<Option<mobile_client::watch::Tracker>>,
+    watch: Stored<Option<nsh_client::watch::Tracker>>,
     rates: Stored<Vec<u16>>,
     speed: Signal<f64>,
     picture: Signal<Picture>,
-    sr_override: Signal<Option<mobile_client::preferences::SuperResolutionMode>>,
+    sr_override: Signal<Option<nsh_client::preferences::SuperResolutionMode>>,
     source_aspect: Signal<f32>,
     portrait: phone::Portrait,
     hold: hold::Hold,
@@ -1528,26 +1529,20 @@ impl Player {
                 }
             })
             .child(
-                native("giligili.video")
-                    .test_id("native-player")
-                    .prop("prepareSurface", move || json!(!self.audio_only()))
-                    .element_ref(&self.video)
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(move || px(video.get().0))
-                    .bottom(move || px(video.get().1))
-                    .prop("volume", move || {
+                MediaStage::new("native-player")
+                    .prepare_surface(move || json!(!self.audio_only()))
+                    .handle(&self.video)
+                    .volume(move || {
                         if self.credits.muted.get() {
                             json!(0.)
                         } else {
                             json!(self.levels.volume.get().fraction())
                         }
                     })
-                    .prop("audioDelayMs", move || {
+                    .audio_delay_ms(move || {
                         json!(self.shell.preferences.with(|p| p.audio_delay_ms))
                     })
-                    .prop("windowBrightness", move || {
+                    .window_brightness(move || {
                         let override_level =
                             !ctx.get().is_tv() && !self.audio_only() && !self.shell.in_pip.get();
                         json!(if override_level {
@@ -1556,14 +1551,12 @@ impl Player {
                             0
                         })
                     })
-                    .prop("source", self.source)
-                    .prop("pictureFit", move || json!(self.active_fit()))
-                    .prop("pictureTransform", move || {
-                        json!(self.active_picture().matrix())
-                    })
-                    .prop("overlay", self.layers.data)
-                    .prop("subjects", self.layers.subjects.key)
-                    .prop("danmaku", move || {
+                    .source(self.source)
+                    .picture_fit(move || json!(self.active_fit()))
+                    .picture_transform(move || json!(self.active_picture().matrix()))
+                    .overlay(self.layers.data)
+                    .subjects(self.layers.subjects.key)
+                    .danmaku(move || {
                         Value::Bool(
                             !self.audio_only()
                                 && self.danmaku.get().enabled()
@@ -1571,10 +1564,8 @@ impl Player {
                                 && !self.showing_story(),
                         )
                     })
-                    .prop("subtitles", move || {
-                        Value::Bool(self.captions.active.get().is_some())
-                    })
-                    .prop("captionLayout", move || {
+                    .subtitles(move || Value::Bool(self.captions.active.get().is_some()))
+                    .caption_layout(move || {
                         let shown = self.chrome.is_visible()
                             && !self.portrait_fullscreen()
                             && self.drawer_tab().is_none()
@@ -1609,7 +1600,13 @@ impl Player {
                             "bottom": bottom / h,
                         })
                     })
-                    .on_native_event(move |e: &NativeEvent| self.status(e)),
+                    .on_event(move |e: &NativeEvent| self.status(e))
+                    .build()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(move || px(video.get().0))
+                    .bottom(move || px(video.get().1)),
             )
             .child(when(
                 move || self.audio_only(),
@@ -2176,7 +2173,7 @@ mod tests {
             native: NativeStatus::initial(42, 12_000, true),
             pending_seek: Some(PendingSeek {
                 target: 12_000,
-                requested: Instant::now(),
+                requested: now(),
             }),
         };
         assert_eq!(state.session_id(), Some(42));
@@ -2234,7 +2231,7 @@ mod tests {
         assert!(state.is_requested());
         assert!(!state.pause_on_open());
 
-        let now = Instant::now();
+        let now = now();
         let mut seek = PendingSeek {
             target: 30_000,
             requested: now,

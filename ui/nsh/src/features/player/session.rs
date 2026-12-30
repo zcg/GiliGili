@@ -15,7 +15,7 @@ impl Player {
         detail: Stored<Arc<Detail>>,
         launch: Launch,
         locator_open: Memo<bool>,
-        replace: impl Fn(mobile_client::catalog::Target, Option<Transfer>) + 'static,
+        replace: impl Fn(nsh_client::catalog::Target, Option<Transfer>) + 'static,
         related: Signal<Vec<Card>>,
     ) -> Self {
         let Launch {
@@ -27,7 +27,7 @@ impl Player {
             drawer,
         } = launch;
         let prefs = shell.preferences.get_untracked();
-        let listen = start_audio && shell.online_audio;
+        let listen = start_audio && shell.caps.online_audio;
         let options = returning
             .as_ref()
             .or_else(|| transfer.as_ref().map(|t| &t.state));
@@ -47,7 +47,7 @@ impl Player {
                     || listen
                     || prefs.autoplay
             },
-            |t| t.intent != Intent::Pause && t.pause_by.is_none_or(|end| end > Instant::now()),
+            |t| t.intent != Intent::Pause && t.pause_by.is_none_or(|end| end > crate::media_now()),
         );
         let offline = detail.get().local().map(|local| local.key.kind);
         let locked =
@@ -262,7 +262,7 @@ impl Player {
         }
         spawn(async move {
             if full {
-                host_post("giligili.fullscreen", Value::Bool(true));
+                crate::host::post(crate::host::FULLSCREEN, Value::Bool(true));
             }
             if let Some(previous) = returning {
                 p.open_clip(previous.clip, previous.position, false);
@@ -282,11 +282,7 @@ impl Player {
                     let client = p.shell.client.get();
                     p.resume_check.start(async move {
                         let (part, pos) = client
-                            .resume_online(
-                                &detail,
-                                start,
-                                timer(mobile_client::watch::RESUME_TIMEOUT),
-                            )
+                            .resume_online(&detail, start, timer(nsh_client::watch::RESUME_TIMEOUT))
                             .await;
                         let is_resume_origin = detail.requested.start.is_none()
                             || p.playlist.queued()
@@ -757,8 +753,8 @@ impl Player {
             "expectedMs": expected.map_or(0, |d| d.as_millis() as u64),
             "preview": matches!(source.access, PlaybackAccess::Preview { .. }),
             "audioOnly": audio_only,
-            "hardwareDecode": mobile_client::preferences::hardware_decode_wire(hardware_decode),
-            "superResolution": mobile_client::preferences::super_resolution_wire(super_resolution),
+            "hardwareDecode": nsh_client::preferences::hardware_decode_wire(hardware_decode),
+            "superResolution": nsh_client::preferences::super_resolution_wire(super_resolution),
             "hdr": !audio_only,
             "hdrContent": !audio_only && source.hdr,
             "positionMs": position_ms,
@@ -791,7 +787,7 @@ impl Player {
                 self.shell.load(
                     self.artwork,
                     Priority::Cover,
-                    move |app| mobile_client::media_artwork::load(app, &cover),
+                    move |app| nsh_client::media_artwork::load(app, &cover),
                     move |result| {
                         if let Ok(Some(jpeg)) = result
                             && self.source.with_untracked(|v| v["id"] == id)
@@ -1039,9 +1035,9 @@ impl Player {
         let position = next.position_ms;
         let ready = next.output_ready();
         let released = next.is_released();
-        let next_pending_seek = if pending_seek.is_some_and(|seek| {
-            released || ended || seek.projected(position, Instant::now()) == position
-        }) {
+        let next_pending_seek = if pending_seek
+            .is_some_and(|seek| released || ended || seek.projected(position, now()) == position)
+        {
             None
         } else {
             pending_seek
@@ -1063,7 +1059,7 @@ impl Player {
         }
         self.review.with(|review| {
             review.observe(
-                Instant::now(),
+                crate::media_now(),
                 &next.playback_phase(),
                 (ready && next_pending_seek.is_none() && !released)
                     .then(|| Duration::from_millis(position)),
@@ -1102,7 +1098,7 @@ impl Player {
             && self
                 .on_start
                 .with(|start| start.take_on_start(&next.playback_phase()));
-        let start_background = self.shell.background_audio
+        let start_background = self.shell.caps.background_audio
             && next.playing_audio_in_foreground()
             && !next.background_audio
             && !old.playing_audio_in_foreground()
@@ -1170,10 +1166,7 @@ impl Player {
                     && untracked(lifecycle) != Lifecycle::Background
                     && !self.has_error_untracked()
                 {
-                    self.maybe_auto_remove_watch_later(
-                        &mobile_client::playlist::Finish::Stop,
-                        false,
-                    );
+                    self.maybe_auto_remove_watch_later(&nsh_client::playlist::Finish::Stop, false);
                 }
                 self.stop_at_end();
                 self.message("本集已播完，定时结束");
@@ -1276,7 +1269,7 @@ impl Player {
             let Some(identity) = detail.history else {
                 return Ok(());
             };
-            mobile_client::history::save_progress(
+            nsh_client::history::save_progress(
                 app,
                 identity,
                 &detail,
@@ -1306,7 +1299,7 @@ impl Player {
             let reported = state.position_ms();
             state
                 .pending_seek()
-                .map_or(reported, |seek| seek.projected(reported, Instant::now()))
+                .map_or(reported, |seek| seek.projected(reported, now()))
         })
     }
 
@@ -1397,7 +1390,7 @@ impl Player {
             self.credits.seek_started();
             self.watched
                 .tracker
-                .with(mobile_client::watched::Tracker::seek_started);
+                .with(nsh_client::watched::Tracker::seek_started);
             self.watch.with(|watch| {
                 if let Some(watch) = watch {
                     watch.sought();
@@ -1407,7 +1400,7 @@ impl Player {
                 if let SessionState::Active { pending_seek, .. } = state {
                     *pending_seek = Some(PendingSeek {
                         target,
-                        requested: Instant::now(),
+                        requested: now(),
                     });
                 }
             });
@@ -1524,20 +1517,20 @@ impl Player {
         if !yes {
             if policy.return_portrait_on_exit_fullscreen(can_rotate) {
                 self.shell.return_portrait_orientation();
-                host_post("giligili.fullscreen", Value::Bool(false));
+                crate::host::post(crate::host::FULLSCREEN, Value::Bool(false));
             } else {
-                host_post("giligili.fullscreen", Value::Bool(false));
+                crate::host::post(crate::host::FULLSCREEN, Value::Bool(false));
                 self.shell.release_orientation();
             }
         } else {
             self.shell.clear_manual_rotation();
-            host_post("giligili.fullscreen", Value::Bool(true));
+            crate::host::post(crate::host::FULLSCREEN, Value::Bool(true));
             if !self.audio_only() {
                 let aspect = untracked(|| self.inline_aspect());
                 if policy.auto_landscape_fullscreen(can_rotate, aspect)
                     && policy.window != crate::policy::WindowClass::ShortWide
                 {
-                    host_post("giligili.rotate", Value::String("landscape".into()));
+                    crate::host::post(crate::host::ROTATE, Value::String("landscape".into()));
                 }
             }
         }
@@ -1694,7 +1687,7 @@ impl Player {
             self.shell.release_orientation();
         }
         if self.is_fullscreen_untracked() {
-            host_post("giligili.fullscreen", Value::Bool(false));
+            crate::host::post(crate::host::FULLSCREEN, Value::Bool(false));
         }
         self.video.command("stop", Value::Null);
         self.artwork.cancel();
@@ -1753,7 +1746,7 @@ impl Player {
             compact,
             offline: self.offline.is_some(),
             audio_only: self.mode.get_untracked().audio_only(),
-            pip: self.shell.pip,
+            pip: self.shell.caps.pip,
             rotate: self.shell.can_rotate.get_untracked(),
             full,
             floating_player_only: policy.floating_player_only(),
@@ -1937,7 +1930,7 @@ impl Player {
                     Some(MoreToolAction::SuperResolution),
                 );
             }
-            if self.shell.screenshot {
+            if self.shell.caps.screenshot {
                 push(
                     ToolEntry::action("more-screenshot", CAMERA, "截图"),
                     Some(MoreToolAction::Screenshot),
@@ -2058,7 +2051,7 @@ impl Player {
             MoreToolAction::Video => self.show_menu_from(Menu::Video, None, Some(action)),
             MoreToolAction::AudioOnly => self.toggle_audio(),
             MoreToolAction::AutoQuality => {
-                self.change_stream(mobile_client::playback::Choice::Automatic)
+                self.change_stream(nsh_client::playback::Choice::Automatic)
             }
             MoreToolAction::AudioTracks => self.show_menu_from(Menu::Audio, None, Some(action)),
             MoreToolAction::VideoRoutes => {
@@ -2400,7 +2393,7 @@ impl Player {
                 } => "片源不完整，无法离线下载",
                 _ => "试看内容不能离线下载",
             });
-        } else if self.shell.offline && self.download_quality().is_some() {
+        } else if self.shell.caps.offline && self.download_quality().is_some() {
             self.command("pause", Value::Null);
             self.set_surface(PlayerSurface::None);
             self.downloading.set(true);
@@ -2473,7 +2466,7 @@ impl Player {
             Menu::Speed => self.rates.with(|rates| {
                 rates
                     .iter()
-                    .map(|&s| mobile_client::preferences::format_rate(s))
+                    .map(|&s| nsh_client::preferences::format_rate(s))
                     .collect()
             }),
             Menu::Fit => self.picture_labels(),

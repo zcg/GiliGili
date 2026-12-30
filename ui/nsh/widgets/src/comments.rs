@@ -934,7 +934,7 @@ pub fn feed<K: std::hash::Hash>(
 
 pub fn drawer(
     header: View,
-    rows: List,
+    rows: impl IntoElement,
     editor: impl IntoElement,
     overlay: impl IntoElement,
 ) -> View {

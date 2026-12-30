@@ -2,7 +2,7 @@ mod fonts;
 mod palette;
 
 pub use fonts::{InterfaceFonts, PreparedInterfaceFonts};
-pub use palette::{MaterialPreview, Palette, StatusColor};
+pub use palette::{BackdropPreview, Palette, StatusColor};
 
 use std::{cell::RefCell, time::Duration};
 
@@ -90,25 +90,20 @@ pub fn apply(theme: &ThemeSettings, window: &Window, family: &str, cx: &mut App)
     cx.set_global(WallpaperTheme::default());
 }
 
-thread_local! {
-    static ROOT_BACKDROPS: std::cell::RefCell<std::collections::HashMap<gpui_kit::AnyWindowHandle, gpui_kit::Rgba>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-pub fn sync_window_backdrop(fill: gpui_kit::Rgba, window: &mut Window, cx: &mut App) {
-    let handle = window.window_handle();
-    let unchanged = ROOT_BACKDROPS.with(|cache| cache.borrow().get(&handle).copied() == Some(fill));
-    if unchanged {
-        return;
-    }
+pub fn sync_window_backdrop(fill: Rgba, window: &mut Window, cx: &mut App) {
     if let Some(Some(root)) = window.root::<gpui_kit::component::Root>() {
-        root.update(cx, |root, _| {
-            gpui_kit::Styled::style(root).background = Some(fill.into());
+        let next = Some(fill.into());
+        let changed = root.update(cx, |root, _| {
+            let style = gpui_kit::Styled::style(root);
+            if style.background == next {
+                return false;
+            }
+            style.background = next;
+            true
         });
-        ROOT_BACKDROPS.with(|cache| {
-            cache.borrow_mut().insert(handle, fill);
-        });
-        window.refresh();
+        if changed {
+            window.refresh();
+        }
     }
 }
 
@@ -299,18 +294,12 @@ fn apply_colors(theme: &mut Theme, palette: Palette) {
     colors.ring = rgb(palette.focus_ring()).into();
     colors.caret = accent;
     colors.primary = rgb(palette.primary_fill()).into();
-    colors.switch = if palette.has_wallpaper() {
-        rgb(palette.ink)
-            .opacity(if palette.is_dark() { 0.26 } else { 0.38 })
-            .into()
-    } else if palette.has_generated_colors() {
+    colors.switch = if palette.has_generated_colors() {
         rgb(palette.input).into()
     } else {
         colors.background.blend(colors.foreground.alpha(0.24))
     };
-    colors.switch_thumb = if palette.has_wallpaper() {
-        rgb(palette.background).into()
-    } else if palette.has_generated_colors() {
+    colors.switch_thumb = if palette.has_generated_colors() {
         rgb(palette.on_accent()).into()
     } else if palette.is_dark() {
         ink

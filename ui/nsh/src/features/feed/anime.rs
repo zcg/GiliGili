@@ -12,14 +12,12 @@ use app_core::{
     pgc::{FollowStatus, SeasonLink},
     pgc_browse::{BrowseKind, FollowSort},
 };
-use mobile_client::{
+use nsh_client::{
     catalog::{Card, channels::FollowQuery},
     series::{self, FollowMeta, RecentAnime},
 };
-use std::{
-    num::NonZeroU64,
-    time::{Duration, Instant},
-};
+use nsh_core::time::{Instant, now};
+use std::{num::NonZeroU64, time::Duration};
 
 #[derive(Clone)]
 struct UndoFollow {
@@ -125,14 +123,14 @@ impl Featured {
 
     pub(super) fn load(self, b: Browser, kind: BrowseKind, refresh: bool) {
         let shell = b.shell;
-        if !shell.secure_storage || shell.policy_untracked().is_tv() {
+        if !shell.caps.secure_storage || shell.policy_untracked().is_tv() {
             return;
         }
         let i = slot(kind);
         if !refresh
-            && self.loaded[i]
-                .get()
-                .is_some_and(|t| t.elapsed() < app_core::snapshots::FOLLOW_POLICY.fresh_for)
+            && self.loaded[i].get().is_some_and(|t| {
+                now().saturating_duration_since(t) < app_core::snapshots::FOLLOW_POLICY.fresh_for
+            })
         {
             return;
         }
@@ -160,7 +158,7 @@ impl Featured {
                         fix_focus();
                         has_cached = true;
                         if !needs_refresh {
-                            self.loaded[i].replace(Some(Instant::now()));
+                            self.loaded[i].replace(Some(now()));
                             return;
                         }
                     }
@@ -186,7 +184,7 @@ impl Featured {
                     if epoch != shell.identity_epoch.get_untracked() {
                         return;
                     }
-                    self.loaded[i].replace(Some(Instant::now()));
+                    self.loaded[i].replace(Some(now()));
                     self.items[i].set(Rc::new(items));
                 }
                 Err(e) if e.needs_sign_in() => {
@@ -200,6 +198,15 @@ impl Featured {
                 fix_focus();
             }
         });
+    }
+
+    pub(super) fn has_items(self, kind: BrowseKind) -> bool {
+        self.items[slot(kind)].with(|items| !items.is_empty())
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_items(self, kind: BrowseKind, items: Vec<RecentAnime>) {
+        self.items[slot(kind)].set(Rc::new(items));
     }
 
     pub(super) fn entries(self, kind: BrowseKind) -> Vec<Focus> {
@@ -397,9 +404,6 @@ impl Featured {
     }
 
     pub(super) fn header(self, b: Browser, kind: BrowseKind) -> View {
-        if b.shell.family == UiFamily::Phone {
-            return self.phone_header(b, kind);
-        }
         let ctx = b.shell.ui_ctx;
         let (continue_title, follows_title, follows_id, index_id, list_id) = match kind {
             BrowseKind::Anime => (
@@ -499,9 +503,10 @@ impl Featured {
             .pb(px(tokens::space::XS))
     }
 
-    fn phone_header(self, b: Browser, kind: BrowseKind) -> View {
+    pub(super) fn phone_continue(self, b: Browser, kind: BrowseKind) -> View {
+        use ui_model::pgc_home::ContinueStyle;
         let ctx = b.shell.ui_ctx;
-        let (continue_title, follows_title, follows_id, list_id) = match kind {
+        let (continue_title, follows_label, follows_id, list_id) = match kind {
             BrowseKind::Anime => ("继续追番", "我的追番", "anime-follows", "continue-anime"),
             BrowseKind::Film => ("继续追剧", "我的追剧", "film-follows", "continue-film"),
         };
@@ -512,39 +517,284 @@ impl Featured {
                 None,
             );
         };
-        view()
-            .w_full()
-            .gap(px(tokens::space::SM))
-            .child(dynamic(move || {
-                let items = self.items[slot(kind)].get();
-                if items.is_empty() {
-                    return ui_nsh_widgets::browse::heading(
-                        ctx,
-                        "精选推荐",
-                        follows_title,
-                        || false,
-                        open_follows,
-                        follows_id,
-                    )
-                    .px(px(TileMetrics::INSET));
-                }
+        let compact_width = move || (ctx.get().content_width() * 0.52).clamp(182., 224.);
+        let compact_height = move || (86. * font_scale().max(1.)).round();
+        let compact_poster_w = move || (compact_height() * 0.75).round();
+        let poster_width = move || (ctx.get().content_width() * 0.285).clamp(96., 126.);
+        let poster_cover_h = move || (poster_width() * 4. / 3.).round();
+        let poster_height = move || {
+            let scale = font_scale().max(1.);
+            (poster_cover_h() + 6. + 18. * scale + 16. * scale).round()
+        };
+        view().w_full().child(dynamic(move || {
+            let items = self.items[slot(kind)].get();
+            if items.is_empty() {
+                return None;
+            }
+            let style = b
+                .shell
+                .preferences
+                .with(|p| p.pgc_home(kind).continue_style);
+            let updated = items.iter().filter(|item| item.has_update).count();
+            let cards: Vec<View> = items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    let id = item.id;
+                    let cover = catalog::cover_url(item.cover.as_deref(), 256, true);
+                    let progress = if item.has_update {
+                        format!("有更新 · {}", item.progress)
+                    } else {
+                        item.progress.clone()
+                    };
+                    let has_update = item.has_update;
+                    let pct = item.completion_pct;
+                    let badge = item.badge.clone();
+                    let title = item.title.clone();
+                    let summary = format!("{title}，{progress}");
+                    let open = move || {
+                        b.shell.note_touch_input();
+                        self.open_season(b, kind, id, false);
+                    };
+                    match style {
+                        ContinueStyle::Compact => view()
+                            .test_id(&format!("{list_id}-{i}"))
+                            .w(move || px(compact_width()))
+                            .h(move || px(compact_height()))
+                            .flex_none()
+                            .flex_row()
+                            .items_stretch()
+                            .overflow_hidden()
+                            .rounded(px(tokens::radius::MD))
+                            .bg(tokens::SURFACE)
+                            .border_1()
+                            .border_color(tokens::hairline)
+                            .role(AccessibilityRole::Button)
+                            .label(summary)
+                            .active(|s| s.opacity(0.75))
+                            .on_press(open)
+                            .child(
+                                view()
+                                    .w(move || px(compact_poster_w()))
+                                    .h_full()
+                                    .flex_none()
+                                    .bg(tokens::CHROME)
+                                    .relative()
+                                    .child(cover.map(|url| {
+                                        image(ImageSrc::from(url))
+                                            .size_full()
+                                            .object_fit(ResizeMode::Cover)
+                                    }))
+                                    .child(has_update.then(|| {
+                                        view()
+                                            .absolute()
+                                            .top(px(5.))
+                                            .left(px(5.))
+                                            .size(px(8.))
+                                            .rounded(px(4.))
+                                            .bg(tokens::ACCENT)
+                                    })),
+                            )
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .justify_center()
+                                    .px(px(10.))
+                                    .py(px(8.))
+                                    .gap(px(5.))
+                                    .child(
+                                        text(title)
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(tokens::INK)
+                                            .number_of_lines(2),
+                                    )
+                                    .child(
+                                        text(progress)
+                                            .text_size(px(12.))
+                                            .text_color(if has_update {
+                                                tokens::ACCENT
+                                            } else {
+                                                tokens::MUTED
+                                            })
+                                            .number_of_lines(1),
+                                    )
+                                    .child(pct.map(|value| {
+                                        view()
+                                            .w_full()
+                                            .h(px(3.))
+                                            .rounded(px(1.5))
+                                            .bg(tokens::hairline)
+                                            .overflow_hidden()
+                                            .child(
+                                                view()
+                                                    .h_full()
+                                                    .w(relative(f32::from(value) / 100.))
+                                                    .rounded(px(1.5))
+                                                    .bg(tokens::ACCENT),
+                                            )
+                                    })),
+                            ),
+                        ContinueStyle::Poster => view()
+                            .test_id(&format!("{list_id}-{i}"))
+                            .w(move || px(poster_width()))
+                            .h(move || px(poster_height()))
+                            .flex_none()
+                            .gap(px(4.))
+                            .role(AccessibilityRole::Button)
+                            .label(summary)
+                            .active(|s| s.opacity(0.75))
+                            .on_press(open)
+                            .child(
+                                view()
+                                    .w_full()
+                                    .h(move || px(poster_cover_h()))
+                                    .flex_none()
+                                    .rounded(px(tokens::radius::SM))
+                                    .overflow_hidden()
+                                    .bg(tokens::CHROME)
+                                    .relative()
+                                    .child(cover.map(|url| {
+                                        image(ImageSrc::from(url))
+                                            .size_full()
+                                            .object_fit(ResizeMode::Cover)
+                                    }))
+                                    .child(has_update.then(|| {
+                                        view()
+                                            .absolute()
+                                            .top(px(4.))
+                                            .left(px(4.))
+                                            .px(px(5.))
+                                            .py(px(1.5))
+                                            .rounded(px(4.))
+                                            .bg(tokens::ACCENT)
+                                            .child(
+                                                text("有更新")
+                                                    .text_size(px(10.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(tokens::player::INK)),
+                                            )
+                                    }))
+                                    .child((!has_update).then_some(badge).flatten().map(|tag| {
+                                        view()
+                                            .absolute()
+                                            .bottom(px(if pct.is_some() { 6. } else { 4. }))
+                                            .right(px(4.))
+                                            .px(px(5.))
+                                            .py(px(1.5))
+                                            .rounded(px(4.))
+                                            .bg(rgb(tokens::player::SCRIM).opacity(0.72))
+                                            .child(
+                                                text(tag)
+                                                    .text_size(px(10.))
+                                                    .text_color(rgb(tokens::player::INK)),
+                                            )
+                                    }))
+                                    .child(pct.map(|value| {
+                                        view()
+                                            .absolute()
+                                            .left_0()
+                                            .right_0()
+                                            .bottom_0()
+                                            .h(px(3.))
+                                            .bg(rgb(tokens::player::SCRIM).opacity(0.55))
+                                            .child(
+                                                view()
+                                                    .h_full()
+                                                    .w(relative(f32::from(value) / 100.))
+                                                    .bg(tokens::ACCENT),
+                                            )
+                                    })),
+                            )
+                            .child(
+                                text(title)
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tokens::INK)
+                                    .number_of_lines(1),
+                            )
+                            .child(
+                                text(item.progress.clone())
+                                    .text_size(px(11.5))
+                                    .text_color(if has_update {
+                                        tokens::ACCENT
+                                    } else {
+                                        tokens::MUTED
+                                    })
+                                    .number_of_lines(1),
+                            ),
+                    }
+                })
+                .collect();
+            let (mode_glyph, mode_label) = match style {
+                ContinueStyle::Compact => (MEDIA_IMAGE, "竖版海报视图"),
+                ContinueStyle::Poster => (LIST, "紧凑横卡视图"),
+            };
+            Some(
                 view()
-                    .gap(px(tokens::space::SM))
+                    .w_full()
+                    .pb(px(tokens::space::XS))
                     .child(
-                        ui_nsh_widgets::browse::heading(
-                            ctx,
-                            continue_title,
-                            "全部",
-                            || false,
-                            open_follows,
-                            follows_id,
-                        )
-                        .px(px(TileMetrics::INSET)),
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .min_h(px(44.))
+                            .child(
+                                label(continue_title, 16., tokens::INK)
+                                    .font_weight(tokens::TITLE_WEIGHT),
+                            )
+                            .children((updated > 0).then(|| {
+                                label(format!("{updated} 部有更新"), 12., tokens::ACCENT).ml(px(8.))
+                            }))
+                            .child(view().flex_1())
+                            .child(
+                                crate::kit::controls::icon_button(
+                                    ctx,
+                                    mode_glyph,
+                                    mode_label,
+                                    || false,
+                                    || false,
+                                    move || {
+                                        b.shell.note_touch_input();
+                                        b.pgc_home.toggle_continue_style(b, kind);
+                                    },
+                                )
+                                .opacity(0.7)
+                                .test_id("continue-style-toggle"),
+                            )
+                            .child(
+                                crate::kit::controls::icon_button(
+                                    ctx,
+                                    SAVE,
+                                    follows_label,
+                                    || false,
+                                    || false,
+                                    open_follows,
+                                )
+                                .opacity(0.7)
+                                .test_id(follows_id),
+                            ),
                     )
-                    .child(self.rail(b, kind, items, list_id, list_id, false))
-                    .child(divider())
-            }))
-            .pb(px(tokens::space::XS))
+                    .child(
+                        scroll()
+                            .horizontal()
+                            .scrollbar(false)
+                            .test_id(list_id)
+                            .w_full()
+                            .h(move || {
+                                px(match style {
+                                    ContinueStyle::Compact => compact_height(),
+                                    ContinueStyle::Poster => poster_height(),
+                                })
+                            })
+                            .on_scroll_drag_start(move |_: &Point<Points>| {
+                                b.shell.note_touch_input();
+                            })
+                            .child(view().flex_row().gap(px(tokens::space::SM)).children(cards)),
+                    ),
+            )
+        }))
     }
 
     pub(super) fn commit_pending(self, b: Browser) {
@@ -669,7 +919,7 @@ impl Featured {
                             q.status.is_some_and(|s| s != next)
                         }
                         Browse::Library(
-                            mobile_client::library::Query::Category(
+                            nsh_client::library::Query::Category(
                                 app_core::favorites::FavoriteCategory::Pgc(_, s),
                             ),
                             _,
@@ -1060,6 +1310,8 @@ mod tests {
                         cover: None,
                         badge: None,
                         progress: "第3话 / 共12话".into(),
+                        has_update: false,
+                        completion_pct: Some(25),
                         resume: FollowResume {
                             account: NonZeroU64::MIN,
                             position: Some(FollowPosition {
@@ -1071,7 +1323,9 @@ mod tests {
                     })
                     .collect(),
             ));
-            on_host_event("giligili.key", move |value| b.key(value.as_str().unwrap()));
+            crate::host::on_event(crate::host::KEY, move |value| {
+                b.key(value.as_str().unwrap())
+            });
             view()
                 .size_full()
                 .child(b.large_workspace())
@@ -1164,7 +1418,7 @@ mod tests {
             let sid = NonZeroU64::new(99).unwrap();
             let target = Target::Series(SeasonLink::Season(sid));
             let key = target.key();
-            let mut follows = mobile_client::series::FollowMap::new();
+            let mut follows = nsh_client::series::FollowMap::new();
             follows.insert(
                 key.clone(),
                 FollowMeta {
@@ -1195,10 +1449,10 @@ mod tests {
                 progress: None,
             };
             b.display(
-                mobile_client::catalog::Loaded {
+                nsh_client::catalog::Loaded {
                     follows,
                     follow_total: Some(1),
-                    ..mobile_client::catalog::Page {
+                    ..nsh_client::catalog::Page {
                         items: vec![card],
                         next: None,
                     }

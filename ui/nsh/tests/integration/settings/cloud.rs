@@ -1,5 +1,4 @@
 use crate::common::*;
-use mobile_client::preferences::Preferences;
 
 #[test]
 fn cloud_sync_waits_for_consent_and_guest_actions_open_account_selection() -> Result<(), String> {
@@ -16,7 +15,7 @@ fn cloud_sync_waits_for_consent_and_guest_actions_open_account_selection() -> Re
     ui.press("id:settings-cloud-upload")?;
     ui.wait_for("text:请先开启同步")?;
     assert!(
-        !Preferences::load()
+        !mobile_client::load_preferences()
             .map_err(|_| "load")?
             .danmaku
             .sync_rules()
@@ -24,7 +23,7 @@ fn cloud_sync_waits_for_consent_and_guest_actions_open_account_selection() -> Re
     ui.press("id:settings-cloud-enabled")?;
     ui.wait_for("id:settings-cloud-refresh >> text:请登录主账号")?;
     assert!(
-        Preferences::load()
+        mobile_client::load_preferences()
             .map_err(|_| "enabled")?
             .danmaku
             .sync_rules()
@@ -36,7 +35,7 @@ fn cloud_sync_waits_for_consent_and_guest_actions_open_account_selection() -> Re
     ui.press("id:settings-cloud-enabled")?;
     ui.wait_for("id:settings-cloud-refresh >> text:未开启")?;
     assert!(
-        !Preferences::load()
+        !mobile_client::load_preferences()
             .map_err(|_| "disabled")?
             .danmaku
             .sync_rules()

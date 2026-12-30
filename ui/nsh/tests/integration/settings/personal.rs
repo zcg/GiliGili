@@ -1,6 +1,6 @@
 use crate::common::*;
 use image::{ImageFormat, Rgba, RgbaImage};
-use mobile_client::preferences::{Preferences, appearance::Source};
+use mobile_client::preferences::appearance::Source;
 use nsh_core::{
     ImageData,
     picker::PickedFile,
@@ -26,7 +26,7 @@ fn tablet_personalization_applies_immediately_and_restores_presets() -> Result<(
     assert!(ui.screen().id("id:settings-color-seed").is_err());
     assert!(ui.screen().id("id:settings-wallpaper-blur").is_err());
     assert!(ui.screen().id("id:settings-clear-font").is_err());
-    let saved = || Preferences::load().map_err(|_| "settings");
+    let saved = || mobile_client::load_preferences().map_err(|_| "settings");
     ui.press("id:settings-color-source")?;
     ui.press("id:setting-choice-2")?;
     ui.wait_for("text:请先选择有明显主色的壁纸")?;
@@ -153,7 +153,9 @@ fn tablet_personalization_applies_immediately_and_restores_presets() -> Result<(
     ui.wait_for("id:settings-wallpaper-surface >> text:25%")?;
     assert_eq!(
         saved()?.appearance.backdrop,
-        Preferences::default().appearance.backdrop
+        mobile_client::preferences::Preferences::default()
+            .appearance
+            .backdrop
     );
     assert!(saved()?.visuals.wallpaper().is_some());
     assert!(ui.screen().id("id:settings-wallpaper-reset").is_err());

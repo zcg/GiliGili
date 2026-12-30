@@ -10,7 +10,7 @@ use app_core::space::{
         ContentKind, Live as SpaceLive, Profile as CreatorProfile, SpaceTab, Tab as SpaceSection,
     },
 };
-use mobile_client::creator::{Location, Query, Section as AccountSection, Shelf};
+use nsh_client::creator::{Location, Query, Section as AccountSection, Shelf};
 use nsh_core::platform::Os;
 use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, windowed_root};
@@ -1084,7 +1084,7 @@ fn phone_and_tablet_space_subfilters_switch_between_segmented_and_filter_strip()
 }
 
 fn light_glacier_palette() -> tokens::UiPalette {
-    let appearance = mobile_client::preferences::appearance::Appearance::default();
+    let appearance = nsh_client::preferences::appearance::Appearance::default();
     crate::theme::widget_palette(
         ui_model::design::theme::Palette::new(
             appearance.light,
@@ -1828,6 +1828,226 @@ fn creator_follow_button_stays_stable_across_space_tab_and_subfilter_switches() 
             ui.shows("+ 关注") && !ui.shows("已关注"),
             "switching to another creator should reset follow state at {width}x{height}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn space_subfilters_inline_when_row_fits_and_wrap_on_narrow_or_large_font() -> Result<(), String> {
+    let assert_inline = |ui: &mut Headless,
+                         primary_id: &str,
+                         last_tab_id: &str,
+                         subfilters_id: &str,
+                         width: f32,
+                         label: &str|
+     -> Result<(), String> {
+        let primary = ui.screen().layout(primary_id)?.ok_or(primary_id)?;
+        let last_tab = ui.screen().layout(last_tab_id)?.ok_or(last_tab_id)?;
+        let subfilters = ui.screen().layout(subfilters_id)?.ok_or(subfilters_id)?;
+        assert!(
+            !subfilters.clipped && !subfilters.hidden,
+            "{label}: subfilters visible"
+        );
+        assert!(
+            subfilters.bounds.origin.y.0 >= primary.bounds.origin.y.0 - 1.
+                && subfilters.bounds.origin.y.0 + subfilters.bounds.size.height.0
+                    <= primary.bounds.origin.y.0 + primary.bounds.size.height.0 + 1.,
+            "{label}: subfilters should sit inline inside primary row"
+        );
+        assert!(
+            subfilters.bounds.origin.x.0
+                >= last_tab.bounds.origin.x.0 + last_tab.bounds.size.width.0 + 8.,
+            "{label}: subfilters should keep clear gap right of last tab"
+        );
+        assert!(
+            subfilters.bounds.origin.x.0 + subfilters.bounds.size.width.0 <= width + 0.5,
+            "{label}: subfilters should stay inside viewport"
+        );
+        Ok(())
+    };
+    let assert_wrapped = |ui: &mut Headless,
+                          primary_id: &str,
+                          subfilters_id: &str,
+                          label: &str|
+     -> Result<(), String> {
+        let primary = ui.screen().layout(primary_id)?.ok_or(primary_id)?;
+        let subfilters = ui.screen().layout(subfilters_id)?.ok_or(subfilters_id)?;
+        assert!(
+            !subfilters.clipped && !subfilters.hidden,
+            "{label}: subfilters visible"
+        );
+        assert!(
+            subfilters.bounds.origin.y.0
+                >= primary.bounds.origin.y.0 + primary.bounds.size.height.0 - 1.,
+            "{label}: subfilters should wrap below primary row"
+        );
+        Ok(())
+    };
+
+    {
+        let (_dir, mut ui) = start_harness::<OwnSpaceHarness>(360., 800., 360)?;
+        ui.wait_for("id:mine-page")?;
+        ui.send_host_event("test.cmd", json!("open-own"))?;
+        ui.wait_for("id:own-space-subfilters")?;
+        assert_wrapped(
+            &mut ui,
+            "id:own-space-primary-tabs",
+            "id:own-space-subfilters",
+            "own 360dp",
+        )?;
+
+        for w in [393., 411., 421.] {
+            ui.set_viewport(Size {
+                width: px(w),
+                height: px(800.),
+            })?;
+            assert_inline(
+                &mut ui,
+                "id:own-space-primary-tabs",
+                "id:space-profile",
+                "id:own-space-subfilters",
+                w,
+                &format!("own {w}dp"),
+            )?;
+        }
+
+        ui.set_viewport(Size {
+            width: px(411.),
+            height: px(800.),
+        })?;
+        ui.set_environment("large font", |env| env.font_scale = 1.3)?;
+        assert_wrapped(
+            &mut ui,
+            "id:own-space-primary-tabs",
+            "id:own-space-subfilters",
+            "own 411dp font 1.3",
+        )?;
+        ui.set_environment("normal font", |env| env.font_scale = 1.0)?;
+        assert_inline(
+            &mut ui,
+            "id:own-space-primary-tabs",
+            "id:space-profile",
+            "id:own-space-subfilters",
+            411.,
+            "own 411dp font restored",
+        )?;
+
+        ui.send_host_event("test.cmd", json!("open-rich-uploads"))?;
+        ui.wait_for("id:own-space-subfilters >> id:space-subfilters-strip")?;
+        assert_wrapped(
+            &mut ui,
+            "id:own-space-primary-tabs",
+            "id:own-space-subfilters",
+            "own 411dp rich uploads",
+        )?;
+
+        ui.set_viewport(Size {
+            width: px(760.),
+            height: px(360.),
+        })?;
+        ui.send_host_event("test.cmd", json!("open-own"))?;
+        ui.wait_for("id:own-space-subfilters >> id:space-subfilters-segmented")?;
+        assert_inline(
+            &mut ui,
+            "id:own-space-primary-tabs",
+            "id:space-profile",
+            "id:own-space-subfilters",
+            760.,
+            "own landscape 760dp",
+        )?;
+    }
+
+    {
+        let (_dir, mut ui) = start_harness::<PublicSpaceDmHarness>(411., 800., 411)?;
+        ui.wait_for("id:creator-subfilters")?;
+        assert_wrapped(
+            &mut ui,
+            "id:creator-primary-tabs",
+            "id:creator-subfilters",
+            "creator 411dp portrait",
+        )?;
+
+        ui.set_viewport(Size {
+            width: px(760.),
+            height: px(360.),
+        })?;
+        ui.set_environment("landscape right cutout", |env| {
+            env.safe_area.right = px(48.);
+        })?;
+        assert_inline(
+            &mut ui,
+            "id:creator-primary-tabs",
+            "id:space-tab-3",
+            "id:creator-subfilters",
+            760.,
+            "creator 760dp landscape",
+        )?;
+        let banner = ui
+            .screen()
+            .layout("id:creator-banner")?
+            .ok_or("creator-banner")?;
+        let subfilters = ui
+            .screen()
+            .layout("id:creator-subfilters")?
+            .ok_or("creator-subfilters")?;
+        assert!(
+            ((subfilters.bounds.origin.x.0 + subfilters.bounds.size.width.0)
+                - (banner.bounds.origin.x.0 + banner.bounds.size.width.0))
+                .abs()
+                <= 2.,
+            "landscape inline subfilters should align flush with banner right edge"
+        );
+        ui.set_environment("clear right cutout", |env| {
+            env.safe_area.right = px(0.);
+        })?;
+    }
+
+    {
+        let (_dir, mut own) = start_harness::<OwnSpaceHarness>(1280., 800., 800)?;
+        own.wait_for("id:mine-page")?;
+        own.send_host_event("test.cmd", json!("open-own"))?;
+        own.wait_for("id:own-space-subfilters")?;
+        assert_inline(
+            &mut own,
+            "id:own-space-primary-tabs",
+            "id:space-profile",
+            "id:own-space-subfilters",
+            1280.,
+            "own tablet dynamics",
+        )?;
+        own.send_host_event("test.cmd", json!("open-rich-uploads"))?;
+        own.wait_for("id:own-space-subfilters >> id:space-subfilters-strip")?;
+        assert_inline(
+            &mut own,
+            "id:own-space-primary-tabs",
+            "id:space-profile",
+            "id:own-space-subfilters",
+            1280.,
+            "own tablet rich uploads",
+        )?;
+    }
+
+    {
+        let (_dir, mut creator) = start_harness::<PublicSpaceDmHarness>(1280., 800., 800)?;
+        creator.wait_for("id:creator-subfilters")?;
+        assert_inline(
+            &mut creator,
+            "id:creator-primary-tabs",
+            "id:space-tab-3",
+            "id:creator-subfilters",
+            1280.,
+            "creator tablet uploads",
+        )?;
+        creator.send_host_event("test.cmd", json!("open-rich-uploads"))?;
+        creator.wait_for("id:creator-subfilters >> id:space-subfilters-strip")?;
+        assert_inline(
+            &mut creator,
+            "id:creator-primary-tabs",
+            "id:space-tab-3",
+            "id:creator-subfilters",
+            1280.,
+            "creator tablet rich uploads",
+        )?;
     }
     Ok(())
 }

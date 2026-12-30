@@ -120,6 +120,14 @@ impl<S: BackupSettings + Send + 'static> LocalData<S> for LocalFiles {
     fn uninstall_data_size(&self, data: app_core::backup::UninstallData) -> io::Result<u64> {
         crate::uninstall::size(data)
     }
+
+    fn load_default_launch_mode(&self) -> io::Result<app_core::cli::DefaultLaunchMode> {
+        crate::cli::load_default_mode()
+    }
+
+    fn save_default_launch_mode(&self, mode: app_core::cli::DefaultLaunchMode) -> io::Result<()> {
+        crate::cli::save_default_mode(mode)
+    }
 }
 
 fn max_bytes(format: Format) -> usize {

@@ -1,6 +1,6 @@
 use std::{rc::Rc, time::Duration};
 
-use mobile_client::{
+use nsh_client::{
     catalog::Target,
     incoming::{self, Incoming},
     web::{
@@ -12,7 +12,7 @@ use nsh_core::{element::WebNavigation, prelude::*};
 use serde_json::Value;
 
 use crate::{
-    Shell, Task,
+    Shell, Task, host,
     kit::{
         sheet::{SheetConfig, adaptive_sheet, sheet_row},
         status::{Notice, copy_text},
@@ -203,11 +203,11 @@ impl WebOverlay {
     pub(crate) fn on_identity_changed(self, shell: Shell) {
         self.close_internal(false);
         self.synced_session.replace(None);
-        if shell.tv {
+        if shell.tv || !shell.caps.embedded_webview {
             return;
         }
         self.clear_task.start(async move {
-            let _ = host_call("giligili.webSession", clear_host_payload()).await;
+            let _ = host::call(host::WEB_SESSION, clear_host_payload()).await;
         });
     }
 
@@ -242,7 +242,7 @@ impl WebOverlay {
             return;
         }
         if req.allow_native_intercept {
-            match mobile_client::web::classify(&trimmed) {
+            match nsh_client::web::classify(&trimmed) {
                 Route::Native(target) => {
                     if let Some(open_target) = self.target_handler.get() {
                         open_target(target);
@@ -288,6 +288,10 @@ impl WebOverlay {
         }
 
         if shell.tv || shell.policy_untracked().is_tv() {
+            return;
+        }
+        if !shell.caps.embedded_webview {
+            self.open_external(trimmed, req.on_error);
             return;
         }
 
@@ -355,7 +359,7 @@ impl WebOverlay {
                 if needs_sync {
                     let payload = session.into_host_payload();
                     if matches!(
-                        host_call("giligili.webSession", payload).await,
+                        host::call(host::WEB_SESSION, payload).await,
                         Ok(Value::Bool(true))
                     ) {
                         if self.generation.get() != id {

@@ -1,10 +1,10 @@
 //! Keep a named selection across qualities and related episodes. Resolved
 //! indices and text are local to a part and are never written to history.
-use mobile_client::captions::{
+use nsh_client::captions::{
     Captions, Catalog, Choice, MAX_LOCAL_SUBTITLE_BYTES, Selected, Selection, Track, Transcript,
     parse_local_subtitle,
 };
-use mobile_client::preferences::{CAPTION_SCALES, CaptionPosition};
+use nsh_client::preferences::{CAPTION_SCALES, CaptionPosition};
 use nsh_core::picker::{FilePickRequest, PickedStatus};
 
 use super::*;

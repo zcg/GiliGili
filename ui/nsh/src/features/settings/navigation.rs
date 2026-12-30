@@ -8,7 +8,7 @@ use crate::{
     sidebar::Sidebar,
     tokens,
 };
-use mobile_client::{catalog::Home, preferences::navigation::Navigation};
+use nsh_client::{catalog::Home, preferences::navigation::Navigation};
 use ui_model::navigation::Placement;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

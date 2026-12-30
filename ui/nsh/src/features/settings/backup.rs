@@ -1,9 +1,12 @@
 use super::*;
-use crate::kit::{
-    controls::{ButtonVariant, button},
-    sheet::{confirmation_dialog, confirmation_surface},
+use crate::{
+    host,
+    kit::{
+        controls::{ButtonVariant, button},
+        sheet::{confirmation_dialog, confirmation_surface},
+    },
 };
-use mobile_client::backup::{self, Operation};
+use nsh_client::backup::{self, Operation};
 use nsh_core::picker::{FilePickRequest, PickedStatus};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,7 +220,7 @@ impl Editor {
             Confirm::Cache => (
                 "settings-confirm-cache",
                 "清理资源与页面缓存？",
-                if self.shell.offline {
+                if self.shell.caps.offline {
                     "保留离线下载、账号、观看记录和设置。"
                 } else {
                     "保留账号、观看记录和设置。"
@@ -245,7 +248,7 @@ impl Editor {
             Confirm::Reset => (
                 "settings-confirm-reset",
                 "恢复默认设置？",
-                if self.shell.offline {
+                if self.shell.caps.offline {
                     "将重置设置并移除应用内的字体和壁纸。保留账号、记录与同步偏好、收藏夹关联和离线下载。"
                 } else {
                     "将重置设置并恢复默认配置。保留账号、记录与同步偏好和收藏夹关联。"
@@ -343,7 +346,7 @@ impl Editor {
     }
 
     fn clear_all_data(self) {
-        if self.shell.tv || self.busy.get_untracked() {
+        if !self.shell.caps.clear_app_data || self.busy.get_untracked() {
             return;
         }
         self.busy.set(true);
@@ -353,7 +356,7 @@ impl Editor {
         self.save.start(async move {
             let result = client.clear_all_data().await;
             let host = match &result {
-                Ok(()) => Some(host_call("giligili.clearAppData", Value::Null).await),
+                Ok(()) => Some(host::call(host::CLEAR_APP_DATA, Value::Null).await),
                 Err(_) => None,
             };
             self.busy.set(false);
@@ -368,10 +371,9 @@ impl Editor {
                         .enter(self.shell, self.category.get_untracked());
                     let notice = match host {
                         Some(Ok(Value::Bool(false))) => {
-                            mobile_client::maintenance::record_error(
-                                "系统凭据清理失败",
-                                "clearAppData returned false",
-                            );
+                            client
+                                .diagnostics()
+                                .record_error("系统凭据清理失败", "clearAppData returned false");
                             "已安排清除本地数据，系统凭据清理失败，请重启应用"
                         }
                         _ => "已清除全部数据，重启应用后生效",
@@ -441,12 +443,7 @@ impl Editor {
                 match text {
                     Err(e) => self.settings_error(e),
                     Ok(text) => {
-                        match host_call_with(
-                            "giligili.exportSettings",
-                            Value::String(text),
-                            HostCallOptions::default().timeout(std::time::Duration::ZERO),
-                        )
-                        .await
+                        match host::call_unbounded(host::EXPORT_SETTINGS, Value::String(text)).await
                         {
                             Ok(Value::Bool(true)) => self.message.set("已导出".into()),
                             Ok(Value::Bool(false)) => {}

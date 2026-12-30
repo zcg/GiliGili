@@ -1,5 +1,5 @@
 use super::*;
-use mobile_client::overlay::Style;
+use nsh_client::overlay::Style;
 use settings::{Positioning, Sample};
 
 impl Editor {

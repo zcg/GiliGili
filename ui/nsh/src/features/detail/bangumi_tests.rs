@@ -10,7 +10,7 @@ use app_core::{
         Review, ReviewCursor, ReviewId, ReviewKind, ReviewPage, ReviewScore, ReviewSort,
     },
 };
-use mobile_client::catalog::engagement::{Status, Subscription};
+use nsh_client::catalog::engagement::{Status, Subscription};
 use nsh_core::platform::Os;
 use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, windowed_root};

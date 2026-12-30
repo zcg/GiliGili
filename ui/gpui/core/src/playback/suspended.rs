@@ -1,7 +1,6 @@
-use std::{
-    any::Any,
-    time::{Duration, Instant},
-};
+use std::{any::Any, time::Duration};
+
+use crate::time::FrameInstant as Instant;
 
 use app_core::accounts::Purpose;
 use gpui_kit::{App, EntityId, Global, Task, WindowId};

@@ -1,6 +1,6 @@
 use super::*;
 use app_core::comments::Vote;
-use mobile_client::replies::Edit;
+use nsh_client::replies::Edit;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::features) enum Interaction {
@@ -234,6 +234,7 @@ impl Discussion {
             ),
             Interaction::Reply => {
                 self.reply(None, &row, login);
+                self.reset_scroll();
                 self.phone.panel.get().scroll_to_offset(px(0.), false);
             }
         }
@@ -268,7 +269,7 @@ impl Discussion {
 mod tests {
     use super::*;
     use crate::features::comments::phone::tests::{item, video};
-    use mobile_client::replies::Change;
+    use nsh_client::replies::Change;
     use nsh_core::platform::Os;
     use nsh_engine::EngineConfig;
     use nsh_testing::{Headless, windowed_root};
@@ -497,7 +498,7 @@ mod tests {
                     epoch,
                     Ok((
                         bound,
-                        mobile_client::replies::DiscussionPage {
+                        nsh_client::replies::DiscussionPage {
                             items: vec![fresh],
                             next: None,
                             total: Some(1),

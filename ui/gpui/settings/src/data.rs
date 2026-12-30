@@ -533,32 +533,42 @@ impl SettingsView {
     }
 
     fn save_backup(&mut self, format: Format, window: &mut Window, cx: &mut Context<Self>) {
-        let directory = dirs::download_dir()
-            .or_else(dirs::home_dir)
-            .unwrap_or_else(std::env::temp_dir);
-        let prompt = cx.prompt_for_new_path(&directory, Some(format.filename()));
-        let settings = cx.global::<CurrentSettings>().0.clone();
-        let local = local_data(cx);
-        let worker = cx.background_executor().clone();
-        self.data_task(
-            Some(NetworkPage::LocalBackup),
-            window,
-            cx,
-            async move {
-                let Some(path) = selected(prompt.await)? else {
-                    return Ok(None);
-                };
-                worker
-                    .spawn(async move {
-                        local.write_backup(format, &path, &settings)?;
-                        Ok(Some(path))
-                    })
-                    .await
-            },
-            |view, path, _, _| {
-                view.data_settings.notice = Some(format!("备份已导出到 {}", path.display()));
-            },
-        );
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (format, window);
+            self.data_settings.notice =
+                Some("Web 端不支持直接保存本地备份文件，可使用复制 JSON。".into());
+            cx.notify();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let directory = dirs::download_dir()
+                .or_else(dirs::home_dir)
+                .unwrap_or_else(std::env::temp_dir);
+            let prompt = cx.prompt_for_new_path(&directory, Some(format.filename()));
+            let settings = cx.global::<CurrentSettings>().0.clone();
+            let local = local_data(cx);
+            let worker = cx.background_executor().clone();
+            self.data_task(
+                Some(NetworkPage::LocalBackup),
+                window,
+                cx,
+                async move {
+                    let Some(path) = selected(prompt.await)? else {
+                        return Ok(None);
+                    };
+                    worker
+                        .spawn(async move {
+                            local.write_backup(format, &path, &settings)?;
+                            Ok(Some(path))
+                        })
+                        .await
+                },
+                |view, path, _, _| {
+                    view.data_settings.notice = Some(format!("备份已导出到 {}", path.display()));
+                },
+            );
+        }
     }
 
     fn open_backup(&mut self, format: Format, window: &mut Window, cx: &mut Context<Self>) {

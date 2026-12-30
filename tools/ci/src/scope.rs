@@ -23,7 +23,7 @@ fn all_previews() -> PreviewPlatforms {
 
 fn affected(path: &str) -> Jobs {
     let under = |roots: &[&str]| roots.iter().any(|p| path.starts_with(p));
-    if under(&["docs/", "website/"])
+    if under(&["docs/", "website/", "apps/web/", "scripts/web/"])
         || (!path.contains('/') && path.ends_with(".md"))
         || matches!(
             path,
@@ -357,6 +357,8 @@ mod tests {
         for (path, jobs) in [
             ("docs/readme.md", Jobs::new()),
             ("website/src/pages/index.astro", Jobs::new()),
+            ("apps/web/nsh/src/live.rs", Jobs::new()),
+            ("scripts/web/package-site.py", Jobs::new()),
             ("README.md", Jobs::new()),
             (".gitignore", Jobs::new()),
             ("LICENSE", Jobs::new()),

@@ -22,12 +22,12 @@ impl Search {
         let i = usize::from(tab == Tab::Discovery);
         let status = self.words.states[i];
         let owner = self.shell.identity_epoch.get_untracked();
-        let epoch = mobile_client::snapshots::epoch();
+        let epoch = nsh_client::snapshots::epoch();
         status.set(DirectoryState::Loading);
         self.shell.load(
             self.words.directory[i],
             Priority::Interactive,
-            move |app| mobile_client::search::hints::load(app, source, ""),
+            move |app| nsh_client::search::hints::load(app, source, ""),
             move |result| {
                 if self.shell.identity_epoch.get_untracked() != owner
                     || lifecycle() == Lifecycle::Background

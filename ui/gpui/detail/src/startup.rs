@@ -1,7 +1,6 @@
-use std::{
-    num::NonZeroU64,
-    time::{Duration, Instant},
-};
+use std::{num::NonZeroU64, time::Duration};
+
+use ui_core::time::Instant;
 
 use app_core::{
     Application, RequestError, VideoDetail,

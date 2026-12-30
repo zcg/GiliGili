@@ -1,9 +1,9 @@
 //! Isolate comment I/O from caption selection. Frame serialization runs
 //! separately and can use the current caption track while a segment loads.
-use mobile_client::overlay::{
+use nsh_client::overlay::{
     Comment, Display, OverlayEdits, OverlayLoader, SEEK_BACK_MS, Window, WindowRequest,
 };
-use mobile_client::subjects::Subjects;
+use nsh_client::subjects::Subjects;
 
 use super::*;
 

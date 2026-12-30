@@ -17,7 +17,7 @@ use app_core::{
     history::SentComments,
     links::CommentAnchor,
 };
-use mobile_client::{
+use nsh_client::{
     replies::{Cursor, Topic},
     rich as prose,
 };
@@ -193,7 +193,7 @@ enum ShareTarget {
         page: app_core::links::VideoLink,
         part: Option<Signal<NonZeroU32>>,
     },
-    Article(mobile_client::article::Source),
+    Article(nsh_client::article::Source),
 }
 
 struct Sharing {
@@ -203,12 +203,19 @@ struct Sharing {
     feedback: Task,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SavedScroll {
+    id: Option<NonZeroU64>,
+    index: usize,
+    offset: f32,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Discussion {
     sharing: Option<Stored<Sharing>>,
     shell: Shell,
     topic: Option<Topic>,
-    display: Stored<mobile_client::replies::Display>,
+    display: Stored<nsh_client::replies::Display>,
     pub sort: Signal<Sort>,
     rows: Signal<Vec<Arc<Comment>>>,
     links: Links,
@@ -226,6 +233,8 @@ pub(super) struct Discussion {
     bound: Signal<Option<Topic>>,
     pub(super) total: Signal<Option<u64>>,
     phone: phone::Controls,
+    scroll_position: Stored<Option<SavedScroll>>,
+    measure_scroll: Task,
 }
 
 impl Discussion {
@@ -233,7 +242,7 @@ impl Discussion {
         let this = Self {
             shell,
             sharing: None,
-            display: stored(mobile_client::replies::Display {
+            display: stored(nsh_client::replies::Display {
                 prefs: shell
                     .preferences
                     .with_untracked(|prefs| prefs.comments.clone()),
@@ -257,6 +266,8 @@ impl Discussion {
             bound: signal_with(None, SignalEquals::Never),
             total: signal(None),
             phone: phone::Controls::new(),
+            scroll_position: stored(None),
+            measure_scroll: Task::new(),
         };
         if topic.is_some_and(Topic::is_video) {
             effect(move || {
@@ -267,6 +278,7 @@ impl Discussion {
                         .with_untracked(|s| s.is_loading() || s.is_failed())
                         || this.bound.get_untracked().is_some();
                     this.close_replies();
+                    this.reset_scroll();
                     this.phone.clear();
                     this.expanded.set(HashSet::new());
                     this.bound.set(None);
@@ -300,7 +312,7 @@ impl Discussion {
         part: Signal<NonZeroU32>,
         focus: impl Fn(usize) + 'static,
     ) -> Self {
-        if self.shell.clipboard && self.shell.policy_untracked().is_tablet() {
+        if self.shell.caps.clipboard && self.shell.policy_untracked().is_tablet() {
             self.sharing = Some(stored(Sharing {
                 target: ShareTarget::Video {
                     page: video.share_link(None, None),
@@ -316,10 +328,10 @@ impl Discussion {
 
     pub(super) fn with_article_sharing(
         mut self,
-        source: mobile_client::article::Source,
+        source: nsh_client::article::Source,
         focus: impl Fn(usize) + 'static,
     ) -> Self {
-        if self.shell.clipboard {
+        if self.shell.caps.clipboard {
             self.sharing = Some(stored(Sharing {
                 target: ShareTarget::Article(source),
                 focus: Box::new(focus),
@@ -407,7 +419,7 @@ impl Discussion {
                 Choice::new(label, "", false).icon(icon),
                 Rc::new(move || {
                     self.write(
-                        mobile_client::replies::Edit::Pin {
+                        nsh_client::replies::Edit::Pin {
                             id,
                             pinned: !pinned,
                         },
@@ -467,7 +479,7 @@ impl Discussion {
         Owner::detached().run(|| {
             spawn(async move {
                 let result = client
-                    .write(move |app| mobile_client::creator::hide(app, uid, &saved_name))
+                    .write(move |app| nsh_client::creator::hide(app, uid, &saved_name))
                     .await;
                 if self.shell.identity_epoch.get_untracked() != epoch {
                     return;
@@ -718,6 +730,82 @@ impl Discussion {
         self.load(LoadMode::Refresh)
     }
 
+    pub(super) fn reset_scroll(self) {
+        self.measure_scroll.cancel();
+        self.scroll_position.replace(None);
+    }
+
+    fn resolve_saved_scroll(self) -> Option<(usize, f32)> {
+        let saved = self.scroll_position.get()?;
+        let index = self.rows.with_untracked(|rows| {
+            if rows.is_empty() {
+                return None;
+            }
+            saved
+                .id
+                .and_then(|id| rows.iter().position(|row| row.id == id))
+                .or_else(|| Some(saved.index.min(rows.len() - 1)))
+        })?;
+        let offset = saved.offset.max(0.);
+        (index > 0 || offset > 0.5).then_some((index, offset))
+    }
+
+    pub(in crate::features) fn remember_scroll(self, panel: ElementRef, list: List) -> List {
+        let restore = self.resolve_saved_scroll();
+        let restoring = stored(restore.is_some());
+        let restore_task = Task::new();
+        let applied = stored(false);
+        let list = match restore {
+            Some((index, _)) if index > 0 => list.initial_scroll_index(index),
+            Some((_, offset)) if offset > 0.5 => list.content_offset(point(px(0.), px(offset))),
+            _ => list,
+        };
+        let list = list.on_layout(move |_: &Bounds<Points>| {
+            if applied.replace(true) || !restoring.get() {
+                return;
+            }
+            if let Some((index, offset)) = restore
+                && offset > 0.5
+            {
+                panel.scroll_to_index(index as u32, Percentage(0.), px(-offset), false);
+            }
+            restore_task.start(async move {
+                let _ = panel.measure_scroll_position().await;
+                restoring.replace(false);
+            });
+        });
+        let record = move || {
+            if restoring.get() || self.in_replies() {
+                return;
+            }
+            self.measure_scroll.start(async move {
+                let Some(pos) = panel.measure_scroll_position().await else {
+                    return;
+                };
+                if self.in_replies() {
+                    return;
+                }
+                let index = pos.index as usize;
+                let offset = pos.offset.0.max(0.);
+                let id = self
+                    .rows
+                    .with_untracked(|rows| rows.get(index).map(|row| row.id));
+                if index == 0 && offset <= 0.5 {
+                    self.scroll_position.replace(None);
+                } else {
+                    self.scroll_position
+                        .replace(Some(SavedScroll { id, index, offset }));
+                }
+            });
+        };
+        list.on_scroll_drag_start(move |_: &Point<Points>| {
+            restoring.replace(false);
+            restore_task.cancel();
+        })
+        .on_scroll(move |_: &ScrollEvent| record())
+        .on_scroll_end(move |_: &Point<Points>| record())
+    }
+
     pub(super) fn wrap_pull_refresh(self, list: List) -> View {
         self.wrap_pull(list, || None, || {})
     }
@@ -906,6 +994,7 @@ impl Discussion {
             if self.in_replies() {
                 self.close_replies();
             }
+            self.reset_scroll();
             if refresh {
                 let previous = self.load.with_untracked(DiscussionLoad::previous_tail);
                 self.load.set(DiscussionLoad::Refreshing { previous });
@@ -952,7 +1041,7 @@ impl Discussion {
         self,
         mode: LoadMode,
         epoch: u64,
-        result: Result<(Topic, mobile_client::replies::DiscussionPage), RequestError>,
+        result: Result<(Topic, nsh_client::replies::DiscussionPage), RequestError>,
     ) {
         if epoch != self.shell.identity_epoch.get_untracked() {
             self.rows.set(vec![]);

@@ -2,7 +2,7 @@
 //! The player stays mounted and paused. Only a confirmed batch is written.
 use super::*;
 use crate::picker::{Choice, Picker};
-use mobile_client::downloads::{Field, MAX_BATCH, Selection};
+use nsh_client::downloads::{Field, MAX_BATCH, Selection};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PanelFocus {
@@ -477,7 +477,7 @@ impl Panel {
                     self.close();
                     self.detail.player.message(if n == 0 {
                         "所选分集已在离线列表中".to_owned()
-                    } else if self.detail.shell.background_download {
+                    } else if self.detail.shell.caps.background_download {
                         format!("已加入 {n} 集，可在离线列表查看进度")
                     } else {
                         format!("已加入 {n} 集，退到后台会暂停")

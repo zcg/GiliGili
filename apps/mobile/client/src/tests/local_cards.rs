@@ -5,7 +5,7 @@ use std::num::NonZeroU64;
 #[test]
 fn local_and_search_blocks_have_distinct_scopes() -> Result<(), app_core::RequestError> {
     let (_dir, client) = super::client();
-    let app = &client.app;
+    let app = client.app();
     let uid = NonZeroU64::MIN;
     creator::hide(app, uid, " Example\n")?;
     use crate::blocks::{Scope, filter_search};

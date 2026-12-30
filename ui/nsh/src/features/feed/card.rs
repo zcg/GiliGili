@@ -155,9 +155,7 @@ impl Browser {
                     ui_model::format::compact_pgc_details(std::slice::from_ref(&card.owner), kind);
             }
             item.fallback = Some(match card.target {
-                Target::Creator(at)
-                    if matches!(at.shelf, mobile_client::creator::Shelf::List(_)) =>
-                {
+                Target::Creator(at) if matches!(at.shelf, nsh_client::creator::Shelf::List(_)) => {
                     (LIST, card.owner.chars().take(12).collect())
                 }
                 Target::Creator(_) => (PROFILE, "查看详情".into()),
@@ -400,7 +398,7 @@ impl Browser {
                 })
             }),
         );
-        let card = if self.shell.secure_storage && !self.shell.tv {
+        let card = if self.shell.caps.secure_storage && !self.shell.tv {
             card.child(dynamic(move || {
                 if list_mode()
                     || self
@@ -431,7 +429,7 @@ impl Browser {
             .child(when(
                 move || {
                     !ctx.get().is_tv()
-                        && self.shell.secure_storage
+                        && self.shell.caps.secure_storage
                         && self.route.with(library::watch_later)
                         && !self.watch_later_batch.selecting.get()
                         && read().is_some_and(|c| matches!(c.target, Target::Online(_)))
@@ -473,7 +471,7 @@ impl Browser {
             .child(when(
                 move || {
                     !ctx.get().is_tv()
-                        && self.shell.secure_storage
+                        && self.shell.caps.secure_storage
                         && self.route.with(library::cloud_history)
                         && !(list_mode() && history_actions())
                         && self.cloud_history.can_manage(self)

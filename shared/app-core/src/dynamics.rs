@@ -546,6 +546,14 @@ pub trait DynamicWrite {
         path: &Path,
     ) -> Result<Picture, RequestError>;
 
+    fn upload_dynamic_picture_bytes(
+        &self,
+        account: &Session,
+        cookie: &HeaderValue,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<Picture, RequestError>;
+
     fn dynamic_action(
         &self,
         account: &Session,

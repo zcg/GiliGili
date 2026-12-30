@@ -1,7 +1,7 @@
 use super::*;
 use crate::theme::{dark_for, local};
 use fields::choices;
-use mobile_client::preferences::appearance::{Backdrop, EDGE, FONT_LIMIT, Import, Source};
+use nsh_client::preferences::appearance::{Backdrop, EDGE, FONT_LIMIT, Import, Source};
 use nsh_core::picker::{FilePickRequest, PickRequest, PickedStatus};
 use ui_model::design::theme::{generated, wallpaper};
 
@@ -153,7 +153,7 @@ impl Visual {
         )
     }
 
-    pub(super) fn available(self, local: mobile_client::preferences::appearance::Local) -> bool {
+    pub(super) fn available(self, local: nsh_client::preferences::appearance::Local) -> bool {
         match self {
             Self::ClearWallpaper
             | Self::Blur

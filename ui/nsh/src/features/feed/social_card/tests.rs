@@ -4,7 +4,7 @@ use app_core::{
     dynamics::{DynamicId, Person},
     links::{VideoId, VideoLink},
 };
-use mobile_client::article::Source;
+use nsh_client::article::Source;
 use nsh_core::platform::Os;
 use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, windowed_root};
@@ -89,11 +89,12 @@ fn media(label: &str, target: Target) -> PostMedia {
 
 #[component]
 fn Fixture() -> impl IntoElement {
-    let ctx = crate::policy::reactive_context(
+    let base = crate::policy::reactive_context(
         crate::policy::DeviceKind::Handheld,
         signal(false),
         Some(320.),
     );
+    let ctx = computed(move || base.get().with_card_overflow_button(false));
     let saved = signal(false);
     let selected = signal("");
     let activate = move |action| {
@@ -353,11 +354,12 @@ fn desktop_attachment_and_author_are_distinct_targets() -> Result<(), String> {
 
 #[component]
 fn InteractiveDynamicCardFixture() -> impl IntoElement {
-    let ctx = crate::policy::reactive_context(
+    let base = crate::policy::reactive_context(
         crate::policy::DeviceKind::Handheld,
         signal(false),
         Some(412.),
     );
+    let ctx = computed(move || base.get().with_card_overflow_button(false));
     let selected = signal("none");
     let activate = move |action| {
         selected.set(match action {

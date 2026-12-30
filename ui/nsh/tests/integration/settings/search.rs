@@ -1,6 +1,5 @@
 use crate::common::navigation::{position, selected};
 use crate::common::*;
-use mobile_client::preferences::Preferences;
 use nsh_core::{
     Checked,
     prelude::{Size, px},
@@ -66,7 +65,7 @@ fn disabling_search_modules_skips_their_controls_and_keeps_playback_history() ->
                 .is_ok_and(|v| v.checked == Some(Checked::False))
         })?;
     }
-    let saved = Preferences::load().map_err(|_| "load settings")?;
+    let saved = mobile_client::load_preferences().map_err(|_| "load settings")?;
     assert!(saved.remember());
     let options = saved.search.ok_or("search prefs")?;
     assert!(

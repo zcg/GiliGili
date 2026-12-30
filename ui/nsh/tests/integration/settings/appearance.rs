@@ -1,8 +1,5 @@
 use crate::common::*;
-use mobile_client::preferences::{
-    Preferences,
-    appearance::{AccentChoice, AppearanceMode},
-};
+use mobile_client::preferences::appearance::{AccentChoice, AppearanceMode};
 use nsh_core::prelude::{Size, px};
 use std::time::Duration;
 use ui_model::design::theme::LightTheme;
@@ -58,7 +55,7 @@ fn changing_appearance_recolors_the_open_page_and_existing_navigation() -> Resul
     ui.press("id:settings-text-size-reset")?;
     ui.wait_for("id:settings-text-size >> text:跟随系统")?;
     assert_eq!(
-        Preferences::load()
+        mobile_client::load_preferences()
             .map_err(|_| "appearance")?
             .appearance
             .font_scale,
@@ -74,7 +71,9 @@ fn changing_appearance_recolors_the_open_page_and_existing_navigation() -> Resul
     ui.press("id:settings-accent")?;
     ui.press("id:setting-choice-3")?;
     ui.wait_for("id:settings-accent >> text:樱粉")?;
-    let saved = Preferences::load().map_err(|_| "appearance")?.appearance;
+    let saved = mobile_client::load_preferences()
+        .map_err(|_| "appearance")?
+        .appearance;
     assert_eq!(saved.mode, AppearanceMode::Light);
     assert_eq!(saved.light, LightTheme::Mint);
     assert_eq!(saved.accent, AccentChoice::Rose);

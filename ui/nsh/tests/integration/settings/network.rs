@@ -1,6 +1,5 @@
 use crate::common::*;
 use app_core::network::ProxyMode;
-use mobile_client::preferences::Preferences;
 
 #[test]
 fn tablet_connection_settings_validate_manual_input_and_clear_only_after_confirmation()
@@ -19,7 +18,10 @@ fn tablet_connection_settings_validate_manual_input_and_clear_only_after_confirm
     ui.submit(input)?;
     ui.wait_for("text:请输入有效的 HTTP 或 SOCKS5 代理地址和端口。")?;
     assert_eq!(
-        Preferences::load().map_err(|_| "load")?.network.proxy,
+        mobile_client::load_preferences()
+            .map_err(|_| "load")?
+            .network
+            .proxy,
         ProxyMode::System
     );
     ui.clear(input)?;
@@ -27,7 +29,10 @@ fn tablet_connection_settings_validate_manual_input_and_clear_only_after_confirm
     ui.submit(input)?;
     ui.wait_for("id:settings-proxy >> text:手动代理")?;
     assert!(matches!(
-        Preferences::load().map_err(|_| "manual")?.network.proxy,
+        mobile_client::load_preferences()
+            .map_err(|_| "manual")?
+            .network
+            .proxy,
         ProxyMode::Manual(_)
     ));
     assert!(!ui.shows("127.0.0.1:7890"));
@@ -47,7 +52,7 @@ fn tablet_connection_settings_validate_manual_input_and_clear_only_after_confirm
     key(&mut ui, "ok")?;
     ui.wait_for("text:已清理")?;
     ui.wait_for("id:settings-cache-usage >> text:0 B / 0 B")?;
-    let saved = Preferences::load().map_err(|_| "settings after cache clear")?;
+    let saved = mobile_client::load_preferences().map_err(|_| "settings after cache clear")?;
     assert_eq!(saved.network.proxy, ProxyMode::Direct);
     key(&mut ui, "back")?;
     ui.press("id:settings-records")?;

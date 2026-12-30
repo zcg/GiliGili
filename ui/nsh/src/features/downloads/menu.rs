@@ -1,7 +1,7 @@
 //! Snapshot the user's choices before displaying them. Completing another
 //! transfer while a picker is open must not displace the selected episode.
 use media_core::playlist::Order;
-use mobile_client::playlist::LocalEntries;
+use nsh_client::playlist::LocalEntries;
 
 use super::*;
 use crate::picker::Choice;

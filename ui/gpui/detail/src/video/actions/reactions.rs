@@ -2,7 +2,7 @@ mod hold;
 mod motion;
 
 use gpui_kit::component::tooltip::ManagedTooltipExt as _;
-use std::time::Instant;
+use ui_core::time::Instant;
 
 use app_core::{
     RequestError,

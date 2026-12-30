@@ -566,7 +566,7 @@ mod tests {
                 picker.set("更换顺序", rows, None);
             }
         };
-        on_host_event("giligili.key", move |v| {
+        crate::host::on_event(crate::host::KEY, move |v| {
             picker.key(v.as_str().unwrap(), back, choose)
         });
         catch_error(

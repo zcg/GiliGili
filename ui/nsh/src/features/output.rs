@@ -643,17 +643,18 @@ mod tests {
 
     #[test]
     fn levels_remembers_volume_across_sessions_and_handles_mute_and_cancel() -> Result<(), String> {
-        use mobile_client::preferences::Preferences;
         let storage = crate::fixture_root();
 
         let wait_saved = |ui: &mut nsh_testing::Headless, expected: u16| -> Result<(), String> {
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
             loop {
-                if Preferences::load().is_ok_and(|p| p.volume_level == expected) {
+                if mobile_client::load_preferences().is_ok_and(|p| p.volume_level == expected) {
                     return Ok(());
                 }
                 if std::time::Instant::now() >= deadline {
-                    let actual = Preferences::load().map(|p| p.volume_level).ok();
+                    let actual = mobile_client::load_preferences()
+                        .map(|p| p.volume_level)
+                        .ok();
                     return Err(format!(
                         "expected persisted volume {expected}, got {actual:?}"
                     ));
@@ -669,13 +670,17 @@ mod tests {
             ui.send_host_event("test.preview", json!(40))?;
             ui.wait_for("text:vol:40 muted:false silent:false")?;
             assert_eq!(
-                Preferences::load().map_err(|e| e.to_string())?.volume_level,
+                mobile_client::load_preferences()
+                    .map_err(|e| e.to_string())?
+                    .volume_level,
                 100
             );
             ui.send_host_event("test.preview", json!(100))?;
             ui.wait_for("text:vol:100 muted:false silent:false")?;
             assert_eq!(
-                Preferences::load().map_err(|e| e.to_string())?.volume_level,
+                mobile_client::load_preferences()
+                    .map_err(|e| e.to_string())?
+                    .volume_level,
                 100
             );
 
@@ -690,7 +695,7 @@ mod tests {
 
             ui.send_host_event("test.toggle", json!(true))?;
             ui.wait_for("text:vol:45 muted:true silent:true")?;
-            let saved = Preferences::load().map_err(|e| e.to_string())?;
+            let saved = mobile_client::load_preferences().map_err(|e| e.to_string())?;
             assert_eq!(saved.volume_level, 45);
             assert!(!saved.muted);
 

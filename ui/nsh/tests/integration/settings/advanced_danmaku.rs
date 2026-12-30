@@ -1,5 +1,5 @@
 use crate::common::*;
-use mobile_client::{comments::Control, preferences::Preferences};
+use mobile_client::comments::Control;
 use nsh_core::prelude::{Size, px};
 use std::time::Duration;
 
@@ -31,7 +31,8 @@ fn phone_exposes_advanced_danmaku_block_toggle_and_persists_choice() -> Result<(
     );
     ui.press("id:settings-dm-advanced")?;
     ui.wait_until("advanced blocked", Duration::from_secs(4), |_| {
-        Preferences::load().is_ok_and(|prefs| Control::Advanced.selected(&prefs.danmaku) == 1)
+        mobile_client::load_preferences()
+            .is_ok_and(|prefs| Control::Advanced.selected(&prefs.danmaku) == 1)
     })?;
     ui.press("id:settings-cloud")?;
     ui.wait_for("id:cloud-settings")?;

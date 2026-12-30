@@ -1,7 +1,7 @@
 //! Exercise the real serial writer, private stores, and process-scoped
 //! recreation. No network reads, content, identifiers or credentials.
 use crate::{
-    Client, catalog, history,
+    catalog, history, load_preferences, open,
     preferences::{HistoryMode, Preferences},
 };
 use app_core::{
@@ -58,11 +58,11 @@ fn pause_spans_recreation_rejects_stale_writers_and_preserves_earlier_data()
             .update_preferences(normal.clone(), pause.clone())
             .await
             .map_err(|_| "pause")?;
-        let other = Client::open(dir.files(), dir.cache(), false)
+        let other = open(dir.files(), dir.cache(), false)
             .await
             .map_err(|_| "recreate")?;
         assert_eq!(other.preferences().history_mode, HistoryMode::Paused);
-        assert!(Preferences::load().map_err(|_| "restart")?.remember());
+        assert!(load_preferences().map_err(|_| "restart")?.remember());
         assert!(recording.check().is_err() && history::recording(true).is_none());
         assert!(
             other
@@ -94,7 +94,7 @@ fn pause_spans_recreation_rejects_stale_writers_and_preserves_earlier_data()
             .update_preferences(pause, disabled.clone())
             .await
             .map_err(|_| "disable")?;
-        assert!(!Preferences::load().map_err(|_| "permanent")?.remember());
+        assert!(!load_preferences().map_err(|_| "permanent")?.remember());
         other
             .update_preferences(disabled, normal)
             .await

@@ -9,7 +9,9 @@
   "scripts": {
     "dev": "astro dev --host 127.0.0.1",
     "check": "astro check",
+    "demo:sync": "bash ../scripts/web/sync-demos.sh",
     "build": "astro build",
+    "build:with-demos": "bash ../scripts/web/sync-demos.sh && astro build",
     "build:template": "astro build --mode publish --outDir ./dist-template",
     "preview": "astro preview --host 127.0.0.1"
   },

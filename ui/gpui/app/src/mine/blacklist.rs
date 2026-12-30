@@ -1,7 +1,8 @@
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Write;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Write,
     num::NonZeroU64,
 };
 
@@ -26,6 +27,7 @@ use gpui_kit::{
     prelude::*,
     rems, rgb,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use tempfile::NamedTempFile;
 
 use ui_core::{actions::OpenSettings, navigation::SettingsSection as Section};
@@ -824,52 +826,61 @@ impl MainView {
     }
 
     fn export_blacklist_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let json = match self.blacklist_json() {
-            Ok(json) => json,
-            Err(error) => {
-                self.blacklist.notice = Some(error);
-                cx.notify();
-                return;
-            }
-        };
-        let directory = dirs::download_dir()
-            .or_else(dirs::home_dir)
-            .unwrap_or_else(std::env::temp_dir);
-        let prompt = cx.prompt_for_new_path(&directory, Some("blackMids.json"));
-        self.blacklist.dialog = Some(cx.spawn_in(window, async move |view, cx| {
-            let result = match prompt.await {
-                Ok(Ok(Some(path))) => Some(
-                    cx.background_executor()
-                        .spawn(async move {
-                            let write = || -> std::io::Result<()> {
-                                let mut file =
-                                    NamedTempFile::new_in(path.parent().unwrap_or(&directory))?;
-                                file.write_all(json.as_bytes())?;
-                                file.persist(path).map_err(|error| error.error)?;
-                                Ok(())
-                            };
-                            write().map_err(|error| format!("无法导出黑名单文件。{error}"))
-                        })
-                        .await,
-                ),
-                Ok(Ok(None)) => None,
-                Ok(Err(error)) => Some(Err(format!("无法打开文件保存窗口。{error}"))),
-                Err(_) => Some(Err("文件保存窗口已关闭。".into())),
-            };
-            let _ = view.update_in(cx, |view, window, cx| {
-                view.blacklist.dialog = None;
-                match result {
-                    Some(Ok(())) => {
-                        view.blacklist.notice = None;
-                        window.push_notification("已导出本地黑名单", cx);
-                    }
-                    Some(Err(error)) => view.blacklist.notice = Some(error),
-                    None => {}
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = window;
+            self.blacklist.notice = Some("Web 端不支持直接导出本地文件，可使用复制黑名单。".into());
+            cx.notify();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let json = match self.blacklist_json() {
+                Ok(json) => json,
+                Err(error) => {
+                    self.blacklist.notice = Some(error);
+                    cx.notify();
+                    return;
                 }
-                cx.notify();
-            });
-        }));
-        cx.notify();
+            };
+            let directory = dirs::download_dir()
+                .or_else(dirs::home_dir)
+                .unwrap_or_else(std::env::temp_dir);
+            let prompt = cx.prompt_for_new_path(&directory, Some("blackMids.json"));
+            self.blacklist.dialog = Some(cx.spawn_in(window, async move |view, cx| {
+                let result = match prompt.await {
+                    Ok(Ok(Some(path))) => Some(
+                        cx.background_executor()
+                            .spawn(async move {
+                                let write = || -> std::io::Result<()> {
+                                    let mut file =
+                                        NamedTempFile::new_in(path.parent().unwrap_or(&directory))?;
+                                    file.write_all(json.as_bytes())?;
+                                    file.persist(path).map_err(|error| error.error)?;
+                                    Ok(())
+                                };
+                                write().map_err(|error| format!("无法导出黑名单文件。{error}"))
+                            })
+                            .await,
+                    ),
+                    Ok(Ok(None)) => None,
+                    Ok(Err(error)) => Some(Err(format!("无法打开文件保存窗口。{error}"))),
+                    Err(_) => Some(Err("文件保存窗口已关闭。".into())),
+                };
+                let _ = view.update_in(cx, |view, window, cx| {
+                    view.blacklist.dialog = None;
+                    match result {
+                        Some(Ok(())) => {
+                            view.blacklist.notice = None;
+                            window.push_notification("已导出本地黑名单", cx);
+                        }
+                        Some(Err(error)) => view.blacklist.notice = Some(error),
+                        None => {}
+                    }
+                    cx.notify();
+                });
+            }));
+            cx.notify();
+        }
     }
 }
 

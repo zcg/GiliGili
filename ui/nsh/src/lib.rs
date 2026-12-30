@@ -1,23 +1,38 @@
 mod cloud;
 mod features;
+pub mod host;
 pub mod kit;
 mod layouts;
 pub mod policy;
 mod sidebar;
+pub mod stage;
 pub mod theme;
 mod updates;
 
 use features::{library, sleep_timer};
 use kit::{picker, status::Notice, style};
+pub use stage::{MediaStage, VIDEO_COMPONENT};
 pub use theme::tokens;
 
-use std::{any::Any, future::Future, path::PathBuf, pin::Pin};
+use std::{
+    any::Any,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, RwLock},
+};
 
 use app_core::{RequestError, network::Priority, streams::Codec};
-use mobile_client::{Client, preferences::navigation::Primary};
-use nsh_core::{platform::Lifecycle, prelude::*};
+#[cfg(target_arch = "wasm32")]
+pub(crate) use media_core::time::{Instant as MediaInstant, now as media_now};
+use nsh_client::{Client, preferences::navigation::Primary};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use nsh_core::time::{Instant as MediaInstant, now as media_now};
+use nsh_core::{
+    platform::{Lifecycle, Os},
+    prelude::*,
+};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use policy::UiFamily;
 use style::*;
@@ -43,14 +58,134 @@ fn codec_order(available: &[Value]) -> Vec<Codec> {
     ordered
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capabilities {
+    pub secure_storage: bool,
+    pub offline: bool,
+    pub background_download: bool,
+    pub download_notification_permission: bool,
+    pub online_audio: bool,
+    pub background_audio: bool,
+    pub system_media: bool,
+    pub audio_disconnect: bool,
+    pub playback_tuning: bool,
+    pub caption_drag: bool,
+    pub flv: bool,
+    pub system_menu: bool,
+    pub pip: bool,
+    pub incoming: bool,
+    pub foreground_links: bool,
+    pub clipboard: bool,
+    pub qr_scan: bool,
+    pub voice_search: bool,
+    pub screenshot: bool,
+    pub app_update: bool,
+    pub auto_update_check: bool,
+    pub update_check: bool,
+    pub fullscreen_input: bool,
+    pub cast: bool,
+    pub network_proxy: bool,
+    pub media_export: bool,
+    pub embedded_webview: bool,
+    pub error_log: bool,
+    pub clear_app_data: bool,
+    pub local_backup: bool,
+    pub card_overflow_button: bool,
+    pub pause_on_link_open: bool,
+    pub live_card_preview: bool,
+    pub command_modifier: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebFormFactor {
+    Auto,
+    Phone,
+    Tablet,
+}
+
+fn build_web_platform(
+    form_factor: WebFormFactor,
+    secure_storage: bool,
+    local_backup: bool,
+) -> Value {
+    let mut obj = json!({
+        "tv": false,
+        "secure_storage": secure_storage,
+        "offline": false,
+        "background_download": false,
+        "download_notification_permission": false,
+        "online_audio": true,
+        "background_audio": false,
+        "system_media": false,
+        "audio_disconnect": false,
+        "playback_tuning": false,
+        "caption_drag": true,
+        "flv": false,
+        "system_menu": false,
+        "pip": false,
+        "multi_window": false,
+        "can_rotate": false,
+        "incoming": false,
+        "foreground_links": false,
+        "clipboard": true,
+        "qr_scan": false,
+        "voice_search": false,
+        "screenshot": false,
+        "app_update": false,
+        "auto_update_check": false,
+        "update_check": false,
+        "fullscreen_input": false,
+        "cast": false,
+        "network_proxy": false,
+        "media_export": false,
+        "embedded_webview": false,
+        "error_log": false,
+        "clear_app_data": false,
+        "local_backup": local_backup,
+        "card_overflow_button": true,
+        "pause_on_link_open": true,
+        "live_card_preview": false,
+    });
+    if let Some(map) = obj.as_object_mut() {
+        match form_factor {
+            WebFormFactor::Phone => {
+                map.insert("device_kind".into(), json!("phone"));
+                map.insert("smallest_width_dp".into(), json!(390.0));
+                map.insert("responsive_window".into(), json!(false));
+            }
+            WebFormFactor::Tablet => {
+                map.insert("device_kind".into(), json!("tablet"));
+                map.insert("smallest_width_dp".into(), json!(800.0));
+                map.insert("responsive_window".into(), json!(false));
+            }
+            WebFormFactor::Auto => {
+                map.insert("device_kind".into(), json!("handheld"));
+                map.insert("responsive_window".into(), json!(true));
+            }
+        }
+    }
+    obj
+}
+
+pub fn web_client_platform(form_factor: WebFormFactor, secure_storage: bool) -> Value {
+    build_web_platform(form_factor, secure_storage, true)
+}
+
+pub fn web_demo_platform(form_factor: WebFormFactor) -> Value {
+    build_web_platform(form_factor, true, false)
+}
+
 #[derive(Clone, Deserialize)]
 struct Platform {
     tv: bool,
+    #[serde(default)]
     secure_storage: bool,
     #[serde(default)]
     device_kind: Option<String>,
     #[serde(default)]
     smallest_width_dp: Option<f32>,
+    #[serde(default)]
+    responsive_window: bool,
     #[serde(default)]
     report_home: bool,
     #[cfg(feature = "screenshots")]
@@ -61,6 +196,8 @@ struct Platform {
     offline: bool,
     #[serde(default)]
     background_download: bool,
+    #[serde(default)]
+    download_notification_permission: Option<bool>,
     #[serde(default)]
     online_audio: bool,
     #[serde(default)]
@@ -100,9 +237,33 @@ struct Platform {
     #[serde(default)]
     auto_update_check: bool,
     #[serde(default)]
+    update_check: Option<bool>,
+    #[serde(default)]
     fullscreen_input: bool,
     #[serde(default)]
     offline_replay: bool,
+    #[serde(default)]
+    cast: Option<bool>,
+    #[serde(default)]
+    network_proxy: Option<bool>,
+    #[serde(default)]
+    media_export: Option<bool>,
+    #[serde(default)]
+    embedded_webview: Option<bool>,
+    #[serde(default)]
+    error_log: Option<bool>,
+    #[serde(default)]
+    clear_app_data: Option<bool>,
+    #[serde(default)]
+    local_backup: Option<bool>,
+    #[serde(default)]
+    card_overflow_button: Option<bool>,
+    #[serde(default)]
+    pause_on_link_open: Option<bool>,
+    #[serde(default)]
+    live_card_preview: Option<bool>,
+    #[serde(default)]
+    command_modifier: Option<bool>,
 }
 
 impl Platform {
@@ -111,17 +272,65 @@ impl Platform {
             self.device_kind.as_deref(),
             self.tv,
             self.fullscreen_input,
-            try_os() == Some(nsh_core::platform::Os::Ios),
+            try_os() == Some(Os::Ios),
         )
+    }
+
+    fn capabilities(&self, client: &Client) -> Capabilities {
+        let os = try_os();
+        let is_android = os == Some(Os::Android);
+        let is_ios = os == Some(Os::Ios);
+        let is_web = os == Some(Os::Web);
+        let tv = self.device().is_tv();
+        let offline = self.offline && !tv;
+        let update_check = self.update_check.unwrap_or(true);
+        Capabilities {
+            secure_storage: self.secure_storage,
+            offline,
+            background_download: self.background_download && offline,
+            download_notification_permission: self
+                .download_notification_permission
+                .unwrap_or(is_android),
+            online_audio: self.online_audio && !tv,
+            background_audio: self.background_audio && !tv,
+            system_media: self.system_media,
+            audio_disconnect: self.audio_disconnect,
+            playback_tuning: self.playback_tuning,
+            caption_drag: self.caption_drag,
+            flv: self.flv,
+            system_menu: self.system_menu,
+            pip: self.pip,
+            incoming: self.incoming,
+            foreground_links: self.foreground_links,
+            clipboard: self.clipboard,
+            qr_scan: self.qr_scan && !tv,
+            voice_search: self.voice_search && tv,
+            screenshot: self.screenshot && !tv,
+            app_update: self.app_update && update_check,
+            auto_update_check: self.auto_update_check && update_check,
+            update_check,
+            fullscreen_input: self.fullscreen_input,
+            cast: self.cast.unwrap_or(!tv),
+            network_proxy: self.network_proxy.unwrap_or(!tv),
+            media_export: self.media_export.unwrap_or(!tv) && client.has_media_exporter(),
+            embedded_webview: self.embedded_webview.unwrap_or(!tv && !is_web),
+            error_log: self.error_log.unwrap_or(!tv),
+            clear_app_data: self.clear_app_data.unwrap_or(!tv),
+            local_backup: self.local_backup.unwrap_or(!tv),
+            card_overflow_button: self.card_overflow_button.unwrap_or(!tv && !is_android),
+            pause_on_link_open: self.pause_on_link_open.unwrap_or(!is_android),
+            live_card_preview: self.live_card_preview.unwrap_or(is_android && !tv),
+            command_modifier: self.command_modifier.unwrap_or(is_ios),
+        }
     }
 }
 
-#[derive(Deserialize)]
-struct Launch {
-    files: PathBuf,
-    cache: PathBuf,
-    #[serde(flatten)]
-    platform: Platform,
+fn resolve_incoming_glass_fill() -> u32 {
+    match try_os() {
+        Some(Os::Ios) if os_version().0 >= 26 => 0x060e1b24,
+        Some(Os::Android) if os_version().0 >= 33 => 0x060e1b45,
+        _ => 0x091324ad,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,32 +351,14 @@ struct Shell {
     initial_page: Stored<Option<&'static str>>,
     #[cfg(feature = "screenshots")]
     screenshot_route: Stored<Option<String>>,
-    offline: bool,
-    background_download: bool,
-    online_audio: bool,
-    background_audio: bool,
-    system_media: bool,
-    audio_disconnect: bool,
-    playback_tuning: bool,
-    caption_drag: bool,
+    caps: Capabilities,
+    command_modifier_override: Option<bool>,
     owner: Owner,
-    flv: bool,
-    system_menu: bool,
-    pip: bool,
     can_rotate: Signal<bool>,
     orientation: Signal<OrientationMode>,
     orientation_epoch: Stored<u64>,
     manual_rotate: Stored<bool>,
-    incoming: bool,
-    foreground_links: bool,
-    clipboard: bool,
-    qr_scan: bool,
-    voice_search: bool,
     search_cache: Stored<features::search::Cache>,
-    screenshot: bool,
-    app_update: bool,
-    auto_update_check: bool,
-    fullscreen_input: bool,
     watched_epoch: Signal<u64>,
     in_pip: Signal<bool>,
     tv: bool,
@@ -179,14 +370,13 @@ struct Shell {
     cdn_sample: Stored<Option<app_core::streams::CdnSample>>,
     session: Stored<i64>,
     sleep: sleep_timer::Clock,
-    secure_storage: bool,
     identity_epoch: Signal<u64>,
     cloud: cloud::Cloud,
     updates: updates::Updates,
     creator_change: Signal<Option<library::CreatorChange>>,
     platform_blocks: Stored<std::collections::HashSet<std::num::NonZeroU64>>,
     block_load: Task,
-    preferences: Signal<mobile_client::preferences::Preferences>,
+    preferences: Signal<nsh_client::preferences::Preferences>,
     web: features::web::WebOverlay,
 }
 
@@ -230,7 +420,7 @@ impl From<Shell> for kit::InputContext {
         Self {
             ui_ctx: shell.ui_ctx,
             keys: shell.keys,
-            fullscreen_input: shell.fullscreen_input,
+            fullscreen_input: shell.caps.fullscreen_input,
         }
     }
 }
@@ -240,7 +430,7 @@ type Load = Box<dyn FnOnce(&app_core::Application) -> LoadResult + Send>;
 
 impl Shell {
     fn supports_clipboard_links(self) -> bool {
-        self.incoming && self.clipboard && self.foreground_links && !self.tv
+        self.caps.incoming && self.caps.clipboard && self.caps.foreground_links && !self.tv
     }
 
     fn policy(self) -> policy::UiContext {
@@ -257,6 +447,15 @@ impl Shell {
 
     fn supports_shortcuts(self) -> bool {
         self.family != UiFamily::Phone && !self.tv
+    }
+
+    pub(crate) fn incoming_glass_fill(self) -> u32 {
+        resolve_incoming_glass_fill()
+    }
+
+    pub(crate) fn command_modifier(self) -> bool {
+        self.command_modifier_override
+            .unwrap_or_else(|| try_os() == Some(Os::Ios))
     }
 
     pub(crate) fn open_web(self, req: features::web::WebRequest) {
@@ -279,7 +478,7 @@ impl Shell {
         if !self.supports_keyboard_navigation() {
             return;
         }
-        on_host_event("giligili.key", move |event| {
+        host::on_event(host::KEY, move |event| {
             if self.web.visible_untracked() {
                 return;
             }
@@ -293,7 +492,7 @@ impl Shell {
         if !self.supports_shortcuts() {
             return;
         }
-        on_host_event("giligili.shortcut", move |event| {
+        host::on_event(host::SHORTCUT, move |event| {
             if self.web.visible_untracked() {
                 return;
             }
@@ -344,14 +543,14 @@ impl Shell {
     }
 
     fn can_balance_volume(self) -> bool {
-        playback_tuning_caps(self.playback_tuning, self.tv).0
+        playback_tuning_caps(self.caps.playback_tuning, self.tv).0
     }
 
     fn can_tune_buffers(self) -> bool {
-        playback_tuning_caps(self.playback_tuning, self.tv).1
+        playback_tuning_caps(self.caps.playback_tuning, self.tv).1
     }
 
-    fn vod_tuning_options(self, source: &mut Value, media: &mobile_client::playback::Source) {
+    fn vod_tuning_options(self, source: &mut Value, media: &nsh_client::playback::Source) {
         self.preferences.with_untracked(|p| {
             apply_vod_tuning(
                 source,
@@ -373,26 +572,26 @@ impl Shell {
         match item {
             Primary::Search | Primary::Downloads | Primary::History => false,
             Primary::Notifications => !self.tv,
-            Primary::Account => self.secure_storage,
+            Primary::Account => self.caps.secure_storage,
             _ => true,
         }
     }
 
     fn supports_phone(self, item: Primary) -> bool {
         match item {
-            Primary::Downloads => self.offline,
-            Primary::WatchLater | Primary::Favorites => self.secure_storage,
+            Primary::Downloads => self.caps.offline,
+            Primary::WatchLater | Primary::Favorites => self.caps.secure_storage,
             _ => true,
         }
     }
 
     fn picture_in_picture(self, denied: impl FnOnce() + 'static) {
-        if !self.pip || self.in_pip.get_untracked() {
+        if !self.caps.pip || self.in_pip.get_untracked() {
             return;
         }
         spawn(async move {
             if !matches!(
-                host_call("giligili.pip", Value::Bool(true)).await,
+                host::call(host::PIP, Value::Bool(true)).await,
                 Ok(Value::Bool(true))
             ) {
                 denied();
@@ -425,7 +624,7 @@ impl Shell {
         self.manual_rotate.replace(true);
         spawn(async move {
             if !matches!(
-                host_call("giligili.rotate", Value::String("toggle".into())).await,
+                host::call(host::ROTATE, Value::String("toggle".into())).await,
                 Ok(Value::Bool(true))
             ) {
                 self.manual_rotate.replace(false);
@@ -463,7 +662,7 @@ impl Shell {
         let command = if lock { "lock" } else { "unlock" };
         spawn(async move {
             let ok = matches!(
-                host_call("giligili.rotate", Value::String(command.into())).await,
+                host::call(host::ROTATE, Value::String(command.into())).await,
                 Ok(Value::Bool(true))
             );
             if self.orientation_epoch.get() != epoch {
@@ -497,7 +696,7 @@ impl Shell {
         self.bump_orientation_epoch();
         self.orientation.set(OrientationMode::Unlocked);
         if was_locked || self.can_rotate.get_untracked() {
-            host_post("giligili.rotate", Value::String("release".into()));
+            host::post(host::ROTATE, Value::String("release".into()));
         }
     }
 
@@ -506,7 +705,7 @@ impl Shell {
         self.bump_orientation_epoch();
         self.orientation.set(OrientationMode::Unlocked);
         if self.can_rotate.get_untracked() {
-            host_post("giligili.rotate", Value::String("return_portrait".into()));
+            host::post(host::ROTATE, Value::String("return_portrait".into()));
         }
     }
 
@@ -590,8 +789,8 @@ fn apply_vod_tuning(
     props: &mut Value,
     balance_volume: bool,
     tune_buffers: bool,
-    source: &mobile_client::playback::Source,
-    prefs: &mobile_client::preferences::Preferences,
+    source: &nsh_client::playback::Source,
+    prefs: &nsh_client::preferences::Preferences,
 ) {
     if balance_volume {
         props["volumeGainDb"] = serde_json::json!(source.volume_gain(prefs.volume_balance));
@@ -604,7 +803,7 @@ fn apply_vod_tuning(
 fn apply_live_tuning(
     props: &mut Value,
     tune_buffers: bool,
-    prefs: &mobile_client::preferences::Preferences,
+    prefs: &nsh_client::preferences::Preferences,
 ) {
     if tune_buffers {
         props["buffer"] = serde_json::json!(prefs.live_buffer);
@@ -662,8 +861,8 @@ fn describe(error: &RequestError) -> String {
     }
 }
 
-fn map_network(net: nsh_core::platform::Network) -> mobile_client::NetworkState {
-    use mobile_client::NetworkKind as Kind;
+fn map_network(net: nsh_core::platform::Network) -> nsh_client::NetworkState {
+    use nsh_client::NetworkKind as Kind;
     use nsh_core::platform::NetworkKind as NshKind;
     let kind = match net.kind {
         NshKind::None => Kind::Offline,
@@ -673,7 +872,7 @@ fn map_network(net: nsh_core::platform::Network) -> mobile_client::NetworkState 
         NshKind::Other => Kind::Other,
         _ => Kind::Unknown,
     };
-    mobile_client::NetworkState::new(kind, net.expensive)
+    nsh_client::NetworkState::new(kind, net.expensive)
 }
 
 struct VisibleClient(Client);
@@ -684,18 +883,62 @@ impl Drop for VisibleClient {
     }
 }
 
+pub struct BootstrapRequest {
+    pub params: Value,
+    pub offline: bool,
+    pub offline_replay: bool,
+}
+
+pub type BootstrapFuture = Pin<Box<dyn Future<Output = Result<Client, String>>>>;
+type BootstrapFn = dyn Fn(BootstrapRequest) -> BootstrapFuture + Send + Sync;
+
+static BOOTSTRAP: RwLock<Option<Arc<BootstrapFn>>> = RwLock::new(None);
+
+#[cfg(target_arch = "wasm32")]
+fn install_wasm_clock() {
+    fn nsh_now_ms() -> f64 {
+        static ORIGIN: std::sync::OnceLock<nsh_core::time::Instant> = std::sync::OnceLock::new();
+        let origin = *ORIGIN.get_or_init(nsh_core::time::now);
+        nsh_core::time::now().duration_since(origin).as_secs_f64() * 1000.0
+    }
+    media_core::time::set_clock(nsh_now_ms, nsh_core::time::unix_ms);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn install_wasm_clock() {}
+
+pub fn set_bootstrap(f: impl Fn(BootstrapRequest) -> BootstrapFuture + Send + Sync + 'static) {
+    install_wasm_clock();
+    let mut guard = BOOTSTRAP.write().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(Arc::new(f));
+}
+
+async fn run_bootstrap(req: BootstrapRequest) -> Result<Client, String> {
+    let custom = BOOTSTRAP.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(loader) = custom {
+        return loader(req).await;
+    }
+    #[cfg(test)]
+    {
+        mobile_client::open_from_launch(req.params, req.offline, req.offline_replay).await
+    }
+    #[cfg(not(test))]
+    {
+        let _ = req;
+        Err("未配置客户端启动器".into())
+    }
+}
+
 async fn bootstrap(params: Value) -> Result<(Client, Platform), String> {
-    let launch: Launch = serde_json::from_value(params).map_err(|_| "无法获取应用目录")?;
-    let offline = launch.platform.offline && !launch.platform.device().is_tv();
-    let client = Client::open_with_replay(
-        launch.files,
-        launch.cache,
+    let platform: Platform =
+        serde_json::from_value(params.clone()).map_err(|_| "无法获取应用目录".to_owned())?;
+    let offline = platform.offline && !platform.device().is_tv();
+    let client = run_bootstrap(BootstrapRequest {
+        params,
         offline,
-        launch.platform.offline_replay,
-    )
-    .await
-    .map_err(|e| describe(&e))?;
-    let platform = launch.platform;
+        offline_replay: platform.offline_replay,
+    })
+    .await?;
     #[cfg(feature = "screenshots")]
     let platform = {
         let mut platform = platform;
@@ -705,25 +948,21 @@ async fn bootstrap(params: Value) -> Result<(Client, Platform), String> {
     Ok((client, platform))
 }
 
-pub fn suspend_background_downloads() {
-    mobile_client::suspend_background_downloads();
-}
-
-/// HTTPS host claims shared by the Android root and headless input tests.
 pub fn incoming_links() -> nsh_core::url_scheme::AppLinks {
     use nsh_core::url_scheme::{AppLinks, WebLink};
-    let web = mobile_client::incoming::web_hosts()
+    let web = nsh_client::incoming::web_hosts()
         .filter_map(|host| WebLink::new(host, std::iter::empty::<String>()).ok())
         .collect();
     AppLinks::new(Vec::new(), web)
 }
 
 pub fn webview_hosts() -> &'static [&'static str] {
-    mobile_client::web::HOSTS
+    nsh_client::web::HOSTS
 }
 
 #[component]
 pub fn App() -> impl IntoElement {
+    install_wasm_clock();
     with_shell(features::feed::page)
 }
 
@@ -732,7 +971,7 @@ fn startup_error(
     message: impl IntoReactive<SharedString>,
     retry: impl Fn() + Copy + 'static,
 ) -> View {
-    on_host_event("giligili.key", move |key| {
+    host::on_event(host::KEY, move |key| {
         if key.as_str() == Some("ok") {
             retry()
         }
@@ -741,6 +980,7 @@ fn startup_error(
 }
 
 fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
+    install_wasm_clock();
     let ready = signal_with(None, SignalEquals::Never);
     let open = Task::new();
     let pull = Task::new();
@@ -780,7 +1020,7 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
             if environment.with(|prior| prior.is_some()) {
                 return;
             }
-            if let Ok(value) = host_call("giligili.getEnvironment", Value::Null).await
+            if let Ok(value) = host::call(host::GET_ENVIRONMENT, Value::Null).await
                 && value.is_object()
             {
                 accept_environment(value);
@@ -815,7 +1055,7 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
             pull_environment(std::time::Duration::ZERO);
         }
     });
-    on_host_event("giligili.environment", move |value| {
+    host::on_event(host::ENVIRONMENT, move |value| {
         accept_environment(value.clone());
     });
     let startup = move || {
@@ -837,63 +1077,96 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
         .child(dynamic(move || match ready.get() {
             Some(Ok((client, platform))) => untracked(|| {
                 let device_kind = platform.device();
-                let Platform {
-                    tv: _,
-                    device_kind: _,
-                    smallest_width_dp,
-                    report_home,
-                    #[cfg(feature = "screenshots")]
-                    screenshot_route,
-                    #[cfg(feature = "screenshots")]
-                        screenshot_signed_in: _,
-                    secure_storage,
-                    offline,
-                    background_download,
-                    online_audio,
-                    background_audio,
-                    system_media,
-                    audio_disconnect,
-                    playback_tuning,
-                    caption_drag,
-                    flv,
-                    system_menu,
-                    pip,
-                    multi_window: initial_multi_window,
-                    can_rotate: initial_rotation,
-                    incoming,
-                    foreground_links,
-                    clipboard,
-                    qr_scan,
-                    voice_search,
-                    screenshot,
-                    app_update,
-                    auto_update_check,
-                    fullscreen_input,
-                    offline_replay: _,
-                } = platform;
+                let caps = platform.capabilities(&client);
+                let command_modifier_override = platform.command_modifier;
+                let smallest_width_dp = platform.smallest_width_dp;
+                let responsive_window = platform.responsive_window;
+                let report_home = platform.report_home;
+                #[cfg(feature = "screenshots")]
+                let screenshot_route = platform.screenshot_route;
+                let initial_multi_window = platform.multi_window;
+                let initial_rotation = platform.can_rotate;
                 let tv = device_kind.is_tv();
                 let keys = signal(tv);
-                let base = policy::reactive_context(device_kind, keys, smallest_width_dp);
+                let form_sw = signal(smallest_width_dp);
+                let form_responsive = signal(responsive_window);
+                if !tv {
+                    host::on_event(host::FORM_FACTOR, move |value| match value.as_str() {
+                        Some("phone") => {
+                            form_responsive.set(false);
+                            form_sw.set(Some(390.0));
+                        }
+                        Some("tablet") => {
+                            form_responsive.set(false);
+                            form_sw.set(Some(800.0));
+                        }
+                        Some("auto") => {
+                            form_responsive.set(true);
+                            form_sw.set(None);
+                        }
+                        _ => {}
+                    });
+                }
+                let base = if responsive_window {
+                    let sw_memo = computed(move || {
+                        if form_responsive.get() {
+                            None
+                        } else {
+                            form_sw.get()
+                        }
+                    });
+                    policy::reactive_window_context(device_kind, keys, sw_memo)
+                } else {
+                    let static_base =
+                        policy::reactive_context(device_kind, keys, smallest_width_dp);
+                    let sw_memo = computed(move || {
+                        if form_responsive.get() {
+                            None
+                        } else {
+                            form_sw.get()
+                        }
+                    });
+                    let dynamic_base = policy::reactive_window_context(device_kind, keys, sw_memo);
+                    computed(move || {
+                        if !form_responsive.get() && form_sw.get() == smallest_width_dp {
+                            static_base.get()
+                        } else {
+                            dynamic_base.get()
+                        }
+                    })
+                };
                 let preferences = signal(client.preferences());
                 if !tv {
                     theme::local::install(client.clone(), preferences);
+                    let theme_client = client.clone();
+                    host::on_event(host::THEME, move |value| {
+                        use nsh_client::preferences::appearance::AppearanceMode;
+                        let mode = match value.as_str() {
+                            Some("light") => AppearanceMode::Light,
+                            Some("dark") => AppearanceMode::Dark,
+                            Some("system") => AppearanceMode::System,
+                            _ => return,
+                        };
+                        let expected = preferences.get_untracked();
+                        if expected.appearance.mode == mode {
+                            return;
+                        }
+                        let mut next = expected.clone();
+                        next.appearance.mode = mode;
+                        preferences.set(next.clone());
+                        let client = theme_client.clone();
+                        spawn(async move {
+                            let _ = client.update_preferences(expected, next).await;
+                        });
+                    });
                 }
                 theme::install(preferences, tv);
-                let sidebars = sidebar::Sidebars::new();
                 let multi_window = signal(!tv && initial_multi_window);
-                let ui_ctx = computed(move || {
-                    let mut ctx = base.get();
-                    ctx.multi_window = multi_window.get();
-                    if ctx.is_tablet() {
-                        ctx.sidebars = sidebars.widths(preferences);
-                    }
-                    ctx
-                });
                 let can_rotate = signal(!tv && initial_rotation == Some(true));
                 let orientation = signal(OrientationMode::Unlocked);
                 let orientation_epoch = stored(0u64);
                 if !tv {
-                    on_host_event("giligili.multiWindow", move |value| {
+                    host::on_event(host::MULTI_WINDOW, move |value| {
                         if let Some(active) = value.as_bool() {
                             multi_window.set(active);
                             if active {
@@ -904,7 +1177,7 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
                     });
                 }
                 if !tv && initial_rotation.is_some() {
-                    on_host_event("giligili.canRotate", move |value| {
+                    host::on_event(host::CAN_ROTATE, move |value| {
                         let allowed = value.as_bool() == Some(true);
                         can_rotate.set(allowed);
                         if !allowed {
@@ -914,8 +1187,8 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
                     });
                 }
                 let in_pip = signal(false);
-                if pip {
-                    on_host_event("giligili.pipMode", move |value| {
+                if caps.pip {
+                    host::on_event(host::PIP_MODE, move |value| {
                         if let Some(active) = value.as_bool() {
                             in_pip.set(active);
                             if active {
@@ -925,17 +1198,16 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
                         }
                     });
                 }
-                let background_download = background_download && offline && !tv;
-                if background_download {
+                if caps.background_download {
                     client.set_background_downloads(true);
                     let mut updates = client.background_download_stream();
                     spawn(async move {
                         while let Some(progress) = updates.next_change().await {
-                            host_post("giligili.backgroundDownload", serde_json::json!(progress));
+                            host::post(host::BACKGROUND_DOWNLOAD, serde_json::json!(progress));
                         }
                     });
                     let control_client = client.clone();
-                    on_host_event("giligili.backgroundDownloadControl", move |value| {
+                    host::on_event(host::BACKGROUND_DOWNLOAD_CONTROL, move |value| {
                         if matches!(value.as_str(), Some("pause" | "expire")) {
                             control_client.suspend_background_downloads();
                         }
@@ -946,90 +1218,95 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
                 effect(move || guard.with(|client| client.0.set_network(route.get())));
                 let visible = computed(|| lifecycle() != Lifecycle::Background);
                 effect(move || guard.with(|client| client.0.set_visible(visible.get())));
-                let shell = Shell {
-                    owner: Owner::current(),
-                    initial_page: stored(report_home.then_some("load")),
-                    #[cfg(feature = "screenshots")]
-                    screenshot_route: stored(screenshot_route),
-                    preferences,
-                    sidebars,
-                    sleep: sleep_timer::Clock::new(),
-                    offline: offline && !tv,
-                    online_audio: online_audio && !tv,
-                    background_download: background_download && offline && !tv,
-                    background_audio: background_audio && !tv,
-                    system_media,
-                    audio_disconnect,
-                    playback_tuning,
-                    caption_drag,
-                    flv,
-                    system_menu,
-                    pip,
-                    can_rotate,
-                    orientation,
-                    orientation_epoch,
-                    manual_rotate: stored(false),
-                    incoming,
-                    foreground_links,
-                    clipboard,
-                    qr_scan: qr_scan && !tv,
-                    voice_search: voice_search && tv,
-                    search_cache: stored(features::search::Cache::default()),
-                    screenshot: screenshot && !tv,
-                    app_update,
-                    auto_update_check,
-                    fullscreen_input,
-                    watched_epoch: signal(0u64),
-                    in_pip,
-                    client: stored(client),
-                    tv,
-                    family: ui_ctx.get_untracked().family(),
-                    ui_ctx,
-                    keys,
-                    codecs: stored(vec![Codec::Avc]),
-                    cdn_sample: stored(None),
-                    session: stored(0),
-                    secure_storage,
-                    identity_epoch: signal(0),
-                    cloud: cloud::Cloud::new(),
-                    updates: updates::Updates::new(),
-                    creator_change: signal_with(None, SignalEquals::Never),
-                    platform_blocks: stored(Default::default()),
-                    block_load: Task::new(),
-                    web: features::web::WebOverlay::new(),
-                };
-                let recording = computed(move || preferences.with(|p| p.remember()));
-                effect(move || {
-                    let epoch = shell.identity_epoch.get();
-                    recording.get();
-                    shell.cdn_sample.replace(None);
-                    if epoch > 0 {
-                        untracked(|| shell.web.on_identity_changed(shell));
-                    }
-                });
-                on_host_event("giligili.key", move |event| {
-                    if let Some(key) = event.as_str() {
-                        let _ = shell.web.key(key);
-                    }
-                });
+                let codecs = stored(vec![Codec::Avc]);
                 spawn(async move {
-                    if let Ok(Value::Array(available)) =
-                        host_call("giligili.codecs", Value::Null).await
+                    if let Ok(Value::Array(available)) = host::call(host::CODECS, Value::Null).await
                     {
-                        shell.codecs.replace(codec_order(&available));
+                        codecs.replace(codec_order(&available));
                     }
                 });
-                let content = page(shell).into_element();
-                shell.observe_cloud();
-                shell.observe_updates();
-                if shell.offline {
-                    let client = shell.client.get();
+                if caps.offline {
+                    let dl_client = client.clone();
                     spawn(async move {
                         next_frame().await;
-                        client.start_downloads();
+                        dl_client.start_downloads();
                     });
                 }
-                content
+                let active_family = computed(move || base.get().family());
+                let mount_shell = move |family: UiFamily| {
+                    let sidebars = sidebar::Sidebars::new();
+                    let ui_ctx = computed(move || {
+                        let mut ctx = base.get();
+                        ctx.multi_window = multi_window.get();
+                        ctx.card_overflow_button = caps.card_overflow_button;
+                        if ctx.is_tablet() {
+                            ctx.sidebars = sidebars.widths(preferences);
+                        }
+                        ctx
+                    });
+                    let shell = Shell {
+                        owner: Owner::current(),
+                        initial_page: stored(report_home.then_some("load")),
+                        #[cfg(feature = "screenshots")]
+                        screenshot_route: stored(screenshot_route.clone()),
+                        caps,
+                        command_modifier_override,
+                        preferences,
+                        sidebars,
+                        sleep: sleep_timer::Clock::new(),
+                        can_rotate,
+                        orientation,
+                        orientation_epoch,
+                        manual_rotate: stored(false),
+                        search_cache: stored(features::search::Cache::default()),
+                        watched_epoch: signal(0u64),
+                        in_pip,
+                        client: stored(client.clone()),
+                        tv,
+                        family,
+                        ui_ctx,
+                        keys,
+                        codecs,
+                        cdn_sample: stored(None),
+                        session: stored(0),
+                        identity_epoch: signal(0),
+                        cloud: cloud::Cloud::new(),
+                        updates: updates::Updates::new(),
+                        creator_change: signal_with(None, SignalEquals::Never),
+                        platform_blocks: stored(Default::default()),
+                        block_load: Task::new(),
+                        web: features::web::WebOverlay::new(),
+                    };
+                    let recording = computed(move || preferences.with(|p| p.remember()));
+                    effect(move || {
+                        let epoch = shell.identity_epoch.get();
+                        recording.get();
+                        shell.cdn_sample.replace(None);
+                        if epoch > 0 {
+                            untracked(|| shell.web.on_identity_changed(shell));
+                        }
+                    });
+                    host::on_event(host::KEY, move |event| {
+                        if let Some(key) = event.as_str() {
+                            let _ = shell.web.key(key);
+                        }
+                    });
+                    let content = page(shell).into_element();
+                    shell.observe_cloud();
+                    shell.observe_updates();
+                    content
+                };
+                if !tv {
+                    view()
+                        .size_full()
+                        .child(dynamic(move || {
+                            let family = active_family.get();
+                            untracked(|| mount_shell(family))
+                        }))
+                        .into_element()
+                } else {
+                    mount_shell(active_family.get_untracked())
+                }
             }),
             Some(Err(reason)) => startup_error(startup(), reason, start).into_element(),
             None if missing.get() => {
@@ -1343,7 +1620,8 @@ mod tests {
             playback::Buffer,
             source::{LocalMedia, LocalTracks, TrackVolume},
         };
-        use mobile_client::{playback::Source, preferences::Preferences};
+        use nsh_client::{playback::Source, preferences::Preferences};
+        use std::path::PathBuf;
 
         let sample_media = Source::local(
             LocalMedia {

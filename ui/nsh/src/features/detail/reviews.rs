@@ -178,7 +178,7 @@ impl Reviews {
         d.shell.load(
             self.request,
             Priority::Interactive,
-            move |app| mobile_client::series::reviews(app, media, kind, sort, cursor),
+            move |app| nsh_client::series::reviews(app, media, kind, sort, cursor),
             move |result| {
                 if epoch != d.shell.identity_epoch.get_untracked()
                     || !self.open.get_untracked()
@@ -254,7 +254,7 @@ impl Reviews {
             && let Some(source) = review.article
         {
             self.close();
-            d.text_action(mobile_client::rich::Action::Open(Target::Reading(
+            d.text_action(nsh_client::rich::Action::Open(Target::Reading(
                 source.into(),
             )));
         } else {

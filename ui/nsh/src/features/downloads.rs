@@ -5,16 +5,12 @@ use large_screen::Section;
 mod menu;
 mod rows;
 
-use std::{
-    cell::RefCell,
-    collections::HashSet,
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use nsh_core::time::{Instant, now};
+use std::{cell::RefCell, collections::HashSet, rc::Rc, time::Duration};
 use ui_nsh_widgets::downloads::{Filter, filters};
 
 use app_core::offline::{Key, UpdateKind};
-use mobile_client::downloads::{BatchReport, Row, Snapshot, State};
+use nsh_client::downloads::{BatchReport, Row, Snapshot, State};
 
 use super::feed::{Browser, PageRail};
 use super::*;
@@ -29,12 +25,12 @@ use crate::{
     tokens::{self, TypeScale},
 };
 use menu::Menu;
-use mobile_client::catalog::Target;
+use nsh_client::catalog::Target;
 
 impl Shell {
     pub(super) async fn request_download_notifications(self) {
-        if self.background_download
-            && try_os() == Some(nsh_core::platform::Os::Android)
+        if self.caps.background_download
+            && self.caps.download_notification_permission
             && lifecycle() != Lifecycle::Background
         {
             let _ = request_notification_permission().await;
@@ -646,7 +642,7 @@ impl Manager {
         };
         let waiting_for_wifi = snapshot.waiting_for_wifi;
         let running = poll_needed(&snapshot.rows, waiting_for_wifi);
-        let now = Instant::now();
+        let now = now();
         let sample = snapshot
             .rows
             .iter()

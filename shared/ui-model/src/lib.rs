@@ -14,6 +14,7 @@ pub mod layout;
 pub mod messages;
 pub mod motion;
 pub mod navigation;
+pub mod pgc_home;
 pub mod player_sidebar;
 pub mod split_sidebar;
 pub mod notes;

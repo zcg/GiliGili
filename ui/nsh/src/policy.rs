@@ -4,7 +4,7 @@
 //! a single reactive [`UiContext`] derived from device kind, active input mode,
 //! safe viewport dimensions, and host `smallest_width_dp`.
 
-use mobile_client::preferences::SidebarWidths;
+use nsh_client::preferences::SidebarWidths;
 use nsh_core::prelude::*;
 use ui_model::grid::CardDensity;
 
@@ -230,6 +230,7 @@ pub struct UiContext {
     pub smallest_width_dp: Option<f32>,
     pub sidebars: SidebarWidths,
     pub multi_window: bool,
+    pub card_overflow_button: bool,
 }
 
 impl ui_nsh_widgets::tokens::ControlContext for UiContext {
@@ -308,11 +309,17 @@ impl UiContext {
             smallest_width_dp: sw,
             sidebars: Default::default(),
             multi_window: false,
+            card_overflow_button: !device.is_tv(),
         }
     }
 
     pub const fn with_multi_window(mut self, multi_window: bool) -> Self {
         self.multi_window = multi_window;
+        self
+    }
+
+    pub const fn with_card_overflow_button(mut self, card_overflow_button: bool) -> Self {
+        self.card_overflow_button = card_overflow_button;
         self
     }
 
@@ -529,8 +536,8 @@ impl UiContext {
         raw.clamp(grid.min_columns, grid.max_columns)
     }
 
-    pub fn card_shows_overflow_button(&self) -> bool {
-        !self.is_tv() && try_os() != Some(nsh_core::platform::Os::Android)
+    pub const fn card_shows_overflow_button(&self) -> bool {
+        !self.is_tv() && self.card_overflow_button
     }
 
     // ---- Detail & player queries ----
@@ -804,6 +811,19 @@ pub fn reactive_context(
         let viewport = window();
         let safe = Inset::from_edges(safe_area());
         UiContext::from_metrics(device, input, viewport, safe, smallest_width_dp)
+    })
+}
+
+pub fn reactive_window_context(
+    device: DeviceKind,
+    keyboard_active: Signal<bool>,
+    smallest_width_dp: Memo<Option<f32>>,
+) -> Memo<UiContext> {
+    computed(move || {
+        let input = device.input_mode(keyboard_active.get());
+        let viewport = window();
+        let safe = Inset::from_edges(safe_area());
+        UiContext::from_metrics(device, input, viewport, safe, smallest_width_dp.get())
     })
 }
 

@@ -1,7 +1,8 @@
 use ui_core::network::{Priority, ReadExecutor};
+use ui_core::time::Instant;
 use std::{
     num::{NonZeroU32, NonZeroU64},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use app_core::{

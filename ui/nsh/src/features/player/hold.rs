@@ -83,7 +83,7 @@ impl Hold {
 
 impl Player {
     pub(super) fn listen_for_release(self) {
-        on_host_event("giligili.keyUp", move |value| match value.as_str() {
+        crate::host::on_event(crate::host::KEY_UP, move |value| match value.as_str() {
             Some("right") if self.shell.supports_keyboard_navigation() => {
                 let before = self.hold.state.get_untracked();
                 if matches!(before, State::Waiting | State::Key(_)) {

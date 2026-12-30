@@ -1,7 +1,7 @@
 use super::*;
 use crate::kit::{navigation::RailProfile, reveal::CoverReveal};
 use app_core::snapshots::SnapshotLoad;
-use mobile_client::playlist::{Entries, Start};
+use nsh_client::playlist::{Entries, Start};
 
 const LIMIT: usize = 10;
 
@@ -25,7 +25,7 @@ fn preserve_parts(previous: &[Card], fresh: &mut [Card]) {
 
 use ui_nsh_widgets::mine::{Preview, User};
 
-fn apply(user: &mut User, badges: mobile_client::mine::Badges) {
+fn apply(user: &mut User, badges: nsh_client::mine::Badges) {
     if badges.avatar.is_some() {
         user.avatar = badges.avatar;
     }
@@ -223,14 +223,14 @@ impl State {
             account.cancel();
             summary.cancel();
             self.reset(epoch);
-            if !shell.secure_storage || lifecycle() == Lifecycle::Background {
+            if !shell.caps.secure_storage || lifecycle() == Lifecycle::Background {
                 return;
             }
             let forced = last_refresh.replace(refresh) != refresh;
             let current = move || shell.identity_epoch.get_untracked() == epoch;
             shell.load_local(
                 account,
-                move |app| mobile_client::mine::main_account(app, true),
+                move |app| nsh_client::mine::main_account(app, true),
                 move |result| {
                     if !current() {
                         return;
@@ -273,7 +273,7 @@ impl State {
                         shell.load(
                             summary,
                             Priority::Background,
-                            move |app| mobile_client::mine::badges(app, mid),
+                            move |app| nsh_client::mine::badges(app, mid),
                             move |result| {
                                 if current()
                                     && let Ok(data) = result
@@ -288,7 +288,7 @@ impl State {
         });
     }
 
-    fn apply_summary(self, b: Browser, data: mobile_client::mine::Summary) {
+    fn apply_summary(self, b: Browser, data: nsh_client::mine::Summary) {
         self.user.update(|user| {
             if !data.name.trim().is_empty() {
                 user.name = data.name;
@@ -332,7 +332,7 @@ impl State {
             self.user.with(|u| {
                 (
                     u.id,
-                    !shell.secure_storage || u.id.is_some() || !u.name.is_empty(),
+                    !shell.caps.secure_storage || u.id.is_some() || !u.name.is_empty(),
                 )
             })
         });
@@ -364,7 +364,7 @@ impl State {
                     && self.user.with_untracked(|u| u.id) == mid
             };
             let client = shell.client.get();
-            let offline = shell.offline;
+            let offline = shell.caps.offline;
             let route = Browser::initial_history(shell);
             let unfinished_only = !shell.tv;
             let mark_loading = |rail: Rail| {
@@ -400,10 +400,7 @@ impl State {
             open.start(async move {
                 if matches!(
                     &open_route,
-                    Browse::Library(
-                        mobile_client::library::Query::History { merged: true, .. },
-                        _
-                    )
+                    Browse::Library(nsh_client::library::Query::History { merged: true, .. }, _)
                 ) {
                     let _ = open_client.write(|_| Ok(())).await;
                 }
@@ -411,7 +408,7 @@ impl State {
                 let opened = open_client
                     .read_local(move |app| {
                         let downloads = offline.then(|| downloads_client.downloads()).flatten();
-                        Ok(mobile_client::mine::open_cached(
+                        Ok(nsh_client::mine::open_cached(
                             app,
                             mid,
                             &open_route,
@@ -475,7 +472,7 @@ impl State {
                     let client = client.clone();
                     let route = route.clone();
                     history.start(async move {
-                        let result = mobile_client::mine::history_preview_with_mode(
+                        let result = nsh_client::mine::history_preview_with_mode(
                             &client,
                             route,
                             unfinished_only,
@@ -503,9 +500,7 @@ impl State {
                     shell.load(
                         later,
                         priority,
-                        move |app| {
-                            mobile_client::mine::watch_later(app, mid, SnapshotLoad::Refresh)
-                        },
+                        move |app| nsh_client::mine::watch_later(app, mid, SnapshotLoad::Refresh),
                         move |result| {
                             if current() {
                                 self.update(b, Rail::Later, result);
@@ -520,7 +515,7 @@ impl State {
                     shell.load(
                         profile,
                         priority,
-                        move |app| mobile_client::mine::profile(app, mid),
+                        move |app| nsh_client::mine::profile(app, mid),
                         move |result| {
                             if !current() {
                                 return;
@@ -552,7 +547,7 @@ impl State {
                     shell.load(
                         folders,
                         Priority::Background,
-                        move |app| mobile_client::mine::folders(app, mid),
+                        move |app| nsh_client::mine::folders(app, mid),
                         move |result| {
                             if current()
                                 && let Ok(items) = result
@@ -567,7 +562,7 @@ impl State {
                     shell.load(
                         following,
                         Priority::Background,
-                        move |app| mobile_client::mine::following(app, mid),
+                        move |app| nsh_client::mine::following(app, mid),
                         move |result| {
                             if current()
                                 && let Ok(items) = result

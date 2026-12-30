@@ -381,6 +381,9 @@ impl DetailView {
     }
 
     pub(super) fn download_source(&self) -> Option<Source> {
+        if !ui_core::capabilities().offline_downloads {
+            return None;
+        }
         let Load::Ready(video) = &self.detail else {
             return None;
         };

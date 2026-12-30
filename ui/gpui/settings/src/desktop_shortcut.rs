@@ -1,4 +1,7 @@
+#[cfg(not(target_arch = "wasm32"))]
 use gpui_kit::{AnyElement, App, Task, component::Disableable, prelude::*};
+#[cfg(target_arch = "wasm32")]
+use gpui_kit::App;
 
 #[cfg(unix)]
 use platform::desktop::launchers as shortcut;
@@ -6,8 +9,11 @@ use platform::desktop::launchers as shortcut;
 use platform::desktop::shortcut;
 
 use super::Section;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::{local_data, ui::settings::settings_switch};
 
+#[cfg(target_arch = "wasm32")]
+pub(super) const TITLE: &str = "桌面快捷方式";
 #[cfg(windows)]
 pub(super) const TITLE: &str = "桌面图标";
 #[cfg(unix)]
@@ -20,6 +26,7 @@ const HELP: &str = "在 ~/.local/bin 创建 gili 和 giligili。若终端找不�
 const HELP: &str =
     "在 ~/.local/bin 创建 gili 和 giligili。请将此目录加入 PATH。移动 AppImage 后重新开启即可修复。";
 
+#[cfg(not(target_arch = "wasm32"))]
 enum Status {
     Hidden,
     Ready(bool),
@@ -27,8 +34,15 @@ enum Status {
     Failed { change: Option<bool>, message: String },
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl gpui_kit::Global for Status {}
 
+#[cfg(target_arch = "wasm32")]
+pub(super) fn search_matches(_query: &str) -> bool {
+    false
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn search_matches(query: &str) -> bool {
     #[cfg(unix)]
     let labels = ["giligili", "命令行", "path", "terminal"];
@@ -43,6 +57,12 @@ pub(super) fn search_matches(query: &str) -> bool {
     labels.iter().any(|label| label.contains(query))
 }
 
+#[cfg(target_arch = "wasm32")]
+pub(super) fn row(_cx: &App) -> Option<super::SettingRow> {
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn row(cx: &App) -> Option<super::SettingRow> {
     let row = |control: AnyElement| super::SettingRow::new(TITLE, control).help(HELP);
     let (present, busy) = match cx.try_global::<Status>() {
@@ -72,6 +92,7 @@ pub(super) fn row(cx: &App) -> Option<super::SettingRow> {
     Some(row(control.into_any_element()))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn refresh(change: Option<bool>, cx: &mut App) {
     let operation = match change {
         Some(true) => "启用",
@@ -115,6 +136,31 @@ fn refresh(change: Option<bool>, cx: &mut App) {
     cx.refresh_windows();
 }
 
+#[cfg(target_arch = "wasm32")]
+pub(super) fn refresh_on_entry(_section: Section, _cx: &mut App) {}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn terminal_available(cx: &App) -> bool {
+    #[cfg(unix)]
+    {
+        if platform::flatpak_id().is_some() {
+            return false;
+        }
+        match cx.try_global::<Status>() {
+            Some(Status::Hidden) => true,
+            Some(Status::Ready(present)) => *present,
+            Some(Status::Pending { checked, .. }) => checked.unwrap_or(false),
+            Some(Status::Failed { .. }) | None => false,
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = cx;
+        true
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn refresh_on_entry(section: Section, cx: &mut App) {
     match cx.try_global::<Status>() {
         None => refresh(None, cx),

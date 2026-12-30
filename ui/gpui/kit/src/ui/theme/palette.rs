@@ -4,10 +4,10 @@ use gpui_kit::{
     App, Axis, Background, linear_color_stop, linear_gradient, FontWeight, Rgba, Window,
     component::ThemeMode, rgb,
 };
-use platform::desktop::WindowMaterial;
 use ui_core::{
     preferences::{
-        DarkTheme, LightTheme, ThemeColors, ThemePreset, ThemeSettings, WallpaperAdjustments,
+        BackdropCapabilities, BackdropMode, BackdropSettings, BackdropStyle, DarkTheme, LightTheme,
+        Settings, ThemeColors, ThemePreset, ThemeSettings, WallpaperAdjustments, WindowBackdrop,
     },
     services::CurrentSettings,
 };
@@ -40,8 +40,8 @@ struct WallpaperColors {
 pub struct Palette {
     colors: Option<WallpaperColors>,
     mode: ThemeMode,
-    material: WindowMaterial,
-    material_effect: u8,
+    backdrop: WindowBackdrop,
+    backdrop_effect: u8,
     panel: Option<WallpaperPanel>,
     pub background: u32,
     pub chrome: u32,
@@ -70,30 +70,9 @@ pub struct Palette {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MaterialPreview {
+pub struct BackdropPreview {
     pub opacity: Option<u8>,
     pub effect: Option<u8>,
-}
-
-thread_local! {
-    static PREVIEW: std::cell::RefCell<Option<MaterialPreview>> = const { std::cell::RefCell::new(None) };
-}
-
-impl MaterialPreview {
-    pub fn read() -> Option<Self> {
-        PREVIEW.with(|cell| *cell.borrow())
-    }
-
-    pub fn set(preview: Option<MaterialPreview>) -> bool {
-        PREVIEW.with(|cell| {
-            let mut current = cell.borrow_mut();
-            if *current == preview {
-                return false;
-            }
-            *current = preview.filter(|p| p.opacity.is_some() || p.effect.is_some());
-            true
-        })
-    }
 }
 
 impl Palette {
@@ -118,8 +97,8 @@ impl Palette {
         };
         Self {
             mode,
-            material: WindowMaterial::Solid,
-            material_effect: 0,
+            backdrop: WindowBackdrop::Opaque,
+            backdrop_effect: 0,
             panel: None,
             colors: None,
             family,
@@ -223,6 +202,8 @@ impl Palette {
                 adjust(color, limit, |l| l <= max)
             }
         };
+        self.backdrop = WindowBackdrop::Opaque;
+        self.backdrop_effect = 0;
         self.panel = Some(WallpaperPanel {
             opacity,
             mask: adjustments.mask,
@@ -549,29 +530,88 @@ impl Palette {
     pub fn current(window: &Window, cx: &App) -> Self {
         cx.try_global::<Self>()
             .copied()
-            .unwrap_or_else(|| Self::for_theme(&cx.global::<CurrentSettings>().0.theme, window))
+            .unwrap_or_else(|| Self::for_settings(&cx.global::<CurrentSettings>().0, window, cx))
+    }
+
+    pub fn for_settings(settings: &Settings, window: &Window, cx: &App) -> Self {
+        let palette = Self::for_theme(&settings.theme, window);
+        if settings.backdrop_mode() == BackdropMode::Frosted {
+            palette.with_backdrop(settings.backdrop, BackdropCapabilities::for_window(window, cx), None)
+        } else {
+            palette
+        }
+    }
+
+    pub fn with_backdrop(
+        mut self,
+        backdrop: BackdropSettings,
+        caps: BackdropCapabilities,
+        preview: Option<BackdropPreview>,
+    ) -> Self {
+        let Some(style) = caps.resolve_style(backdrop.style) else {
+            return self;
+        };
+        let dark = self.is_dark();
+        let resolved = backdrop.with_style(style);
+        let opacity = preview
+            .and_then(|value| value.opacity)
+            .unwrap_or_else(|| resolved.opacity_value(dark, caps.system_blur))
+            .min(100);
+        let effect = preview
+            .and_then(|value| value.effect)
+            .unwrap_or_else(|| resolved.effect_value(dark, caps.system_blur))
+            .min(100);
+        let surface_backdrop = BackdropStyle::backdrop_color(dark);
+        let adjustments = WallpaperAdjustments {
+            interface_opacity: Some(opacity),
+            chrome_opacity: opacity,
+            ..Default::default()
+        };
+        self = self.with_wallpaper(adjustments, rgb(surface_backdrop));
+        self.backdrop = WindowBackdrop::Frosted(style);
+        self.backdrop_effect = effect;
+        self
+    }
+
+    pub fn has_window_backdrop(self) -> bool {
+        !self.backdrop.is_opaque()
+    }
+
+    pub fn window_fill(self) -> Rgba {
+        if self.backdrop.is_opaque() {
+            rgb(self.background)
+        } else {
+            let effect = f32::from(self.backdrop_effect) / 100.;
+            rgb(self.background).opacity((1. - effect).max(0.))
+        }
+    }
+
+    pub fn background_fill(self) -> Rgba {
+        if self.has_wallpaper() {
+            self.surface_fill()
+        } else {
+            rgb(self.background)
+        }
+    }
+
+    pub fn popover_fill(self) -> Rgba {
+        if self.has_wallpaper() {
+            rgb(self.popover).opacity(0.94 + self.interface_alpha() * 0.06)
+        } else {
+            rgb(self.popover)
+        }
+    }
+
+    pub fn workspace_fill(self) -> Rgba {
+        if self.backdrop.is_opaque() {
+            rgb(self.background)
+        } else {
+            rgb(self.background).opacity(0.)
+        }
     }
 
     pub fn for_theme(theme: &ThemeSettings, window: &Window) -> Self {
         Self::for_mode(theme, theme.effective_mode(window.appearance()))
-    }
-
-    pub fn with_preview(self, preview: Option<MaterialPreview>) -> Self {
-        let Some(preview) = preview else {
-            return self;
-        };
-        if self.material.is_solid() {
-            return self;
-        }
-        let opacity = preview.opacity.unwrap_or_else(|| {
-            if self.panel.is_some() {
-                self.panel.map_or(100, |panel| panel.opacity)
-            } else {
-                self.material.default_opacity(self.is_dark())
-            }
-        });
-        let effect = preview.effect.unwrap_or(self.material_effect);
-        self.with_material(self.material, Some(opacity.min(100)), Some(effect.min(100)))
     }
 
     pub fn preset(theme: &ThemeSettings, preset: ThemePreset) -> Self {
@@ -593,70 +633,7 @@ impl Palette {
     }
 
     pub(super) fn for_mode(theme: &ThemeSettings, mode: ThemeMode) -> Self {
-        Self::for_preset(theme, theme.preset(mode)).with_material(
-            theme.material.effective(),
-            theme.material_opacity,
-            theme.material_effect,
-        )
-    }
-
-    pub(in crate::ui) fn with_material(
-        mut self,
-        material: WindowMaterial,
-        opacity: Option<u8>,
-        effect: Option<u8>,
-    ) -> Self {
-        let material = material.effective();
-        let dark = self.is_dark();
-        if material.is_solid() {
-            return self;
-        }
-        let opacity = opacity.unwrap_or_else(|| material.default_opacity(dark)).min(100);
-        let effect = effect.unwrap_or_else(|| material.default_effect(dark)).min(100);
-        let backdrop = if dark { 0x202020 } else { 0xf3f3f3 };
-        let adjustments = WallpaperAdjustments {
-            interface_opacity: Some(opacity),
-            chrome_opacity: opacity,
-            ..Default::default()
-        };
-        self = self.with_wallpaper(adjustments, rgb(backdrop));
-        self.material = material;
-        self.material_effect = effect;
-        self
-    }
-
-    pub fn window_fill(self) -> Rgba {
-        match self.material {
-            WindowMaterial::Solid => rgb(self.background),
-            _ => {
-                let effect = f32::from(self.material_effect) / 100.;
-                rgb(self.background).opacity((1. - effect).max(0.))
-            }
-        }
-    }
-
-    pub fn background_fill(self) -> Rgba {
-        if self.has_wallpaper() {
-            self.surface_fill()
-        } else {
-            rgb(self.background)
-        }
-    }
-
-    pub fn popover_fill(self) -> Rgba {
-        if self.has_wallpaper() {
-            rgb(self.popover).opacity(0.94 + self.interface_alpha() * 0.06)
-        } else {
-            rgb(self.popover)
-        }
-    }
-
-    pub fn workspace_fill(self) -> Rgba {
-        if self.material.is_solid() {
-            rgb(self.background)
-        } else {
-            rgb(self.background).opacity(0.)
-        }
+        Self::for_preset(theme, theme.preset(mode))
     }
 
     pub fn for_preset(theme: &ThemeSettings, preset: ThemePreset) -> Self {
@@ -1144,53 +1121,38 @@ mod tests {
             assert!(Palette::for_mode(&theme, theme.effective_mode(appearance)) == expected);
         }
     }
-}
-
-#[cfg(test)]
-mod material_tests {
-    use super::*;
-    use ui_core::preferences::ThemeSettings;
-
-    fn mode() -> ThemeMode {
-        ThemeMode::Dark
-    }
 
     #[test]
-    fn window_backdrop_follows_theme_background_and_material_effect() {
-        for effect in [0u8, 25, 50, 75, 100] {
-            let mut theme = ThemeSettings::default();
-            theme.material = WindowMaterial::Mica;
-            theme.material_opacity = Some(30);
-            theme.material_effect = Some(effect);
-            let palette = Palette::for_mode(&theme, mode());
-            let fill = palette.window_fill();
-            let expected_alpha = 1. - f32::from(effect) / 100.;
-            assert!((fill.a - expected_alpha).abs() < 0.01, "effect={effect} fill={fill:?}");
-            assert!((palette.background_fill().a - 0.3).abs() < 0.001);
-        }
-        let solid = Palette::for_mode(&ThemeSettings::default(), mode());
-        assert_eq!(solid.window_fill().a, 1.0);
-    }
+    fn backdrop_scales_window_fill_and_respects_preview_and_capabilities() {
+        const STYLES: [BackdropStyle; 3] =
+            [BackdropStyle::Subtle, BackdropStyle::Rich, BackdropStyle::Translucent];
+        let caps = BackdropCapabilities {
+            transparent: true,
+            system_blur: true,
+            styles: &STYLES,
+        };
+        let mut backdrop = BackdropSettings::default();
+        backdrop.style = BackdropStyle::Rich;
+        backdrop.opacity = Some(40);
+        backdrop.effect = Some(60);
+        let frosted = Palette::DARK.with_backdrop(backdrop, caps, None);
+        assert!(frosted.has_window_backdrop());
+        assert!(frosted.has_wallpaper());
+        assert!((frosted.interface_alpha() - 0.4).abs() < 0.001);
+        assert!((frosted.window_fill().a - 0.4).abs() < 0.01);
+        assert_eq!(frosted.workspace_fill().a, 0.);
 
-    #[test]
-    fn material_preview_applies_without_mutating_saved_preferences() {
-        let mut theme = ThemeSettings::default();
-        theme.material = WindowMaterial::Mica;
-        theme.material_opacity = Some(40);
-        theme.material_effect = Some(80);
-        MaterialPreview::set(None);
-        let base = Palette::for_mode(&theme, mode());
-        assert!((base.interface_alpha() - 0.4).abs() < 0.001);
+        let previewed = Palette::DARK.with_backdrop(
+            backdrop,
+            caps,
+            Some(BackdropPreview { opacity: Some(25), effect: Some(85) }),
+        );
+        assert!((previewed.interface_alpha() - 0.25).abs() < 0.001);
+        assert!((previewed.window_fill().a - 0.15).abs() < 0.01);
 
-        MaterialPreview::set(Some(MaterialPreview { opacity: Some(15), effect: Some(95) }));
-        let previewed = Palette::for_mode(&theme, mode()).with_preview(MaterialPreview::read());
-        assert!((previewed.interface_alpha() - 0.15).abs() < 0.001);
-        assert!((previewed.window_fill().a - 0.05).abs() < 0.01);
-
-        MaterialPreview::set(None);
-        let restored = Palette::for_mode(&theme, mode()).with_preview(MaterialPreview::read());
-        assert!((restored.interface_alpha() - 0.4).abs() < 0.001);
-        assert_eq!(theme.material_opacity, Some(40));
-        assert_eq!(theme.material_effect, Some(80));
+        let fallback = Palette::DARK.with_backdrop(backdrop, BackdropCapabilities::default(), None);
+        assert!(!fallback.has_window_backdrop());
+        assert_eq!(fallback.window_fill().a, 1.);
+        assert_eq!(fallback.workspace_fill().a, 1.);
     }
 }

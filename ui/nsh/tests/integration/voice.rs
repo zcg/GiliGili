@@ -41,6 +41,7 @@ fn start_host(
     replies: Arc<Mutex<VecDeque<VoiceReply>>>,
     prompts: Arc<Mutex<Vec<String>>>,
 ) -> Result<Headless, String> {
+    crate::common::install_native_bootstrap();
     let root = windowed_root::<ui_nsh::App>()
         .app_id("io.github.giligili.test")
         .links(ui_nsh::incoming_links())

@@ -6,8 +6,9 @@ use std::{
         Arc,
         atomic::{AtomicU8, Ordering},
     },
-    time::Instant,
 };
+
+use ui_core::time::FrameInstant as Instant;
 
 use super::{
     image_cache::ImageCache,

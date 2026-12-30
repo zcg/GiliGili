@@ -1,11 +1,12 @@
-use std::time::{Duration, Instant};
+use nsh_core::time::{Instant, now};
+use std::time::Duration;
 
 use super::*;
 use crate::{kit::focus::focus_chrome, layouts::detail::StageHeightMode};
 use actions::{Button, Panel};
 use widgets::{statistics_with_online, title_row};
 
-const STAGE_SCROLL_COLLAPSE_THRESHOLD: f32 = 48.;
+pub(super) const STAGE_SCROLL_COLLAPSE_THRESHOLD: f32 = 48.;
 const STAGE_SCROLL_EXPAND_TOP: f32 = 4.;
 const STAGE_SCROLL_COOLDOWN: Duration = Duration::from_millis(260);
 const STAGE_DRAG_RATIO: f32 = 0.32;
@@ -91,19 +92,19 @@ impl PhoneStage {
     pub(super) fn clear_pin(self) {
         self.cancel_resize();
         self.preference.set(StagePreference::Auto);
-        self.changed_at.replace(Some(Instant::now()));
+        self.changed_at.replace(Some(now()));
     }
 
-    pub(super) fn reset_for_tab(self) {
+    pub(super) fn reset_for_tab(self, about_scrolled: bool) {
         self.clear_pin();
-        self.about_scrolled.set(false);
+        self.about_scrolled.set(about_scrolled);
         self.about_dragging.replace(false);
     }
 
     fn pin(self, mode: StageHeightMode) {
         self.cancel_resize();
         self.preference.set(StagePreference::Pinned(mode));
-        self.changed_at.replace(Some(Instant::now()));
+        self.changed_at.replace(Some(now()));
     }
 
     fn settle(self, from: f32, to: f32) {
@@ -151,16 +152,16 @@ impl PhoneStage {
                 && event.content_size.height.0 > compact_panel_h + STAGE_SCROLL_COLLAPSE_THRESHOLD
             {
                 self.about_scrolled.set(true);
-                self.changed_at.replace(Some(Instant::now()));
+                self.changed_at.replace(Some(now()));
             }
         } else {
             let cooled = self
                 .changed_at
                 .get()
-                .is_none_or(|t| t.elapsed() >= STAGE_SCROLL_COOLDOWN);
+                .is_none_or(|t| now().saturating_duration_since(t) >= STAGE_SCROLL_COOLDOWN);
             if y <= STAGE_SCROLL_EXPAND_TOP && cooled {
                 self.about_scrolled.set(false);
-                self.changed_at.replace(Some(Instant::now()));
+                self.changed_at.replace(Some(now()));
             }
         }
     }
@@ -232,7 +233,7 @@ fn stats(
         values.and_then(|s| s.views).map(number),
         values.and_then(|s| s.danmaku).map(number),
         published
-            .map(mobile_client::rich::posted)
+            .map(nsh_client::rich::posted)
             .filter(|s| !s.is_empty()),
     ]
 }
@@ -301,6 +302,7 @@ impl Details {
                 stage.comments_start.replace(None);
             })
             .on_scroll(move |event: &ScrollEvent| {
+                self.scroll.replace(*event);
                 if let Some(start) = stage.comments_start.get()
                     && event.offset.y.0 > STAGE_SCROLL_EXPAND_TOP
                     && (event.offset.y.0 - start).abs() > STAGE_SCROLL_COLLAPSE_THRESHOLD
@@ -568,15 +570,18 @@ impl Details {
         }
     }
 
-    fn phone_actions(self) -> Vec<Button> {
+    pub(super) fn phone_actions(self) -> Vec<Button> {
         let data = self.data.get();
         if data.is_course() {
             return vec![Button::Share];
         }
+        let can_download = self.can_download();
         ACTIONS
             .into_iter()
-            .filter(|b| {
-                data.video.target().is_some() || matches!(b, Button::Download | Button::Share)
+            .filter(|b| match b {
+                Button::Download => can_download,
+                Button::Share => true,
+                _ => data.video.target().is_some(),
             })
             .collect()
     }
@@ -728,52 +733,55 @@ impl Details {
 
     pub(super) fn phone_overview(self, panel: Panel) -> impl IntoElement {
         let wide = self.split_available();
-        list(
-            move || self.related.with(Vec::len),
-            move |at| {
-                (if wide {
-                    self.related_card(move || at.index(), false, false, false)
-                } else {
-                    self.phone_related(panel, at)
-                })
-                .when(wide, |row| row.py(px(6.)))
-                .bind_test_id(move || format!("detail-related-{}", at.index()))
-            },
+        self.remember_about_list(
+            self.panel,
+            list(
+                move || self.related.with(Vec::len),
+                move |at| {
+                    (if wide {
+                        self.related_card(move || at.index(), false, false, false)
+                    } else {
+                        self.phone_related(panel, at)
+                    })
+                    .when(wide, |row| row.py(px(6.)))
+                    .bind_test_id(move || format!("detail-related-{}", at.index()))
+                },
+            )
+            .columns(self.related_columns(false) as u32)
+            .test_id("detail-overview-feed")
+            .when(wide, |list| list.scrollbar(false))
+            .scrollable(move || !self.modal_open())
+            .element_ref(&self.panel)
+            .flex_1()
+            .estimated_item_size(px(100.))
+            .on_scroll(move |event: &ScrollEvent| {
+                self.scroll.replace(*event);
+                if self.shell.family == UiFamily::Phone && !wide {
+                    let bounds = untracked(|| self.phone_stage_bounds());
+                    let usable_h = self.inline.get_untracked().h;
+                    self.phone_stage.on_about_scroll(event, bounds, usable_h);
+                }
+            })
+            .on_scroll_drag_start(move |_: &Point<Points>| {
+                self.shell.note_touch_input();
+                if self.shell.family == UiFamily::Phone && !wide {
+                    self.phone_stage.on_about_drag_start();
+                }
+            })
+            .header(
+                view()
+                    .w_full()
+                    .child(self.video_info(panel))
+                    .child(wide.then(|| self.overview_links()))
+                    .on_layout(move |bounds: &Bounds<Points>| {
+                        panel.header_height.replace(bounds.size.height.0);
+                    }),
+            )
+            .footer(when(
+                move || self.data.get().is_upload() && self.related.with(Vec::is_empty),
+                move || view().h(px(96.)).child(self.related_status()),
+            )),
         )
-        .columns(self.related_columns(false) as u32)
-        .test_id("detail-overview-feed")
-        .when(wide, |list| list.scrollbar(false))
-        .scrollable(move || !self.modal_open())
-        .element_ref(&self.panel)
-        .flex_1()
-        .estimated_item_size(px(100.))
-        .on_scroll(move |event: &ScrollEvent| {
-            self.scroll.replace(*event);
-            if self.shell.family == UiFamily::Phone && !wide {
-                let bounds = untracked(|| self.phone_stage_bounds());
-                let usable_h = self.inline.get_untracked().h;
-                self.phone_stage.on_about_scroll(event, bounds, usable_h);
-            }
-        })
-        .on_scroll_drag_start(move |_: &Point<Points>| {
-            self.shell.note_touch_input();
-            if self.shell.family == UiFamily::Phone && !wide {
-                self.phone_stage.on_about_drag_start();
-            }
-        })
-        .header(
-            view()
-                .w_full()
-                .child(self.video_info(panel))
-                .child(wide.then(|| self.overview_links()))
-                .on_layout(move |bounds: &Bounds<Points>| {
-                    panel.header_height.replace(bounds.size.height.0);
-                }),
-        )
-        .footer(when(
-            move || self.data.get().is_upload() && self.related.with(Vec::is_empty),
-            move || view().h(px(96.)).child(self.related_status()),
-        ))
     }
 
     pub(super) fn video_info(self, panel: Panel) -> View {
@@ -1559,7 +1567,7 @@ mod tests {
 
     use super::*;
     use app_core::{VideoDetail, VideoPart, links::Bvid, video::VideoStats};
-    use mobile_client::catalog::Detail;
+    use nsh_client::catalog::Detail;
     use nsh_core::platform::Os;
     use nsh_engine::EngineConfig;
     use nsh_testing::{DragOptions, Headless, windowed_root};
@@ -1659,6 +1667,35 @@ mod tests {
                 d.player
                     .set_active_for_test(media_core::playback::Mode::vod(value == "audio"));
             });
+            on_host_event("test.related", move |_| {
+                d.get_related.cancel();
+                d.related_state.set(RelatedState::Ready);
+                d.related.set(
+                    (0..12)
+                        .map(|i| Card {
+                            target: Target::Online(d.data.get().requested.clone()),
+                            title: format!("相关视频 {i}"),
+                            owner: "测试UP主".into(),
+                            published: None,
+                            owner_id: None,
+                            danmaku: None,
+                            cover: None,
+                            duration: None,
+                            views: None,
+                            document: None,
+                            post: None,
+                            viewed_at: None,
+                            history_key: None,
+                            progress: None,
+                            badge: None,
+                        })
+                        .collect(),
+                );
+            });
+            on_host_event("test.refill", move |value| {
+                let count = value.as_u64().unwrap_or(12);
+                d.discussion.test_fill_comments(count);
+            });
             let refreshed = signal(false);
             effect(move || {
                 if d.discussion.is_refreshing() {
@@ -1683,7 +1720,7 @@ mod tests {
         let private = crate::fixture_root();
 
         let root = windowed_root::<PortraitStageFixture>().capabilities_json(
-            r#"{"clipboard":true,"picker":true,"host":["giligili.environment","giligili.getEnvironment","giligili.key","giligili.keyUp","giligili.shortcut","giligili.codecs","giligili.fullscreen","giligili.rotate","giligili.canRotate","giligili.pipMode","giligili.multiWindow","giligili.secure","test.active"]}"#,
+            r#"{"clipboard":true,"picker":true,"host":["giligili.environment","giligili.getEnvironment","giligili.key","giligili.keyUp","giligili.shortcut","giligili.codecs","giligili.fullscreen","giligili.rotate","giligili.canRotate","giligili.pipMode","giligili.multiWindow","giligili.secure","test.active","test.related","test.refill"]}"#,
         );
         let mut cfg = EngineConfig::new(root);
         cfg.clock = nsh_engine::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
@@ -2171,6 +2208,101 @@ mod tests {
         assert!(height(&ui, "id:long") > long);
         ui.press("id:long")?;
         assert_eq!(height(&ui, "id:long"), long);
+        Ok(())
+    }
+
+    #[test]
+    fn phone_about_and_comments_remember_scroll_positions_across_tab_switches() -> Result<(), String>
+    {
+        let (_private, mut ui) = start_portrait_phone()?;
+        emit_video_size(&mut ui, 1920, 1080)?;
+        ui.send_host_event("test.related", json!(true))?;
+        ui.wait_for("id:detail-related-0")?;
+
+        let y_of = |ui: &Headless, id: &str| -> Result<f32, String> {
+            Ok(ui
+                .screen()
+                .layout(id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("missing layout for {id}"))?
+                .bounds
+                .origin
+                .y
+                .0)
+        };
+
+        let related_top = y_of(&ui, "id:detail-related-0")?;
+        ui.drag(
+            "id:detail-overview-feed",
+            Point {
+                x: px(0.),
+                y: px(-260.),
+            },
+            DragOptions::default(),
+        )?;
+        ui.wait_for("id:detail-related-2")?;
+        let related_scrolled = y_of(&ui, "id:detail-related-2")?;
+        assert!(
+            y_of(&ui, "id:detail-related-0").is_err()
+                || y_of(&ui, "id:detail-related-0")? < related_top - 100.,
+            "expected overview to scroll"
+        );
+
+        ui.press("id:detail-tab-1")?;
+        ui.wait_for("id:comment-0")?;
+        let comment0_top = y_of(&ui, "id:comment-0")?;
+
+        ui.drag(
+            "id:comment-1",
+            Point {
+                x: px(0.),
+                y: px(-340.),
+            },
+            DragOptions::default(),
+        )?;
+        ui.wait_for("id:comment-4")?;
+        let comment4_scrolled = y_of(&ui, "id:comment-4")?;
+        assert!(
+            y_of(&ui, "id:comment-0").is_err() || y_of(&ui, "id:comment-0")? < comment0_top - 150.,
+            "expected comments to scroll down"
+        );
+
+        ui.press("id:detail-tab-0")?;
+        ui.wait_for("id:detail-related-2")?;
+        let related_restored = y_of(&ui, "id:detail-related-2")?;
+        assert!(
+            (related_restored - related_scrolled).abs() < 2.,
+            "expected overview scroll restored: saved={related_scrolled}, restored={related_restored}"
+        );
+
+        ui.press("id:detail-tab-1")?;
+        ui.wait_for("id:comment-4")?;
+        let comment4_restored = y_of(&ui, "id:comment-4")?;
+        assert!(
+            (comment4_restored - comment4_scrolled).abs() < 2.,
+            "expected comment scroll restored: saved={comment4_scrolled}, restored={comment4_restored}"
+        );
+
+        ui.press("id:detail-tab-0")?;
+        ui.press("id:detail-tab-1")?;
+        ui.wait_for("id:comment-4")?;
+        let comment4_second = y_of(&ui, "id:comment-4")?;
+        assert!(
+            (comment4_second - comment4_scrolled).abs() < 2.,
+            "expected comment scroll preserved on repeated switch: saved={comment4_scrolled}, second={comment4_second}"
+        );
+
+        ui.press("id:comment-sort-new")?;
+        ui.send_host_event("test.refill", json!(12))?;
+        ui.wait_for("id:comment-0")?;
+        ui.press("id:detail-tab-0")?;
+        ui.press("id:detail-tab-1")?;
+        ui.wait_for("id:comment-0")?;
+        let comment0_after_sort = y_of(&ui, "id:comment-0")?;
+        assert!(
+            (comment0_after_sort - comment0_top).abs() < 2.,
+            "expected sort change to reset comment scroll: top={comment0_top}, after={comment0_after_sort}"
+        );
         Ok(())
     }
 

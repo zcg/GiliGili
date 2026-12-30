@@ -378,10 +378,7 @@ impl CloudRules {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        num::NonZeroU64,
-        time::{Duration, SystemTime},
-    };
+    use std::{num::NonZeroU64, time::Duration};
 
     fn entries(rules: Vec<BlockRule>) -> Vec<app_core::danmaku::AccountRule> {
         rules
@@ -401,7 +398,7 @@ mod tests {
                 BlockRule::User(UserHash::from_uid(uid)),
                 BlockRule::Regex("[".into()),
             ]),
-            synced_at: SystemTime::now(),
+            synced_at: media_core::time::system_now(),
             valid_for: Duration::from_hours(1),
         });
         assert!(cloud.local_rule(2).is_none());
@@ -446,7 +443,7 @@ mod tests {
                 BlockRule::Regex("/spoiler/i".into()),
                 BlockRule::User(hash),
             ]),
-            synced_at: SystemTime::now(),
+            synced_at: media_core::time::system_now(),
             valid_for: Duration::from_hours(24),
         });
         let local = Matcher::local(&[Rule::Keyword("本地".into())], None);
@@ -473,7 +470,7 @@ mod tests {
                 BlockRule::Regex("/^alpha[0-9]+/".into()),
                 BlockRule::Regex("[invalid".into()),
             ]),
-            synced_at: SystemTime::now(),
+            synced_at: media_core::time::system_now(),
             valid_for: Duration::from_hours(1),
         });
         let cloud_b = CloudRules::compile(BlockRules {
@@ -482,7 +479,7 @@ mod tests {
                 BlockRule::Keyword("CloudB".into()),
                 BlockRule::Regex("/beta/i".into()),
             ]),
-            synced_at: SystemTime::now(),
+            synced_at: media_core::time::system_now(),
             valid_for: Duration::from_hours(1),
         });
         let local = Matcher::local(
@@ -592,7 +589,7 @@ mod tests {
                     let cloud = CloudRules::compile(BlockRules {
                         owner: NonZeroU64::MIN,
                         rules: entries(vec![BlockRule::Regex(encoded)]),
-                        synced_at: SystemTime::now(),
+                        synced_at: media_core::time::system_now(),
                         valid_for: Duration::from_secs(3600),
                     });
                     prop_assert!(cloud.unsupported.is_empty());
@@ -626,7 +623,7 @@ mod tests {
                 let cloud = CloudRules::compile(BlockRules {
                     owner: NonZeroU64::MIN,
                     rules: entries(cloud_rules),
-                    synced_at: SystemTime::now(),
+                    synced_at: media_core::time::system_now(),
                     valid_for: Duration::from_secs(3600),
                 });
                 let dedup = Matcher::local(&local_rules, Some(&cloud));

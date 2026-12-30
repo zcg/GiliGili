@@ -2,7 +2,7 @@
 //! a second grid. The picker owns focus until the user accepts a target.
 use super::*;
 use crate::picker::{Choice, Picker, Prompt, filter_dialog};
-use mobile_client::playlist::lookup::{Index, groups};
+use nsh_client::playlist::lookup::{Index, groups};
 use std::ops::Range;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -409,7 +409,7 @@ impl Details {
                 },
                 |i| locator.choose(self, i),
             ),
-            Mode::Edit if key == "ok" && self.shell.fullscreen_input => locator.field.focus(),
+            Mode::Edit if key == "ok" && self.shell.caps.fullscreen_input => locator.field.focus(),
             Mode::Edit if key == "ok" => locator.submit(self.shell, &locator.query.get_untracked()),
             _ => {}
         }

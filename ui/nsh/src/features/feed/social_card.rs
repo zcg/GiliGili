@@ -4,7 +4,7 @@ use crate::kit::{
     focus::{focus_ring_only, shows_focus},
 };
 use crate::policy::Experience;
-use mobile_client::{
+use nsh_client::{
     article::Image as Picture,
     social::{PostMedia, PostPreview},
 };
@@ -70,15 +70,13 @@ impl Browser {
                 Action::Open(target) => self.open(target),
                 Action::Topic(topic) => {
                     self.open_grid(
-                        Browse::Social(
-                            mobile_client::social::Link::Topic(topic.id).query(topic.name),
-                        ),
+                        Browse::Social(nsh_client::social::Link::Topic(topic.id).query(topic.name)),
                         None,
                     );
                 }
                 Action::Search(term) => {
                     self.open_grid(
-                        Browse::Search(mobile_client::search::Query {
+                        Browse::Search(nsh_client::search::Query {
                             term,
                             ..Default::default()
                         }),
@@ -98,7 +96,7 @@ impl Browser {
                     });
                 }
                 Action::Repost => {
-                    if !self.shell.secure_storage {
+                    if !self.shell.caps.secure_storage {
                         self.notify("登录主账号后可转发动态");
                     } else {
                         card_post.with(|p| {
@@ -318,10 +316,10 @@ use ui_nsh_widgets::{dynamics as d, rich_text::Run};
 fn span_action(label: &str, raw: &str, search: Option<String>, web: bool) -> Option<Action> {
     if let Some(target) = app_core::links::LinkTarget::parse(raw).and_then(Target::from_link) {
         return Some(match target {
-            Target::Social(mobile_client::social::Link::Topic(id)) => {
+            Target::Social(nsh_client::social::Link::Topic(id)) => {
                 let name = label.trim().trim_matches('#');
                 if name.is_empty() {
-                    Action::Open(Target::Social(mobile_client::social::Link::Topic(id)))
+                    Action::Open(Target::Social(nsh_client::social::Link::Topic(id)))
                 } else {
                     Action::Topic(app_core::dynamics::Topic {
                         id,
@@ -455,7 +453,7 @@ fn model(
             _ => d::Kind::Other,
         };
         let article = post.pictures.is_empty()
-            && matches!(&m.target,Some(Target::Reading(s)) if matches!(s.kind,mobile_client::article::Kind::Article(_)));
+            && matches!(&m.target,Some(Target::Reading(s)) if matches!(s.kind,nsh_client::article::Kind::Article(_)));
         caption = match m.label.trim() {
             "" | "查看内容" if article => title,
             s => s,
@@ -603,7 +601,7 @@ fn inline_attachments(
 
 fn photo_url(picture: &Picture, single: bool) -> String {
     if !single {
-        return mobile_client::rich::thumbnail(&picture.url, 320)
+        return nsh_client::rich::thumbnail(&picture.url, 320)
             .unwrap_or_else(|| picture.url.clone());
     }
     if let Some((w, h)) = picture.size
@@ -618,7 +616,7 @@ fn photo_url(picture: &Picture, single: bool) -> String {
             ((max_side * u64::from(w) / u64::from(h)).max(1), max_side)
         };
         if let (Ok(tw), Ok(th)) = (u16::try_from(tw), u16::try_from(th))
-            && let Some(url) = mobile_client::rich::thumbnail_size(&picture.url, tw, th)
+            && let Some(url) = nsh_client::rich::thumbnail_size(&picture.url, tw, th)
         {
             return url;
         }

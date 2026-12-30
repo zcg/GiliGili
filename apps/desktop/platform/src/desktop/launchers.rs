@@ -37,9 +37,8 @@ fn cask_contains(room: &Path, bundle: &Path) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub fn open_from_terminal() -> io::Result<()> {
+pub fn open_from_terminal(target: Option<&app_core::cli::LaunchTarget>) -> io::Result<()> {
     use std::{os::unix::process::CommandExt, process::Command};
-    use super::links::{Activation, Target};
 
     if !env::current_exe()?.is_symlink() {
         return Ok(());
@@ -49,17 +48,16 @@ pub fn open_from_terminal() -> io::Result<()> {
     };
     let mut open = Command::new("/usr/bin/open");
     open.arg("-a").arg(bundle);
-    let mut args = env::args_os().skip(1).peekable();
-    let first = args.peek().cloned();
-    if let Some(activation) = Activation::from_args(args)? {
-        match activation.target {
-            Some(Target::LocalVideo(path)) => {
+    if let Some(target) = target {
+        match target {
+            app_core::cli::LaunchTarget::LocalVideo(path) => {
                 open.arg(path);
             }
-            Some(Target::Link(_)) => {
-                open.arg("-u").args(first);
+            _ => {
+                if let Some(url) = target.to_url_string() {
+                    open.arg("-u").arg(url);
+                }
             }
-            None => {}
         }
     }
     Err(open.exec())

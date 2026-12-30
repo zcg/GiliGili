@@ -1,6 +1,7 @@
 pub mod accounts;
 pub mod backup;
 pub mod cache;
+pub mod cli;
 pub mod error_log;
 pub mod history;
 pub mod offline;

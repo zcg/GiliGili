@@ -1,5 +1,4 @@
 use crate::common::*;
-use mobile_client::preferences::Preferences;
 use nsh_core::{
     Checked,
     platform::{Network, NetworkKind},
@@ -26,7 +25,11 @@ fn wifi_only_download_toggles_in_settings_and_downloads_and_reacts_to_network_ch
         s.accessibility_state("id:settings-wifi-only-download")
             .is_ok_and(|a| a.checked == Some(Checked::True))
     })?;
-    assert!(Preferences::load().map_err(|_| "load")?.wifi_only_download);
+    assert!(
+        mobile_client::load_preferences()
+            .map_err(|_| "load")?
+            .wifi_only_download
+    );
 
     ui.set_environment("cellular", |e| {
         e.network = Network::new(NetworkKind::Cellular).expensive(true);
@@ -40,7 +43,7 @@ fn wifi_only_download_toggles_in_settings_and_downloads_and_reacts_to_network_ch
     ui.press("text:仅 Wi-Fi 下载")?;
     ui.wait_for("text:已关闭仅 Wi-Fi 下载")?;
     assert!(
-        !Preferences::load()
+        !mobile_client::load_preferences()
             .map_err(|_| "load after toggle")?
             .wifi_only_download
     );

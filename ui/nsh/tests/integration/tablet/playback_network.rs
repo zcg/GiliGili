@@ -1,6 +1,5 @@
 use crate::common::*;
 use media_core::playback::Buffer;
-use mobile_client::preferences::Preferences;
 use nsh_core::Checked;
 use std::time::Duration;
 
@@ -46,7 +45,7 @@ fn tablet_keeps_playback_tuning_and_dynamic_buffer_reset() -> Result<(), String>
     ui.wait_for("text:已保存")?;
     ui.wait_for(reset)?;
     assert_eq!(
-        Preferences::load()
+        mobile_client::load_preferences()
             .map_err(|_| "load tablet custom")?
             .vod_buffer
             .mib,
@@ -57,7 +56,7 @@ fn tablet_keeps_playback_tuning_and_dynamic_buffer_reset() -> Result<(), String>
     ui.wait_until("tablet reset hidden", Duration::from_secs(4), |s| {
         s.id(reset).is_err()
     })?;
-    let saved = Preferences::load().map_err(|_| "load tablet reset")?;
+    let saved = mobile_client::load_preferences().map_err(|_| "load tablet reset")?;
     assert_eq!(saved.vod_buffer, Buffer::VOD);
     assert_eq!(saved.live_buffer, Buffer::LIVE);
     assert!(saved.volume_balance);

@@ -4,12 +4,12 @@ use crate::sidebar::Sidebar;
 use app_core::dynamics::AttachmentKind;
 use app_core::feed::preferences::FilterField;
 use media_core::playback::Buffer;
-use mobile_client::preferences::appearance::{
+use nsh_client::preferences::appearance::{
     AccentChoice, AppearanceMode, DarkTheme, FONT_SCALES, LightTheme,
 };
-use mobile_client::preferences::feed::TextField;
-use mobile_client::preferences::navigation::MineStart;
-use mobile_client::preferences::subtitles::CaptionStyle;
+use nsh_client::preferences::feed::TextField;
+use nsh_client::preferences::navigation::MineStart;
+use nsh_client::preferences::subtitles::CaptionStyle;
 use ui_model::comments::FoldLimit;
 use ui_model::navigation::{FeedTab, FilmTab, LiveTab, PgcMode, with_last_tab};
 
@@ -118,7 +118,7 @@ pub(super) enum Setting {
     AccentColor,
     FontSize,
     ManageAccounts,
-    Space(mobile_client::creator::Section),
+    Space(nsh_client::creator::Section),
     QuickFavorite,
     FavoriteFolder,
     Shortcuts,
@@ -167,11 +167,11 @@ impl Setting {
         match self {
             Self::Space(section) => (
                 match section {
-                    mobile_client::creator::Section::Profile => "settings-space-profile",
-                    mobile_client::creator::Section::Security => "settings-space-security",
-                    mobile_client::creator::Section::Privacy => "settings-space-privacy",
-                    mobile_client::creator::Section::Coins => "settings-space-coins",
-                    mobile_client::creator::Section::Experience => "settings-space-experience",
+                    nsh_client::creator::Section::Profile => "settings-space-profile",
+                    nsh_client::creator::Section::Security => "settings-space-security",
+                    nsh_client::creator::Section::Privacy => "settings-space-privacy",
+                    nsh_client::creator::Section::Coins => "settings-space-coins",
+                    nsh_client::creator::Section::Experience => "settings-space-experience",
                 },
                 section.label(),
             ),
@@ -679,7 +679,7 @@ impl Setting {
                     } else {
                         p.vod_buffer.mib
                     },
-                    mobile_client::preferences::BUFFER_MIB.map(|v| (v, format!("{v} MiB"))),
+                    nsh_client::preferences::BUFFER_MIB.map(|v| (v, format!("{v} MiB"))),
                     move |p, v| {
                         if live {
                             p.live_buffer.mib = v
@@ -697,7 +697,7 @@ impl Setting {
                     } else {
                         p.vod_buffer.seconds
                     },
-                    mobile_client::preferences::BUFFER_SECONDS.map(|v| (v, format!("{v} 秒"))),
+                    nsh_client::preferences::BUFFER_SECONDS.map(|v| (v, format!("{v} 秒"))),
                     move |p, v| {
                         if live {
                             p.live_buffer.seconds = v
@@ -966,13 +966,13 @@ impl Setting {
                 choices(
                     p.hardware_decode,
                     [Mode::Auto, Mode::AutoCopy, Mode::Off]
-                        .map(|v| (v, mobile_client::preferences::hardware_decode_label(v))),
+                        .map(|v| (v, nsh_client::preferences::hardware_decode_label(v))),
                     |p, v| p.hardware_decode = v,
                 )
             }
             Self::SuperResolution => choices(
                 p.super_resolution,
-                mobile_client::preferences::SuperResolutionMode::ALL.map(|v| (v, v.label())),
+                nsh_client::preferences::SuperResolutionMode::ALL.map(|v| (v, v.label())),
                 |p, v| p.super_resolution = v,
             ),
             Self::SubtitlePolicy => choices(p.subtitle_policy, SubtitlePolicy::ALL, |p, v| {

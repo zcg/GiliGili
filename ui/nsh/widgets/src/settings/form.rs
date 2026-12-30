@@ -7,6 +7,7 @@ const SEGMENT_FONT: f32 = 13.;
 const SEGMENT_PADDING: f32 = 7.;
 const SWATCH_GAP: f32 = 5.;
 pub const SEGMENT_HEIGHT: f32 = 32.;
+pub const SEGMENT_INSET: f32 = 3.;
 
 pub fn stepper(
     ctx: Memo<impl ControlContext>,
@@ -71,7 +72,41 @@ pub fn segments_width(labels: &[String], swatch: bool) -> f32 {
         0.
     };
     let width = (longest.ceil() + 2. * SEGMENT_PADDING + extra).max(tokens::MIN_TOUCH_TARGET);
-    width * labels.len() as f32 + 2.
+    let gaps = labels.len().saturating_sub(1) as f32 * SEGMENT_INSET;
+    width * labels.len() as f32 + gaps + 2. * SEGMENT_INSET + 2.
+}
+
+pub fn segment_trough<T>(
+    items: &[T],
+    columns: usize,
+    stretch_rows: bool,
+    cell: impl Fn(usize, &T) -> View,
+) -> View {
+    let columns = columns.max(1);
+    let mut group = view()
+        .flex_col()
+        .gap(px(SEGMENT_INSET))
+        .p(px(SEGMENT_INSET))
+        .rounded(px(tokens::radius::MD))
+        .bg(tokens::BG)
+        .border(tokens::hairline_width)
+        .border_color(tokens::BORDER);
+    for (row_index, row) in items.chunks(columns).enumerate() {
+        let base = row_index * columns;
+        group = group.child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(SEGMENT_INSET))
+                .when(stretch_rows, |v| v.w_full())
+                .children(
+                    row.iter()
+                        .enumerate()
+                        .map(|(col, item)| cell(base + col, item)),
+                ),
+        );
+    }
+    group
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -87,97 +122,83 @@ pub fn segments(
 ) -> View {
     let two_columns = stacked && swatch && labels.len() > 3;
     let vertical_swatch = stacked && swatch && !two_columns;
+    let columns = if two_columns {
+        labels.len().div_ceil(2)
+    } else {
+        labels.len()
+    };
     let height = if stacked && swatch {
         tokens::MIN_TOUCH_TARGET
     } else {
         SEGMENT_HEIGHT
     };
-    view()
-        .flex_row()
-        .items_center()
-        .when(two_columns, |v| v.flex_wrap())
-        .when(stacked, |v| v.w_full())
-        .when(!stacked, |v| v.w(px(segments_width(&labels, swatch))))
-        .rounded(px(tokens::radius::SM))
-        .border(tokens::hairline_width)
-        .border_color(tokens::BORDER)
-        .hit_slop(controls::touch_insets_for_height(height, Some(0.)))
-        .bg(tokens::BG)
-        .children(labels.into_iter().enumerate().map(move |(i, label)| {
-            let active = move || selected() == i;
-            view()
-                .relative()
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .when(two_columns, |v| v.w(relative(0.5)))
-                .when(!two_columns, |v| v.flex_1().min_w_0())
-                .when(vertical_swatch, |v| v.flex_col())
-                .px(px(if stacked { 2. } else { SEGMENT_PADDING }))
-                .min_h(px(height))
-                .gap(px(if vertical_swatch { 2. } else { SWATCH_GAP }))
-                .rounded(px(tokens::radius::SEGMENT))
-                .when(!two_columns, |v| {
-                    v.hit_slop(controls::touch_insets_for_height(height, Some(0.)))
-                })
-                .role(AccessibilityRole::Button)
-                .label(label.clone())
-                .accessibility_state(move || AccessibilityState {
-                    disabled: !enabled(),
-                    ..controls::selection(active())
-                })
-                .disabled(move || !enabled())
-                .opacity(move || if enabled() { 1. } else { 0.45_f32 })
-                .bg(move || tokens::segment_fill(active(), false))
-                .hover(move |v| v.bg(move || tokens::segment_fill(active(), true)))
-                .active(|v| v.opacity(0.76))
-                .when(i > 0 && (!two_columns || i % 2 == 1), |v| {
-                    v.child(
-                        view()
-                            .absolute()
-                            .left_0()
-                            .top(px((height - 16.) / 2.))
-                            .w(tokens::hairline_width)
-                            .h(px(16.))
-                            .pointer_events(PointerEvents::None)
-                            .bg(move || {
-                                if active() || selected() == i - 1 {
-                                    tokens::transparent()
-                                } else {
-                                    tokens::hairline_strong()
-                                }
-                            }),
-                    )
-                })
-                .children(swatch.then(|| sample(i)))
-                .child(dynamic(move || {
-                    let is_active = active();
-                    text(label.clone())
-                        .min_w_0()
-                        .flex_shrink(1.)
-                        .number_of_lines(1)
-                        .text_size(px(SEGMENT_FONT))
-                        .font_weight(if is_active {
-                            FontWeight::MEDIUM
+    let width = (!stacked).then(|| segments_width(&labels, swatch));
+    segment_trough(&labels, columns, true, |i, label| {
+        let active = move || selected() == i;
+        let label = label.clone();
+        view()
+            .relative()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .flex_1()
+            .min_w_0()
+            .when(vertical_swatch, |v| v.flex_col())
+            .px(px(if stacked { 2. } else { SEGMENT_PADDING }))
+            .min_h(px(height))
+            .gap(px(if vertical_swatch { 2. } else { SWATCH_GAP }))
+            .rounded(px(tokens::radius::SEGMENT))
+            .when(!two_columns, |v| {
+                v.hit_slop(controls::touch_insets_for_height(height, Some(0.)))
+            })
+            .role(AccessibilityRole::Button)
+            .label(label.clone())
+            .accessibility_state(move || AccessibilityState {
+                disabled: !enabled(),
+                ..controls::selection(active())
+            })
+            .disabled(move || !enabled())
+            .opacity(move || if enabled() { 1. } else { 0.45_f32 })
+            .bg(move || tokens::segment_fill(active(), false))
+            .hover(move |v| v.bg(move || tokens::segment_fill(active(), true)))
+            .active(|v| v.opacity(0.76))
+            .children(swatch.then(|| sample(i)))
+            .child(dynamic(move || {
+                let is_active = active();
+                text(label.clone())
+                    .min_w_0()
+                    .flex_shrink(1.)
+                    .number_of_lines(1)
+                    .text_size(px(SEGMENT_FONT))
+                    .font_weight(if is_active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(move || {
+                        (if is_active {
+                            tokens::INK
                         } else {
-                            FontWeight::NORMAL
+                            tokens::MUTED
                         })
-                        .text_color(move || {
-                            (if is_active {
-                                tokens::INK
-                            } else {
-                                tokens::MUTED
-                            })
-                            .rgba()
-                        })
-                }))
-                .test_id(&format!("{}-option-{i}", id))
-                .on_press(move || {
-                    if enabled() {
-                        choose(i, active());
-                    }
-                })
-        }))
+                        .rgba()
+                    })
+            }))
+            .test_id(&format!("{}-option-{i}", id))
+            .on_press(move || {
+                if enabled() {
+                    choose(i, active());
+                }
+            })
+    })
+    .when(stacked, |v| v.w_full())
+    .when_some(width, |v, w| v.w(px(w)))
+    .when(!two_columns, |v| {
+        v.hit_slop(controls::touch_insets_for_height(
+            height + 2. * SEGMENT_INSET,
+            Some(0.),
+        ))
+    })
 }
 
 pub struct OrderEntry {

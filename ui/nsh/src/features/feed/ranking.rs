@@ -6,7 +6,7 @@ use crate::kit::{
     tabs::{TabItem, TopTabItem, TopTabs},
 };
 use app_core::feed::RankCategory as Rank;
-use mobile_client::preferences::MAX_RANK_PINS;
+use nsh_client::preferences::MAX_RANK_PINS;
 
 pub(super) fn category(route: &Browse) -> Option<Rank> {
     match route {

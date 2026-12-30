@@ -30,7 +30,7 @@ use ui_model::design;
 use ui_nsh_widgets::{PosterCard, VideoCard};
 
 pub(crate) fn avatar(raw: Option<&str>, size: f32) -> impl IntoElement {
-    let source = raw.and_then(|s| mobile_client::rich::thumbnail(s, 96));
+    let source = raw.and_then(|s| nsh_client::rich::thumbnail(s, 96));
     ui_nsh_widgets::UserCard::avatar(source, size)
 }
 

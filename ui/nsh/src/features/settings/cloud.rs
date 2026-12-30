@@ -4,7 +4,7 @@ use crate::{
     picker::{Choice, Picker},
 };
 use app_core::danmaku::{BlockRule, RuleChange};
-use mobile_client::comments::{Rule, cloud::CloudRules};
+use nsh_client::comments::{Rule, cloud::CloudRules};
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]

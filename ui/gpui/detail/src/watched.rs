@@ -1,4 +1,6 @@
-use std::{path::Path, sync::Arc, time::Instant};
+use std::{path::Path, sync::Arc};
+
+use ui_core::time::Instant;
 
 use app_core::{
     accounts::Purpose,

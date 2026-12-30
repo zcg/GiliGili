@@ -4,11 +4,9 @@ mod contacts;
 mod inbox;
 mod notices;
 
-use std::{
-    cell::RefCell,
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use std::{cell::RefCell, collections::HashMap, time::Duration};
+
+use ui_core::time::Instant;
 
 use app_core::{
     RequestError,

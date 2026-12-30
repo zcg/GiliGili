@@ -15,10 +15,9 @@ pub mod shutdown;
 pub mod statistics;
 pub mod volume;
 
-use std::{
-    f32::consts::TAU,
-    time::{Duration, Instant},
-};
+use std::{f32::consts::TAU, time::Duration};
+
+use ui_core::time::FrameInstant as Instant;
 
 use gpui_kit::{
     App, Context, Div, ElementId, PathBuilder, Pixels, SharedString, Stateful, Task, Window,

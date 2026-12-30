@@ -6,8 +6,7 @@ pub(super) use composer::Controls;
 use super::replies::{Action, Panel};
 use super::*;
 use app_core::comments::Vote;
-use mobile_client::replies::Edit;
-use std::time::{SystemTime, UNIX_EPOCH};
+use nsh_client::replies::Edit;
 
 fn relative(posted: u64, now: u64) -> String {
     if posted == 0 {
@@ -51,7 +50,9 @@ impl Discussion {
         login: impl Fn() + Copy + 'static,
         wrap: impl FnOnce(List) -> View,
     ) -> View {
-        self.with_content(panel, focused, press, login, (0, |_| view()), wrap)
+        self.with_content(panel, focused, press, login, (0, |_| view()), move |list| {
+            wrap(self.remember_scroll(panel, list))
+        })
     }
 
     pub(in crate::features) fn with_content(
@@ -174,10 +175,7 @@ impl Discussion {
         } else {
             relative(
                 row.posted_at,
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
+                (nsh_core::time::unix_ms() / 1000.0).max(0.0) as u64,
             )
         };
         let posted = match row

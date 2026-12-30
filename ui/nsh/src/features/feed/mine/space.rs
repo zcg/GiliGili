@@ -9,7 +9,7 @@ use crate::{
     picker::{Choice, Picker},
 };
 use app_core::space::content::{ContentKind, SpaceTab};
-use mobile_client::creator::{self, Query, Section as AccountSection, Shelf};
+use nsh_client::creator::{self, Query, Section as AccountSection, Shelf};
 
 const RECORD_SHELVES: [Shelf; 2] = [
     Shelf::Account(AccountSection::Coins),
@@ -366,7 +366,7 @@ impl Space {
             banner: profile
                 .banner
                 .as_deref()
-                .and_then(|url| mobile_client::rich::width_thumbnail(url, 1280)),
+                .and_then(|url| nsh_client::rich::width_thumbnail(url, 1280)),
             medals: !tv && profile.medals_visible,
             loaded: true,
             ..Default::default()
@@ -397,7 +397,7 @@ impl Space {
             if let Some(avatar) = profile
                 .avatar
                 .as_deref()
-                .and_then(|url| mobile_client::rich::thumbnail(url, 160))
+                .and_then(|url| nsh_client::rich::thumbnail(url, 160))
             {
                 u.avatar = Some(avatar);
             }
@@ -423,7 +423,7 @@ impl Space {
             info.actions(
                 q.at.shelf,
                 playable,
-                b.shell.clipboard,
+                b.shell.caps.clipboard,
                 b.shell.ui_ctx.get().is_tablet(),
                 b.shell.tv,
             )
@@ -563,7 +563,7 @@ impl Space {
                 )
             })
             .collect();
-        if b.shell.clipboard {
+        if b.shell.caps.clipboard {
             rows.push(Choice::new("分享主页", "复制链接", false));
         }
         picker.set("空间", rows, None);
@@ -574,7 +574,7 @@ impl Space {
             close();
             if let Some(s) = sections.with(|v| v.get(index).copied()) {
                 self.visit(b, &Query::mine(uid, q.at.shelf), s, false);
-            } else if b.shell.clipboard {
+            } else if b.shell.caps.clipboard {
                 b.copy(app_core::links::LinkTarget::user_home(uid).into());
             }
         };
@@ -589,6 +589,16 @@ impl Space {
 
     pub(in crate::features::feed) fn header(self, b: Browser) -> View {
         let ctx = b.shell.ui_ctx;
+        let row_width = signal(0.0_f32);
+        let inner_width = computed(move || {
+            (crate::features::feed::creator::space_nav_inner_width(
+                ctx.get(),
+                b.geometry.get().bottom,
+                row_width.get(),
+            ) * 2.)
+                .round()
+                * 0.5
+        });
         let available = move || {
             let policy = ctx.get();
             policy.content_width()
@@ -605,7 +615,7 @@ impl Space {
             b.mine_state.user.with(|user| {
                 user.avatar
                     .as_deref()
-                    .and_then(|s| mobile_client::rich::thumbnail(s, 96))
+                    .and_then(|s| nsh_client::rich::thumbnail(s, 96))
             })
         });
         let hide_hero = computed(move || {
@@ -638,6 +648,13 @@ impl Space {
         view()
             .w_full()
             .flex_none()
+            .on_layout(move |bounds: &Bounds<Points>| {
+                if bounds.size.width.0 > 0.
+                    && (row_width.get_untracked() - bounds.size.width.0).abs() > 0.5
+                {
+                    row_width.set(bounds.size.width.0);
+                }
+            })
             .test_id("mine-space")
             .child(when(
                 move || !hide_hero.get(),
@@ -649,7 +666,7 @@ impl Space {
                         .child(profile_banner(ctx, narrow, banner, row, metrics))
                 },
             ))
-            .child(dynamic(move || self.nav_rows(b)))
+            .child(dynamic(move || self.nav_rows(b, inner_width)))
             .child(when(
                 move || {
                     !ctx.get().is_tv()
@@ -766,7 +783,7 @@ impl Space {
                 _ => {}
             }
         }
-        if !b.shell.clipboard {
+        if !b.shell.caps.clipboard {
             details = details.child(label(format!("UID {}", q.at.uid), 12., white));
         }
         view()
@@ -852,7 +869,7 @@ impl Space {
         metrics
     }
 
-    fn nav_rows(self, b: Browser) -> View {
+    fn nav_rows(self, b: Browser, inner_width: Memo<f32>) -> View {
         let Browse::Creator(q) = b.route.get() else {
             return view();
         };
@@ -861,10 +878,13 @@ impl Space {
         let actions = self.actions(b, &q);
         let primary_tabs = ScrollableTabs::new().leading(true);
         let mut primary_items = Vec::new();
+        let mut primary_labels = Vec::new();
         let mut primary_indices = Vec::new();
         let mut primary_selected = None;
         let mut filter_items = Vec::new();
+        let mut filter_labels = Vec::new();
         let mut trailing_controls = Vec::new();
+        let mut trailing_labels = Vec::new();
         for (index, action) in actions.into_iter().enumerate() {
             let focused = move || b.focused(Focus::Filter(index));
             let press = move || {
@@ -882,6 +902,7 @@ impl Space {
                         primary_selected = Some(primary_items.len());
                     }
                     primary_items.push(TabItem::new(name).with_test_id(id));
+                    primary_labels.push(name);
                     primary_indices.push(index);
                 }
                 Action::Filter(kind) => {
@@ -897,16 +918,38 @@ impl Space {
                         active: s == kind && !matches!(s, Shelf::List(_)),
                         focus_index: index,
                     });
+                    filter_labels.push(label);
                 }
-                Action::Queue => trailing_controls.push(playlist::button(b, index)),
-                Action::Submit => trailing_controls.push(
-                    controls::pill_button(ctx, Some(EDIT), "网页投稿", focused, || false, press)
+                Action::Queue => {
+                    trailing_controls.push(playlist::button(b, index));
+                    trailing_labels.push("连播");
+                }
+                Action::Submit => {
+                    trailing_controls.push(
+                        controls::pill_button(
+                            ctx,
+                            Some(EDIT),
+                            "网页投稿",
+                            focused,
+                            || false,
+                            press,
+                        )
                         .test_id("space-submit"),
-                ),
+                    );
+                    trailing_labels.push("网页投稿");
+                }
                 _ => {}
             }
         }
         let has_filters = !filter_items.is_empty();
+        let inline = has_filters
+            && crate::features::feed::creator::subfilter_fits_inline(
+                ctx.get(),
+                inner_width.get(),
+                &primary_labels,
+                &filter_labels,
+                &trailing_labels,
+            );
         let secondary_label = (!has_filters
             && (s.directory()
                 || matches!(s, Shelf::Account(section) if section != AccountSection::Profile)))
@@ -914,6 +957,37 @@ impl Space {
         let primary_items = stored(primary_items);
         let primary_indices = stored(primary_indices);
         let margin = move || ctx.get().grid_margin();
+        let right_margin =
+            move || crate::features::feed::creator::space_nav_right_margin(ctx.get());
+        let subfilters = has_filters.then(|| {
+            let filters = crate::features::feed::creator::subfilter_bar(
+                ctx,
+                filter_items,
+                inline,
+                move |index| b.focused(Focus::Filter(index)),
+                move |index| {
+                    b.shell.note_touch_input();
+                    self.activate(b, index);
+                },
+            );
+            view()
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .when(!inline, |v| v.min_w_0())
+                .gap(px(6.))
+                .when(!inline, |v| {
+                    v.pl(move || px(margin())).pr(move || px(right_margin()))
+                })
+                .test_id("own-space-subfilters")
+                .child(filters)
+                .children(std::mem::take(&mut trailing_controls))
+        });
+        let (inline_subfilters, subfilter_row) = if inline {
+            (subfilters, None)
+        } else {
+            (None, subfilters)
+        };
         let primary_trailing = (!has_filters && !trailing_controls.is_empty()).then(|| {
             view()
                 .flex_none()
@@ -929,7 +1003,7 @@ impl Space {
             .min_w_0()
             .gap(px(8.))
             .pl(move || px(margin()))
-            .pr(move || px(margin() + ctx.get().overscan_padding().right))
+            .pr(move || px(right_margin()))
             .border_b_1()
             .border_color(tokens::hairline)
             .test_id("own-space-primary-tabs")
@@ -953,29 +1027,8 @@ impl Space {
                 },
             ))
             .child(secondary_label)
+            .child(inline_subfilters)
             .child(primary_trailing);
-        let subfilter_row = has_filters.then(|| {
-            let filters = crate::features::feed::creator::subfilter_bar(
-                ctx,
-                filter_items,
-                move |index| b.focused(Focus::Filter(index)),
-                move |index| {
-                    b.shell.note_touch_input();
-                    self.activate(b, index);
-                },
-            );
-            view()
-                .flex_none()
-                .flex_row()
-                .items_center()
-                .min_w_0()
-                .gap(px(6.))
-                .pl(move || px(margin()))
-                .pr(move || px(margin() + ctx.get().overscan_padding().right))
-                .test_id("own-space-subfilters")
-                .child(filters)
-                .children(trailing_controls)
-        });
         view().w_full().child(primary_row).child(subfilter_row)
     }
 }

@@ -3,8 +3,8 @@
 use ui_nsh_widgets::player::timeline;
 
 use app_core::timeline::{Chapter, Heatmap, Storyboard, TimeRange};
-use mobile_client::timeline::{Timeline, decode_sheet};
-use mobile_client::watched::{self, Tracker as WatchedTracker};
+use nsh_client::timeline::{Timeline, decode_sheet};
+use nsh_client::watched::{self, Tracker as WatchedTracker};
 use nsh_core::{ResizeMode, element::ImageSrc};
 
 use super::*;
@@ -809,7 +809,7 @@ impl Player {
                 }
                 if let Ok((key, coverage)) = result {
                     let updated = watched.tracker.with(|tracker| {
-                        if tracker.bind(key, coverage, Instant::now()) {
+                        if tracker.bind(key, coverage, crate::media_now()) {
                             Some(Arc::<[TimeRange]>::from(tracker.ranges()))
                         } else {
                             None
@@ -862,7 +862,7 @@ impl Player {
         let Some(write) = self
             .watched
             .tracker
-            .with(|tracker| tracker.take_pending(force, Instant::now()))
+            .with(|tracker| tracker.take_pending(force, crate::media_now()))
         else {
             return;
         };

@@ -1,6 +1,7 @@
 use ui_core::services::DataWork;
+use ui_core::time::Instant;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use app_core::segments::{
     Category, ConnectionError, PgcKind, Policy, Preferences, server_url, valid_user_id,

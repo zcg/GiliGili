@@ -5,9 +5,11 @@ pub use ui_kit::ui::player::subtitles::caption;
 mod panel;
 
 use ui_core::network::{Priority, ReadExecutor};
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Write;
 use std::{
     fs::{self, File},
-    io::{Read, Write},
+    io::Read,
     num::NonZeroU64,
     path::{Path, PathBuf},
 };
@@ -852,12 +854,21 @@ fn local_track(
     Ok((label, file))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn save_export(path: &Path, data: &str) -> std::io::Result<()> {
     let directory = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
     file.write_all(data.as_bytes())?;
     file.persist(path).map_err(|error| error.error)?;
     Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn save_export(_path: &Path, _data: &str) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Web 端暂不支持直接写入本地字幕文件",
+    ))
 }
 
 #[cfg(test)]

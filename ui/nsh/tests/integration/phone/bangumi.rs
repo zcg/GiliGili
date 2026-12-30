@@ -11,19 +11,21 @@ fn phone_portrait_and_shortwide_browse_bangumi_and_film_follows_by_status() -> R
     })?;
     expect(&mut ui, "id:home-tab-5")?;
 
-    for (tab, entry_id, follow_label, index_label, sign_in_prompt) in [
+    for (tab, index_btn_id, follow_label, index_label, continue_label, sign_in_prompt) in [
         (
             "id:home-tab-5",
-            "id:anime-follows",
+            "id:anime-index-open",
             "我的追番",
             "番剧索引",
+            "继续追番",
             "登录后查看我的追番",
         ),
         (
             "id:home-tab-6",
-            "id:film-follows",
+            "id:film-index-open",
             "我的追剧",
             "影视索引",
+            "继续追剧",
             "登录后查看我的追剧",
         ),
     ] {
@@ -33,26 +35,38 @@ fn phone_portrait_and_shortwide_browse_bangumi_and_film_follows_by_status() -> R
         assert!(!ui.screen().accessibility_state(tab)?.selected);
 
         ui.press(tab)?;
-        ui.wait_for(entry_id)?;
+        ui.wait_for(index_btn_id)?;
+        ui.wait_for("id:pgc-featured")?;
         assert!(ui.screen().id("id:channel-bar").is_err());
         assert!(ui.screen().id("id:follow-status-bar").is_err());
         assert!(ui.screen().id("id:anime-schedule").is_err());
-        assert!(ui.shows(follow_label) && !ui.shows(index_label) && !ui.shows("时间表"));
+        assert!(
+            ui.shows("精选")
+                && !ui.shows(continue_label)
+                && !ui.shows(index_label)
+                && !ui.shows("时间表")
+        );
 
         ui.set_viewport(Size {
             width: px(390.),
             height: px(844.),
         })?;
-        ui.wait_for(entry_id)?;
-        let cell = ui.screen().layout(entry_id)?.ok_or(entry_id)?;
+        ui.wait_for(index_btn_id)?;
+        let cell = ui.screen().layout(index_btn_id)?.ok_or(index_btn_id)?;
         assert!(!cell.hidden && !cell.clipped);
         ui.set_viewport(Size {
             width: px(320.),
             height: px(740.),
         })?;
-        ui.wait_for(entry_id)?;
+        ui.wait_for(index_btn_id)?;
 
-        ui.press(entry_id)?;
+        ui.press(index_btn_id)?;
+        ui.wait_for(&format!("text:{index_label}"))?;
+        ui.wait_for("id:index-follows")?;
+        ui.wait_for("id:pgc-layout")?;
+        ui.wait_for("id:pgc-pins")?;
+
+        ui.press("id:index-follows")?;
         ui.wait_for("id:chart-title")?;
         ui.wait_for("id:follow-status-bar")?;
         assert!(ui.shows(follow_label));

@@ -1,6 +1,4 @@
-use std::time::Instant;
-
-use crate::Task;
+use crate::{MediaInstant as Instant, Task, media_now as now};
 use nsh_core::prelude::*;
 use ui_model::{
     motion::{
@@ -183,14 +181,10 @@ impl CoverReveal {
         let animate = !untracked(reduce_motion);
         let (generation, immediate, scrolled) = self.state.with(|state| {
             let scrolled = state.scheduler.is_scrolled();
-            let (generation, immediate) = state.scheduler.register_slot(
-                row,
-                col,
-                identity,
-                has_cover,
-                animate,
-                Instant::now(),
-            );
+            let (generation, immediate) =
+                state
+                    .scheduler
+                    .register_slot(row, col, identity, has_cover, animate, now());
             let row_targets = state.ensure_row(row);
             if row_targets.len() <= col {
                 row_targets.resize(col + 1, None);
@@ -219,7 +213,7 @@ impl CoverReveal {
         let animate = !untracked(reduce_motion);
         let (actions, wake) = self
             .state
-            .with(|state| state.scheduler.on_scroll(Instant::now(), animate));
+            .with(|state| state.scheduler.on_scroll(now(), animate));
         self.apply(actions, wake);
     }
 
@@ -227,7 +221,7 @@ impl CoverReveal {
         let animate = !untracked(reduce_motion);
         let (actions, wake) = self
             .state
-            .with(|state| state.scheduler.flush(Instant::now(), animate));
+            .with(|state| state.scheduler.flush(now(), animate));
         self.apply(actions, wake);
     }
 
@@ -236,7 +230,7 @@ impl CoverReveal {
         let (actions, wake) = self.state.with(|state| {
             state
                 .scheduler
-                .mark_loaded(row, col, generation, animate, Instant::now())
+                .mark_loaded(row, col, generation, animate, now())
         });
         self.apply(actions, wake);
     }
@@ -246,7 +240,7 @@ impl CoverReveal {
         let (actions, wake) = self.state.with(|state| {
             state
                 .scheduler
-                .mark_failed(row, col, generation, animate, Instant::now())
+                .mark_failed(row, col, generation, animate, now())
         });
         self.apply(actions, wake);
     }
@@ -331,17 +325,17 @@ impl CoverReveal {
             self.wake_at.replace(None);
             return;
         };
-        let now = Instant::now();
+        let current = now();
         if self
             .wake_at
             .get()
-            .is_some_and(|existing| existing > now && existing <= at)
+            .is_some_and(|existing| existing > current && existing <= at)
         {
             return;
         }
         self.wake_at.replace(Some(at));
         self.wake.start(async move {
-            timer(at.saturating_duration_since(Instant::now())).await;
+            timer(at.saturating_duration_since(now())).await;
             self.wake_at.replace(None);
             self.flush();
         });

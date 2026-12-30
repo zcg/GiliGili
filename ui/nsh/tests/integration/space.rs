@@ -131,10 +131,14 @@ fn phone_public_creator_space_supports_follow_actions_and_dm_across_orientations
                 .screen()
                 .layout("id:creator-primary-tabs")?
                 .ok_or("creator-primary-tabs")?;
+            let inline = subfilters.bounds.origin.y.0 >= primary.bounds.origin.y.0 - 1.
+                && subfilters.bounds.origin.y.0 + subfilters.bounds.size.height.0
+                    <= primary.bounds.origin.y.0 + primary.bounds.size.height.0 + 1.;
+            let wrapped = subfilters.bounds.origin.y.0
+                >= primary.bounds.origin.y.0 + primary.bounds.size.height.0 - 1.;
             assert!(
-                subfilters.bounds.origin.y.0
-                    >= primary.bounds.origin.y.0 + primary.bounds.size.height.0 - 1.,
-                "subfilters should sit below primary tabs at {w}x{h}"
+                inline || wrapped,
+                "subfilters should sit inline or below primary tabs at {w}x{h}"
             );
         }
     }

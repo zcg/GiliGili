@@ -1,9 +1,6 @@
 use crate::{
-    backup,
-    preferences::{
-        Preferences,
-        appearance::{Import, Source},
-    },
+    backup, load_preferences,
+    preferences::appearance::{Import, Source},
 };
 use futures_executor::block_on;
 use image::{ImageFormat, Rgba, RgbaImage};
@@ -50,7 +47,7 @@ fn private_files_survive_failed_replacement_and_are_excluded_from_backups() -> i
     let next = prefs.visuals.wallpaper().unwrap();
     assert_eq!(prefs.visuals.seed(), None);
     assert_eq!(prefs.appearance.source, Source::Preset);
-    assert_eq!(Preferences::load().unwrap().visuals, prefs.visuals);
+    assert_eq!(load_preferences().unwrap().visuals, prefs.visuals);
     block_on(client.update_preferences(prefs.clone(), backup::reset(&prefs))).unwrap();
     assert!(block_on(client.wallpaper(next)).is_err());
     assert!(client.preferences().visuals.wallpaper().is_none());

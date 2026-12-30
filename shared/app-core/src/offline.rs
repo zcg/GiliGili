@@ -3,7 +3,7 @@ use std::{
     io::{self, Read},
     num::NonZeroU64,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -11,7 +11,10 @@ use std::{
 };
 
 use http::HeaderValue;
-use media_core::source::{LocalMedia, TrackVolume};
+use media_core::{
+    source::{LocalMedia, TrackVolume},
+    time::Instant,
+};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -389,7 +392,10 @@ impl DownloadBandwidth {
             if remaining.is_zero() {
                 break;
             }
+            #[cfg(not(target_arch = "wasm32"))]
             std::thread::sleep(remaining.min(Duration::from_millis(50)));
+            #[cfg(target_arch = "wasm32")]
+            break;
         }
     }
 }

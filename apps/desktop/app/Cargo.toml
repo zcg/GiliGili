@@ -34,6 +34,7 @@ required-features = ["memory-soak"]
 adapter.workspace = true
 app-core.workspace = true
 app-ui.workspace = true
+dirs.workspace = true
 media-mpv-desktop.workspace = true
 memory-allocator.workspace = true
 storage.workspace = true

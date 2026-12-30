@@ -10,6 +10,7 @@ use std::time::Duration;
 
 #[test]
 fn phone_bottom_bar_customization_pinned_tabs_and_search_restore() -> Result<(), String> {
+    crate::common::install_native_bootstrap();
     let private = mobile_client::IsolatedProcessGuard::new().map_err(|e| e.to_string())?;
     let dir = private.path();
     let root = windowed_root::<ui_nsh::App>()

@@ -11,8 +11,10 @@ use std::{
     num::{NonZeroU32, NonZeroU64},
     rc::Rc,
     sync::{Arc, Weak},
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+use ui_core::time::Instant;
 
 use app_core::danmaku::{
     Advanced, Mode, Part,
@@ -295,7 +297,11 @@ impl Overlay {
                         return false;
                     }
 
-                    let frame_time = window.frame_time();
+                    let window_frame_time = window.frame_time();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let frame_time = window_frame_time;
+                    #[cfg(target_arch = "wasm32")]
+                    let frame_time = Instant::now();
                     let (position, moving, mask) = match timeline {
                         Timeline::Live(start) => {
                             (frame_time.saturating_duration_since(start).as_secs_f64(), true, None)
@@ -377,7 +383,7 @@ impl Overlay {
                     }
 
                     if animate {
-                        paints.record(frame_time);
+                        paints.record(window_frame_time);
                     }
                     *next_paint = match timeline {
                         Timeline::Video { .. } if !moving && has_animation => {

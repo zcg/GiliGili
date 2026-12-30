@@ -425,39 +425,81 @@ fn stacked_segments_fill_trough_with_equal_width_options() -> Result {
     );
     core.mount_root(&Root::of::<EqualSegmentsFixture>());
     let batch = core.commit().ok_or("missing segments")?;
-    let mut widths = Vec::new();
+    let mut frames = Vec::new();
     for i in 0..3 {
-        let target = format!("seg-option-{i}");
-        let id = batch
-            .items
-            .iter()
-            .find_map(|item| match item {
-                MountItem::ViewProps { id, props }
-                    if props.test_id.as_deref() == Some(target.as_str()) =>
-                {
-                    Some(*id)
-                }
-                _ => None,
-            })
-            .ok_or("missing segment option")?;
-        let width = batch
-            .items
-            .iter()
-            .find_map(|item| match item {
-                MountItem::Frame { id: fid, frame } if *fid == id => Some(frame.size.width.0),
-                _ => None,
-            })
-            .ok_or("missing segment frame")?;
-        widths.push(width);
+        let id = find_by_test_id(&batch, &format!("seg-option-{i}"))?;
+        frames.push(frame_of(&batch, id)?);
     }
+    let inset = crate::settings::SEGMENT_INSET;
+    let widths: Vec<f32> = frames.iter().map(|f| f.size.width.0).collect();
     assert!(
         widths.iter().all(|w| (*w - widths[0]).abs() <= 1.),
         "{widths:?}"
     );
     assert!(
-        (widths.iter().sum::<f32>() - 362.).abs() <= 1.,
+        (widths.iter().sum::<f32>() - (362. - 4. * inset)).abs() <= 1.,
         "{widths:?}"
     );
+    for pair in frames.windows(2) {
+        let gap = pair[1].origin.x.0 - (pair[0].origin.x.0 + pair[0].size.width.0);
+        assert!((gap - inset).abs() <= 1., "{frames:?}");
+    }
+    Ok(())
+}
+
+#[component]
+fn WrappedSegmentsFixture() -> impl IntoElement {
+    let selected = signal(0usize);
+    view().size_full().child(
+        crate::settings::segments(
+            "wrap",
+            vec!["浅色".into(), "深色".into(), "玄石".into(), "星海".into()],
+            move || selected.get(),
+            true,
+            true,
+            |_| view().size(px(12.)),
+            || true,
+            move |i, _| selected.set(i),
+        )
+        .test_id("wrap-trough"),
+    )
+}
+
+#[test]
+fn wrapped_segments_keep_concentric_trough_gaps() -> Result {
+    let mut core = Core::new(
+        ApproxTextEngine,
+        Size {
+            width: px(320.),
+            height: px(160.),
+        },
+    );
+    core.mount_root(&Root::of::<WrappedSegmentsFixture>());
+    let batch = core.commit().ok_or("missing wrapped segments")?;
+    let inset = crate::settings::SEGMENT_INSET;
+    let trough = find_by_test_id(&batch, "wrap-trough")?;
+    assert_eq!(
+        style_of(&batch, trough)?.border_radius,
+        px(crate::tokens::radius::MD)
+    );
+    let rows = children_of(&batch, trough);
+    assert_eq!(rows.len(), 2);
+    let row0 = frame_of(&batch, rows[0])?;
+    let row1 = frame_of(&batch, rows[1])?;
+    let row_gap = row1.origin.y.0 - (row0.origin.y.0 + row0.size.height.0);
+    assert!((row_gap - inset).abs() <= 1., "{row0:?} {row1:?}");
+    let frames: Vec<_> = (0..4)
+        .map(|i| {
+            let id = find_by_test_id(&batch, &format!("wrap-option-{i}"))?;
+            frame_of(&batch, id)
+        })
+        .collect::<Result<_>>()?;
+    assert!((frames[0].size.width.0 - frames[1].size.width.0).abs() <= 1.);
+    assert!((frames[0].size.width.0 - frames[2].size.width.0).abs() <= 1.);
+    let col_gap_0 = frames[1].origin.x.0 - (frames[0].origin.x.0 + frames[0].size.width.0);
+    let col_gap_1 = frames[3].origin.x.0 - (frames[2].origin.x.0 + frames[2].size.width.0);
+    assert!((col_gap_0 - inset).abs() <= 1., "{frames:?}");
+    assert!((col_gap_1 - inset).abs() <= 1., "{frames:?}");
     Ok(())
 }
 

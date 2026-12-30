@@ -2,7 +2,7 @@
 //! No cookies, transport responses, network hosts or article content needed.
 use super::*;
 use app_core::{article::ArticleSpan, dynamics::Person};
-use mobile_client::article::{Body, Image};
+use nsh_client::article::{Body, Image};
 use nsh_core::platform::Os;
 use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, windowed_root};
@@ -225,8 +225,8 @@ fn DynamicDetailFixture() -> impl IntoElement {
         let grid_link: GridLink = stored(Rc::new(move |place, path| {
             if matches!(
                 place,
-                catalog::Browse::Social(mobile_client::social::Query {
-                    stream: mobile_client::social::Stream::Topic { id, .. },
+                catalog::Browse::Social(nsh_client::social::Query {
+                    stream: nsh_client::social::Stream::Topic { id, .. },
                     ..
                 }) if id.get() == 55
             ) {
@@ -487,7 +487,7 @@ fn WideDynamicSplitFixture() -> impl IntoElement {
             published: Some("1小时前".into()),
             interactions: Default::default(),
             comments: Some(981),
-            topic: mobile_client::replies::Topic::phone_video(&app_core::VideoDetail {
+            topic: nsh_client::replies::Topic::phone_video(&app_core::VideoDetail {
                 bvid: app_core::links::Bvid::parse("BV1B7411m7LV").unwrap(),
                 aid: Some(NonZeroU64::MIN),
                 title: String::new(),
@@ -738,7 +738,7 @@ fn RepostDynamicPhoneFixture() -> impl IntoElement {
             comments_closed: false,
             comments_selected: false,
         };
-        let doc = mobile_client::article::document_for_post(
+        let doc = nsh_client::article::document_for_post(
             source,
             outer,
             app_core::accounts::Identity::Guest,

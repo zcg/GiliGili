@@ -44,97 +44,101 @@ impl Inbox {
             .pt(|| safe_area().top + px(6.))
             .items_center()
             .child(
-                glass::surface(true, move || self.dismiss())
-                    .flex_row()
-                    .items_center()
-                    .child(
-                        view()
-                            .h(px(tokens::MIN_TOUCH_TARGET))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .pl(px(8.))
-                            .test_id("incoming-capsule")
-                            .role(AccessibilityRole::Button)
-                            .label("展开哔哩哔哩链接")
-                            .on_press(move || self.compact.set(false))
-                            .on_long_press(move || self.compact.set(false))
-                            .child(logo())
-                            .child(
-                                text(move || {
-                                    self.pending.with(|p| match p {
-                                        Some(Prompt::Resolved(_, _)) => "解析完成",
-                                        Some(Prompt::Resolving) => "正在解析…",
-                                        Some(Prompt::Failed(_)) => "重试解析",
-                                        Some(Prompt::Unsupported) => "未识别链接",
-                                        _ => "B 站链接",
-                                    })
+                glass::surface(self.browser.shell.incoming_glass_fill(), true, move || {
+                    self.dismiss()
+                })
+                .flex_row()
+                .items_center()
+                .child(
+                    view()
+                        .h(px(tokens::MIN_TOUCH_TARGET))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .pl(px(8.))
+                        .test_id("incoming-capsule")
+                        .role(AccessibilityRole::Button)
+                        .label("展开哔哩哔哩链接")
+                        .on_press(move || self.compact.set(false))
+                        .on_long_press(move || self.compact.set(false))
+                        .child(logo())
+                        .child(
+                            text(move || {
+                                self.pending.with(|p| match p {
+                                    Some(Prompt::Resolved(_, _)) => "解析完成",
+                                    Some(Prompt::Resolving) => "正在解析…",
+                                    Some(Prompt::Failed(_)) => "重试解析",
+                                    Some(Prompt::Unsupported) => "未识别链接",
+                                    _ => "B 站链接",
                                 })
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xffffff))
-                                .text_size(px(14.)),
-                            )
-                            .child(icon(CHEVRON_DOWN, 15., || rgb(0xc2dcff))),
-                    )
-                    .child(self.close_button()),
+                            })
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xffffff))
+                            .text_size(px(14.)),
+                        )
+                        .child(icon(CHEVRON_DOWN, 15., || rgb(0xc2dcff))),
+                )
+                .child(self.close_button()),
             )
     }
 
     pub(super) fn surface(self) -> impl IntoElement {
-        let panel = glass::surface(false, move || self.compact.set(true))
-            .w_full()
-            .max_w(px(408.))
-            .test_id("incoming-card")
-            .px(px(glass::INSET))
-            .pt(px(8.))
-            .pb(px(glass::INSET))
-            .gap(px(8.))
-            .on_press(|| {})
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .mr(px(-8.))
-                    .child(
-                        view()
-                            .flex_row()
-                            .h(px(tokens::MIN_TOUCH_TARGET))
-                            .gap(px(6.))
-                            .items_center()
-                            .flex_1()
-                            .test_id("incoming-collapse")
-                            .role(AccessibilityRole::Button)
-                            .label("收起链接卡片")
-                            .on_press(move || self.compact.set(true))
-                            .child(logo())
-                            .child(
-                                text("GiliGili")
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xffffff)),
-                            )
-                            .child(view().flex_1())
-                            .child(icon(LINK, 15., || rgb(0xe0eaf6)))
-                            .child(
-                                text(move || {
-                                    self.pending.with(|p| match p {
-                                        Some(
-                                            Prompt::Confirm(Incoming::Short(link))
-                                            | Prompt::Failed(link),
-                                        ) => link.host().to_owned(),
-                                        _ => "哔哩哔哩".into(),
-                                    })
+        let panel = glass::surface(self.browser.shell.incoming_glass_fill(), false, move || {
+            self.compact.set(true)
+        })
+        .w_full()
+        .max_w(px(408.))
+        .test_id("incoming-card")
+        .px(px(glass::INSET))
+        .pt(px(8.))
+        .pb(px(glass::INSET))
+        .gap(px(8.))
+        .on_press(|| {})
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .mr(px(-8.))
+                .child(
+                    view()
+                        .flex_row()
+                        .h(px(tokens::MIN_TOUCH_TARGET))
+                        .gap(px(6.))
+                        .items_center()
+                        .flex_1()
+                        .test_id("incoming-collapse")
+                        .role(AccessibilityRole::Button)
+                        .label("收起链接卡片")
+                        .on_press(move || self.compact.set(true))
+                        .child(logo())
+                        .child(
+                            text("GiliGili")
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xffffff)),
+                        )
+                        .child(view().flex_1())
+                        .child(icon(LINK, 15., || rgb(0xe0eaf6)))
+                        .child(
+                            text(move || {
+                                self.pending.with(|p| match p {
+                                    Some(
+                                        Prompt::Confirm(Incoming::Short(link))
+                                        | Prompt::Failed(link),
+                                    ) => link.host().to_owned(),
+                                    _ => "哔哩哔哩".into(),
                                 })
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0xe0eaf6)),
-                            ),
-                    )
-                    .child(self.close_button()),
-            )
-            .child(dynamic(move || {
-                self.pending.get().map(|prompt| self.card(prompt))
-            }));
+                            })
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xe0eaf6)),
+                        ),
+                )
+                .child(self.close_button()),
+        )
+        .child(dynamic(move || {
+            self.pending.get().map(|prompt| self.card(prompt))
+        }));
         dialog()
             .animation(nsh_core::ModalAnimation::None)
             .auto_focus(false)
@@ -172,7 +176,8 @@ impl Inbox {
                 Some("解析链接"),
             ),
             Prompt::Confirm(Incoming::Content(target)) | Prompt::Resolved(target, None) => {
-                listen = matches!(target, Target::Online(_)) && self.browser.shell.online_audio;
+                listen =
+                    matches!(target, Target::Online(_)) && self.browser.shell.caps.online_audio;
                 let title = if matches!(target, Target::Online(_)) {
                     "打开分享的视频？"
                 } else {
@@ -185,7 +190,8 @@ impl Inbox {
                 )
             }
             Prompt::Resolved(target, Some(data)) => {
-                listen = matches!(target, Target::Online(_)) && self.browser.shell.online_audio;
+                listen =
+                    matches!(target, Target::Online(_)) && self.browser.shell.caps.online_audio;
                 poster = data.cover;
                 let mut subtitle = data.owner;
                 if let Some(duration) = data.duration {

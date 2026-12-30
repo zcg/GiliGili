@@ -1,7 +1,6 @@
-use std::{
-    ops::Range,
-    time::{Duration, Instant},
-};
+use std::{ops::Range, time::Duration};
+
+use ui_core::time::FrameInstant as Instant;
 
 use app_core::CoverSize;
 use gpui_kit::{App, Div, Pixels, Size, Task, Window};

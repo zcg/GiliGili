@@ -1663,7 +1663,7 @@ mod tests {
                     );
                 }
             });
-            on_host_event("giligili.key", move |e| {
+            crate::host::on_event(crate::host::KEY, move |e| {
                 if b.sheet.get_untracked().is_none() {
                     b.key(e.as_str().unwrap())
                 }
@@ -1958,7 +1958,7 @@ mod tests {
                 b.load.set(FeedLoad::Idle);
                 load_cards(&route);
             });
-            on_host_event("giligili.key", move |e| {
+            crate::host::on_event(crate::host::KEY, move |e| {
                 if b.sheet.get_untracked().is_none() {
                     b.key(e.as_str().unwrap())
                 }
@@ -2347,7 +2347,7 @@ mod tests {
                 load_cards();
             });
             b.focus.set(Focus::Filter(0));
-            on_host_event("giligili.key", move |e| {
+            crate::host::on_event(crate::host::KEY, move |e| {
                 let key = e.as_str().unwrap();
                 if key == "open-season" {
                     b.go(Browse::Library(

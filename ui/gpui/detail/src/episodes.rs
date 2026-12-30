@@ -12,8 +12,10 @@ use std::{
     sync::Arc,
     collections::HashSet,
     num::{NonZeroU32, NonZeroU64},
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+use ui_core::time::Instant;
 
 use gpui_kit::{
     Anchor, Context, Div, ElementId, FontWeight, Global, ScrollHandle, ScrollStrategy, Stateful, Task,

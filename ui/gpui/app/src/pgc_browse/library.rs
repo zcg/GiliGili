@@ -1,4 +1,5 @@
 use ui_core::network::{Priority, ReadExecutor};
+use ui_core::time::Instant;
 use std::{
     cell::OnceCell,
     collections::BTreeMap,
@@ -9,7 +10,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use app_core::{

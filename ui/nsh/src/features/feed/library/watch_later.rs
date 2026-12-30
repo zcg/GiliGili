@@ -1,7 +1,7 @@
 use super::*;
 use crate::kit::sheet::{confirmation_dialog, confirmation_key};
 use app_core::list::{WatchLaterCleanup, WatchLaterTransfer};
-use mobile_client::catalog::engagement;
+use nsh_client::catalog::engagement;
 use std::num::NonZeroU64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,7 +36,7 @@ impl WatchLaterBatch {
     }
 
     pub(in crate::features::feed) fn enter(self, b: Browser) {
-        if !b.shell.secure_storage || b.count.get_untracked() == 0 {
+        if !b.shell.caps.secure_storage || b.count.get_untracked() == 0 {
             return;
         }
         self.selected.set(HashSet::new());
@@ -234,7 +234,7 @@ impl WatchLaterBatch {
             menu.back();
             true
         });
-        on_host_event("giligili.key", move |e| {
+        crate::host::on_event(crate::host::KEY, move |e| {
             if let Some(key) = e.as_str() {
                 menu.picker
                     .key(key, move || menu.back(), move |i| menu.choose(i));
@@ -339,7 +339,7 @@ impl WatchLaterBatch {
             }
             true
         });
-        on_host_event("giligili.key", move |e| {
+        crate::host::on_event(crate::host::KEY, move |e| {
             let Some(key) = e.as_str() else { return };
             if mode.get_untracked().is_some() {
                 confirmation_key(key, confirm_action, respond);

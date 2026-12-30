@@ -23,13 +23,13 @@ fn guest_subjects() -> Result<(), &'static str> {
     // test rectangle covering the picture must hit the annotated subject.
     let mut batch = [0.; 34];
     batch[..9].copy_from_slice(&[2., data.key() as f64, 12_000., 19_000., 0., 0., 1., 0., 1.]);
-    assert!(native_overlay::plan(&mut batch));
+    assert!(danmaku_core::batch::plan(&mut batch));
     assert!(batch[2] >= 2.);
     eprintln!("visible_subject_intervals={}", batch[2] / 2.);
     let later = data.advance(45_000);
     assert!(later.covers(45_000));
     assert_ne!(later.key(), data.key());
     drop(data);
-    assert!(!native_overlay::plan(&mut batch));
+    assert!(!danmaku_core::batch::plan(&mut batch));
     Ok(())
 }

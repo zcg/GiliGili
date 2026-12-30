@@ -1,6 +1,6 @@
 use crate::common::*;
 use media_core::playback::HardwareDecode;
-use mobile_client::preferences::{Preferences, SuperResolutionMode};
+use mobile_client::preferences::SuperResolutionMode;
 use nsh_core::prelude::{Size, px};
 
 #[test]
@@ -41,7 +41,7 @@ fn phone_exposes_manual_decode_and_super_resolution_settings() -> Result<(), Str
     ui.wait_for("id:settings-player")?;
     ui.press("id:settings-super-resolution-option-2")?;
     wait_selected(&mut ui, "id:settings-super-resolution-option-2")?;
-    let saved = Preferences::load().map_err(|_| "load prefs")?;
+    let saved = mobile_client::load_preferences().map_err(|_| "load prefs")?;
     assert_eq!(saved.hardware_decode, HardwareDecode::Off);
     assert_eq!(saved.super_resolution, SuperResolutionMode::Quality);
 
@@ -52,7 +52,7 @@ fn phone_exposes_manual_decode_and_super_resolution_settings() -> Result<(), Str
     ui.press("id:settings-hardware-decode-option-1")?;
     wait_selected(&mut ui, "id:settings-hardware-decode-option-1")?;
     assert_eq!(
-        Preferences::load()
+        mobile_client::load_preferences()
             .map_err(|_| "load updated decode")?
             .hardware_decode,
         HardwareDecode::AutoCopy
@@ -65,7 +65,7 @@ fn phone_exposes_manual_decode_and_super_resolution_settings() -> Result<(), Str
     ui.press("id:settings-super-resolution-option-1")?;
     wait_selected(&mut ui, "id:settings-super-resolution-option-1")?;
     assert_eq!(
-        Preferences::load()
+        mobile_client::load_preferences()
             .map_err(|_| "load updated sr")?
             .super_resolution,
         SuperResolutionMode::Performance

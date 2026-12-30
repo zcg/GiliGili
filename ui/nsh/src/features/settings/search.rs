@@ -19,7 +19,7 @@ fn hit_title(hit: Hit, ctx: crate::policy::UiContext) -> &'static str {
     if ctx.is_tablet() {
         match hit.setting {
             Setting::Remember if hit.page == Category::Accounts => return "启动时开启无痕模式",
-            Setting::Space(mobile_client::creator::Section::Privacy) => return "个人空间隐私",
+            Setting::Space(nsh_client::creator::Section::Privacy) => return "个人空间隐私",
             _ => {}
         }
     }
@@ -84,8 +84,8 @@ impl Hit {
             }
             Setting::ManageAccounts => "登录 家庭成员 切换 游客",
             Setting::More(Detail::Video) => "视频过滤规则 屏蔽 用户名 UP主 作者 正则",
-            Setting::Filter(mobile_client::preferences::feed::TextField::Owners)
-            | Setting::Filter(mobile_client::preferences::feed::TextField::Rule(
+            Setting::Filter(nsh_client::preferences::feed::TextField::Owners)
+            | Setting::Filter(nsh_client::preferences::feed::TextField::Rule(
                 app_core::feed::preferences::FilterField::OwnerPattern,
             )) => "用户名 作者 UP主 UP 主 正则 关键词 屏蔽 过滤",
             Setting::More(Detail::Engine) => "播放缓冲 网络缓冲 播放引擎 解码设置",
@@ -194,7 +194,7 @@ impl Editor {
         while i < pages.len() {
             let page = pages[i];
             i += 1;
-            if page == Category::Accounts && !self.shell.secure_storage {
+            if page == Category::Accounts && !self.shell.caps.secure_storage {
                 continue;
             }
             for &(group, settings) in page.groups(ctx.experience) {
@@ -210,8 +210,8 @@ impl Editor {
                         && matches!(
                             setting,
                             Setting::Space(
-                                mobile_client::creator::Section::Profile
-                                    | mobile_client::creator::Section::Security
+                                nsh_client::creator::Section::Profile
+                                    | nsh_client::creator::Section::Security
                             )
                         )
                     {
@@ -318,7 +318,7 @@ impl Editor {
         let count = search.results.with_untracked(Vec::len);
         let next = match key {
             "back" => return self.close_search(),
-            "ok" if current.is_none() && self.shell.fullscreen_input => {
+            "ok" if current.is_none() && self.shell.caps.fullscreen_input => {
                 return search.field.focus();
             }
             "ok" => return self.locate(current.unwrap_or(0)),
@@ -351,7 +351,7 @@ impl Editor {
         })
         .test_id("settings-query")
         .element_ref(&search.field)
-        .auto_focus(!self.shell.fullscreen_input)
+        .auto_focus(!self.shell.caps.fullscreen_input)
         .value(move || search.query.get())
         .on_focus(move || search.selected.set(None))
         .on_change(move |s: &str| self.find(s))

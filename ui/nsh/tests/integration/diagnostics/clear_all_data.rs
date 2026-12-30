@@ -1,5 +1,5 @@
 use crate::common::*;
-use mobile_client::{maintenance, preferences::Preferences};
+use mobile_client::maintenance;
 use nsh_core::{platform::Os, prelude::*};
 use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, windowed_root};
@@ -28,6 +28,7 @@ fn clear_all_data_requires_confirmation_invokes_host_hook_and_schedules_reset() 
 
     let clear_calls = Arc::new(AtomicUsize::new(0));
     let clear_calls_hook = clear_calls.clone();
+    crate::common::install_native_bootstrap();
 
     let root = windowed_root::<ui_nsh::App>()
         .app_id("io.github.giligili.test")
@@ -84,7 +85,7 @@ fn clear_all_data_requires_confirmation_invokes_host_hook_and_schedules_reset() 
     ui.wait_for("id:rail-settings")?;
     assert!(!giligili_files.join("giligili-reset-pending").exists());
     assert!(
-        !Preferences::load()
+        !mobile_client::load_preferences()
             .map_err(|_| "load after cold reset")?
             .muted
     );
@@ -102,7 +103,11 @@ fn clear_all_data_requires_confirmation_invokes_host_hook_and_schedules_reset() 
     ui.wait_for("id:settings-muted")?;
     ui.press("id:settings-muted")?;
     ui.wait_for("text:已保存")?;
-    assert!(Preferences::load().map_err(|_| "load saved")?.muted);
+    assert!(
+        mobile_client::load_preferences()
+            .map_err(|_| "load saved")?
+            .muted
+    );
 
     ui.wait_for("id:settings-cat-4")?;
     ui.press("id:settings-cat-4")?;
@@ -113,7 +118,7 @@ fn clear_all_data_requires_confirmation_invokes_host_hook_and_schedules_reset() 
     ui.wait_for("id:settings-confirm-clear-all-data")?;
     key(&mut ui, "ok")?;
     assert_eq!(clear_calls.load(Ordering::SeqCst), 0);
-    assert!(Preferences::load().map_err(|_| "load")?.muted);
+    assert!(mobile_client::load_preferences().map_err(|_| "load")?.muted);
     assert!(
         !dir.path()
             .join("files/giligili/giligili-reset-pending")

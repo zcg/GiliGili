@@ -155,7 +155,7 @@ fn Conversation() -> impl IntoElement {
             });
         });
         discussion.thread.set(Some(panel));
-        on_host_event("giligili.key", move |value| {
+        crate::host::on_event(crate::host::KEY, move |value| {
             if let Some(key) = value.as_str()
                 && !discussion.links.key(key)
             {
@@ -493,6 +493,20 @@ fn reply_overlay_pull_to_refresh_tracks_state_and_tv_disables_it() -> Result<(),
     {
         let (_dir, mut ui) = start_ui(false, 390.)?;
         assert!(ui.screen().id("id:pull-refresh-indicator").is_ok());
+        let nodes = ui.screen().layout_nodes();
+        let indicator = nodes
+            .iter()
+            .find(|node| node.test_id.as_deref() == Some("pull-refresh-indicator"))
+            .ok_or("pull-refresh-indicator")?;
+        let parent = nodes
+            .iter()
+            .find(|node| node.id == indicator.parent)
+            .ok_or("pull-refresh-indicator parent")?;
+        assert!(
+            parent.bounds.size.width > px(0.) && parent.bounds.size.height > px(0.),
+            "expected pull-refresh-indicator parent to have non-zero size, got {:?}",
+            parent.bounds.size
+        );
         assert!(ui.shows("reply_refreshing:false:closed:false"));
         assert!(ui.shows("第一条"));
 
@@ -533,5 +547,53 @@ fn reply_overlay_pull_to_refresh_tracks_state_and_tv_disables_it() -> Result<(),
 
     let (_dir, tv) = start_ui(true, 1280.)?;
     assert!(tv.screen().id("id:pull-refresh-indicator").is_err());
+    Ok(())
+}
+
+#[test]
+fn phone_hides_reply_collapse_row_while_keeping_footer_statuses_and_large_screens()
+-> Result<(), String> {
+    {
+        let (_dir, mut phone) = start_ui(false, 390.)?;
+        assert!(phone.screen().id("id:reply-footer").is_err());
+        assert!(phone.screen().id("id:reply-collapse").is_err());
+        assert!(!phone.shows("收起回复"));
+
+        phone.press("id:reply-context-5")?;
+        assert!(phone.shows("对话上下文"));
+        assert!(phone.screen().id("id:reply-footer").is_err());
+        assert!(phone.screen().id("id:reply-collapse").is_err());
+        phone.press("id:reply-context-back")?;
+        assert!(phone.shows("其他讨论"));
+        assert!(phone.screen().id("id:reply-footer").is_err());
+        assert!(phone.screen().id("id:reply-collapse").is_err());
+
+        phone.send_host_event("giligili.testFailure", json!(true))?;
+        assert!(phone.screen().id("id:reply-footer").is_ok());
+        assert!(phone.shows("重试"));
+        assert!(phone.screen().id("id:reply-collapse").is_err());
+
+        phone.send_host_event("giligili.testDepth", json!({"depth": 1, "empty": true}))?;
+        assert!(phone.screen().id("id:reply-footer").is_ok());
+        assert!(phone.shows("暂无回复"));
+        assert!(phone.screen().id("id:reply-collapse").is_err());
+
+        phone.press("id:comment-thread-close")?;
+        assert!(phone.screen().id("id:comment-replies").is_err());
+        assert!(phone.screen().id("id:reply-input").is_err());
+        assert!(phone.shows("reply_refreshing:false:closed:true"));
+    }
+
+    {
+        let (_dir, tablet) = start_ui(false, 820.)?;
+        assert!(tablet.screen().id("id:reply-footer").is_ok());
+        assert!(tablet.screen().id("id:reply-collapse").is_ok());
+        assert!(tablet.shows("收起回复"));
+    }
+
+    let (_dir, tv) = start_ui(true, 1280.)?;
+    assert!(tv.screen().id("id:reply-footer").is_ok());
+    assert!(tv.screen().id("id:reply-collapse").is_ok());
+    assert!(tv.shows("收起回复"));
     Ok(())
 }

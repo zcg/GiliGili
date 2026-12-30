@@ -15,6 +15,7 @@ use std::{
 
 #[test]
 fn missing_then_invalid_launch_is_visible_and_does_not_open_a_store() -> Result<(), &'static str> {
+    crate::common::install_native_bootstrap();
     let private = mobile_client::IsolatedProcessGuard::new().map_err(|_| "temporary root")?;
     let root = windowed_root::<ui_nsh::App>()
         .app_id("io.github.giligili.environment.test")
@@ -48,6 +49,7 @@ fn missing_then_invalid_launch_is_visible_and_does_not_open_a_store() -> Result<
 
 #[test]
 fn retry_button_pulls_environment_after_timeout() -> Result<(), &'static str> {
+    crate::common::install_native_bootstrap();
     let private = mobile_client::IsolatedProcessGuard::new().map_err(|_| "temporary root")?;
     let dir = private.path();
     let root = windowed_root::<ui_nsh::App>()

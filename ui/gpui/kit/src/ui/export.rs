@@ -1,6 +1,8 @@
+#[cfg(not(target_arch = "wasm32"))]
+use std::io;
 use std::{
     fs::{self, File},
-    io::{self, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -11,6 +13,7 @@ use gpui_kit::{
     component::{WindowExt, notification::Notification},
 };
 use image::{ExtendedColorType, ImageEncoder, Pixel, Rgba, RgbaImage, codecs::png::PngEncoder};
+#[cfg(not(target_arch = "wasm32"))]
 use tempfile::NamedTempFile;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,15 +26,23 @@ pub enum ExportKind {
 }
 
 pub fn default_directory(kind: ExportKind) -> Result<PathBuf, String> {
-    let base = match kind {
-        ExportKind::Subtitle => dirs::download_dir()
-            .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
-            .ok_or("找不到下载目录。")?,
-        _ => dirs::picture_dir()
-            .or_else(|| dirs::home_dir().map(|home| home.join("Pictures")))
-            .ok_or("找不到图片目录。")?,
-    };
-    Ok(base.join("GiliGili"))
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = kind;
+        Err("Web 端不支持访问本地目录。".into())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let base = match kind {
+            ExportKind::Subtitle => dirs::download_dir()
+                .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
+                .ok_or("找不到下载目录。")?,
+            _ => dirs::picture_dir()
+                .or_else(|| dirs::home_dir().map(|home| home.join("Pictures")))
+                .ok_or("找不到图片目录。")?,
+        };
+        Ok(base.join("GiliGili"))
+    }
 }
 
 pub fn screenshot_directory(custom: Option<&Path>) -> Result<PathBuf, String> {
@@ -50,7 +61,14 @@ pub fn prepare_directory(path: &Path) -> Result<PathBuf, String> {
 }
 
 pub fn display_path(path: &Path) -> String {
-    abbreviate_home(path, dirs::home_dir().as_deref())
+    #[cfg(target_arch = "wasm32")]
+    {
+        abbreviate_home(path, None)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        abbreviate_home(path, dirs::home_dir().as_deref())
+    }
 }
 
 fn abbreviate_home(path: &Path, home: Option<&Path>) -> String {
@@ -82,6 +100,7 @@ pub fn notify_saved(label: &'static str, path: &Path, window: &mut Window, cx: &
     window.push_notification(notice.autohide(true), cx);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn monthly_directory(kind: ExportKind) -> Result<PathBuf, String> {
     let directory =
         default_directory(kind)?.join(ui_core::export::format_month_folder(ui_core::export::now()));
@@ -90,15 +109,23 @@ fn monthly_directory(kind: ExportKind) -> Result<PathBuf, String> {
 }
 
 fn prompt_directory(kind: ExportKind) -> PathBuf {
-    if let Ok(directory) = monthly_directory(kind) {
-        return directory;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = kind;
+        PathBuf::new()
     }
-    match kind {
-        ExportKind::Subtitle => dirs::download_dir(),
-        _ => dirs::picture_dir(),
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Ok(directory) = monthly_directory(kind) {
+            return directory;
+        }
+        match kind {
+            ExportKind::Subtitle => dirs::download_dir(),
+            _ => dirs::picture_dir(),
+        }
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(std::env::temp_dir)
     }
-    .or_else(dirs::home_dir)
-    .unwrap_or_else(std::env::temp_dir)
 }
 
 pub async fn prompt_path(
@@ -126,40 +153,59 @@ pub async fn save_file(
     cx: &mut AsyncWindowContext,
     write: impl FnOnce(&mut File) -> Result<(), String> + Send + 'static,
 ) -> Result<Option<PathBuf>, String> {
-    if !prompt {
-        return cx
-            .background_executor()
-            .spawn(async move { save_unique(&monthly_directory(kind)?, &name, write).map(Some) })
-            .await;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (kind, name, prompt, cx, write);
+        Err("Web 端暂不支持写入本地文件。".into())
     }
-    let Some(mut path) = prompt_path(kind, &name, cx).await? else {
-        return Ok(None);
-    };
-    let append_png = kind == ExportKind::Png && path.extension().is_none();
-    if kind == ExportKind::Png {
-        if append_png {
-            path.set_extension("png");
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if !prompt {
+            return cx
+                .background_executor()
+                .spawn(async move { save_unique(&monthly_directory(kind)?, &name, write).map(Some) })
+                .await;
         }
-        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")) {
-            return Err("文件名需以 .png 结尾。".into());
-        }
-    }
-    cx.background_executor()
-        .spawn(async move {
-            let directory = path.parent().ok_or("保存目录无效")?;
-            let mut temp = NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
-            write(temp.as_file_mut())?;
+        let Some(mut path) = prompt_path(kind, &name, cx).await? else {
+            return Ok(None);
+        };
+        let append_png = kind == ExportKind::Png && path.extension().is_none();
+        if kind == ExportKind::Png {
             if append_png {
-                temp.persist_noclobber(&path)
-            } else {
-                temp.persist(&path)
+                path.set_extension("png");
             }
-            .map_err(|error| error.to_string())?;
-            Ok(Some(path))
-        })
-        .await
+            if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")) {
+                return Err("文件名需以 .png 结尾。".into());
+            }
+        }
+        cx.background_executor()
+            .spawn(async move {
+                let directory = path.parent().ok_or("保存目录无效")?;
+                let mut temp = NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
+                write(temp.as_file_mut())?;
+                if append_png {
+                    temp.persist_noclobber(&path)
+                } else {
+                    temp.persist(&path)
+                }
+                .map_err(|error| error.to_string())?;
+                Ok(Some(path))
+            })
+            .await
+    }
 }
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn save_unique(
+    directory: &Path,
+    name: &str,
+    write: impl FnOnce(&mut File) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    let _ = (directory, name, write);
+    Err("Web 端暂不支持写入本地文件。".into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn save_unique(
     directory: &Path,
     name: &str,
@@ -185,6 +231,7 @@ pub(crate) fn save_unique(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn numbered_name(directory: &Path, name: &str, suffix: usize) -> PathBuf {
     let Some((stem, extension)) = name.rsplit_once('.') else {
         return directory.join(format!("{name}-{suffix}"));

@@ -1,6 +1,6 @@
 mod sections;
 mod weekly;
-use mobile_client::live::Browse as LiveSection;
+use nsh_client::live::Browse as LiveSection;
 pub(super) use sections::Sections;
 use std::sync::Arc;
 use ui_model::navigation::{FilmTab, LiveTab, PgcMode};
@@ -10,7 +10,7 @@ use app_core::{
     pgc::FollowStatus,
     pgc_browse::{FilmCategory, IndexCategory, IndexFilters},
 };
-use mobile_client::{
+use nsh_client::{
     catalog::channels::{self as directory, Year},
     series,
 };
@@ -86,7 +86,7 @@ fn channel_route(tab: Home, index: usize) -> Browse {
 
 pub(super) fn start(
     tab: Home,
-    nav: &mobile_client::preferences::navigation::Navigation,
+    nav: &nsh_client::preferences::navigation::Navigation,
 ) -> Option<Browse> {
     let index = match tab {
         Home::Anime => PgcMode::ANIME_TABS
@@ -116,20 +116,20 @@ pub(super) fn open_index(b: Browser, tab: Tab) {
 
 pub(super) fn swipe_following(
     b: Browser,
-    query: mobile_client::catalog::channels::FollowQuery,
+    query: nsh_client::catalog::channels::FollowQuery,
     swipe: Swipe,
 ) {
     if let Some(index) = swipe.index(&sections::FOLLOW_STATUSES, query.status) {
         let status = sections::FOLLOW_STATUSES[index];
         b.go(Browse::Channel(Channel::Following(
-            mobile_client::catalog::channels::FollowQuery { status, ..query },
+            nsh_client::catalog::channels::FollowQuery { status, ..query },
         )));
     }
 }
 
 pub(super) fn follow_slide(
-    old: &mobile_client::catalog::channels::FollowQuery,
-    new: &mobile_client::catalog::channels::FollowQuery,
+    old: &nsh_client::catalog::channels::FollowQuery,
+    new: &nsh_client::catalog::channels::FollowQuery,
 ) -> Option<f32> {
     if old.kind != new.kind || old.status == new.status {
         return None;

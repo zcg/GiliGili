@@ -18,7 +18,8 @@ use crate::{
     navigation::{Destination, FeedTab, FilmTab, HomeTab, LiveTab, MineTab, PgcMode},
     shortcuts::ShortcutBindings,
 };
-use platform::desktop::{SidebarPrefs, WindowMaterial, WindowPrefs};
+use platform::desktop::{SidebarPrefs, WindowPrefs};
+pub use platform::desktop::{BackdropCapabilities, BackdropStyle, WindowBackdrop};
 pub use ui_model::grid::{CardDensity, DynamicsGrid, GridKind};
 pub use ui_model::navigation::{NavigationLayout, Placement};
 
@@ -316,12 +317,6 @@ pub struct ThemeSettings {
     previous_light_theme: Option<LightTheme>,
     #[serde(skip_serializing_if = "Option::is_none")]
     previous_dark_theme: Option<DarkTheme>,
-    #[serde(skip_serializing_if = "WindowMaterial::is_solid")]
-    pub material: WindowMaterial,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub material_opacity: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub material_effect: Option<u8>,
 }
 
 impl ThemeSettings {
@@ -637,6 +632,63 @@ impl WebDavSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackdropMode {
+    #[default]
+    Solid,
+    Frosted,
+    Wallpaper,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct BackdropSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<BackdropMode>,
+    #[serde(skip_serializing_if = "is_default_backdrop_style")]
+    pub style: BackdropStyle,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effect: Option<u8>,
+}
+
+fn is_default_backdrop_style(style: &BackdropStyle) -> bool {
+    *style == BackdropStyle::default()
+}
+
+impl BackdropSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn with_style(mut self, style: BackdropStyle) -> Self {
+        self.style = style;
+        self
+    }
+
+    pub fn opacity_value(self, dark: bool, system_blur: bool) -> u8 {
+        self.opacity
+            .unwrap_or_else(|| self.style.default_opacity(dark, system_blur))
+            .min(100)
+    }
+
+    pub fn effect_value(self, dark: bool, system_blur: bool) -> u8 {
+        self.effect
+            .unwrap_or_else(|| self.style.default_effect(dark, system_blur))
+            .min(100)
+    }
+
+    pub fn normalized(self) -> Self {
+        Self {
+            opacity: self.opacity.map(|value| value.min(100)),
+            effect: self.effect.map(|value| value.min(100)),
+            ..self
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Wallpaper {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -737,6 +789,8 @@ pub struct Settings {
     pub navigation: NavigationPrefs,
     #[serde(flatten)]
     pub theme: ThemeSettings,
+    #[serde(skip_serializing_if = "BackdropSettings::is_default")]
+    pub backdrop: BackdropSettings,
     #[serde(
         deserialize_with = "Wallpaper::deserialize_or_default",
         skip_serializing_if = "Wallpaper::is_default"
@@ -789,6 +843,7 @@ impl Default for Settings {
             shortcuts: ShortcutBindings::default(),
             navigation: NavigationPrefs::default(),
             theme: ThemeSettings::default(),
+            backdrop: BackdropSettings::default(),
             wallpaper: Wallpaper::default(),
             font_family: None,
             scale: Self::DEFAULT_SCALE,
@@ -826,11 +881,53 @@ impl Settings {
         self.watch_sync_enabled == Some(true)
     }
 
+    pub fn backdrop_mode(&self) -> BackdropMode {
+        match self.backdrop.mode {
+            Some(BackdropMode::Wallpaper) if self.wallpaper.path.is_none() => BackdropMode::Solid,
+            Some(mode) => mode,
+            None if self.wallpaper.path.is_some() => BackdropMode::Wallpaper,
+            None => BackdropMode::Solid,
+        }
+    }
+
+    pub fn set_backdrop_mode(&mut self, mode: BackdropMode) {
+        match mode {
+            BackdropMode::Solid => {
+                self.backdrop.mode = self.wallpaper.path.is_some().then_some(BackdropMode::Solid);
+                self.wallpaper.adjustments.follow_colors = false;
+            }
+            BackdropMode::Frosted => {
+                self.backdrop.mode = Some(BackdropMode::Frosted);
+                self.wallpaper.adjustments.follow_colors = false;
+            }
+            BackdropMode::Wallpaper => {
+                self.backdrop.mode = self.wallpaper.path.is_some().then_some(BackdropMode::Wallpaper);
+            }
+        }
+    }
+
+    pub fn wallpaper_active(&self) -> bool {
+        self.backdrop_mode() == BackdropMode::Wallpaper && self.wallpaper.path.is_some()
+    }
+
+    pub fn window_backdrop(&self) -> WindowBackdrop {
+        match self.backdrop_mode() {
+            BackdropMode::Frosted => WindowBackdrop::Frosted(self.backdrop.style),
+            BackdropMode::Solid | BackdropMode::Wallpaper => WindowBackdrop::Opaque,
+        }
+    }
+
     pub fn normalize(&mut self) {
         let sidebar = &mut self.window.sidebar;
         sidebar.width = sidebar.width.clamp(SidebarPrefs::MIN_WIDTH, SidebarPrefs::MAX_WIDTH);
         let heights = WindowPrefs::TOOLBAR_RANGE;
         self.window.toolbar_height = self.window.toolbar_height.clamp(*heights.start(), *heights.end());
+        self.backdrop = self.backdrop.normalized();
+        if self.wallpaper.path.is_none()
+            && matches!(self.backdrop.mode, Some(BackdropMode::Wallpaper | BackdropMode::Solid))
+        {
+            self.backdrop.mode = None;
+        }
         self.wallpaper.adjustments = self.wallpaper.adjustments.normalized();
         self.navigation.normalize();
         self.shortcuts.normalize();
@@ -1741,25 +1838,54 @@ mod tests {
         assert_eq!(loaded.media.screenshot.quality, 60);
         assert_eq!(loaded.media.screenshot.template, "{time}_{id}");
     }
-}
-
-#[cfg(test)]
-mod material_persistence_tests {
-    use super::*;
 
     #[test]
-    fn switching_material_preserves_explicit_values_in_serialized_settings() {
-        let mut theme = ThemeSettings {
-            material: WindowMaterial::AcrylicThin,
-            material_opacity: Some(18),
-            material_effect: Some(100),
-            ..ThemeSettings::default()
-        };
-        theme.material = WindowMaterial::Mica;
-        let json = serde_json::to_string(&theme).unwrap();
-        let loaded: ThemeSettings = serde_json::from_str(&json).unwrap();
-        assert_eq!(loaded.material, WindowMaterial::Mica);
-        assert_eq!(loaded.material_opacity, Some(18));
-        assert_eq!(loaded.material_effect, Some(100));
+    fn backdrop_defaults_omit_field_and_preserve_legacy_wallpaper_mode() {
+        use super::{BackdropMode, WindowBackdrop};
+
+        let defaults = Settings::default();
+        let json = serde_json::to_string(&defaults).unwrap();
+        assert!(!json.contains("\"backdrop\""));
+        assert_eq!(defaults.backdrop_mode(), BackdropMode::Solid);
+        assert_eq!(defaults.window_backdrop(), WindowBackdrop::Opaque);
+        assert!(!defaults.wallpaper_active());
+
+        let legacy: Settings = serde_json::from_str(r#"{"wallpaper":{"path":"photo.png"}}"#).unwrap();
+        assert_eq!(legacy.backdrop_mode(), BackdropMode::Wallpaper);
+        assert_eq!(legacy.window_backdrop(), WindowBackdrop::Opaque);
+        assert!(legacy.wallpaper_active());
+    }
+
+    #[test]
+    fn switching_backdrop_mode_preserves_wallpaper_path_and_disables_follow_colors() {
+        use super::{BackdropMode, BackdropStyle, WindowBackdrop};
+
+        let mut settings: Settings = serde_json::from_str(
+            r#"{"wallpaper":{"path":"photo.png","adjustments":{"follow_colors":true}}}"#,
+        )
+        .unwrap();
+        settings.set_backdrop_mode(BackdropMode::Frosted);
+        settings.backdrop.style = BackdropStyle::Rich;
+        settings.backdrop.opacity = Some(140);
+        settings.backdrop.effect = Some(35);
+        settings.normalize();
+
+        let saved = serde_json::to_string(&settings).unwrap();
+        let loaded: Settings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.backdrop_mode(), BackdropMode::Frosted);
+        assert_eq!(loaded.window_backdrop(), WindowBackdrop::Frosted(BackdropStyle::Rich));
+        assert_eq!(loaded.wallpaper.path.as_deref(), Some(std::path::Path::new("photo.png")));
+        assert!(!loaded.wallpaper.adjustments.follow_colors);
+        assert!(!loaded.wallpaper_active());
+        assert_eq!(loaded.backdrop.opacity, Some(100));
+        assert_eq!(loaded.backdrop.effect, Some(35));
+
+        let mut cleared = loaded;
+        cleared.set_backdrop_mode(BackdropMode::Wallpaper);
+        assert!(cleared.wallpaper_active());
+        cleared.set_backdrop_mode(BackdropMode::Solid);
+        assert_eq!(cleared.backdrop_mode(), BackdropMode::Solid);
+        assert!(!cleared.wallpaper_active());
+        assert_eq!(cleared.wallpaper.path.as_deref(), Some(std::path::Path::new("photo.png")));
     }
 }

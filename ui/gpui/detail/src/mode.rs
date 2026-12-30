@@ -116,7 +116,7 @@ impl PlaybackKind {
     }
 
     pub(super) fn supports_cast(self) -> bool {
-        self.is_online()
+        ui_core::capabilities().lan_cast && self.is_online()
     }
 
     pub(super) fn supports_external_web_link(self) -> bool {

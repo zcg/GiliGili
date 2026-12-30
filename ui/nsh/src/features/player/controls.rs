@@ -931,7 +931,7 @@ impl Player {
     }
 
     pub(super) fn capture_screenshot(self) {
-        if !self.shell.screenshot || self.audio_only() {
+        if !self.shell.caps.screenshot || self.audio_only() {
             return;
         }
         let Some(id) = self.session_id() else {

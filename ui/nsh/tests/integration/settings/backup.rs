@@ -41,7 +41,7 @@ fn tablet_backup_validates_files_confirms_changes_and_forgets_credentials() -> R
         if accept {
             ui.wait_for("text:已恢复")?;
         }
-        let saved = Preferences::load().map_err(|_| "load")?;
+        let saved = mobile_client::load_preferences().map_err(|_| "load")?;
         assert_eq!(saved.skip_seconds, if accept { 15 } else { 10 });
     }
     assert!(ui.screen().id("id:settings-webdav-address").is_err());
@@ -59,7 +59,7 @@ fn tablet_backup_validates_files_confirms_changes_and_forgets_credentials() -> R
     key(&mut ui, "ok")?;
     assert!(ui.screen().id("id:settings-confirm-reset").is_err());
     assert_eq!(
-        Preferences::load()
+        mobile_client::load_preferences()
             .map_err(|_| "cancel reset")?
             .skip_seconds,
         15
@@ -69,7 +69,12 @@ fn tablet_backup_validates_files_confirms_changes_and_forgets_credentials() -> R
     key(&mut ui, "right")?;
     key(&mut ui, "ok")?;
     ui.wait_for("text:已重置")?;
-    assert_eq!(Preferences::load().map_err(|_| "reset")?.skip_seconds, 10);
+    assert_eq!(
+        mobile_client::load_preferences()
+            .map_err(|_| "reset")?
+            .skip_seconds,
+        10
+    );
     ui.press("id:settings-webdav")?;
     ui.press("id:settings-webdav-address")?;
     let id = "id:settings-webdav-address-input";

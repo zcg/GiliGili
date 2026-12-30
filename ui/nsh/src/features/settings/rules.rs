@@ -10,7 +10,7 @@ use crate::{
     },
     tokens::{self, ControlScale, TypeScale},
 };
-use mobile_client::comments::{Comments, Rule, RuleKind, matching_rules};
+use nsh_client::comments::{Comments, Rule, RuleKind, matching_rules};
 
 const FILTERS: [Option<RuleKind>; 4] = [
     None,

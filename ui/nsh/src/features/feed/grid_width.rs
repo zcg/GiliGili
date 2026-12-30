@@ -1,6 +1,6 @@
 use super::*;
 use crate::sidebar::{Resize, width_handle};
-use mobile_client::preferences::{CardList, GridKind};
+use nsh_client::preferences::{CardList, GridKind};
 use ui_model::design;
 
 const MIN_DYNAMICS_WIDTH: f32 = 440.;

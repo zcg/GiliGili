@@ -1,6 +1,6 @@
 use super::*;
-use crate::kit::media::CardPreview;
-use mobile_client::live;
+use crate::{kit::media::CardPreview, stage::MediaStage};
+use nsh_client::live;
 use serde_json::json;
 use std::num::NonZeroU64;
 
@@ -75,7 +75,7 @@ pub(super) struct Hold {
 impl Hold {
     pub(super) fn new(b: Browser, room: impl Fn() -> Option<NonZeroU64> + 'static) -> Option<Self> {
         if b.shell.family != UiFamily::Phone
-            || try_os() != Some(nsh_core::platform::Os::Android)
+            || !b.shell.caps.live_card_preview
             || untracked(&room).is_none()
         {
             return None;
@@ -139,7 +139,7 @@ impl Hold {
         let codecs = shell
             .preferences
             .with_untracked(|p| p.codecs(&shell.codecs.get()));
-        let flv = shell.flv;
+        let flv = shell.caps.flv;
         shell.load(
             preview.request,
             Priority::Playback,
@@ -181,14 +181,14 @@ impl CardPreview for Hold {
             .child(when(
                 move || active.get(),
                 move || {
-                    native("giligili.video")
-                        .test_id("live-preview")
+                    MediaStage::new("live-preview")
+                        .prepare_surface(|| json!(true))
+                        .volume(|| json!(0.))
+                        .source(preview.source)
+                        .on_event(move |e: &NativeEvent| preview.status(e))
+                        .build()
                         .absolute()
                         .inset_0()
-                        .prop("prepareSurface", || json!(true))
-                        .prop("volume", || json!(0.))
-                        .prop("source", preview.source)
-                        .on_native_event(move |e: &NativeEvent| preview.status(e))
                 },
             ))
             .child(
@@ -214,6 +214,6 @@ fn properties(shell: Shell, id: i64, source: live::Source) -> Value {
         "referer": source.referer, "userAgent": shell.client.get().user_agent(),
         "live": true, "playing": true, "muted": true, "systemMedia": false,
         "pauseOnDisconnect": false, "hdr": false, "superResolution": "off",
-        "hardwareDecode": mobile_client::preferences::hardware_decode_wire(hardware),
+        "hardwareDecode": nsh_client::preferences::hardware_decode_wire(hardware),
     })
 }

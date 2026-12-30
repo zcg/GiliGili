@@ -384,7 +384,7 @@ impl ContentsState {
 
 pub struct LibraryView {
     preview: bool,
-    last_checked: std::time::Instant,
+    last_checked: ui_core::time::Instant,
     restore_offset: Option<f32>,
     list: LibraryList,
     search: Entity<InputState>,
@@ -452,7 +452,7 @@ impl LibraryView {
         });
         Self {
             preview,
-            last_checked: std::time::Instant::now(),
+            last_checked: ui_core::time::Instant::now(),
             restore_offset: None,
             account_revision: AccountChanges::revision(cx, list.purpose()),
             history_watermark: 0,
@@ -622,7 +622,7 @@ impl LibraryView {
         let revision = AccountChanges::revision(cx, list.purpose());
         let keep = background && revision == self.account_revision && self.entries().is_some();
         self.contents.cancel_revalidation();
-        self.last_checked = std::time::Instant::now();
+        self.last_checked = ui_core::time::Instant::now();
         if revision != self.account_revision {
             self.account = None;
             self.selection = None;

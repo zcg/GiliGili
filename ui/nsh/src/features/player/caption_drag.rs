@@ -47,7 +47,7 @@ impl Drag {
 
 impl Player {
     pub(super) fn drag_captions(self) -> bool {
-        self.shell.caption_drag
+        self.shell.caps.caption_drag
             && !self.shell.policy().is_tv()
             && self.shell.preferences.with(|p| p.drag_captions)
             && self.captions.active.get().is_some()

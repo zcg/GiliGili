@@ -1,6 +1,5 @@
 use crate::common::*;
 use app_core::updates::UpdateChannel;
-use mobile_client::preferences::Preferences;
 use nsh_core::Checked;
 use std::time::Duration;
 
@@ -25,13 +24,17 @@ fn about_and_updates_section_persists_channel_auto_check_and_adapts_for_tv() -> 
     ui.wait_for("id:settings-star")?;
     ui.wait_for("id:settings-diagnostics")?;
 
-    assert!(Preferences::load().map_err(|_| "load")?.auto_check_updates);
+    assert!(
+        mobile_client::load_preferences()
+            .map_err(|_| "load")?
+            .auto_check_updates
+    );
     ui.press("id:settings-auto-check-updates")?;
     ui.wait_until("auto check disabled", Duration::from_secs(10), |s| {
         !s.shows("正在处理…")
             && s.accessibility_state("id:settings-auto-check-updates")
                 .is_ok_and(|state| state.checked == Some(Checked::False))
-            && Preferences::load().is_ok_and(|prefs| !prefs.auto_check_updates)
+            && mobile_client::load_preferences().is_ok_and(|prefs| !prefs.auto_check_updates)
     })?;
 
     ui.press("id:settings-update-channel")?;
@@ -45,7 +48,7 @@ fn about_and_updates_section_persists_channel_auto_check_and_adapts_for_tv() -> 
                 && s.id("id:settings-picker").is_err()
                 && s.matches("id:settings-update-channel >> text:预览版") == Ok(true)
                 && !s.texts().contains(&"尚未检查更新")
-                && Preferences::load()
+                && mobile_client::load_preferences()
                     .is_ok_and(|prefs| prefs.update_channel == UpdateChannel::Preview)
         },
     )?;

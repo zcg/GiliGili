@@ -1,5 +1,5 @@
 use crate::common::*;
-use mobile_client::preferences::{CaptionPosition, Preferences};
+use mobile_client::preferences::CaptionPosition;
 use nsh_core::prelude::{Size, point, px};
 use nsh_testing::{DragOptions, Screen, TouchAction, TouchPointer};
 use serde_json::json;
@@ -71,12 +71,14 @@ fn drag_active_caption_in_picture_coordinates_and_save_only_on_release() -> Resu
     ui.drag_and_hold(stage, movement, DragOptions::default())?;
     assert!(custom(ui.screen()).is_some_and(|v| (v - 0.30).abs() < 0.02));
     assert_eq!(
-        Preferences::load().map_err(|_| "prefs")?.caption_position,
+        mobile_client::load_preferences()
+            .map_err(|_| "prefs")?
+            .caption_position,
         CaptionPosition::Bottom
     );
     ui.drop_held()?;
     ui.wait_until("saved dragged position", Duration::from_secs(4), |_| {
-        Preferences::load()
+        mobile_client::load_preferences()
             .is_ok_and(|p| matches!(p.caption_position, CaptionPosition::Custom(29..=31)))
     })?;
     ui.set_viewport(Size {

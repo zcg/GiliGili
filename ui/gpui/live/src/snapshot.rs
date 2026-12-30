@@ -66,7 +66,10 @@ impl LiveSnapshot {
 
 impl LiveView {
     pub fn can_detach(&self) -> bool {
-        !self.audio_only && !self.player_window.in_pip() && self.active().is_some()
+        ui_core::capabilities().multi_window
+            && !self.audio_only
+            && !self.player_window.in_pip()
+            && self.active().is_some()
     }
 
     pub fn detach(&self) -> Option<(LiveVisit, LiveSnapshot)> {

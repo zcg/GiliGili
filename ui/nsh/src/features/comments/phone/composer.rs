@@ -8,7 +8,7 @@ use app_core::{
     comments::{EmoteChoice, EmotePanel, Picture, Pin},
     dynamics::Person,
 };
-use mobile_client::replies::{
+use nsh_client::replies::{
     COMMENT_REPORT_REASONS, Change, Edit, MAX_COMMENT_PICTURES, comment_report_needs_detail,
     emote_packages, search_mentions, upload_picture_bytes,
 };
@@ -661,6 +661,7 @@ impl Discussion {
                         + rows.iter().take_while(|r| r.pin.is_some()).count();
                 rows.insert(index.min(rows.len()), Arc::new((**row).clone()));
                 rows.truncate(1000);
+                self.reset_scroll();
                 self.phone.panel.get().scroll_to_offset(px(0.), false);
             }
             Change::Pinned { id, pinned } => {
@@ -787,7 +788,7 @@ impl Discussion {
                                         let (token, label_text, image_url) = match choice {
                                             EmoteChoice::Image(emote) => {
                                                 let thumb =
-                                                    mobile_client::rich::emote_source(&emote.url);
+                                                    nsh_client::rich::emote_source(&emote.url);
                                                 (emote.token, emote.label, thumb)
                                             }
                                             EmoteChoice::Text(text_emote) => {

@@ -796,6 +796,7 @@ version = "0.1.0"
 dependencies = [
  "aho-corasick",
  "app-core",
+ "media-core",
  "regex",
  "serde",
 ]
@@ -1321,6 +1322,7 @@ name = "giligili-tvos"
 version = "0.2.0"
 dependencies = [
  "log",
+ "mobile-client",
  "native-overlay",
  "nsh-core",
  "nsh-engine",
@@ -2397,7 +2399,6 @@ dependencies = [
  "adapter",
  "app-core",
  "async-channel",
- "base64 0.22.1",
  "chrono",
  "cosmic-text",
  "danmaku-core",
@@ -2406,7 +2407,7 @@ dependencies = [
  "image",
  "log",
  "media-core",
- "native-overlay",
+ "nsh-client",
  "rustls",
  "serde",
  "serde_json",
@@ -2578,6 +2579,27 @@ dependencies = [
  "serde_json",
  "unicode-segmentation",
  "unicode-width",
+]
+
+[[package]]
+name = "nsh-client"
+version = "0.2.0-dev"
+dependencies = [
+ "app-core",
+ "async-channel",
+ "base64 0.22.1",
+ "chrono",
+ "danmaku-core",
+ "futures-channel",
+ "futures-executor",
+ "getrandom 0.4.4",
+ "image",
+ "log",
+ "media-core",
+ "serde",
+ "serde_json",
+ "ui-model",
+ "url",
 ]
 
 [[package]]
@@ -4917,6 +4939,7 @@ dependencies = [
  "media-core",
  "mobile-client",
  "nsh-base",
+ "nsh-client",
  "nsh-core",
  "nsh-engine",
  "nsh-testing",

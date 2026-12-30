@@ -4,7 +4,7 @@ use crate::{
     picker::{Choice, Picker},
     theme::icons,
 };
-use mobile_client::live::discovery::{self as model, Area, Layout, Source};
+use nsh_client::live::discovery::{self as model, Area, Layout, Source};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {

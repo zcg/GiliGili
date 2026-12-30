@@ -1,6 +1,5 @@
 use crate::common::*;
 use media_core::playback::Buffer;
-use mobile_client::preferences::Preferences;
 use nsh_core::Checked;
 use serde_json::json;
 use std::time::Duration;
@@ -70,7 +69,7 @@ fn tv_exposes_volume_balance_with_dpad_and_hides_buffer_controls() -> Result<(),
         s.accessibility_state(volume)
             .is_ok_and(|a| a.checked == Some(Checked::True))
     })?;
-    let saved = Preferences::load().map_err(|_| "load enabled volume")?;
+    let saved = mobile_client::load_preferences().map_err(|_| "load enabled volume")?;
     assert!(saved.volume_balance);
     assert_eq!(
         saved.vod_buffer,
@@ -86,7 +85,7 @@ fn tv_exposes_volume_balance_with_dpad_and_hides_buffer_controls() -> Result<(),
             .is_ok_and(|a| a.checked == Some(Checked::False))
     })?;
     assert!(
-        !Preferences::load()
+        !mobile_client::load_preferences()
             .map_err(|_| "load disabled volume")?
             .volume_balance
     );

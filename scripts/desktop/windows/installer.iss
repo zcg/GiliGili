@@ -65,11 +65,11 @@ Source: "{#APP_DIR}\launcher.exe"; DestDir: "{app}\bin"; DestName: "gili.exe"; F
 Source: "{#APP_DIR}\launcher.exe"; DestDir: "{app}\bin"; DestName: "giligili.exe"; Flags: ignoreversion uninsneveruninstall; Tasks: terminal; Check: InstallLaunchers
 
 [Icons]
-Name: "{userprograms}\{#APP_NAME}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"
-Name: "{userdesktop}\{#APP_NAME}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{userprograms}\{#APP_NAME}"; Filename: "{app}\{#AppExe}"; Parameters: "gui"; WorkingDir: "{app}"
+Name: "{userdesktop}\{#APP_NAME}"; Filename: "{app}\{#AppExe}"; Parameters: "gui"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#APP_NAME}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#AppExe}"; Parameters: "gui"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#APP_NAME}}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 const
@@ -454,7 +454,7 @@ begin
       SuppressibleMsgBox(CustomMessage('TerminalFailed'), mbError, MB_OK, IDOK);
   end;
   if (UpdateDirectory <> '') and
-    not Exec(AddBackslash(Directory) + AppExecutable, '', Directory, SW_SHOWNORMAL, ewNoWait, ErrorCode) then
+    not Exec(AddBackslash(Directory) + AppExecutable, 'gui', Directory, SW_SHOWNORMAL, ewNoWait, ErrorCode) then
     Log('Could not relaunch {#APP_NAME}: ' + SysErrorMessage(ErrorCode));
 end;
 
@@ -495,7 +495,8 @@ begin
     RegDeleteKeyIfEmpty(HKCU, VideoClassKey);
     Changed := True;
   end;
-  if OwnsOpenCommand(ProtocolKey, AppCommand + ' "%1"') then
+  if OwnsOpenCommand(ProtocolKey, AppCommand + ' gui "%1"') or
+    OwnsOpenCommand(ProtocolKey, AppCommand + ' "%1"') then
   begin
     RemoveOpenCommand(ProtocolKey);
     RegDeleteValue(HKCU, ProtocolKey, 'URL Protocol');

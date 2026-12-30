@@ -163,7 +163,7 @@ fn history_items(b: Browser, route: &Browse, has_items: bool) -> Vec<Item> {
     if ctx.is_tablet() && has_items {
         rows.push(Item::Layout);
     }
-    if b.shell.secure_storage {
+    if b.shell.caps.secure_storage {
         if cloud_history(route) {
             let compact = ctx.is_phone() || width < 680.;
             if ctx.is_tablet() && has_items && b.cloud_history.can_manage(b) {
@@ -283,11 +283,11 @@ fn items(b: Browser, route: &Browse, queue: bool) -> Vec<Item> {
         }
         _ => {
             for i in SECTIONS {
-                if i >= sections(b.shell.secure_storage) || (!tv && i == 3) {
+                if i >= sections(b.shell.caps.secure_storage) || (!tv && i == 3) {
                     continue;
                 }
-                let active =
-                    controls(route, b.shell.secure_storage).is_some_and(|(active, _)| active == i);
+                let active = controls(route, b.shell.caps.secure_storage)
+                    .is_some_and(|(active, _)| active == i);
                 rows.push(Item::Visit(
                     format!("library-section-{i}"),
                     if tv { LABELS[i] } else { PHONE_LABELS[i] },
@@ -326,10 +326,10 @@ fn items(b: Browser, route: &Browse, queue: bool) -> Vec<Item> {
                         ),
                     ));
                 }
-                if b.shell.tv && b.shell.secure_storage {
+                if b.shell.tv && b.shell.caps.secure_storage {
                     rows.push(Item::AutoRemoveWatchLater);
                 }
-                if b.shell.policy_untracked().is_tablet() && b.shell.secure_storage {
+                if b.shell.policy_untracked().is_tablet() && b.shell.caps.secure_storage {
                     if queue {
                         rows.push(Item::WatchLaterManage);
                     }

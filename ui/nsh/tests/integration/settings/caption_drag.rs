@@ -1,5 +1,4 @@
 use crate::common::*;
-use mobile_client::preferences::Preferences;
 use nsh_core::prelude::{Size, px};
 
 #[test]
@@ -15,9 +14,17 @@ fn phone_exposes_drag_captions_setting() -> Result<(), String> {
     ui.press("id:settings-viewing")?;
     ui.press("id:settings-caption-style")?;
     ui.wait_for("id:settings-drag-captions")?;
-    assert!(!Preferences::load().map_err(|_| "prefs")?.drag_captions);
+    assert!(
+        !mobile_client::load_preferences()
+            .map_err(|_| "prefs")?
+            .drag_captions
+    );
     ui.press("id:settings-drag-captions")?;
     ui.wait_for("text:已保存")?;
-    assert!(Preferences::load().map_err(|_| "prefs")?.drag_captions);
+    assert!(
+        mobile_client::load_preferences()
+            .map_err(|_| "prefs")?
+            .drag_captions
+    );
     Ok(())
 }

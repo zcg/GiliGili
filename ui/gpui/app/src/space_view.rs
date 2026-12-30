@@ -497,7 +497,7 @@ pub struct SpaceView {
     profile: ProfileState,
     dynamic_count: Option<u64>,
     emotes: Read<HashMap<String, String>>,
-    mine_checked: Option<std::time::Instant>,
+    mine_checked: Option<ui_core::time::Instant>,
     panel: Panel,
     pending_subpage: Option<SpaceSubpage>,
     relations: Option<ProfileRelations>,
@@ -858,7 +858,7 @@ impl SpaceView {
                             rail.request = errors.remove(&kind).map_or(Read::Idle, Read::Failed);
                         }
                     }
-                    view.mine_checked = Some(std::time::Instant::now());
+                    view.mine_checked = Some(ui_core::time::Instant::now());
                 }
                 cx.notify();
             });

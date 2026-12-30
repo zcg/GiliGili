@@ -1,6 +1,6 @@
 use super::*;
 use crate::library::CreatorChange;
-use mobile_client::blocks::Scope;
+use nsh_client::blocks::Scope;
 use std::num::NonZeroU64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

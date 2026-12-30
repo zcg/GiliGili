@@ -72,6 +72,7 @@ use offline_view::CachePage;
 use pgc_browse::PgcBrowse;
 use pgc_reviews::PgcReviews;
 use playback::SuspendedDetail;
+use preferences::AppearanceMode;
 pub use ui_core::preferences::Settings;
 use preferences::media::MediaChange;
 use search_view::{OpenContent, SearchView};
@@ -320,8 +321,17 @@ impl MainView {
         let settings = cx.global::<CurrentSettings>().0.clone();
         let shared_settings = cx.observe_global_in::<CurrentSettings>(window, |view, window, cx| {
             let settings = &cx.global::<CurrentSettings>().0;
+            let style_changed = view.settings.theme != settings.theme
+                || view.settings.backdrop != settings.backdrop
+                || view.settings.wallpaper.path != settings.wallpaper.path
+                || view.settings.window.toolbar_height != settings.window.toolbar_height
+                || view.settings.scale != settings.scale
+                || view.settings.font_family != settings.font_family;
             view.replace_settings(settings.clone(), window);
-            if view.settings.wallpaper.path.is_some() {
+            if style_changed {
+                view.apply_theme(window, cx);
+            }
+            if view.settings.wallpaper_active() {
                 view.settings_view(window, cx);
             }
             if !view.settings.media.home_mini_player {
@@ -556,7 +566,7 @@ impl MainView {
         cx.observe_global::<ui_core::feed::LocalBlocks>(Self::local_blocks_changed)
             .detach();
         view.apply_theme(window, cx);
-        if view.settings.wallpaper.path.is_some() {
+        if view.settings.wallpaper_active() {
             view.settings_view(window, cx);
         }
         if let Some(session) = startup.session {
@@ -573,7 +583,9 @@ impl MainView {
 
     fn observe_appearance(window: &mut Window, cx: &Context<Self>) -> (AnyWindowHandle, Subscription) {
         let observer = cx.observe_window_appearance(window, |view, window, cx| {
-            view.apply_theme(window, cx);
+            if view.settings.theme.mode() == AppearanceMode::System {
+                view.apply_theme(window, cx);
+            }
         });
         (window.window_handle(), observer)
     }
@@ -582,7 +594,7 @@ impl MainView {
         let family = cx.global::<InterfaceFonts>().resolve(&self.settings).to_owned();
         let dark = self.settings.theme.effective_mode(window.appearance())
             == gpui_kit::component::ThemeMode::Dark;
-        desktop::Desktop::set_window_material(self.settings.theme.material, dark, cx);
+        desktop::Desktop::set_window_backdrop(self.settings.window_backdrop(), dark, cx);
         ui::theme::apply(&self.settings.theme, window, &family, cx);
     }
 
@@ -648,6 +660,8 @@ impl MainView {
         match local_data(cx).save_settings(&next) {
             Ok(()) => {
                 let window_style_changed = self.settings.theme != next.theme
+                    || self.settings.backdrop != next.backdrop
+                    || self.settings.wallpaper.path != next.wallpaper.path
                     || self.settings.window.toolbar_height != next.window.toolbar_height
                     || self.settings.scale != next.scale
                     || self.settings.font_family != next.font_family;
@@ -2278,16 +2292,15 @@ impl Render for MainView {
         let preview = self
             .current_settings_visit()
             .and_then(|_| self.settings_panel.view()?.read(cx).theme_preview(window, cx));
-        let wallpaper = if !player_fullscreen && self.settings.wallpaper.path.is_some() {
+        let wallpaper = if !player_fullscreen && self.settings.wallpaper_active() {
             self.settings_panel.view().and_then(|view| view.read(cx).wallpaper(cx))
         } else {
             None
         };
-        let material_preview = ui_kit::ui::theme::MaterialPreview::read()
-            .filter(|_| matches!(self.history.current(), Route::List(Page::Settings(_), _)));
-        let palette = preview
-            .unwrap_or_else(|| self.palette(window))
-            .with_preview(material_preview);
+        let backdrop_preview = self
+            .current_settings_visit()
+            .and_then(|_| self.settings_panel.view()?.read(cx).backdrop_preview());
+        let palette = preview.unwrap_or_else(|| self.palette(window));
         let (palette, background) = if let Some((image, adjustments)) = wallpaper {
             let playback = matches!(self.history.current(), Route::Detail { .. } | Route::Live { .. });
             let (palette, layer) = ui::wallpaper::layer(
@@ -2298,6 +2311,11 @@ impl Render for MainView {
                 gpui_kit::component::window_content_size(window),
             );
             (palette, Some(layer))
+        } else if !player_fullscreen
+            && self.settings.backdrop_mode() == preferences::BackdropMode::Frosted
+        {
+            let caps = preferences::BackdropCapabilities::for_window(window, cx);
+            (palette.with_backdrop(self.settings.backdrop, caps, backdrop_preview), None)
         } else {
             (palette, None)
         };
@@ -2720,7 +2738,7 @@ impl Render for MainView {
             .children(self.lightbox.clone())
             .children(self.scale_hud(player_fullscreen, window, cx));
         ui::theme::sync_window_backdrop(palette.window_fill(), window, cx);
-        ui::theme::workspace(palette, preview.is_some(), workspace, cx)
+        ui::theme::workspace(palette, preview.is_some() || backdrop_preview.is_some(), workspace, cx)
     }
 }
 
@@ -2729,9 +2747,33 @@ pub fn run<B: Backend + 'static>(
     playback_backend: impl FnOnce(Application) -> B + 'static,
     connect: impl FnOnce(&app_core::NetworkPrefs) -> Result<Application, String> + Send + 'static,
 ) {
-    run_with(local, playback_backend, connect, false, |_, _| {});
+    run_with_input(local, playback_backend, connect, StartupInput::FromEnv, false, |_, _| {});
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_with_target<B: Backend + 'static>(
+    local: impl LocalData<Settings> + 'static,
+    playback_backend: impl FnOnce(Application) -> B + 'static,
+    connect: impl FnOnce(&app_core::NetworkPrefs) -> Result<Application, String> + Send + 'static,
+    target: Option<app_core::cli::LaunchTarget>,
+) {
+    run_with_input(
+        local,
+        playback_backend,
+        connect,
+        StartupInput::Resolved(target),
+        false,
+        |_, _| {},
+    );
+}
+
+enum StartupInput {
+    FromEnv,
+    #[cfg(not(target_arch = "wasm32"))]
+    Resolved(Option<app_core::cli::LaunchTarget>),
+}
+
+#[allow(dead_code)]
 fn run_with<B: Backend + 'static>(
     local: impl LocalData<Settings> + 'static,
     playback_backend: impl FnOnce(Application) -> B + 'static,
@@ -2739,11 +2781,26 @@ fn run_with<B: Backend + 'static>(
     background: bool,
     started: impl FnOnce(&mut Window, &mut Context<MainView>) + 'static,
 ) {
+    run_with_input(local, playback_backend, connect, StartupInput::FromEnv, background, started);
+}
+
+fn run_with_input<B: Backend + 'static>(
+    local: impl LocalData<Settings> + 'static,
+    playback_backend: impl FnOnce(Application) -> B + 'static,
+    connect: impl FnOnce(&app_core::NetworkPrefs) -> Result<Application, String> + Send + 'static,
+    startup_input: StartupInput,
+    background: bool,
+    started: impl FnOnce(&mut Window, &mut Context<MainView>) + 'static,
+) {
     let trace_startup = (std::env::var_os("GILIGILI_TRACE_STARTUP").as_deref()
         == Some(std::ffi::OsStr::new("1")))
-    .then(std::time::Instant::now);
+    .then(ui_core::time::Instant::now);
     let perf_worker = std::env::var_os("GILIGILI_PERF_WORKER");
     let passive = !background && perf_worker.as_deref() == Some(std::ffi::OsStr::new("1"));
+    #[cfg(target_arch = "wasm32")]
+    let _ = startup_input;
+    #[cfg(target_arch = "wasm32")]
+    let (activations, restore_session) = (async_channel::unbounded().1, false);
     #[cfg(any(target_os = "linux", windows))]
     let (activations, restore_session) = if background
         || matches!(
@@ -2752,7 +2809,10 @@ fn run_with<B: Backend + 'static>(
         ) {
         (async_channel::unbounded().1, false)
     } else {
-        match platform::desktop::links::start() {
+        match match startup_input {
+            StartupInput::FromEnv => platform::desktop::links::start(),
+            StartupInput::Resolved(target) => platform::desktop::links::start_with_target(target),
+        } {
             Ok(platform::desktop::links::Startup::Primary { activations, restore_session }) => {
                 (activations, restore_session)
             }
@@ -2787,7 +2847,11 @@ fn run_with<B: Backend + 'static>(
         use platform::desktop::links::Activation;
 
         let (sender, receiver) = async_channel::unbounded();
-        match Activation::from_args(std::env::args_os().skip(1)) {
+        let initial = match startup_input {
+            StartupInput::FromEnv => Activation::from_args(std::env::args_os().skip(1)),
+            StartupInput::Resolved(target) => Activation::from_launch_target(target),
+        };
+        match initial {
             Ok(Some(activation)) => {
                 let _ = sender.try_send(activation);
             }
@@ -2819,11 +2883,17 @@ fn run_with<B: Backend + 'static>(
             .install(cx);
         ui::icons::install(cx);
         let (data, startup::WindowResources { fonts, placement }) =
-            startup.finish().unwrap_or_else(|error| {
-                local.record_error("无法初始化网络", &error);
-                eprintln!("无法初始化网络。{error}");
-                std::process::exit(1);
-            });
+            match startup.finish(cx.text_system()) {
+                Ok(ready) => ready,
+                Err(error) => {
+                    local.record_error("无法初始化网络", &error);
+                    eprintln!("无法初始化网络。{error}");
+                    #[cfg(not(target_arch = "wasm32"))]
+                    std::process::exit(1);
+                    #[cfg(target_arch = "wasm32")]
+                    return;
+                }
+            };
         let startup::Data {
             accounts,
             session,
@@ -2865,7 +2935,7 @@ fn run_with<B: Backend + 'static>(
         .detach();
         let offline_root = downloads::cache_path(settings.offline_cache_path.as_ref(), cx);
         let window_prefs = settings.window;
-        let window_material = settings.theme.material;
+        let window_backdrop = settings.window_backdrop();
         sponsor::init(&settings.segments, cx);
         cx.set_global(CurrentSettings(settings));
         watch_sync::init(cx);
@@ -2902,7 +2972,7 @@ fn run_with<B: Backend + 'static>(
         let opening = desktop::Desktop::open(
             cx,
             window_prefs,
-            window_material,
+            window_backdrop,
             placement,
             background,
             move |window, cx| {
@@ -2938,7 +3008,7 @@ fn run_with<B: Backend + 'static>(
                     .theme
                     .effective_mode(window.appearance())
                     == gpui_kit::component::ThemeMode::Dark;
-                desktop::Desktop::apply_window_material(window, window_material, dark);
+                desktop::Desktop::apply_window_backdrop(window, window_backdrop, dark, cx);
                 cx.new(|cx| {
                     let mut view = MainView::new(startup, settings_error, true, window, cx);
                     view.opening_external_target = opening_external_target;
@@ -2951,7 +3021,10 @@ fn run_with<B: Backend + 'static>(
             if let Err(error) = opening.await {
                 local.record_error("无法打开主窗口", &error.to_string());
                 eprintln!("Could not open the {APP_NAME} window: {error:#}");
+                #[cfg(not(target_arch = "wasm32"))]
                 std::process::exit(1);
+                #[cfg(target_arch = "wasm32")]
+                return;
             }
             if background || passive {
                 return;
@@ -2962,7 +3035,9 @@ fn run_with<B: Backend + 'static>(
             });
             let _ = first_draw.recv().await;
             cx.update(|cx| {
-                downloads::start(cx);
+                if ui_core::capabilities().offline_downloads {
+                    downloads::start(cx);
+                }
                 if watch_sync::scope(cx).is_some() {
                     watch_sync::refresh(false, cx);
                 }
@@ -2971,4 +3046,160 @@ fn run_with<B: Backend + 'static>(
         })
         .detach();
     });
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn run_web<B: Backend + 'static>(
+    app: gpui_kit::Application,
+    fonts: Vec<std::borrow::Cow<'static, [u8]>>,
+    initial_dark: Option<bool>,
+    local: impl LocalData<Settings> + 'static,
+    playback_backend: impl FnOnce(Application) -> B + 'static,
+    connect: impl FnOnce(&app_core::NetworkPrefs) -> Result<Application, String> + Send + 'static,
+    on_ready: impl FnOnce(&mut Window, &mut gpui_kit::App) + 'static,
+) -> gpui::ApplicationHandle {
+    let local: Arc<dyn LocalData<Settings>> = Arc::new(local);
+    diagnostics::install_panic_hook(local.clone());
+    let startup = startup::prepare_web(local.clone(), connect, false);
+    let app = app.with_assets(ui::icons::Icons).with_quit_mode(QuitMode::Explicit);
+    app.run_embedded(move |cx| {
+        cx.set_global(gpui::ScrollPhysics::Exponential { decay_per_ms: 0.9975 });
+        gpui_kit::init(cx);
+        gpui_kit::component::set_locale("zh-CN");
+        gpui_kit::component::tooltip::TooltipDefaults::new()
+            .with_move_transition(false)
+            .install(cx);
+        ui::icons::install(cx);
+        if !fonts.is_empty()
+            && let Err(error) = cx.text_system().add_fonts(fonts)
+        {
+            local.record_error("浏览器内置字体加载失败", &error.to_string());
+        }
+        let (data, startup::WindowResources { fonts: interface_fonts, placement }) =
+            match startup.finish(cx.text_system()) {
+                Ok(ready) => ready,
+                Err(error) => {
+                    local.record_error("无法初始化网络", &error);
+                    return;
+                }
+            };
+        let startup::Data {
+            accounts,
+            session,
+            mut settings,
+            mut settings_error,
+            wallpaper,
+            api,
+            history,
+            local_blocks,
+        } = data;
+        if let Some(dark) = initial_dark {
+            settings.theme.set_mode(if dark {
+                AppearanceMode::Dark
+            } else {
+                AppearanceMode::Light
+            });
+        }
+        if let Err(error) = InterfaceFonts::install(interface_fonts, cx) {
+            local.record_error("自定义字体加载失败", &error);
+            settings_error.get_or_insert(error);
+        }
+        cx.set_global(history);
+        cx.set_global(local_blocks);
+        let backend = playback_backend(api.clone());
+        Services::install(api, local.clone(), Arc::new(backend), cx);
+        AccountChanges::on_publish(watch_sync::reconcile, cx);
+        media_session::init(settings.media.system_media, cx);
+        let incognito = Incognito::from_settings(&settings);
+        application(cx).set_browsing_persistence(!incognito.is_enabled());
+        cx.set_global(incognito);
+        SuspendedPlayback::init(ui::release_visit_images, cx);
+        cx.observe_global::<ReclaimCaches>(|cx| {
+            navigation::PageSnapshotCache::clear(cx);
+            ui_core::feed::VideoIntent::clear(cx);
+        })
+        .detach();
+        let offline_root = downloads::cache_path(settings.offline_cache_path.as_ref(), cx);
+        let window_prefs = settings.window;
+        sponsor::init(&settings.segments, cx);
+        cx.set_global(CurrentSettings(settings));
+        watch_sync::init(cx);
+        ui_core::danmaku::RuleSync::init(cx);
+        downloads::init(offline_root, cx);
+        cx.set_global(comments::Integrations {
+            login_button: |id, purpose, cx, resume| {
+                account_view::login_button(id, purpose, cx, resume).into_any_element()
+            },
+            offer_login: |target, window, cx, resume| {
+                account_view::offer_login(target, window, cx, resume);
+            },
+            download_panel: |source, window, cx| {
+                cx.new(|cx| {
+                    downloads::DownloadPanel::new(source, downloads::Origin::Comments, window, cx)
+                })
+                .into()
+            },
+        });
+        ui_settings::init_updates(cx);
+        desktop::shell::init(accounts.as_ref().ok(), cx);
+        bind_application_keys(cx);
+        ui::player::input::bind_fullscreen_tabs(cx);
+        cx.set_global(gallery::VideoFilterMenu(MainView::video_filter_menu));
+        gallery::bind_keys(cx);
+        let mut startup = MainView::prepare(session, accounts, cx);
+        startup.wallpaper = wallpaper;
+        let (presented, first_draw) = async_channel::bounded(1);
+        let opening = desktop::Desktop::open(
+            cx,
+            window_prefs,
+            preferences::WindowBackdrop::Opaque,
+            placement,
+            false,
+            move |window, cx| {
+                ui::after_next_draw(window, move |window, cx| {
+                    on_ready(window, cx);
+                    let _ = presented.try_send(());
+                });
+                cx.new(|cx| MainView::new(startup, settings_error, true, window, cx))
+            },
+        );
+        cx.spawn(async move |cx| {
+            if let Err(error) = opening.await {
+                local.record_error("无法打开主窗口", &error.to_string());
+                return;
+            }
+            cx.update(|cx| cx.activate(true));
+            let _ = first_draw.recv().await;
+            cx.update(|cx| {
+                if ui_core::capabilities().offline_downloads {
+                    downloads::start(cx);
+                }
+                if watch_sync::scope(cx).is_some() {
+                    watch_sync::refresh(false, cx);
+                }
+                ui_settings::check_on_startup(cx);
+            });
+        })
+        .detach();
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn set_web_theme(dark: bool, cx: &mut gpui_kit::App) {
+    if !cx.has_global::<CurrentSettings>() {
+        return;
+    }
+    let mode = if dark {
+        AppearanceMode::Dark
+    } else {
+        AppearanceMode::Light
+    };
+    let mut next = cx.global::<CurrentSettings>().0.clone();
+    if next.theme.mode() == mode {
+        return;
+    }
+    next.theme.set_mode(mode);
+    let _ = local_data(cx).save_settings(&next);
+    MainView::publish_settings(next, cx);
+    cx.refresh_windows();
 }

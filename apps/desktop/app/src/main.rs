@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod cli;
 #[cfg(test)]
 mod subtitles;
 
@@ -15,13 +16,12 @@ fn main() {
         std::process::exit(status);
     }
 
-    #[cfg(target_os = "macos")]
-    if let Err(error) = platform::desktop::launchers::open_from_terminal() {
-        eprintln!("无法打开 GiliGili：{error}");
-        std::process::exit(1);
-    }
+    let target = match cli::dispatch() {
+        cli::Outcome::Exit(code) => std::process::exit(code),
+        cli::Outcome::RunGui(target) => target,
+    };
 
-    app_ui::run(
+    app_ui::run_with_target(
         storage::backup::LocalFiles,
         |app| {
             media_mpv_desktop::MpvBackend::default()
@@ -43,5 +43,6 @@ fn main() {
             )
             .with_snapshots(storage::snapshots::PageSnapshots::open_or_memory()))
         },
+        target,
     );
 }

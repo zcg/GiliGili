@@ -9,6 +9,13 @@ use serde_json::json;
 
 #[test]
 fn screenshot_launch_opens_requested_settings_surface() -> Result<(), &'static str> {
+    ui_nsh::set_bootstrap(|req| {
+        Box::pin(mobile_client::open_from_launch(
+            req.params,
+            req.offline,
+            req.offline_replay,
+        ))
+    });
     let private = mobile_client::IsolatedProcessGuard::new().map_err(|_| "private storage")?;
     let dir = private.path();
     let registry: serde_json::Value =

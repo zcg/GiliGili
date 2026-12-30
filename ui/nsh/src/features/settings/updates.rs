@@ -283,7 +283,7 @@ impl Editor {
         let ctx = self.shell.ui_ctx;
         let shell = self.shell;
         let brand = Brand::reveal();
-        let install_supported = shell.app_update;
+        let install_supported = shell.caps.app_update;
         let can_open_url = !shell.tv;
         let focus_visible = move || shows_focus(ctx.get(), focused());
         let single_line =

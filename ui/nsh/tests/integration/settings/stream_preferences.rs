@@ -1,5 +1,4 @@
 use crate::common::*;
-use mobile_client::preferences::Preferences;
 
 #[test]
 fn tablet_uses_the_edited_rates_and_remembers_stream_defaults() -> Result<(), String> {
@@ -28,7 +27,9 @@ fn tablet_uses_the_edited_rates_and_remembers_stream_defaults() -> Result<(), St
     ui.press("id:setting-choice-1")?;
     ui.wait_for("id:settings-rate >> text:1.35×")?;
     assert_eq!(
-        Preferences::load().map_err(|_| "load rate")?.rate_percent,
+        mobile_client::load_preferences()
+            .map_err(|_| "load rate")?
+            .rate_percent,
         135
     );
     ui.press("id:settings-search")?;
@@ -39,7 +40,7 @@ fn tablet_uses_the_edited_rates_and_remembers_stream_defaults() -> Result<(), St
     ui.press("id:setting-choice-2")?;
     wait_selected(&mut ui, "id:settings-codec-option-2")?;
     assert_eq!(
-        Preferences::load()
+        mobile_client::load_preferences()
             .map_err(|_| "load codec")?
             .preferred_codec,
         Some(app_core::streams::Codec::Hevc)

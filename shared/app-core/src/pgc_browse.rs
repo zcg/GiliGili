@@ -11,12 +11,16 @@ use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
     num::{NonZeroU32, NonZeroU64},
+    sync::OnceLock,
+    time::Duration,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use std::{
     sync::{
-        Mutex, OnceLock,
+        Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
-    time::Duration,
 };
 
 const RECENT_HISTORY_PAGES: usize = 12;
@@ -30,7 +34,7 @@ pub enum BrowseKind {
     Film,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum FilmCategory {
     #[default]
     All,
@@ -54,7 +58,7 @@ impl FilmCategory {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum IndexCategory {
     Anime,
     Film(FilmCategory),
@@ -512,6 +516,7 @@ impl FollowLibrary {
 
         let context = crate::network::ReadContext::current();
         let status = filter.status();
+        #[cfg(not(target_arch = "wasm32"))]
         let fetch_range = |start: u64, end: u64| -> Vec<(u64, Result<FollowPage, RequestError>)> {
             let count = usize::try_from(end.saturating_sub(start).saturating_add(1))
                 .unwrap_or(FOLLOW_CONCURRENCY);
@@ -551,6 +556,26 @@ impl FollowLibrary {
             });
             let mut collected = results.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
             collected.sort_unstable_by_key(|(page, _)| *page);
+            collected
+        };
+        #[cfg(target_arch = "wasm32")]
+        let fetch_range = |start: u64, end: u64| -> Vec<(u64, Result<FollowPage, RequestError>)> {
+            let count = usize::try_from(end.saturating_sub(start).saturating_add(1))
+                .unwrap_or(FOLLOW_CONCURRENCY);
+            let mut collected = Vec::with_capacity(count);
+            context.run(|| {
+                for page in start..=end {
+                    if cancelled() {
+                        break;
+                    }
+                    let result = directory.pgc_follows(kind, page, account.mid, account.cookie, status);
+                    let failed = result.is_err();
+                    collected.push((page, result));
+                    if failed {
+                        break;
+                    }
+                }
+            });
             collected
         };
 
@@ -656,27 +681,44 @@ impl FollowLibrary {
             return Ok(None);
         }
         let context = crate::network::ReadContext::current();
-        let stop_history = AtomicBool::new(false);
-        let (loaded, history) = thread::scope(|scope| {
-            let history_handle = scope.spawn(|| {
-                context.run(|| {
-                    Self::watch_history_for(directory, account.cookie, &targets, || {
-                        cancelled() || stop_history.load(Ordering::Relaxed)
+        #[cfg(not(target_arch = "wasm32"))]
+        let (loaded, history) = {
+            let stop_history = AtomicBool::new(false);
+            thread::scope(|scope| {
+                let history_handle = scope.spawn(|| {
+                    context.run(|| {
+                        Self::watch_history_for(directory, account.cookie, &targets, || {
+                            cancelled() || stop_history.load(Ordering::Relaxed)
+                        })
                     })
-                })
-            });
+                });
+                let loaded = Self::load(directory, kind, account, filter, &cancelled);
+                match &loaded {
+                    Ok(Some(library)) => {
+                        targets.set(library.items.iter().map(|item| item.id).collect());
+                    }
+                    Ok(None) | Err(_) => {
+                        stop_history.store(true, Ordering::Relaxed);
+                    }
+                }
+                let history = history_handle.join().ok();
+                (loaded, history)
+            })
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (loaded, history) = {
             let loaded = Self::load(directory, kind, account, filter, &cancelled);
-            match &loaded {
-                Ok(Some(library)) => {
+            let history = match &loaded {
+                Ok(Some(library)) if !cancelled() => {
                     targets.set(library.items.iter().map(|item| item.id).collect());
+                    Some(context.run(|| {
+                        Self::watch_history_for(directory, account.cookie, &targets, &cancelled)
+                    }))
                 }
-                Ok(None) | Err(_) => {
-                    stop_history.store(true, Ordering::Relaxed);
-                }
-            }
-            let history = history_handle.join().ok();
+                _ => None,
+            };
             (loaded, history)
-        });
+        };
         let Some(mut library) = loaded? else {
             return Ok(None);
         };
@@ -772,7 +814,7 @@ pub struct IndexGroup {
     selected: Vec<usize>,
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq, Hash)]
 pub enum IndexField {
     Order,
     Region,
@@ -827,6 +869,10 @@ impl IndexGroup {
 
     pub fn options(&self) -> impl Iterator<Item = &str> {
         self.options.iter().map(|option| option.name.as_str())
+    }
+
+    pub fn items(&self) -> &[IndexOption] {
+        &self.options
     }
 
     pub fn selected(&self) -> usize {

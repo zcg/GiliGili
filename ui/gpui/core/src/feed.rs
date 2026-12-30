@@ -2,8 +2,10 @@ use std::{
     collections::{BTreeSet, HashSet, VecDeque},
     num::NonZeroU64,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+use crate::time::Instant;
 
 use app_core::{
     Application, RequestError, VideoCard, VideoDetail,

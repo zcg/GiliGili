@@ -12,7 +12,7 @@ use app_core::{
     comments::{Comment, Sort, Vote},
     links::CommentAnchor,
 };
-use mobile_client::{
+use nsh_client::{
     replies::{Batch, Change, Edit, Location, Thread, Topic},
     rich::{self, Prose},
 };
@@ -218,6 +218,9 @@ impl Panel {
                     }
                 });
                 this.rebuild();
+            }
+            if !this.shows_collapse() && this.focus.get_untracked() == Focus::End {
+                this.focus.set(Focus::Row(this.root_id));
             }
         });
         effect(move || {
@@ -482,6 +485,31 @@ impl Panel {
         }
     }
 
+    fn shows_collapse(self) -> bool {
+        !self.shell.policy().is_phone()
+    }
+
+    fn shows_collapse_untracked(self) -> bool {
+        !self.shell.policy_untracked().is_phone()
+    }
+
+    fn has_footer_status(self) -> bool {
+        if self.context.get().is_some() {
+            return false;
+        }
+        match self.phase.get() {
+            PanelPhase::Loading { pull: true, .. } => false,
+            PanelPhase::Loading { pull: false, .. } | PanelPhase::Failed { .. } => true,
+            PanelPhase::Idle | PanelPhase::Closed => {
+                self.has_more() || self.rows.with(Vec::is_empty)
+            }
+        }
+    }
+
+    fn has_footer(self) -> bool {
+        !self.overlay || self.shows_collapse() || self.has_footer_status()
+    }
+
     fn supports_tree(self) -> bool {
         self.shell.policy().is_tablet() || self.shell.tv
     }
@@ -602,6 +630,9 @@ impl Panel {
                 start + 2 + i
             }
             Focus::Retry | Focus::Next | Focus::End => {
+                if !untracked(|| self.has_footer()) {
+                    return;
+                }
                 start + 2 + self.rows.with_untracked(Vec::len)
             }
             Focus::Close | Focus::Order(_) | Focus::Refresh | Focus::Previous => start + 1,
@@ -876,6 +907,7 @@ impl Panel {
             self.rows
                 .with_untracked(|rows| rows.last().map_or(controls, |row| Focus::Row(row.id)))
         };
+        let end = self.shows_collapse_untracked();
         let last_order = if self.supports_tree_untracked() {
             Order::Tree
         } else {
@@ -899,7 +931,7 @@ impl Panel {
             (Focus::Order(_) | Focus::Refresh | Focus::Close, "up" | "pageUp") => root,
             (Focus::Previous, "up" | "pageUp") => controls,
             (Focus::Next | Focus::Retry | Focus::End, "up") => last(),
-            (Focus::Next | Focus::Retry, "right") => Focus::End,
+            (Focus::Next | Focus::Retry, "right") if end => Focus::End,
             (Focus::End, "left") if next => Focus::Next,
             (Focus::End, "left") if retry => Focus::Retry,
             (Focus::Next | Focus::Retry | Focus::End, "down") if self.writable() => {
@@ -950,8 +982,12 @@ impl Panel {
                     Focus::Next
                 } else if retry {
                     Focus::Retry
-                } else {
+                } else if end {
                     Focus::End
+                } else if self.writable() {
+                    return self.discussion.focus_editor(true);
+                } else {
+                    return;
                 }
             }
             (_, "menu") if !context => {

@@ -1,7 +1,7 @@
 //! Explicit queue, local parts and PGC sections share player handoff and
 //! session guards. Permission and track resolution still run for each item.
 use app_core::{pgc::SeasonLink, system_media::EpisodeNeighbors};
-use mobile_client::{
+use nsh_client::{
     catalog::{Destination, Target},
     playlist::{Finish, Queue},
 };
@@ -185,7 +185,7 @@ impl Player {
     }
 
     pub(super) fn media_keys_seek(self) -> bool {
-        self.shell.system_media && self.seek_tracks(self.media_neighbors())
+        self.shell.caps.system_media && self.seek_tracks(self.media_neighbors())
     }
 
     pub(super) fn media_navigation(self, source: &mut Value) {
@@ -233,7 +233,7 @@ impl Player {
             .with_untracked(|p| p.watch_later_auto_remove);
         if !should_auto_remove_watch_later(
             self.shell.tv,
-            self.shell.secure_storage,
+            self.shell.caps.secure_storage,
             enabled,
             detail.is_upload(),
             has_next_part,
@@ -501,7 +501,7 @@ mod tests {
     #[test]
     fn watch_later_auto_remove_respects_platform_setting_parts_and_finish_mode() {
         let next_target = Target::Online(
-            mobile_client::catalog::direct("https://www.bilibili.com/video/av170001").unwrap(),
+            nsh_client::catalog::direct("https://www.bilibili.com/video/av170001").unwrap(),
         );
         let queue_finish = Finish::Queue(next_target.clone());
         let related_finish = Finish::Related(next_target);

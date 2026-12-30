@@ -80,6 +80,7 @@ pub(in crate::features::comments) fn item() -> Comment {
 
 impl Discussion {
     pub(in crate::features) fn test_fill_comments(self, count: u64) {
+        self.request.cancel();
         self.rows.set(
             (1..=count)
                 .filter_map(NonZeroU64::new)
@@ -107,7 +108,7 @@ fn Fixture() -> impl IntoElement {
             blank.message = "   ".into();
             d.rows.set(vec![Arc::new(blank)]);
         });
-        on_host_event("giligili.key", move |key| {
+        crate::host::on_event(crate::host::KEY, move |key| {
             if let Some(key) = key.as_str()
                 && !d.links.key(key)
                 && key == "menu"
@@ -141,7 +142,7 @@ fn Fixture() -> impl IntoElement {
             d.rows.set(vec![Arc::new(row)]);
         });
         on_host_event("giligili.testSent", move |_| {
-            d.changed(&mobile_client::replies::Change::Posted {
+            d.changed(&nsh_client::replies::Change::Posted {
                 row: Some(Box::new(item())),
                 root: None,
             });
@@ -605,19 +606,19 @@ fn RichCommentInteractionsFixture() -> impl IntoElement {
             d.phone.main.sync_attachments();
         });
         on_host_event("giligili.applyPin", move |_| {
-            d.changed(&mobile_client::replies::Change::Pinned {
+            d.changed(&nsh_client::replies::Change::Pinned {
                 id: NonZeroU64::new(102).unwrap(),
                 pinned: true,
             });
         });
         on_host_event("giligili.applyDelete", move |_| {
-            d.changed(&mobile_client::replies::Change::Deleted {
+            d.changed(&nsh_client::replies::Change::Deleted {
                 id: NonZeroU64::new(101).unwrap(),
                 root: None,
             });
         });
         on_host_event("giligili.applyReport", move |_| {
-            d.changed(&mobile_client::replies::Change::Reported {
+            d.changed(&nsh_client::replies::Change::Reported {
                 id: NonZeroU64::new(102).unwrap(),
             });
         });
@@ -893,7 +894,7 @@ fn PullRefreshFixture() -> impl IntoElement {
                 epoch,
                 Ok((
                     bound,
-                    mobile_client::replies::DiscussionPage {
+                    nsh_client::replies::DiscussionPage {
                         items: vec![fresh],
                         next: None,
                         total,

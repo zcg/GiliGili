@@ -1,5 +1,5 @@
 use super::*;
-use mobile_client::live::{Browse as LiveSection, LiveArea, LiveSubarea};
+use nsh_client::live::{Browse as LiveSection, LiveArea, LiveSubarea};
 use nsh_core::platform::Os;
 use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, windowed_root};
@@ -115,10 +115,10 @@ fn index_fixture() -> app_core::pgc_browse::IndexFilters {
     ])
 }
 
-fn gallery(ids: std::ops::RangeInclusive<u64>) -> mobile_client::live::Page {
-    mobile_client::live::Page {
+fn gallery(ids: std::ops::RangeInclusive<u64>) -> nsh_client::live::Page {
+    nsh_client::live::Page {
         rooms: ids
-            .map(|id| mobile_client::live::LiveRoomCard {
+            .map(|id| nsh_client::live::LiveRoomCard {
                 room: NonZeroU64::new(id).unwrap(),
                 title: format!("直播间 {id}"),
                 streamer_id: None,
@@ -171,8 +171,8 @@ fn LiveHarness() -> impl IntoElement {
         let stale_released = signal(false);
         let mut b = browser(shell);
         b.live_preview.resolve = |_, room, _, _| {
-            let transport = mobile_client::live::Transport::Hls;
-            Ok(Some(mobile_client::live::Source {
+            let transport = nsh_client::live::Transport::Hls;
+            Ok(Some(nsh_client::live::Source {
                 urls: vec![format!("https://example.com/{room}.m3u8")],
                 referer: String::new(),
                 mime: transport.mime(),
@@ -190,7 +190,7 @@ fn LiveHarness() -> impl IntoElement {
         b.route.set(initial.clone());
         b.display(live_page(101..=112, None).into(), Load::Open);
         b.load.set(FeedLoad::Idle);
-        on_host_event("giligili.key", move |event| {
+        crate::host::on_event(crate::host::KEY, move |event| {
             if b.detail.is_open_untracked() || b.sheet.get_untracked().is_some() {
                 if event.as_str() == Some("back") && b.detail.is_open_untracked() {
                     b.detail.pop();
@@ -203,7 +203,7 @@ fn LiveHarness() -> impl IntoElement {
         });
         on_host_event("test.live", move |event| match event.as_str() {
             Some("dynamic_strip") => {
-                use mobile_client::social::{Filter, FollowedAuthor, FollowingStrip};
+                use nsh_client::social::{Filter, FollowedAuthor, FollowingStrip};
                 b.reset_grid();
                 b.route.set(if shell.tv {
                     social::tv_start()
@@ -327,6 +327,64 @@ fn LiveHarness() -> impl IntoElement {
                 b.display(live_page(401..=406, None).into(), Load::Open);
                 b.load.set(FeedLoad::Idle);
             }
+            Some("modular_setup") => {
+                b.live_home.areas.set(Rc::new(live_areas_fixture()));
+                let layout = nsh_client::live::discovery::Layout::default();
+                let mut prefs = b.shell.preferences.get_untracked();
+                prefs.live_home = layout.clone();
+                b.shell.preferences.set(prefs);
+                b.live_following.apply(gallery(1..=1), true);
+                let mut snapshot = discovery::Snapshot::new(&layout, false);
+                let make_rooms = |ids: std::ops::RangeInclusive<u64>| {
+                    ids.map(|id| nsh_client::live::LiveRoomCard {
+                        room: NonZeroU64::new(id).unwrap(),
+                        title: format!("直播间 {id}"),
+                        streamer_id: None,
+                        streamer: Some(format!("主播 {id}")),
+                        area: None,
+                        cover: None,
+                        first_frame: None,
+                        live: true,
+                        online: Some(id * 10),
+                    })
+                };
+                snapshot.set(
+                    nsh_client::live::discovery::Source::Popular,
+                    make_rooms(501..=504),
+                    &[],
+                    false,
+                );
+                snapshot.set(
+                    nsh_client::live::discovery::Source::Area(layout.pins[0]),
+                    make_rooms(511..=514),
+                    &[],
+                    false,
+                );
+                snapshot.set(
+                    nsh_client::live::discovery::Source::Area(layout.pins[1]),
+                    make_rooms(521..=522),
+                    &[],
+                    false,
+                );
+                snapshot.set(
+                    nsh_client::live::discovery::Source::Platform,
+                    make_rooms(531..=536),
+                    &[],
+                    false,
+                );
+                b.rows.replace(Rows {
+                    discovery: Some(snapshot),
+                    ..Default::default()
+                });
+                b.route.set(Tab::Live.root());
+                b.list.scroll_to_offset(px(0.), false);
+                b.scrolled(0.);
+                b.live_home.apply(b);
+                b.load.set(FeedLoad::Idle);
+            }
+            Some("modular_reload") => {
+                b.live_home.load(b, Load::Refresh, false);
+            }
             _ => {}
         });
         on_host_event("test.live_release_stale", move |_| {
@@ -344,6 +402,22 @@ fn LiveHarness() -> impl IntoElement {
                 stale_released
                     .get()
                     .then(|| view().size(px(1.)).test_id("stale-released"))
+            }))
+            .child(dynamic(move || {
+                b.revision.get();
+                let window = b.rows.with(|r| {
+                    r.discovery
+                        .as_ref()
+                        .map(|s| format!("{}..{}", s.window().start, s.window().end))
+                        .unwrap_or_default()
+                });
+                view()
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .pointer_events(PointerEvents::None)
+                    .test_id("live-demand")
+                    .child(text(format!("window:{window}")))
             }))
             .child(match shell.family {
                 UiFamily::Phone => b.phone_workspace(),
@@ -1132,16 +1206,49 @@ fn phone_home_drag_shows_only_the_neighbor_until_release() -> Result<(), String>
         .find(|n| n.id == adjacent)
         .ok_or("missing preview")?
         .parent;
+    let tab_live = ui.screen().id("id:home-tab-live")?;
+    let nodes = ui.screen().layout_nodes();
+    let tab_bar = nodes
+        .iter()
+        .find(|n| n.id == tab_live)
+        .ok_or("missing tab")?
+        .parent;
+    let slot_width = nodes
+        .iter()
+        .find(|n| n.id == tab_bar)
+        .ok_or("tab bar bounds")?
+        .bounds
+        .size
+        .width
+        .0
+        / 5.;
+    let indicator_wrap = nodes
+        .iter()
+        .find(|n| n.parent == tab_bar && n.id != tab_live)
+        .ok_or("missing indicator wrapper")?
+        .id;
+    let indicator = nodes
+        .iter()
+        .find(|n| n.parent == indicator_wrap)
+        .ok_or("missing indicator")?
+        .id;
     let mut animator = graph.lock().map_err(|_| "animation graph")?.clone();
     animator.pan_began(pager);
     for dx in [-65., -185., -310.] {
         animator.pan_moved(pager, point(px(dx), px(0.)));
-        let mut positions = [None; 2];
+        let mut positions = [None; 3];
         animator.write(
-            |id| [active, adjacent].iter().position(|&v| v == id),
+            |id| [active, adjacent, indicator].iter().position(|&v| v == id),
             |i, values, _| positions[i] = values.transform[0],
         );
-        assert_eq!(positions, [Some(dx), Some(390. + dx)]);
+        assert_eq!(positions[0], Some(dx));
+        assert_eq!(positions[1], Some(390. + dx));
+        let expected_indicator = slot_width * (1. + (-dx / 390.));
+        let actual_indicator = positions[2].ok_or("missing indicator transform")?;
+        assert!(
+            (actual_indicator - expected_indicator).abs() < 0.05,
+            "indicator {actual_indicator} != expected {expected_indicator} at dx={dx}"
+        );
     }
     assert!(ui.screen().accessibility_state("id:home-tab-0")?.selected);
     ui.drop_held()?;
@@ -1213,6 +1320,120 @@ fn phone_home_drag_shows_only_the_neighbor_until_release() -> Result<(), String>
 }
 
 #[test]
+fn phone_home_tab_tap_moves_indicator_in_sync_with_page() -> Result<(), String> {
+    use std::sync::{Arc, Mutex};
+    let graph = Arc::new(Mutex::new(nsh_core::animation::Animator::default()));
+    let capture = Arc::new(Mutex::new(None::<nsh_core::animation::Animator>));
+    let capture_on_preview = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observer = graph.clone();
+    let mid_flight = capture.clone();
+    let armed = capture_on_preview.clone();
+    let (_root, mut ui) = start_observed(false, 390., 844., 412, move |_, batch| {
+        if let Ok(mut animator) = observer.lock() {
+            for item in &batch.items {
+                animator.apply(item);
+            }
+            if animator.animating()
+                && armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+                && let Ok(mut slot) = mid_flight.lock()
+            {
+                *slot = Some(animator.clone());
+            }
+        }
+    })?;
+    ui.wait_for("text:关注直播间 101")?;
+    ui.press("id:home-tab-1")?;
+    ui.wait_for("id:popular-entry-0")?;
+    let active = ui.screen().id("id:home-page")?;
+    let tab_live = ui.screen().id("id:home-tab-live")?;
+    let nodes = ui.screen().layout_nodes();
+    let tab_bar = nodes
+        .iter()
+        .find(|n| n.id == tab_live)
+        .ok_or("missing tab")?
+        .parent;
+    let slot_width = nodes
+        .iter()
+        .find(|n| n.id == tab_bar)
+        .ok_or("tab bar bounds")?
+        .bounds
+        .size
+        .width
+        .0
+        / 5.;
+    let indicator_wrap = nodes
+        .iter()
+        .find(|n| n.parent == tab_bar && n.id != tab_live)
+        .ok_or("missing indicator wrapper")?
+        .id;
+    let indicator = nodes
+        .iter()
+        .find(|n| n.parent == indicator_wrap)
+        .ok_or("missing indicator")?
+        .id;
+
+    capture_on_preview.store(true, std::sync::atomic::Ordering::SeqCst);
+    ui.press("id:home-tab-live")?;
+    assert!(
+        ui.screen()
+            .accessibility_state("id:home-tab-live")?
+            .selected
+    );
+
+    let mut inflight = capture
+        .lock()
+        .map_err(|_| "capture lock")?
+        .take()
+        .ok_or("did not capture tap transition")?;
+    assert!(inflight.animating());
+    inflight.tick(0.0);
+    inflight.tick(0.05);
+    let mut mid = [None; 2];
+    inflight.write(
+        |id| [active, indicator].iter().position(|&v| v == id),
+        |i, values, _| mid[i] = values.transform[0],
+    );
+    let page_x = mid[0].ok_or("missing mid page transform")?;
+    let indicator_x = mid[1].ok_or("missing mid indicator transform")?;
+    let progress = (page_x / 390.).clamp(0., 1.);
+    assert!(
+        progress > 0.5 && progress < 1.,
+        "expected fast mid-flight progress, got {progress}"
+    );
+    let expected = slot_width * (2. - 2. * progress);
+    assert!(
+        (indicator_x - expected).abs() < 0.05,
+        "mid-flight indicator {indicator_x} != expected {expected}"
+    );
+
+    inflight.tick(0.14);
+    assert!(!inflight.animating());
+    let mut end = [None; 2];
+    inflight.write(
+        |id| [active, indicator].iter().position(|&v| v == id),
+        |i, values, _| end[i] = values.transform[0],
+    );
+    assert!((end[0].ok_or("end page")? - 390.).abs() < 0.05);
+    assert!(end[1].ok_or("end indicator")?.abs() < 0.05);
+
+    let mut settled = graph.lock().map_err(|_| "graph lock")?.clone();
+    for t in [0.0, 0.05, 0.2] {
+        settled.tick(t);
+        let mut final_indicator = None;
+        settled.write(
+            |id| (id == indicator).then_some(0),
+            |_, values, _| final_indicator = values.transform[0],
+        );
+        let pos = final_indicator.ok_or("final indicator")?;
+        assert!(
+            pos.abs() < 0.05,
+            "indicator should already be settled at t={t}, got {pos}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn phone_live_layout_only_opens_from_directory_and_edits_are_staged() -> Result<(), String> {
     let (_private, mut ui) = start_harness(false, 390., 844., 412)?;
     ui.wait_for("id:live-directory-open")?;
@@ -1260,5 +1481,36 @@ fn phone_live_more_hides_room_without_claiming_preview_gesture() -> Result<(), S
     ui.press("text:本次浏览隐藏此房间")?;
     ui.wait_for("text:关注直播间 102")?;
     assert!(!ui.shows("关注直播间 101"));
+    Ok(())
+}
+
+#[test]
+fn phone_live_reload_at_top_demands_all_visible_blocks_without_scrolling() -> Result<(), String> {
+    let (_private, mut ui) = start_harness(false, 390., 844., 412)?;
+    ui.send_host_event("test.live", json!("modular_setup"))?;
+    ui.wait_for("text:直播间 511")?;
+    ui.send_host_event("test.live", json!("modular_reload"))?;
+    ui.wait_for("id:live-demand")?;
+    let window = ui
+        .screen()
+        .match_texts("id:live-demand")?
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    assert!(
+        matches!(window.as_str(), "window:0..2" | "window:0..3"),
+        "expected visible bottom block in window after same-list reload, got: {window}"
+    );
+    ui.send_host_event("test.live", json!("gallery_empty"))?;
+    ui.wait_until(
+        "window expands when following header disappears",
+        std::time::Duration::from_secs(2),
+        |s| {
+            s.match_texts("id:live-demand")
+                .ok()
+                .and_then(|v| v.into_iter().next())
+                .is_some_and(|w| matches!(w.as_str(), "window:0..3" | "window:0..4"))
+        },
+    )?;
     Ok(())
 }

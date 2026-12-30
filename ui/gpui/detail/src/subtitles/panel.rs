@@ -450,6 +450,9 @@ impl DetailView {
     }
 
     fn subtitle_export_menu(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        if !ui_core::capabilities().local_filesystem {
+            return None;
+        }
         let tracks: Vec<_> = self
             .subtitles
             .menu_tracks()

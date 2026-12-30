@@ -1,11 +1,8 @@
 mod qr;
 
-use std::{
-    io::Cursor,
-    num::NonZeroU64,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{io::Cursor, num::NonZeroU64, sync::Arc, time::Duration};
+
+use ui_core::time::Instant;
 
 use app_core::accounts::{
     Identity, LoginRequest, LoginTarget, Purpose, QrChallenge, Session,
@@ -396,44 +393,54 @@ impl Login {
     }
 
     fn save_qr(&mut self, png: Arc<Image>, window: &Window, cx: &mut Context<Self>) {
-        let directory = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
-        let path = cx.prompt_for_new_path(&directory, Some("bilibili-login.png"));
-        self.saving_qr = Some(cx.spawn_in(window, async move |view, cx| {
-            let result = match path.await {
-                Ok(Ok(Some(path))) => {
-                    cx.background_executor()
-                        .spawn(async move {
-                            std::fs::write(&path, png.bytes())
-                                .map(|()| path)
-                                .map_err(|error| format!("无法保存二维码：{error}"))
-                        })
-                        .await
-                }
-                Ok(Ok(None)) | Err(_) => {
-                    let _ = view.update_in(cx, |this, _, cx| {
-                        this.saving_qr = None;
-                        cx.notify();
-                    });
-                    return;
-                }
-                Ok(Err(_)) => Err("无法打开保存对话框".into()),
-            };
-            let _ = view.update_in(cx, |this, window, cx| {
-                this.saving_qr = None;
-                match result {
-                    Ok(path) => {
-                        this.notice = None;
-                        window.push_notification(
-                            format!("二维码已保存到 {}", ui_kit::ui::export::display_path(&path)),
-                            cx,
-                        );
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (png, window);
+            self.notice = Some("Web 端不支持直接保存二维码文件，可右键复制二维码图片或链接。".into());
+            cx.notify();
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let directory = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
+            let path = cx.prompt_for_new_path(&directory, Some("bilibili-login.png"));
+            self.saving_qr = Some(cx.spawn_in(window, async move |view, cx| {
+                let result = match path.await {
+                    Ok(Ok(Some(path))) => {
+                        cx.background_executor()
+                            .spawn(async move {
+                                std::fs::write(&path, png.bytes())
+                                    .map(|()| path)
+                                    .map_err(|error| format!("无法保存二维码：{error}"))
+                            })
+                            .await
                     }
-                    Err(error) => this.notice = Some(error),
-                }
-                cx.notify();
-            });
-        }));
-        cx.notify();
+                    Ok(Ok(None)) | Err(_) => {
+                        let _ = view.update_in(cx, |this, _, cx| {
+                            this.saving_qr = None;
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    Ok(Err(_)) => Err("无法打开保存对话框".into()),
+                };
+                let _ = view.update_in(cx, |this, window, cx| {
+                    this.saving_qr = None;
+                    match result {
+                        Ok(path) => {
+                            this.notice = None;
+                            window.push_notification(
+                                format!("二维码已保存到 {}", ui_kit::ui::export::display_path(&path)),
+                                cx,
+                            );
+                        }
+                        Err(error) => this.notice = Some(error),
+                    }
+                    cx.notify();
+                });
+            }));
+            cx.notify();
+        }
     }
 }
 

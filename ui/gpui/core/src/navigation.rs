@@ -89,12 +89,13 @@ impl NavigationPrefs {
     pub fn sidebar_library(&self) -> impl Iterator<Item = Destination> + '_ {
         self.destinations
             .iter()
-            .filter(|entry| entry.visible && entry.item.is_library())
+            .filter(|entry| entry.visible && entry.item.is_library() && entry.item.is_available())
             .map(|entry| entry.item)
     }
 
     pub fn is_destination_visible(&self, item: Destination) -> bool {
-        (self.layout == NavigationLayout::Bottom || item != Destination::Search)
+        item.is_available()
+            && (self.layout == NavigationLayout::Bottom || item != Destination::Search)
             && self
                 .destinations
                 .iter()
@@ -171,8 +172,12 @@ impl Destination {
         !self.is_library()
     }
 
+    pub fn is_available(self) -> bool {
+        !matches!(self, Self::Offline) || crate::capabilities().offline_downloads
+    }
+
     pub fn can_start(self) -> bool {
-        !matches!(self, Self::Messages | Self::Settings)
+        self.is_available() && !matches!(self, Self::Messages | Self::Settings)
     }
 
     pub fn is_fixed(self) -> bool {
@@ -180,7 +185,9 @@ impl Destination {
     }
 
     pub fn editable_in(self, layout: NavigationLayout) -> bool {
-        !self.is_fixed() && (layout == NavigationLayout::Bottom || self != Self::Search)
+        self.is_available()
+            && !self.is_fixed()
+            && (layout == NavigationLayout::Bottom || self != Self::Search)
     }
 
     pub fn reorderable_in(self, layout: NavigationLayout) -> bool {

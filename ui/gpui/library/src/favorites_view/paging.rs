@@ -363,7 +363,7 @@ impl FavoritesView {
                 match result {
                     Ok((page, stale)) => {
                         if let Some(directory) = &mut view.directory {
-                            directory.loaded = Some(std::time::Instant::now());
+                            directory.loaded = Some(ui_core::time::Instant::now());
                             if let Some((folder, offset)) = directory.restore_offset.take()
                                 && folder == id
                             {

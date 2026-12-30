@@ -1,4 +1,6 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use ui_core::time::FrameInstant as Instant;
 
 use gpui_kit::{
     App, Context, Task, CursorVisibility, Div, Pixels, Window, black, div, linear_color_stop,

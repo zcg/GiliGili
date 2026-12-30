@@ -35,14 +35,14 @@ pub(super) struct FolderPage {
     resources: Resources,
     details: CollectionDetails,
     scroll: gpui_kit::Point<gpui_kit::Pixels>,
-    loaded: std::time::Instant,
+    loaded: ui_core::time::Instant,
 }
 
 #[derive(Default)]
 pub(super) struct Directory {
     pub(super) recent: std::collections::VecDeque<FolderPage>,
-    pub(super) loaded: Option<std::time::Instant>,
-    pub(super) last_checked: Option<std::time::Instant>,
+    pub(super) loaded: Option<ui_core::time::Instant>,
+    pub(super) last_checked: Option<ui_core::time::Instant>,
     pub(super) restore_offset: Option<(NonZeroU64, f32)>,
     pub(super) collapsed: CollapsedGroups,
     pub(super) scroll: ScrollHandle,

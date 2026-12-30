@@ -1,6 +1,7 @@
 node_modules/
 dist/
 dist-template/
+public/demo/
 .astro/
 .DS_Store
 .env

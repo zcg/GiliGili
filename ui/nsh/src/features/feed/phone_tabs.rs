@@ -2,7 +2,7 @@ use super::*;
 use crate::kit::focus::{focus_chrome, shows_focus};
 
 impl Browser {
-    pub(super) fn phone_tabs(self, social: bool, pager: Stored<Option<phone::Pager>>) -> View {
+    pub(super) fn phone_tabs(self, social: bool, pager: phone::Pager) -> View {
         use crate::kit::tabs::{TopTabItem, TopTabs};
 
         let items = if social {
@@ -38,15 +38,18 @@ impl Browser {
                 .collect()
         };
         let selected = move || {
-            self.route.with(|route| {
-                if social {
-                    social::phone_index(route)
-                } else {
-                    phone::home_index(route)
-                }
-            })
+            if social {
+                self.route.with(social::phone_index)
+            } else {
+                pager.selected()
+            }
         };
-        let control = TopTabs::new().view(
+        let tabs = if social {
+            TopTabs::new()
+        } else {
+            TopTabs::new().position(pager.indicator())
+        };
+        let control = tabs.view(
             self.shell.ui_ctx,
             items,
             selected,
@@ -61,8 +64,8 @@ impl Browser {
                 self.shell.note_touch_input();
                 if social {
                     social::activate(self, i);
-                } else if let Some(page) = pager.get() {
-                    page.select(self, i);
+                } else if pager.is_active() {
+                    pager.select(self, i);
                 } else {
                     self.select_tool(navigation::tool(PHONE_TABS[i]));
                 }
@@ -240,31 +243,78 @@ impl Browser {
                                     .into_element(),
                             );
                         }
-                        let tab = match self.route.get() {
+                        let (tab, kind, category, filters) = match self.route.get() {
                             Browse::Channel(Channel::Index(
-                                app_core::pgc_browse::IndexCategory::Anime,
-                                _,
-                            )) => Tab::Feed(Home::Anime),
+                                category @ app_core::pgc_browse::IndexCategory::Anime,
+                                filters,
+                            )) => (
+                                Tab::Feed(Home::Anime),
+                                app_core::pgc_browse::BrowseKind::Anime,
+                                category,
+                                filters,
+                            ),
                             Browse::Channel(Channel::Index(
-                                app_core::pgc_browse::IndexCategory::Film(_),
-                                _,
-                            )) => Tab::Feed(Home::Film),
+                                category @ app_core::pgc_browse::IndexCategory::Film(_),
+                                filters,
+                            )) => (
+                                Tab::Feed(Home::Film),
+                                app_core::pgc_browse::BrowseKind::Film,
+                                category,
+                                filters,
+                            ),
                             _ => return None,
                         };
-                        Some(
+                        let pin_action = (!filters.groups().is_empty()).then(|| {
+                            let saved_view =
+                                ui_model::pgc_home::PgcView::from_filters(category, &filters);
+                            let pin_label = saved_view.auto_label(&filters);
+                            let pinned = self
+                                .shell
+                                .preferences
+                                .with(|p| p.pgc_home(kind).contains(&saved_view));
+                            let pin = ui_model::pgc_home::PgcPin {
+                                view: saved_view,
+                                label: pin_label,
+                            };
                             crate::kit::controls::icon_button(
                                 ctx,
-                                FILTER,
-                                "筛选",
+                                if pinned { STAR_SOLID } else { STAR },
+                                if pinned {
+                                    "移出常用"
+                                } else {
+                                    "加入常用"
+                                },
                                 || false,
-                                || false,
+                                move || pinned,
                                 move || {
                                     self.shell.note_touch_input();
-                                    channels::open_index(self, tab);
+                                    self.pgc_home.toggle_pin(self, kind, pin.clone());
                                 },
                             )
-                            .test_id("index-filter")
-                            .into_element(),
+                            .when(!pinned, |v| v.opacity(0.7))
+                            .test_id("index-pin")
+                        });
+                        Some(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(2.))
+                                .children(pin_action)
+                                .child(
+                                    crate::kit::controls::icon_button(
+                                        ctx,
+                                        FILTER,
+                                        "筛选",
+                                        || false,
+                                        || false,
+                                        move || {
+                                            self.shell.note_touch_input();
+                                            channels::open_index(self, tab);
+                                        },
+                                    )
+                                    .test_id("index-filter"),
+                                )
+                                .into_element(),
                         )
                     })),
             )
@@ -291,11 +341,11 @@ impl Browser {
                 format!("影视索引 · {}", cat.label())
             }
             Browse::Live(
-                mobile_client::live::Browse::Following | mobile_client::live::Browse::History,
+                nsh_client::live::Browse::Following | nsh_client::live::Browse::History,
                 _,
             ) => "关注与历史".into(),
             Browse::Live(
-                mobile_client::live::Browse::Channel {
+                nsh_client::live::Browse::Channel {
                     area, detail: true, ..
                 },
                 name,

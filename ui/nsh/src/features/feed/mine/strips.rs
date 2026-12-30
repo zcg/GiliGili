@@ -24,7 +24,7 @@ impl Browser {
                     && state.status[current as usize].get() == RailStatus::Loading;
                 (has_items || loading).then(|| untracked(|| self.shelf(current)))
             }))
-            .child(self.shell.offline.then(|| self.shelf(Rail::Downloads)))
+            .child(self.shell.caps.offline.then(|| self.shelf(Rail::Downloads)))
             .child(when(
                 move || {
                     state

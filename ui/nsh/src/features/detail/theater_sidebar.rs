@@ -1,4 +1,4 @@
-use std::time::Instant;
+use nsh_core::time::{Instant, now};
 
 use super::*;
 use actions::Button;
@@ -1247,7 +1247,7 @@ impl Details {
                     .and_then(|s| s.danmaku)
                     .map(|n| format!("{} 弹幕", number(n))),
                 v.published_at
-                    .map(mobile_client::rich::posted)
+                    .map(nsh_client::rich::posted)
                     .filter(|s| !s.is_empty()),
             ]
         };
@@ -1419,22 +1419,7 @@ impl Details {
             None
         };
 
-        let actions_list: Vec<Button> = if data.is_course() {
-            vec![Button::Share]
-        } else {
-            [
-                Button::Like,
-                Button::Coin,
-                Button::Favorite,
-                Button::Download,
-                Button::Share,
-            ]
-            .into_iter()
-            .filter(|b| {
-                data.video.target().is_some() || matches!(b, Button::Download | Button::Share)
-            })
-            .collect()
-        };
+        let actions_list = self.phone_actions();
 
         let action_row = view()
             .test_id("detail-action-bar")
@@ -1593,6 +1578,83 @@ impl Details {
             self.theater.upper_intro_scroll
         };
         let has_related = self.data.get().local().is_none() && !self.data.get().is_course();
+        let feed = list(
+            move || {
+                if has_related {
+                    self.related.with(Vec::len)
+                } else {
+                    0
+                }
+            },
+            move |at| {
+                let idx = at.index();
+                let card = if palette.overlay {
+                    let cover = self.related_cover(move || idx, 320);
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.))
+                        .px(px(6.))
+                        .py(px(6.))
+                        .rounded(px(tokens::radius::SM))
+                        .hover(move |s| s.bg(palette.hover()))
+                        .role(AccessibilityRole::Button)
+                        .label(move || {
+                            self.related.with(|rows| {
+                                rows.get(idx)
+                                    .map_or_else(String::new, |item| item.title.clone())
+                            })
+                        })
+                        .on_press(move || {
+                            self.shell.note_touch_input();
+                            self.choose_in(Tab::Related, idx);
+                        })
+                        .child(cover.thumbnail().w(px(96.)).flex_none())
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(4.))
+                                .child(
+                                    text(move || {
+                                        self.related.with(|rows| {
+                                            rows.get(idx)
+                                                .map_or_else(String::new, |item| item.title.clone())
+                                        })
+                                    })
+                                    .text_size(px(13.))
+                                    .line_height(px(18.))
+                                    .text_color(palette.ink())
+                                    .number_of_lines(2),
+                                )
+                                .child(
+                                    text(move || {
+                                        self.related.with(|rows| {
+                                            rows.get(idx)
+                                                .map_or_else(String::new, |item| item.owner.clone())
+                                        })
+                                    })
+                                    .text_size(px(11.5))
+                                    .text_color(palette.muted())
+                                    .number_of_lines(1),
+                                ),
+                        )
+                } else {
+                    self.related_card(move || idx, false, false, false)
+                };
+                card.bind_test_id(move || format!("detail-related-{idx}"))
+            },
+        )
+        .test_id("detail-overview-feed")
+        .element_ref(&scroll_ref)
+        .flex_1()
+        .estimated_item_size(px(86.))
+        .header(self.theater_intro_header(palette))
+        .footer(when(
+            move || has_related && self.related.with(Vec::is_empty),
+            move || view().h(px(88.)).child(self.related_status()),
+        ));
         view()
             .flex_1()
             .min_h_0()
@@ -1601,87 +1663,7 @@ impl Details {
             } else {
                 "theater-sidebar-intro"
             })
-            .child(
-                list(
-                    move || {
-                        if has_related {
-                            self.related.with(Vec::len)
-                        } else {
-                            0
-                        }
-                    },
-                    move |at| {
-                        let idx = at.index();
-                        let card = if palette.overlay {
-                            let cover = self.related_cover(move || idx, 320);
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(10.))
-                                .px(px(6.))
-                                .py(px(6.))
-                                .rounded(px(tokens::radius::SM))
-                                .hover(move |s| s.bg(palette.hover()))
-                                .role(AccessibilityRole::Button)
-                                .label(move || {
-                                    self.related.with(|rows| {
-                                        rows.get(idx)
-                                            .map_or_else(String::new, |item| item.title.clone())
-                                    })
-                                })
-                                .on_press(move || {
-                                    self.shell.note_touch_input();
-                                    self.choose_in(Tab::Related, idx);
-                                })
-                                .child(cover.thumbnail().w(px(96.)).flex_none())
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap(px(4.))
-                                        .child(
-                                            text(move || {
-                                                self.related.with(|rows| {
-                                                    rows.get(idx).map_or_else(String::new, |item| {
-                                                        item.title.clone()
-                                                    })
-                                                })
-                                            })
-                                            .text_size(px(13.))
-                                            .line_height(px(18.))
-                                            .text_color(palette.ink())
-                                            .number_of_lines(2),
-                                        )
-                                        .child(
-                                            text(move || {
-                                                self.related.with(|rows| {
-                                                    rows.get(idx).map_or_else(String::new, |item| {
-                                                        item.owner.clone()
-                                                    })
-                                                })
-                                            })
-                                            .text_size(px(11.5))
-                                            .text_color(palette.muted())
-                                            .number_of_lines(1),
-                                        ),
-                                )
-                        } else {
-                            self.related_card(move || idx, false, false, false)
-                        };
-                        card.bind_test_id(move || format!("detail-related-{idx}"))
-                    },
-                )
-                .test_id("detail-overview-feed")
-                .element_ref(&scroll_ref)
-                .flex_1()
-                .estimated_item_size(px(86.))
-                .header(self.theater_intro_header(palette))
-                .footer(when(
-                    move || has_related && self.related.with(Vec::is_empty),
-                    move || view().h(px(88.)).child(self.related_status()),
-                )),
-            )
+            .child(self.remember_about_list(scroll_ref, feed))
     }
 
     fn theater_comments_pane(self) -> View {
@@ -1779,7 +1761,7 @@ impl Details {
                             return;
                         }
                         if (y - origin).abs() <= 4. {
-                            let now = Instant::now();
+                            let now = now();
                             if last_tap.replace(Some(now)).is_some_and(|prev| {
                                 now.duration_since(prev).as_millis() <= DOUBLE_TAP_MS
                             }) {
@@ -2297,7 +2279,7 @@ mod tests {
                 cid: video.parts[0].cid,
                 kind: app_core::offline::Kind::Video,
             };
-            let offline = mobile_client::downloads::OfflinePlayback {
+            let offline = nsh_client::downloads::OfflinePlayback {
                 cover: None,
                 season_kind: Some(SeasonKind::Film),
                 detail: video,

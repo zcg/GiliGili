@@ -8,7 +8,7 @@ use crate::{
     picker::{Choice, Picker},
 };
 use app_core::space::relations::{FollowGroup, GroupId, ReportContent, ReportReason};
-use mobile_client::creator::{self, BatchSummary, Query, Shelf};
+use nsh_client::creator::{self, BatchSummary, Query, Shelf};
 use std::{collections::BTreeSet, num::NonZeroU64};
 use ui_nsh_widgets::relations::{
     FollowGroupChip, RelationBatchAction, batch_action_bar, batch_status_banner, group_filter_bar,
@@ -35,7 +35,7 @@ enum ObserveScope {
     Search {
         epoch: u64,
         owner: NonZeroU64,
-        query: mobile_client::search::Query,
+        query: nsh_client::search::Query,
         revision: u64,
     },
 }
@@ -91,7 +91,7 @@ fn dismiss_sheet(b: Browser, busy: Signal<bool>) -> impl Fn() + Copy {
         close();
         true
     });
-    on_host_event("giligili.key", move |e| {
+    crate::host::on_event(crate::host::KEY, move |e| {
         if e.as_str() == Some("back") {
             close();
         }
@@ -982,7 +982,7 @@ impl Follows {
             close();
             true
         });
-        on_host_event("giligili.key", move |event| {
+        crate::host::on_event(crate::host::KEY, move |event| {
             if let Some(key) = event.as_str() {
                 picker.key(key, close, choose);
             }
@@ -1324,7 +1324,7 @@ impl Follows {
     pub(super) fn button(self, b: Browser, uid: NonZeroU64) -> View {
         let following = move || self.values.with(|values| values.contains(&uid));
         view().flex_none().child(when(
-            move || b.main_uid() != Some(uid) && b.shell.secure_storage,
+            move || b.main_uid() != Some(uid) && b.shell.caps.secure_storage,
             move || {
                 ui_nsh_widgets::relations::follow_button(
                     b.shell.ui_ctx,
@@ -1359,7 +1359,7 @@ impl Follows {
             self.press_follow(b, uid, action);
         };
         view().flex_none().child(when(
-            move || b.main_uid() != Some(uid) && b.shell.secure_storage,
+            move || b.main_uid() != Some(uid) && b.shell.caps.secure_storage,
             move || {
                 if on_scrim {
                     ui_nsh_widgets::space::scrim_button(
@@ -1391,7 +1391,7 @@ impl Follows {
     }
 
     fn change(self, b: Browser, uid: NonZeroU64, follow: bool) {
-        use mobile_client::catalog::engagement;
+        use nsh_client::catalog::engagement;
         let Some(actor) = b.main_uid() else {
             return;
         };
@@ -1545,7 +1545,7 @@ impl Follows {
             entries.push(Choice::new("移除粉丝", "", false).icon(icons::REMOVE));
             actions.push(UserAction::RemoveFan);
         }
-        if b.shell.secure_storage && b.main_uid() != Some(uid) {
+        if b.shell.caps.secure_storage && b.main_uid() != Some(uid) {
             entries.push(Choice::new("发私信", "", false).icon(icons::SEND));
             actions.push(UserAction::Chat);
             entries.push(Choice::new("举报用户", "", false).icon(icons::FLAG));
@@ -1578,7 +1578,7 @@ impl Follows {
             close();
             true
         });
-        on_host_event("giligili.key", move |event| {
+        crate::host::on_event(crate::host::KEY, move |event| {
             if let Some(key) = event.as_str() {
                 picker.key(key, close, choose);
             }
@@ -1608,7 +1608,7 @@ impl Follows {
             close();
             true
         });
-        on_host_event("giligili.key", move |event| {
+        crate::host::on_event(crate::host::KEY, move |event| {
             if let Some(key) = event.as_str() {
                 picker.key(key, close, choose);
             }

@@ -1,7 +1,7 @@
 //! Collections contain uploads with their own details and history. Seasons
 //! change the current work. Each uses the same card focus and virtual list.
 use media_core::playlist::Order;
-use mobile_client::playlist::{LIMIT, Queue};
+use nsh_client::playlist::{LIMIT, Queue};
 use ui_model::playlist::playback_position;
 
 use super::*;

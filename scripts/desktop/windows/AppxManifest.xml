@@ -33,7 +33,7 @@
                     </uap5:AppExecutionAlias>
                 </uap5:Extension>
                 <uap:Extension Category="windows.protocol">
-                    <uap3:Protocol Name="bilibili" Parameters="&quot;%1&quot;" />
+                    <uap3:Protocol Name="bilibili" Parameters="gui &quot;%1&quot;" />
                 </uap:Extension>
                 <uap:Extension Category="windows.fileTypeAssociation">
                     <uap3:FileTypeAssociation Name="video" MultiSelectModel="Single" Parameters="--open-file &quot;%1&quot;">

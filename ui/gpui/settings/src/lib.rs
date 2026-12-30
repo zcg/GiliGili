@@ -3,6 +3,7 @@ mod appearance;
 mod cache_path;
 mod cards;
 mod cdn;
+mod cli_default;
 mod controls;
 mod content;
 mod danmaku;
@@ -90,6 +91,7 @@ impl SettingsView {
         visit: &SettingsVisit,
         width: f32,
         palette: Palette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let selected = visit.section.get();
@@ -131,7 +133,7 @@ impl SettingsView {
                             .anchor_scroll(visit.anchor_for(Card::ShortcutGroups)),
                     )
                 } else {
-                    self.settings_options(visit, &query, row_width, reading_column(), palette, cx)
+                    self.settings_options(visit, &query, row_width, palette, window, cx)
                 }),
             ))
             .into_any_element()
@@ -142,14 +144,15 @@ impl SettingsView {
         visit: &SettingsVisit,
         query: &str,
         row_width: f32,
-        reading_column: Div,
         palette: Palette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let selected = visit.section.get();
         let filtering = !query.is_empty();
         let settings = &self.settings;
         let scale = self.content_scale();
+        let reading_column = details::reading_column(scale);
         let show_shortcut_link = filtering
             && [
                 Section::Shortcuts.label(),
@@ -209,6 +212,9 @@ impl SettingsView {
                 if title == desktop_shortcut::TITLE && desktop_shortcut::search_matches(query) {
                     return true;
                 }
+                if title == cli_default::TITLE && cli_default::search_matches(query) {
+                    return true;
+                }
                 #[cfg(windows)]
                 if card == Card::WindowAndSystem
                     && title == DEFAULT_APPS_TITLE
@@ -219,7 +225,7 @@ impl SettingsView {
                 title.to_lowercase().contains(query)
                     || card.heading().to_lowercase().contains(query)
                     || card.matches_location(query)
-                    || matches!(card, Card::Theme | Card::Wallpaper | Card::Layout)
+                    || matches!(card, Card::Theme | Card::Layout)
                         && appearance::matches_display(title, query)
                     || title == messages::UNREAD_BADGES
                         && crate::preferences::message_badge::BadgeSource::ALL.into_iter().any(
@@ -252,6 +258,7 @@ impl SettingsView {
             || self.cdn_settings.summary(),
             cx,
         );
+        let caps = platform::capabilities();
         #[cfg(not(target_os = "macos"))]
         let titlebar_available = platform::desktop::system_titlebar_available(cx);
         let [comment_sections, comment_info] = self.comment_choices(palette, cx);
@@ -393,28 +400,32 @@ impl SettingsView {
                 .into_any_element(),
             ),
             #[cfg(not(target_os = "macos"))]
-            row(
-                Card::WindowAndSystem,
-                "系统标题栏",
-                if !titlebar_available {
-                    "当前桌面环境需要使用应用内标题栏"
-                } else if cfg!(target_os = "linux") {
-                    "修改后重启生效"
-                } else {
-                    ""
-                },
-                self.settings_toggle(
-                    "system-titlebar",
-                    "系统标题栏",
-                    titlebar_available && settings.window.system_titlebar,
-                    |settings| &mut settings.window.system_titlebar,
-                    cx,
-                )
-                .disabled(!titlebar_available)
-                .into_any_element(),
-            ),
+            caps.window_controls
+                .then(|| {
+                    row(
+                        Card::WindowAndSystem,
+                        "系统标题栏",
+                        if !titlebar_available {
+                            "当前桌面环境需要使用应用内标题栏"
+                        } else if cfg!(target_os = "linux") {
+                            "修改后重启生效"
+                        } else {
+                            ""
+                        },
+                        self.settings_toggle(
+                            "system-titlebar",
+                            "系统标题栏",
+                            titlebar_available && settings.window.system_titlebar,
+                            |settings| &mut settings.window.system_titlebar,
+                            cx,
+                        )
+                        .disabled(!titlebar_available)
+                        .into_any_element(),
+                    )
+                })
+                .flatten(),
             #[cfg(not(target_os = "macos"))]
-            if titlebar_available && settings.window.system_titlebar {
+            if !caps.window_controls || (titlebar_available && settings.window.system_titlebar) {
                 None
             } else {
                 use platform::desktop::WindowControls;
@@ -446,72 +457,94 @@ impl SettingsView {
                     control.into_any_element(),
                 )
             },
-            desktop_shortcut::row(cx)
+            caps.local_filesystem
+                .then(|| desktop_shortcut::row(cx))
+                .flatten()
                 .and_then(|setting| render_row(Card::WindowAndSystem, desktop_shortcut::TITLE, setting)),
-            row(
-                Card::WindowAndSystem,
-                tray_label,
-                if cfg!(target_os = "macos") {
-                    "关闭后，仅在主窗口隐藏到菜单栏时显示图标"
-                } else {
-                    "关闭后，仅在主窗口隐藏到托盘时显示图标"
-                },
-                self.settings_toggle(
-                    "tray",
-                    tray_label,
-                    settings.window.tray,
-                    |settings| &mut settings.window.tray,
-                    cx,
-                )
-                .into_any_element(),
-            ),
-            row(
-                Card::WindowAndSystem,
-                "最小化主窗口时",
-                if cfg!(target_os = "macos") {
-                    "菜单栏图标不可用时，窗口会最小化到 Dock"
-                } else {
-                    "托盘不可用时，窗口会最小化到任务栏"
-                },
-                {
-                    use platform::desktop::MinimizeTarget;
-                    segmented(
-                        "main-window-minimize",
-                        [(MinimizeTarget::Taskbar, taskbar), (MinimizeTarget::Tray, tray)],
-                        settings.window.minimize,
-                        |view, target, window, cx| {
-                            view.edit_settings(window, cx, |settings| settings.window.minimize = target)
+            caps.local_filesystem
+                .then(|| cli_default::row(cx))
+                .flatten()
+                .and_then(|setting| render_row(Card::WindowAndSystem, cli_default::TITLE, setting)),
+            caps.system_tray
+                .then(|| {
+                    row(
+                        Card::WindowAndSystem,
+                        tray_label,
+                        if cfg!(target_os = "macos") {
+                            "关闭后，仅在主窗口隐藏到菜单栏时显示图标"
+                        } else {
+                            "关闭后，仅在主窗口隐藏到托盘时显示图标"
                         },
-                        cx,
+                        self.settings_toggle(
+                            "tray",
+                            tray_label,
+                            settings.window.tray,
+                            |settings| &mut settings.window.tray,
+                            cx,
+                        )
+                        .into_any_element(),
                     )
-                    .w(WINDOW_ACTION_WIDTH)
-                    .into_any_element()
-                },
-            ),
-            row(
-                Card::WindowAndSystem,
-                "关闭主窗口时",
-                if cfg!(target_os = "macos") {
-                    "选择隐藏到菜单栏后，若图标不可用，主窗口会最小化到 Dock"
-                } else {
-                    "选择隐藏到托盘后，若托盘不可用，主窗口会最小化到任务栏"
-                },
-                {
-                    use platform::desktop::CloseBehavior;
+                })
+                .flatten(),
+            caps.system_tray
+                .then(|| {
+                    row(
+                        Card::WindowAndSystem,
+                        "最小化主窗口时",
+                        if cfg!(target_os = "macos") {
+                            "菜单栏图标不可用时，窗口会最小化到 Dock"
+                        } else {
+                            "托盘不可用时，窗口会最小化到任务栏"
+                        },
+                        {
+                            use platform::desktop::MinimizeTarget;
+                            segmented(
+                                "main-window-minimize",
+                                [(MinimizeTarget::Taskbar, taskbar), (MinimizeTarget::Tray, tray)],
+                                settings.window.minimize,
+                                |view, target, window, cx| {
+                                    view.edit_settings(window, cx, |settings| {
+                                        settings.window.minimize = target
+                                    })
+                                },
+                                cx,
+                            )
+                            .w(WINDOW_ACTION_WIDTH)
+                            .into_any_element()
+                        },
+                    )
+                })
+                .flatten(),
+            caps.system_tray
+                .then(|| {
+                    row(
+                        Card::WindowAndSystem,
+                        "关闭主窗口时",
+                        if cfg!(target_os = "macos") {
+                            "选择隐藏到菜单栏后，若图标不可用，主窗口会最小化到 Dock"
+                        } else {
+                            "选择隐藏到托盘后，若托盘不可用，主窗口会最小化到任务栏"
+                        },
+                        {
+                            use platform::desktop::CloseBehavior;
 
-                    segmented(
-                        "main-window-close",
-                        [(CloseBehavior::KeepRunning, hide), (CloseBehavior::Quit, "退出应用")],
-                        settings.window.close,
-                        |view, close, window, cx| {
-                            view.edit_settings(window, cx, |settings| settings.window.close = close)
+                            segmented(
+                                "main-window-close",
+                                [(CloseBehavior::KeepRunning, hide), (CloseBehavior::Quit, "退出应用")],
+                                settings.window.close,
+                                |view, close, window, cx| {
+                                    view.edit_settings(window, cx, |settings| {
+                                        settings.window.close = close
+                                    })
+                                },
+                                cx,
+                            )
+                            .w(WINDOW_ACTION_WIDTH)
+                            .into_any_element()
                         },
-                        cx,
                     )
-                    .w(WINDOW_ACTION_WIDTH)
-                    .into_any_element()
-                },
-            ),
+                })
+                .flatten(),
             #[cfg(any(target_os = "linux", windows))]
             desktop::can_register_associations()
                 .then(|| {
@@ -543,10 +576,11 @@ impl SettingsView {
             log,
             cdn,
             environment,
-            ["检查更新", "当前版本", crate::APP_NAME]
-                .into_iter()
-                .any(|title| matches(Card::AboutAndUpdates, title))
-                .then(|| (Card::AboutAndUpdates, self.update_card(cx).id("app-update-card"))),
+            (caps.app_update
+                && ["检查更新", "当前版本", crate::APP_NAME]
+                    .into_iter()
+                    .any(|title| matches(Card::AboutAndUpdates, title)))
+            .then(|| (Card::AboutAndUpdates, self.update_card(cx).id("app-update-card"))),
             (matches(Card::AboutAndUpdates, updates::CHANNEL) && updates::supports_channels()).then(
                 || {
                     let help = match settings.update_channel {
@@ -601,7 +635,7 @@ impl SettingsView {
         ];
         let mut watching = WatchRows::new(visit, query, &matches, row_width).render(self, palette, cx);
         let appearance = if filtering || selected == Section::Appearance {
-            let mut rows = self.display_rows(&matches, palette, cx);
+            let mut rows = self.display_rows(&matches, palette, window, cx);
             rows.extend(self.navigation_rows(&matches, filtering, row_width, palette, cx));
             rows
         } else {
@@ -623,9 +657,7 @@ impl SettingsView {
                 cards.push((card, vec![row]));
             }
         }
-        let show_data_notice = cards
-            .iter()
-            .any(|(card, _)| matches!(card, Card::Theme | Card::Wallpaper | Card::Layout));
+        let show_data_notice = cards.iter().any(|(card, _)| matches!(card, Card::Theme | Card::Layout));
         reading_column
             .flex()
             .flex_col()
@@ -678,8 +710,6 @@ impl SettingsView {
                 let note = card.note().map(|text| hint(text, cx));
                 let reset = if filtering {
                     None
-                } else if card == Card::Wallpaper {
-                    self.wallpaper.reset_effects(cx)
                 } else {
                     watching
                         .resets

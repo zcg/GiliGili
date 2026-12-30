@@ -56,6 +56,8 @@ pub mod motion {
     }
 
     pub const FEEDBACK_MS: f32 = 90.;
+    pub const DECELERATE: super::Easing = super::Easing::Bezier(0.2, 0., 0., 1.);
+    pub const TOP_TAB_MS: f32 = 95.;
 
     pub const CHEVRON_TURN_MS: f32 = 150.;
     pub const CONFIRM_POP_UP_MS: f32 = 65.;

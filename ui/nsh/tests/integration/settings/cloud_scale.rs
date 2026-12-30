@@ -1,5 +1,5 @@
 use crate::common::guest_with_device;
-use mobile_client::{comments::Control, preferences::Preferences};
+use mobile_client::comments::Control;
 use nsh_core::{
     EventKind, EventPayload, PayloadValue,
     geometry::{Axis, point},
@@ -11,7 +11,7 @@ use std::time::Duration;
 const SLIDER: &str = "id:settings-dm-weight >> role:adjustable";
 
 fn saved_level() -> Result<u16, String> {
-    let settings = Preferences::load().map_err(|_| "cannot read preferences")?;
+    let settings = mobile_client::load_preferences().map_err(|_| "cannot read preferences")?;
     Ok(Control::Weight.slider_value(&settings.danmaku))
 }
 

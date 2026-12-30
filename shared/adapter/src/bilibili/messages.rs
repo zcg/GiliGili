@@ -201,13 +201,6 @@ impl MessagesClient {
     }
 
     fn upload(&self, path: &Path) -> Result<Value, RequestError> {
-        #[derive(Deserialize)]
-        struct Uploaded {
-            image_url: String,
-            image_width: u32,
-            image_height: u32,
-            img_size: Option<f64>,
-        }
         let kind = match image::ImageFormat::from_path(path) {
             Ok(image::ImageFormat::Png) => "png",
             Ok(image::ImageFormat::Jpeg) => "jpeg",
@@ -220,6 +213,32 @@ impl MessagesClient {
             .file_name(format!("image.{kind}"))
             .mime_str(&format!("image/{kind}"))
             .map_err(|error| http_error(error.into()))?;
+        self.upload_part(part, kind)
+    }
+
+    fn upload_bytes(&self, bytes: &[u8]) -> Result<Value, RequestError> {
+        let kind = match image::guess_format(bytes) {
+            Ok(image::ImageFormat::Png) => "png",
+            Ok(image::ImageFormat::Jpeg) => "jpeg",
+            Ok(image::ImageFormat::WebP) => "webp",
+            Ok(image::ImageFormat::Gif) => "gif",
+            _ => return Err(unavailable("请选择 PNG、JPEG、WebP 或 GIF 图片。")),
+        };
+        let part = Part::bytes(bytes.to_vec())
+            .file_name(format!("image.{kind}"))
+            .mime_str(&format!("image/{kind}"))
+            .map_err(|error| http_error(error.into()))?;
+        self.upload_part(part, kind)
+    }
+
+    fn upload_part(&self, part: Part, kind: &str) -> Result<Value, RequestError> {
+        #[derive(Deserialize)]
+        struct Uploaded {
+            image_url: String,
+            image_width: u32,
+            image_height: u32,
+            img_size: Option<f64>,
+        }
         let body = Form::new()
             .text("biz", "im")
             .text("csrf", self.csrf()?.to_owned())
@@ -658,6 +677,7 @@ impl MessagesSession for MessagesClient {
                 (TEXT, json!({ "content": text }))
             }
             Outgoing::Image(path) => (IMAGE, self.upload(&path)?),
+            Outgoing::ImageBytes(bytes) => (IMAGE, self.upload_bytes(&bytes)?),
             Outgoing::Share(card) => share_fields(card)?,
         };
         self.send_wire(id, kind, content.to_string())

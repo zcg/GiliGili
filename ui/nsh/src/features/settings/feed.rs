@@ -4,8 +4,8 @@ use crate::{
     tokens,
 };
 use app_core::feed::preferences::{FeedPrefs, FilterField};
-use mobile_client::blocks::Scope;
-use mobile_client::preferences::feed::{Change, MAX_INPUT, TextField};
+use nsh_client::blocks::Scope;
+use nsh_client::preferences::feed::{Change, MAX_INPUT, TextField};
 use std::num::NonZeroU64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -420,7 +420,7 @@ impl Panel {
         }
         if let Some(field) = self.field.get_untracked() {
             match key {
-                "ok" if self.shell.fullscreen_input => self.input.focus(),
+                "ok" if self.shell.caps.fullscreen_input => self.input.focus(),
                 "ok" | "down" => self.submit(field, &self.draft.get_untracked()),
                 "back" => self.back(close),
                 _ => {}

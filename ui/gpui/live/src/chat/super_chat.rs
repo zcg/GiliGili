@@ -1,4 +1,6 @@
-use std::{num::NonZeroU64, time::SystemTime};
+use std::num::NonZeroU64;
+
+use ui_core::time::system_now;
 
 use app_core::live_events::SuperChat;
 use gpui_kit::{
@@ -25,7 +27,7 @@ pub(super) struct Selection {
 
 impl LiveView {
     pub(super) fn super_chat_strip(&self, cx: &Context<Self>) -> Option<Div> {
-        let now = SystemTime::now();
+        let now = system_now();
         let mut chats = self.visible_chats(now).rev().collect::<Vec<_>>();
         chats.sort_by_key(|chat| chat.expires_at <= now);
         let first = *chats.first()?;

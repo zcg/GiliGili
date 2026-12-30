@@ -6,11 +6,9 @@ pub use authorize::QrSource;
 pub use switcher::{AccountMenuAction, switcher};
 pub mod privacy;
 
-use std::{
-    collections::BTreeMap,
-    num::NonZeroU64,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, num::NonZeroU64, time::Duration};
+
+use ui_core::time::Instant;
 
 use app_core::{
     Application, RequestError,

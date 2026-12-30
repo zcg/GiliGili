@@ -1,9 +1,6 @@
 use ui_core::network::{Priority, ReadExecutor};
-use std::{
-    collections::VecDeque,
-    num::NonZeroU64,
-    time::{Duration, Instant},
-};
+use ui_core::time::Instant;
+use std::{collections::VecDeque, num::NonZeroU64, time::Duration};
 
 use app_core::{
     RequestError,

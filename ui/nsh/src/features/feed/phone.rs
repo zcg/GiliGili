@@ -23,7 +23,7 @@ fn slide(b: Browser, old: &Browse, new: &Browse) -> Option<f32> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PhoneContentKind {
-    SpaceAccount(std::num::NonZeroU64, mobile_client::creator::Section),
+    SpaceAccount(std::num::NonZeroU64, nsh_client::creator::Section),
     Directory,
     Posts,
     LiveDetail,
@@ -38,7 +38,7 @@ impl Browser {
         let route = self.route;
         let ctx = shell.ui_ctx;
         let in_subpage = computed(move || route.with(phone_subpage));
-        let embedded_downloads = move || b.phone_downloads.get() && shell.offline;
+        let embedded_downloads = move || b.phone_downloads.get() && shell.caps.offline;
         let embedded_search = move || b.search.get() && !embedded_downloads();
         let search_open_id = computed(move || {
             !b.search.get()
@@ -49,7 +49,7 @@ impl Browser {
                         || matches!(r, Browse::Mine)
                 })
         });
-        let pager = stored(None);
+        let pager = Pager::new(self);
         let content_kind = computed(move || {
             if let Some((uid, section)) = route.with(mine::space::account) {
                 PhoneContentKind::SpaceAccount(uid, section)
@@ -279,16 +279,9 @@ impl Browser {
             }))
     }
 
-    fn phone_content(self, kind: PhoneContentKind, pager: Stored<Option<Pager>>) -> View {
+    fn phone_content(self, kind: PhoneContentKind, pager: Pager) -> View {
         let content = match kind {
-            PhoneContentKind::Home => {
-                let page = Pager::new(self);
-                pager.replace(Some(page));
-                cleanup(move || {
-                    pager.replace(None);
-                });
-                return page.view(self);
-            }
+            PhoneContentKind::Home => return pager.view(self),
             PhoneContentKind::SpaceAccount(uid, section) => {
                 untracked(|| self.space.account(self, uid, section))
             }
@@ -304,7 +297,7 @@ impl Browser {
             .child(content)
     }
 
-    fn phone_header(self, social: bool, pager: Stored<Option<Pager>>) -> View {
+    fn phone_header(self, social: bool, pager: Pager) -> View {
         let ctx = self.shell.ui_ctx;
         let private = move || !self.shell.preferences.with(|prefs| prefs.remember());
         view()
@@ -324,7 +317,7 @@ impl Browser {
                     .test_id("phone-toolbar")
                     .child(self.phone_tabs(social, pager))
                     .child(when(
-                        move || social && self.shell.secure_storage,
+                        move || social && self.shell.caps.secure_storage,
                         move || self.social.compose_button(self),
                     )),
             )
@@ -525,25 +518,112 @@ impl Tab {
 #[derive(Clone, Copy)]
 pub(super) struct Pager {
     index: Memo<Option<usize>>,
+    active: Stored<bool>,
     width: Stored<f32>,
+    width_anim: AnimatedValue,
     x: AnimatedValue,
+    direction: AnimatedValue,
+    base: AnimatedValue,
+    delta: AnimatedValue,
+    progress: AnimatedNode,
+    indicator: AnimatedNode,
     neighbor: Signal<Option<usize>>,
+    pending: Signal<Option<usize>>,
+    settled: Stored<Option<usize>>,
     settle: Task,
 }
 
 impl Pager {
     fn new(b: Browser) -> Self {
+        let index = computed(move || b.route.with(home_index));
+        let width_anim = animated_value(1.);
+        let x = animated_value(0.);
+        let direction = animated_value(0.);
+        let base = animated_value(index.get_untracked().unwrap_or(0) as f32);
+        let delta = animated_value(0.);
+        let progress = x
+            .div(&width_anim)
+            .mul(&direction)
+            .interpolate(&[0., 1.], &[0., 1.]);
+        let indicator = base.add(&delta.mul(&progress));
+        let neighbor = signal(None);
+        let pending = signal(None);
+        let settled = stored(None);
+        let settle = Task::new();
+        let previous = stored(index.get_untracked());
+
+        effect(move || {
+            let current = index.get();
+            let last = previous.replace(current);
+            let Some(current) = current else {
+                settled.replace(None);
+                return;
+            };
+            let target = current as f32;
+            if settled.replace(None) == Some(current) {
+                base.set(target);
+                return;
+            }
+            settle.cancel();
+            pending.set(None);
+            neighbor.set(None);
+            x.set(0.);
+            if !reduce_motion() && last.is_some_and(|i| i != current) {
+                let _ = base.timing(
+                    target,
+                    tokens::motion::TOP_TAB_MS,
+                    tokens::motion::DECELERATE,
+                );
+            } else {
+                base.set(target);
+            }
+        });
+
+        effect(move || {
+            let (dir, step) = match (index.get(), neighbor.get()) {
+                (Some(current), Some(next)) if next > current => {
+                    (-1., next as f32 - current as f32)
+                }
+                (Some(current), Some(next)) if next < current => (1., next as f32 - current as f32),
+                _ => (0., 0.),
+            };
+            direction.set(dir);
+            delta.set(step);
+        });
+
         Self {
-            index: computed(move || b.route.with(home_index)),
+            index,
+            active: stored(false),
             width: stored(0.),
-            x: animated_value(0.),
-            neighbor: signal(None),
-            settle: Task::new(),
+            width_anim,
+            x,
+            direction,
+            base,
+            delta,
+            progress,
+            indicator,
+            neighbor,
+            pending,
+            settled,
+            settle,
         }
+    }
+
+    pub(super) fn indicator(self) -> AnimatedNode {
+        self.indicator
+    }
+
+    pub(super) fn selected(self) -> Option<usize> {
+        self.pending.get().or_else(|| self.index.get())
+    }
+
+    pub(super) fn is_active(self) -> bool {
+        self.active.get()
     }
 
     fn reset(self) {
         self.settle.cancel();
+        self.pending.set(None);
         self.neighbor.set(None);
         self.x.set(0.);
     }
@@ -564,11 +644,11 @@ impl Pager {
             self.reset();
             b.home(PHONE_TABS[target]);
         } else {
-            self.finish(b, Some(target));
+            self.finish(b, Some(target), None);
         }
     }
 
-    fn finish(self, b: Browser, target: Option<usize>) {
+    fn finish(self, b: Browser, target: Option<usize>, drag_x: Option<f32>) {
         let width = self.width.get();
         if b.covered() {
             self.reset();
@@ -578,19 +658,44 @@ impl Pager {
             self.reset();
             return;
         };
-        let done = (width > 0. && !untracked(reduce_motion)).then(|| {
-            let end = match target {
+        let dir = match target.or_else(|| self.neighbor.get_untracked()) {
+            Some(next) if next > current => -1.,
+            Some(next) if next < current => 1.,
+            _ => 0.,
+        };
+        let progress = drag_x.map_or(0., |dx| {
+            if width > 0. {
+                (dx / width * dir).clamp(0., 1.)
+            } else {
+                0.
+            }
+        });
+        let remaining = if target.is_some() {
+            1. - progress
+        } else {
+            progress
+        };
+        self.pending.set(target);
+        let done = (width > 0. && !untracked(reduce_motion) && remaining > 0.001).then(|| {
+            let (end, ms) = match target {
                 Some(next) => {
+                    if drag_x.is_none()
+                        && self
+                            .neighbor
+                            .get_untracked()
+                            .is_some_and(|prev| (prev > current) != (next > current))
+                    {
+                        self.x.set(0.);
+                    }
                     self.neighbor.set(target);
-                    if next > current { -width } else { width }
+                    (
+                        if next > current { -width } else { width },
+                        60. + 70. * remaining,
+                    )
                 }
-                None => 0.,
+                None => (0., 55. + 45. * remaining),
             };
-            self.x.timing(
-                end,
-                if target.is_some() { 150. } else { 110. },
-                Easing::EaseOut,
-            )
+            self.x.timing(end, ms, tokens::motion::DECELERATE)
         });
         self.settle.start(async move {
             if let Some(done) = done
@@ -603,34 +708,31 @@ impl Pager {
                 && self.index.get_untracked() == Some(current)
                 && !b.covered()
             {
+                self.base.set(next as f32);
+                self.delta.set(0.);
+                self.direction.set(0.);
+                self.settled.replace(Some(next));
                 b.home(PHONE_TABS[next]);
                 if self.neighbor.get_untracked() == target {
                     next_frame().await;
                 }
             }
+            self.pending.set(None);
             self.neighbor.set(None);
         });
     }
 
     fn view(self, b: Browser) -> View {
-        let width = animated_value(1.);
+        self.active.replace(true);
+        self.reset();
+        cleanup(move || {
+            self.active.replace(false);
+            self.reset();
+        });
         let start = stored(None);
         let drag_offset = stored(None);
-        let direction = animated_value(0.);
-        let distance = direction.mul(&width);
-        let offset = self
-            .x
-            .div(&width)
-            .mul(&direction)
-            .interpolate(&[0., 1.], &[0., 1.])
-            .mul(&distance);
-        effect(move || {
-            direction.set(match (self.index.get(), self.neighbor.get()) {
-                (Some(current), Some(next)) if next > current => -1.,
-                (Some(current), Some(next)) if next < current => 1.,
-                _ => 0.,
-            });
-        });
+        let distance = self.direction.mul(&self.width_anim);
+        let offset = self.progress.mul(&distance);
         view()
             .flex_1()
             .min_w_0()
@@ -641,7 +743,7 @@ impl Pager {
                 if self.width.replace(w) != w {
                     self.reset();
                     start.replace(None);
-                    width.set(w.max(1.));
+                    self.width_anim.set(w.max(1.));
                 }
             })
             .pan_values(Some(&self.x), None)
@@ -666,6 +768,7 @@ impl Pager {
             })
             .on_pan_start(move |event: &PanEvent| {
                 self.settle.cancel();
+                self.pending.set(None);
                 if start.get().is_some() {
                     let dx = event.value_x.unwrap_or(event.translation.x.0);
                     drag_offset.replace(Some(dx - event.translation.x.0));
@@ -673,15 +776,16 @@ impl Pager {
                 }
             })
             .on_pan_end(move |event: &PanEvent| {
+                let dx = event.value_x.unwrap_or(event.translation.x.0);
                 let target = if start.replace(None).is_some() && !event.cancelled {
-                    self.drag_target(event.value_x.unwrap_or(event.translation.x.0))
+                    self.drag_target(dx)
                 } else {
                     None
                 };
                 if target.is_some() {
                     b.shell.note_touch_input();
                 }
-                self.finish(b, target);
+                self.finish(b, target, Some(dx));
             })
             .child(
                 view()
@@ -726,13 +830,14 @@ impl Browser {
 
     fn home_preview(self, tab: Tab) -> View {
         use ui_model::grid::GridKind;
-        let (route, items, discovery, saved) = self.tabs.with(|tabs| {
+        let (route, items, discovery, pgc_discovery, saved) = self.tabs.with(|tabs| {
             let route = tabs.last(tab);
             let page = tabs.saved.iter().find(|page| page.route == route);
             (
                 route,
                 page.map(|p| p.rows.items.clone()).unwrap_or_default(),
                 page.and_then(|p| p.rows.discovery.clone()),
+                page.and_then(|p| p.rows.pgc_discovery.clone()),
                 page.map(|p| (p.geometry, p.offset)),
             )
         });
@@ -784,6 +889,7 @@ impl Browser {
             rows: stored(Rows {
                 items,
                 discovery,
+                pgc_discovery,
                 ..Default::default()
             }),
             count: preview_count,
@@ -801,6 +907,7 @@ impl Browser {
         };
         if saved.is_none()
             && let Tab::Feed(home) = tab
+            && !matches!(home, Home::Anime | Home::Film)
         {
             preview.prepare_home(home);
         }

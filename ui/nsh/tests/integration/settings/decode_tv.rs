@@ -1,6 +1,5 @@
 use crate::common::*;
 use media_core::playback::HardwareDecode;
-use mobile_client::preferences::Preferences;
 
 #[test]
 fn tv_exposes_decode_setting_without_super_resolution() -> Result<(), String> {
@@ -19,7 +18,7 @@ fn tv_exposes_decode_setting_without_super_resolution() -> Result<(), String> {
     ui.press("id:setting-choice-2")?;
     ui.wait_for("id:settings-hardware-decode >> text:软件解码")?;
     assert_eq!(
-        Preferences::load()
+        mobile_client::load_preferences()
             .map_err(|_| "load tv prefs")?
             .hardware_decode,
         HardwareDecode::Off

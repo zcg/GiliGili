@@ -1,7 +1,7 @@
 use nsh_core::{ResizeMode, element::ImageSrc};
 
 use super::*;
-use mobile_client::playback::Choice;
+use nsh_client::playback::Choice;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Item {
@@ -16,7 +16,7 @@ impl Player {
     pub(in crate::features) fn can_browse_audio(self) -> bool {
         !self.shell.tv
             && (self.offline == Some(Kind::Audio)
-                || self.shell.online_audio && self.choices().is_some_and(Choices::audio_only))
+                || self.shell.caps.online_audio && self.choices().is_some_and(Choices::audio_only))
     }
 
     pub(in crate::features) fn audio_key(self, key: &str) {
@@ -83,13 +83,12 @@ impl Player {
                 .as_ref()
                 .map(|cover| ImageSrc::from(cover.uri().to_owned()))
         } else {
-            mobile_client::catalog::thumbnail(detail.video.cover.as_deref(), width)
-                .map(ImageSrc::from)
+            nsh_client::catalog::thumbnail(detail.video.cover.as_deref(), width).map(ImageSrc::from)
         }
     }
 
     pub(super) fn can_listen(self) -> bool {
-        self.shell.online_audio && self.with_catalog(|c| c.is_some_and(Playback::can_listen))
+        self.shell.caps.online_audio && self.with_catalog(|c| c.is_some_and(Playback::can_listen))
     }
 
     pub(super) fn toggle_audio(self) {
@@ -135,7 +134,7 @@ impl Player {
                     items.push(("切换音频线路".into(), Item::AudioRoutesMenu));
                 }
             } else {
-                if self.shell.online_audio && playback.can_listen() {
+                if self.shell.caps.online_audio && playback.can_listen() {
                     items.push(("听视频".into(), Item::Track(Choice::AudioOnly(true))));
                 }
                 let automatic = if playback.video_choice().is_none() {

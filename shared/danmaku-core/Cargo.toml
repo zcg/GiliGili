@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 aho-corasick.workspace = true
 app-core.workspace = true
+media-core.workspace = true
 regex.workspace = true
 serde.workspace = true
 

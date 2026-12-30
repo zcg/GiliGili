@@ -5,8 +5,8 @@ use crate::kit::{
     sheet::{Popover, option_row, sheet_key},
 };
 use app_core::{feed::WeeklyIssue, pgc_browse::IndexField};
-use mobile_client::catalog::channels::FollowQuery;
-use mobile_client::live::{self, LiveArea};
+use nsh_client::catalog::channels::FollowQuery;
+use nsh_client::live::{self, LiveArea};
 use ui_model::navigation::AreaSelection;
 use ui_nsh_widgets::browse;
 

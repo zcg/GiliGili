@@ -67,33 +67,39 @@ impl SettingsView {
         .searchable(LAYOUT_CONTROL_WIDTH, "搜索字体");
         let action = if let Some(file) = fonts.stored_font() {
             let view = cx.weak_entity();
-            secondary_button("manage-font-file")
-                .label("本地字体")
-                .tooltip(file.name.clone())
-                .disabled(DataWork::busy(cx))
-                .dropdown_caret(true)
-                .dropdown_menu_with_anchor(Anchor::TopCenter, move |menu, _, _| {
-                    let actions: [(_, FontAction, _); 2] = [
-                        ("替换字体…", Self::open_font, false),
-                        ("移除字体", Self::remove_font, true),
-                    ];
-                    actions.into_iter().fold(menu, |menu, (label, action, danger)| {
-                        let view = view.clone();
-                        let item = PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                            if !DataWork::busy(cx) {
-                                let _ = view.update(cx, |view, cx| action(view, window, cx));
-                            }
-                        });
-                        menu.item(if danger { item.danger() } else { item })
+            Some(
+                secondary_button("manage-font-file")
+                    .label("本地字体")
+                    .tooltip(file.name.clone())
+                    .disabled(DataWork::busy(cx))
+                    .dropdown_caret(true)
+                    .dropdown_menu_with_anchor(Anchor::TopCenter, move |menu, _, _| {
+                        let actions: [(_, FontAction, _); 2] = [
+                            ("替换字体…", Self::open_font, false),
+                            ("移除字体", Self::remove_font, true),
+                        ];
+                        actions.into_iter().fold(menu, |menu, (label, action, danger)| {
+                            let view = view.clone();
+                            let item = PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                if !DataWork::busy(cx) {
+                                    let _ = view.update(cx, |view, cx| action(view, window, cx));
+                                }
+                            });
+                            menu.item(if danger { item.danger() } else { item })
+                        })
                     })
-                })
-                .into_any_element()
+                    .into_any_element(),
+            )
+        } else if platform::capabilities().local_filesystem {
+            Some(
+                self.data_button("import-font-file", "导入…", cx, Self::open_font)
+                    .tooltip("导入 .ttf 或 .otf 字体")
+                    .secondary()
+                    .outline()
+                    .into_any_element(),
+            )
         } else {
-            self.data_button("import-font-file", "导入…", cx, Self::open_font)
-                .tooltip("导入 .ttf 或 .otf 字体")
-                .secondary()
-                .outline()
-                .into_any_element()
+            None
         };
         div()
             .w(FIELD_WIDTH)
@@ -104,6 +110,6 @@ impl SettingsView {
             .justify_end()
             .gap_2()
             .child(div().flex_1().min_w(rems(9.)).max_w_full().child(select))
-            .child(action)
+            .children(action)
     }
 }

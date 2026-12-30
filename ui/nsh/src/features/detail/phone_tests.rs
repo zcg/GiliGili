@@ -10,7 +10,7 @@ use app_core::{
     links::{Bvid, VideoId, VideoLink},
     video::{Note, NotePage, VideoStats},
 };
-use mobile_client::{
+use nsh_client::{
     catalog::{Detail, engagement::Status},
     overlay::Comment,
 };
@@ -2672,13 +2672,11 @@ fn player_remembers_volume_across_reopen_and_unmutes_from_zero() -> Result<(), S
     let wait_saved = |ui: &mut Headless, expected: u16| -> Result<(), String> {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {
-            if mobile_client::preferences::Preferences::load()
-                .is_ok_and(|p| p.volume_level == expected)
-            {
+            if mobile_client::load_preferences().is_ok_and(|p| p.volume_level == expected) {
                 return Ok(());
             }
             if std::time::Instant::now() >= deadline {
-                let actual = mobile_client::preferences::Preferences::load()
+                let actual = mobile_client::load_preferences()
                     .map(|p| p.volume_level)
                     .ok();
                 return Err(format!(

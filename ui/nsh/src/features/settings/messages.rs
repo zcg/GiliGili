@@ -6,7 +6,7 @@ use crate::{
 use app_core::messages::{
     MessageAudienceSetting as Audience, MessagePreference, MessageToggle as Toggle,
 };
-use mobile_client::account::notifications::{self, Edit, Options, Section, Snapshot};
+use nsh_client::account::notifications::{self, Edit, Options, Section, Snapshot};
 use std::sync::Arc;
 use ui_model::messages as labels;
 

@@ -15,7 +15,7 @@ impl Browser {
     pub(super) fn mine_start(self) -> Focus {
         Focus::Mine(if self.shell.family == UiFamily::LargeScreen {
             Media
-        } else if self.shell.secure_storage {
+        } else if self.shell.caps.secure_storage {
             Account
         } else {
             Settings
@@ -28,7 +28,7 @@ impl Browser {
         match entry {
             Media => state.scroll.scroll_to_offset(px(0.), true),
             AllReactions => {
-                use mobile_client::creator::{Location, Shelf};
+                use nsh_client::creator::{Location, Shelf};
                 if let Some(uid) = state.user.with_untracked(|u| u.id) {
                     let shelf = if state.reaction.get_untracked() == Rail::Coins {
                         Shelf::RecentCoins
@@ -48,7 +48,7 @@ impl Browser {
             Messages => self.sheet.set(Some(Sheet::Notifications)),
             Settings => self.select_rail(Primary::Settings),
             Section(Rail::Downloads) => {
-                if self.shell.offline {
+                if self.shell.caps.offline {
                     self.sheet.set(Some(Sheet::Downloads));
                 }
             }
@@ -65,12 +65,12 @@ impl Browser {
                 self.go(library::section(2));
             }
             AllFollowing => self.open_grid(
-                Browse::Social(mobile_client::social::Stream::Authors.into()),
+                Browse::Social(nsh_client::social::Stream::Authors.into()),
                 None,
             ),
             Creator(uid) => self.open(Target::Creator(uid.into())),
             Folder(id) => {
-                use mobile_client::library::{Collection, FolderKey, Query, Sort};
+                use nsh_client::library::{Collection, FolderKey, Query, Sort};
                 if let Some(uid) = self.main_uid()
                     && let Some(title) = state.preview.with_untracked(|preview| {
                         preview
@@ -171,7 +171,7 @@ impl Browser {
             .child(header(
                 self.mine_state.user,
                 self.notices.total,
-                self.shell.secure_storage,
+                self.shell.caps.secure_storage,
                 move |entry, base, title| self.mine_button(entry, base, title, || false),
             ))
     }
@@ -212,7 +212,7 @@ impl Browser {
     }
 
     fn shows_later(self) -> bool {
-        self.shell.secure_storage
+        self.shell.caps.secure_storage
             && (!self.shell.tv || self.mine_state.user.with(|u| u.id.is_some()))
     }
 
@@ -221,7 +221,7 @@ impl Browser {
         for rail in ui_nsh_widgets::mine::strips(
             untracked(|| self.shows_later()),
             Some(state.reaction.get_untracked()),
-            self.shell.offline,
+            self.shell.caps.offline,
         ) {
             let count = state.rows[rail as usize].with_untracked(|cards| cards.len());
             let headings = match rail {
@@ -261,7 +261,7 @@ impl Browser {
             return self.media_lines();
         }
         let mut first = vec![];
-        if shell.secure_storage {
+        if shell.caps.secure_storage {
             first.push(Account);
             if state.user.with_untracked(|u| u.id.is_some()) {
                 first.push(Space);

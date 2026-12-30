@@ -9,7 +9,7 @@ use app_core::{
     feed::preferences::{append_keywords, contains_keyword},
     video::VideoTarget,
 };
-use mobile_client::{
+use nsh_client::{
     catalog::{
         engagement,
         feed::{self as feed_api, FeedbackReceipt, FeedbackTarget},
@@ -227,7 +227,7 @@ pub(super) fn card_menu(b: Browser, source: Rc<Card>, card: VideoCard) -> View {
                 return;
             }
             match key {
-                "ok" if b.shell.fullscreen_input => panel.keyword_input.focus(),
+                "ok" if b.shell.caps.fullscreen_input => panel.keyword_input.focus(),
                 "ok" | "down" => panel.submit_title_filter(&panel.keyword_draft.get_untracked()),
                 "back" => panel.back(),
                 _ => {}
@@ -285,7 +285,7 @@ impl Menu {
 
     fn load(self, focus: usize) {
         let shell = self.browser.shell;
-        if !shell.secure_storage {
+        if !shell.caps.secure_storage {
             return self.show(focus);
         }
         let watch_later = self.in_watch_later();
@@ -378,7 +378,7 @@ impl Menu {
                 Choice::new("进入 UP 主空间", card.owner, false).icon(icons::PROFILE),
             ));
         }
-        if shell.online_audio {
+        if shell.caps.online_audio {
             rows.push((
                 Action::Listen,
                 Choice::new("听视频", "", false).icon(icons::HEADSET),
@@ -425,7 +425,7 @@ impl Menu {
                     .submenu(true),
             ));
         }
-        if shell.clipboard && !tv {
+        if shell.caps.clipboard && !tv {
             rows.push((
                 Action::CopyLink,
                 Choice::new("复制链接", "", false).icon(icons::LINK),
@@ -536,7 +536,7 @@ impl Menu {
                         c.target.clone(),
                         detail::AudioPreview {
                             title: c.display_title().into_owned(),
-                            cover: mobile_client::catalog::thumbnail(c.cover.as_deref(), 160),
+                            cover: nsh_client::catalog::thumbnail(c.cover.as_deref(), 160),
                         },
                     )
                 });
@@ -1013,7 +1013,7 @@ mod tests {
             rows.items[0].owner_id = Some(NonZeroU64::MIN);
             rows.items[0].target = Target::Online(catalog::direct(LINK).unwrap());
             b.display(rows.into(), Load::Open);
-            on_host_event("giligili.key", move |key| {
+            crate::host::on_event(crate::host::KEY, move |key| {
                 if b.sheet.get_untracked().is_none() {
                     b.key(key.as_str().unwrap());
                 }

@@ -2369,6 +2369,9 @@ pub(super) fn highlights(
 }
 
 fn bangumi_source(source: Source) -> Option<download::Source> {
+    if !ui_core::capabilities().offline_downloads {
+        return None;
+    }
     match source {
         Source::Episode(id) => Some(download::Source::Episode(id)),
         Source::Season(id) => Some(download::Source::Season(id)),

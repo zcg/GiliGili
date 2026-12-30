@@ -65,7 +65,7 @@ fn tablet_workspace_handles_rail_hybrid_input_and_live_ime() -> Result<(), Strin
         "navigation sidebar width saved",
         Duration::from_secs(2),
         |_| {
-            mobile_client::preferences::Preferences::load().is_ok_and(|prefs| {
+            mobile_client::load_preferences().is_ok_and(|prefs| {
                 prefs.sidebars.navigation
                     == Some(mobile_client::preferences::SidebarWidths::RAIL_DEFAULT)
             })
@@ -96,8 +96,7 @@ fn tablet_workspace_handles_rail_hybrid_input_and_live_ime() -> Result<(), Strin
         "navigation sidebar collapse saved",
         Duration::from_secs(2),
         |_| {
-            mobile_client::preferences::Preferences::load()
-                .is_ok_and(|prefs| prefs.sidebars.navigation.is_none())
+            mobile_client::load_preferences().is_ok_and(|prefs| prefs.sidebars.navigation.is_none())
         },
     )?;
 

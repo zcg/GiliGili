@@ -1,4 +1,6 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use ui_core::time::Instant;
 
 use gpui_kit::{
     App, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, Window,

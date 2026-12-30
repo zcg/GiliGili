@@ -517,11 +517,18 @@ impl TopTabItem {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct TopTabs;
+pub struct TopTabs {
+    position: Option<AnimatedNode>,
+}
 
 impl TopTabs {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    pub fn position(mut self, position: impl Animated) -> Self {
+        self.position = Some(position.animated_node());
+        self
     }
 
     pub fn view<S: Into<Option<usize>>>(
@@ -535,21 +542,35 @@ impl TopTabs {
         let selected: Reactive<Option<usize>> = (move || selected().into()).into_reactive();
         let count = items.len();
         let stride = signal(0.);
-        let offset = animated_value(0.);
-        let previous = stored(None);
-        let active_index = selected.clone();
-        effect(move || {
-            let width = stride.get();
-            let index = active_index.get();
-            let last = previous.replace(index.map(|i| (i, width)));
-            let Some(index) = index else { return };
-            let x = width * index as f32;
-            if !reduce_motion() && last.is_some_and(|(i, w)| i != index && w == width) {
-                let _ = offset.timing(x, 125., Easing::EaseOut);
-            } else {
-                offset.set(x);
+        let slot_width = animated_value(0.);
+        let position = match self.position {
+            Some(external) => external,
+            None => {
+                let index = animated_value(0.);
+                let previous = stored(None);
+                let active_index = selected.clone();
+                effect(move || {
+                    let current = active_index.get();
+                    let last = previous.replace(current);
+                    let Some(current) = current else { return };
+                    let target = current as f32;
+                    if !reduce_motion()
+                        && last.is_some_and(|i| i != current)
+                        && stride.get_untracked() > 0.
+                    {
+                        let _ = index.timing(
+                            target,
+                            tokens::motion::TOP_TAB_MS,
+                            tokens::motion::DECELERATE,
+                        );
+                    } else {
+                        index.set(target);
+                    }
+                });
+                index.animated_node()
             }
-        });
+        };
+        let offset = position.mul(&slot_width);
 
         let indicator = (count > 0).then(|| {
             let selected_indicator = selected.clone();
@@ -558,7 +579,11 @@ impl TopTabs {
                 .inset_0()
                 .pointer_events(PointerEvents::None)
                 .on_layout(move |bounds: &Bounds<Points>| {
-                    stride.set(bounds.size.width.0 / count as f32)
+                    let width = bounds.size.width.0 / count as f32;
+                    if stride.get_untracked() != width {
+                        slot_width.set(width);
+                        stride.set(width);
+                    }
                 })
                 .child(
                     view()

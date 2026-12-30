@@ -1,5 +1,4 @@
 use crate::common::*;
-use mobile_client::preferences::Preferences;
 use nsh_core::Checked;
 use std::time::Duration;
 
@@ -23,13 +22,13 @@ fn visitor_check_is_opt_in_and_independent_of_recording_sent_comments() -> Resul
         s.accessibility_state(check)
             .is_ok_and(|state| state.checked == Some(Checked::True))
     })?;
-    let saved = Preferences::load().map_err(|_| "preferences")?;
+    let saved = mobile_client::load_preferences().map_err(|_| "preferences")?;
     assert!(saved.interactions.check_visibility && saved.comments.record_sent);
     let data = mobile_client::backup::export(&saved).map_err(|_| "export")?;
     assert!(!data.contains("check_visibility"));
     ui.press("id:settings-record-sent")?;
     ui.wait_for("text:已保存")?;
-    let saved = Preferences::load().map_err(|_| "preferences")?;
+    let saved = mobile_client::load_preferences().map_err(|_| "preferences")?;
     assert!(saved.interactions.check_visibility && !saved.comments.record_sent);
     Ok(())
 }

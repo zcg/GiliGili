@@ -161,7 +161,7 @@ fn workspace_dependencies_respect_architecture_boundaries() -> Result<(), Box<dy
             "ui-search" => &["app-core", "media-core", "ui-core", "ui-kit"],
             "adapter" | "platform" | "storage" => &["app-core", "media-core"],
             "ui-model" => &["app-core", "media-core"],
-            "danmaku-core" => &["app-core"],
+            "danmaku-core" => &["app-core", "media-core"],
             "app-core" => &["media-core"],
             "media-mpv" => &["media-core"],
             "media-mpv-desktop" => &[

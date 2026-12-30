@@ -4,7 +4,7 @@ use crate::kit::{
     player_chrome::{ToolEntry, ToolEntryKind},
     sheet::{SheetConfig, adaptive_sheet, bottom_sheet_chrome},
 };
-use mobile_client::preferences::SuperResolutionMode;
+use nsh_client::preferences::SuperResolutionMode;
 
 const TILE: f32 = 64.;
 const COLS: usize = 4;

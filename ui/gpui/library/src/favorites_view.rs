@@ -990,7 +990,7 @@ impl FavoritesView {
     ) {
         self.folder_refresh = None;
         if let Some(directory) = &mut self.directory {
-            directory.last_checked = Some(std::time::Instant::now());
+            directory.last_checked = Some(ui_core::time::Instant::now());
         }
         let uid = identity.mid();
         let snapshot = snapshots::favorite_folders(uid);

@@ -80,6 +80,7 @@ fn check_rank_tabs(ui: &mut Headless) -> Result<(), String> {
 
 #[test]
 fn handheld_navigation_survives_rotation_split_screen_and_settings() -> Result<(), String> {
+    crate::common::install_native_bootstrap();
     let private = mobile_client::IsolatedProcessGuard::new().map_err(|e| e.to_string())?;
     let dir = private.path();
     let root = windowed_root::<ui_nsh::App>()

@@ -1,4 +1,4 @@
-use std::time::Instant;
+use ui_core::time::FrameInstant as Instant;
 
 use gpui_kit::{
     App, ClickEvent, Context, Entity, EntityId, Pixels, Subscription, Window,

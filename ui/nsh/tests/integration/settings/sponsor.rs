@@ -1,6 +1,5 @@
 use crate::common::*;
 use app_core::segments::{Category, Policy};
-use mobile_client::preferences::Preferences;
 
 #[test]
 fn tablet_segment_rules_are_scoped_by_action_and_service_is_opt_in() -> Result<(), String> {
@@ -14,7 +13,12 @@ fn tablet_segment_rules_are_scoped_by_action_and_service_is_opt_in() -> Result<(
     ui.press("id:find-settings-sponsor")?;
     ui.press("id:settings-sponsor")?;
     ui.wait_for("id:sponsor-settings")?;
-    assert!(!Preferences::load().map_err(|_| "load")?.sponsor.enabled());
+    assert!(
+        !mobile_client::load_preferences()
+            .map_err(|_| "load")?
+            .sponsor
+            .enabled()
+    );
     ui.press("id:settings-segment-exclusive")?;
     ui.wait_for("id:setting-choice-0 >> text:仅标记")?;
     assert!(ui.screen().id("id:setting-choice-2").is_err());
@@ -59,7 +63,7 @@ fn tablet_segment_rules_are_scoped_by_action_and_service_is_opt_in() -> Result<(
     }
     ui.press("id:settings-sponsor-enabled")?;
     ui.wait_for("text:已保存")?;
-    let saved = Preferences::load().map_err(|_| "load")?;
+    let saved = mobile_client::load_preferences().map_err(|_| "load")?;
     let prefs = saved.segments();
     assert!(prefs.enabled);
     assert_eq!(prefs.server, url);

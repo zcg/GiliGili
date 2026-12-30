@@ -16,7 +16,7 @@ use crate::picker::Picker;
 use app_core::messages::{
     MessageTarget, NoticeKind, NoticeSubject, Notification, SessionGroup, UnreadCounts,
 };
-use mobile_client::messages::{
+use nsh_client::messages::{
     self, Action, Command, Cursor as MessageCursor, Page as MessagePage, Row, SessionFilter,
 };
 use nsh_core::notifications::{Notification as SystemNotification, NotificationPermission};
@@ -1134,7 +1134,7 @@ impl Panel {
 
     fn action(self) {
         match self.state.get_untracked() {
-            State::Guest if self.shell.secure_storage => self.account.set(true),
+            State::Guest if self.shell.caps.secure_storage => self.account.set(true),
             State::Failed(_) => self.load(self.next.get().is_some()),
             State::Ready if self.next.get().is_some() => self.load(true),
             _ => {}
@@ -1143,7 +1143,7 @@ impl Panel {
 
     fn has_action(self) -> bool {
         match self.state.get() {
-            State::Guest => self.shell.secure_storage,
+            State::Guest => self.shell.caps.secure_storage,
             State::Failed(_) => true,
             State::Ready => self.next.get().is_some(),
             State::Loading => false,
@@ -1231,7 +1231,7 @@ impl Panel {
             move || {
                 dynamic(move || match self.state.get() {
                     State::Loading => Notice::Loading.panel(ctx, "正在加载消息", None),
-                    State::Guest if self.shell.secure_storage => Notice::SignIn
+                    State::Guest if self.shell.caps.secure_storage => Notice::SignIn
                         .panel(
                             ctx,
                             "登录以查看消息",
@@ -1392,7 +1392,7 @@ impl Panel {
                     });
                 let picture = match &action {
                     Some(Action::Image(p)) => Some(
-                        mobile_client::rich::width_thumbnail(&p.url, 576)
+                        nsh_client::rich::width_thumbnail(&p.url, 576)
                             .unwrap_or_else(|| p.url.clone()),
                     ),
                     _ => None,
@@ -1431,7 +1431,7 @@ impl Panel {
                     image: picture,
                     hint: match &action {
                         Some(Action::Target(MessageTarget::Web(url))) if !system => {
-                            if mobile_client::web::is_allowed_url(url.as_str()) {
+                            if nsh_client::web::is_allowed_url(url.as_str()) {
                                 "查看详情 ↗".into()
                             } else {
                                 "在浏览器打开 ↗".into()
@@ -1481,11 +1481,8 @@ impl Panel {
     }
 }
 
-fn inline_runs(
-    content: String,
-    runs: Vec<mobile_client::rich::Run>,
-) -> Vec<RichRun<MessageTarget>> {
-    use mobile_client::rich::Run;
+fn inline_runs(content: String, runs: Vec<nsh_client::rich::Run>) -> Vec<RichRun<MessageTarget>> {
+    use nsh_client::rich::Run;
     if runs.is_empty() {
         return vec![RichRun::Plain(content)];
     }

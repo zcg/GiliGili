@@ -49,7 +49,7 @@ impl InputContext {
         if !self.ui_ctx.get_untracked().supports_keyboard_navigation() {
             return;
         }
-        nsh_core::prelude::on_host_event("giligili.key", move |event| {
+        crate::host::on_event(crate::host::KEY, move |event| {
             if let Some(key) = event.as_str() {
                 handler(key);
             }

@@ -1,10 +1,11 @@
 use super::*;
 use crate::{
+    host,
     picker::{Prompt, filter_dialog},
     sidebar::Sidebar,
 };
 use app_core::feed::preferences::FilterField;
-use mobile_client::preferences::feed::{Change, MAX_INPUT, TextField};
+use nsh_client::preferences::feed::{Change, MAX_INPUT, TextField};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Detail {
@@ -331,7 +332,7 @@ impl Detail {
             Self::Engine | Self::Decoding => format!(
                 "{} · {}",
                 p.preferred_codec.map_or("自动", |codec| codec.label()),
-                mobile_client::preferences::hardware_decode_label(p.hardware_decode)
+                nsh_client::preferences::hardware_decode_label(p.hardware_decode)
             ),
             Self::Badges => {
                 use ui_model::messages::badge::BadgeSource;
@@ -673,7 +674,7 @@ impl Editor {
         }
         match key {
             "back" => self.close_text(),
-            "ok" if self.shell.fullscreen_input => self.text.input.focus(),
+            "ok" if self.shell.caps.fullscreen_input => self.text.input.focus(),
             "ok" | "down" => self.submit(setting, &self.text.draft.get_untracked()),
             _ => {}
         }
@@ -742,8 +743,8 @@ impl Editor {
         };
         let prompt = match setting {
             Setting::WebPassword => {
-                host_post("giligili.secure", Value::Bool(true));
-                cleanup(|| host_post("giligili.secure", Value::Bool(false)));
+                host::post(host::SECURE, Value::Bool(true));
+                cleanup(|| host::post(host::SECURE, Value::Bool(false)));
                 Prompt::Credential(setting.title(), limit, self.text.input, true)
             }
             Setting::CdnVideo

@@ -1,4 +1,4 @@
-use std::time::Instant;
+use crate::time::Instant;
 
 const MAX_EXTRAPOLATION: f64 = 0.22;
 const SPEED_UP_HOLD: f64 = 0.15;
@@ -515,7 +515,9 @@ mod tests {
     }
 
     mod property_tests {
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
+
+        use crate::time::Instant;
 
         use proptest::prelude::*;
 
