@@ -31,6 +31,19 @@ That is the philosophy behind this software: I do not chase eternal stability; I
 
 What is even more absurd is that Windows itself is a colossal pile of legacy baggage, patches and compromises — bugs and problems keep piling up and never really get fixed — yet some people still solemnly care whether an API is "undocumented" or "not explicitly listed as supported by the official docs". On a platform where getting things to run at all is already a small miracle, being usable and pleasant is good enough; fussing over that is genuinely laughable.
 
+### Addendum: public / undocumented vs. stable / unstable
+
+Perhaps I was using "stable API" and "unstable API" too loosely. More precisely:
+
+- "Public / undocumented" is about whether Microsoft writes an interface into the official documentation and public SDK headers.
+- "Stable / unstable" is about whether an interface actually breaks compatibility across OS updates.
+
+These have never been the same thing. A public API can be deprecated or change behavior — or simply exist only on paper; an undocumented interface can be more stable than a public one because decades of software depend on it. Not because it is officially blessed, but because touching it would break too many things.
+
+Every day Windows runs all kinds of hooks, black magic, injections and patches; viruses and greyware multiply and operate every day. Even Microsoft's own Explorer — its official file browser — carries countless hooks (including hooks injected by utilities such as 360, shell extensions, input methods, cloud-drive clients and so on), forcing Microsoft to keep a large amount of compatibility code and to carefully work around or accommodate them. Microsoft built its business on compatibility from the very beginning, and even today it can still run software from the XP era, or even the Windows 98 era. Much of that compatibility is guaranteed by exactly these heavily relied-upon APIs: once others depend on them, Microsoft dares not casually change them — and often cannot. That is one of the most fundamental reasons its compatibility holds.
+
+So whether an interface is public or not is far less important than it seems. What really determines an interface's vitality is how much of the real world depends on it and how many people are willing to keep it working. In an ecosystem like Windows — full of legacy baggage, hooks and black magic — being usable and running reliably matters far more than whether something is nominally "officially documented". I hope reading this gives you a slightly different perspective on the matter.
+
 ## Differences from the official build
 
 This repository is an independently maintained build of GiliGili. It is not a GitHub fork of the official repository and does not use the official issue tracker or release pipeline. The code is based on the official open-source MIT-licensed version; thanks to the original author and all contributors. This repository focuses only on Windows-related features and fixes and will not contribute code or pull requests back to the upstream project.
