@@ -11,11 +11,21 @@
 <p align="center">
   <a href="https://giligili.wenmou.top/">Website</a> ·
   <a href="#installation">Download and install</a> ·
-  <a href="https://github.com/mengdehong/GiliGili/releases">GitHub Releases</a> ·
+  <a href="https://github.com/zcg/GiliGili/releases">GitHub Releases</a> ·
   <a href="docs/BENCHMARK.md">Benchmarks</a>
 </p>
 
 [![GiliGili home screen, appearance settings, standard playback, and theater mode](docs/screenshot/overview.webp)](docs/screenshot/overview.webp)
+
+## Differences from the official build
+
+This repository is an independently maintained build of GiliGili. It is not a GitHub fork of the official repository and does not use the official issue tracker or release pipeline. The code is based on the official open-source MIT-licensed version; thanks to the original author and all contributors.
+
+Key differences from the official build:
+
+- **Windows "thin acrylic" window backdrop**: In addition to the official #107 styles (Mica / Mica Alt / Acrylic), this build keeps **thin acrylic** (`BackdropStyle::Thin`). It uses `SetWindowCompositionAttribute` with Accent Acrylic (`DWMSBT_NONE` plus `ACCENT_ENABLE_ACRYLICBLURBEHIND`) instead of standard Acrylic (`DWMSBT_TRANSIENTWINDOW`), giving a visibly lighter, clearer glass effect with its own opacity/effect defaults and settings preview. The style was dropped when the official #107 refactored the cross-platform window backdrop and has not been added back; we filed an issue asking for it: <https://github.com/mengdehong/GiliGili/issues/113> . This repository keeps and maintains the style until it is restored upstream.
+- **Translucent surface consistency fixes**: dialogs, sheets, detail pages, comments and search popovers no longer show opaque blocks or text bleed-through when the window backdrop is translucent.
+- **Distribution**: this repository ships Windows x64 builds only. Download `giligili-windows-x64.exe` from this repository's [Releases](https://github.com/zcg/GiliGili/releases).
 
 ## Installation
 
