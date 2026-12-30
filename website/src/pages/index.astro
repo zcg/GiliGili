@@ -1,0 +1,68 @@
+---
+import Icons from '../components/Icons.astro';
+import Download from '../components/Download.astro';
+import { notes, publish, repository, version } from '../release';
+import '../styles/site.css';
+---
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="GiliGili，基于 Rust、GPUI 与 libmpv 构建的开源第三方 B 站桌面客户端。支持弹幕、画中画、投屏、多账号与离线播放。下载 macOS、Windows 和 Linux 安装包。">
+  <meta name="giligili-version" content={version}>
+  <title>GiliGili — 原生 B 站桌面客户端</title>
+  <link rel="canonical" href="https://giligili.wenmou.top/">
+  <meta property="og:title" content="GiliGili — 开源的 B 站桌面客户端">
+  <meta property="og:image" content="https://giligili.wenmou.top/assets/home.webp">
+  <link rel="icon" href="/assets/logo.svg" type="image/svg+xml">
+</head>
+<body>
+  <Icons />
+  <a class="skip" href="#main">跳到正文</a>
+  <header class="navbar">
+    <nav class="nav-inner" aria-label="主导航">
+      <a class="brand" href="#" aria-label="GiliGili 首页"><img src="/assets/logo.svg" width="38" height="38" alt="">GiliGili</a>
+      <div class="nav-links">
+        <a href="#download">下载</a><a href="#benchmark">性能</a>
+      </div>
+      <div class="nav-actions">
+        <a class="changelog" href={notes}>{publish ? version : '更新日志'}<svg><use href="#i-chevron"/></svg></a>
+        <a class="github" aria-label="GitHub 仓库" href={repository}><svg><use href="#i-github"/></svg><span>GitHub</span></a>
+      </div>
+    </nav>
+  </header>
+  <main id="main" class="container">
+    <section class="hero" aria-labelledby="hero-title">
+      <h1 id="hero-title">开源的第三方哔哩哔哩客户端</h1>
+      <a id="primary-download" class="button primary" href="#download"><svg aria-hidden="true"><use href="#i-arrow"/></svg><span>下载客户端</span></a>
+    </section>
+    <Download />
+    <section id="benchmark" class="section benchmark" aria-labelledby="benchmark-title">
+      <div class="section-heading">
+        <h2 id="benchmark-title">性能实测</h2>
+        <a class="more" href="https://github.com/mengdehong/GiliGili/blob/b5cc0a8c9d70605b46d7bc392cca58624c376bb0/docs/BENCHMARK.md">查看对比与测试方法<svg><use href="#i-external"/></svg></a>
+      </div>
+      <dl class="metrics">
+        <div><dt>启动耗时</dt><dd>0.175 <small>秒</small></dd></div>
+        <div><dt>首页静置内存</dt><dd>98.04 <small>MB</small></dd></div>
+        <div><dt>1080p 播放内存</dt><dd>189.80 <small>MB</small></dd></div>
+        <div><dt>4K 播放内存</dt><dd>211.97 <small>MB</small></dd></div>
+      </dl>
+      <p>GiliGili v0.1.24 · Apple M5 / 16 GB · macOS 26.7.2 · 三轮取中位数。在线播放使用 H.264，关闭弹幕。</p>
+    </section>
+    <footer class="footer">
+      <div class="footer-top">
+        <p class="powered"><a href={`${repository}/blob/main/LICENSE`}>MIT License</a> · Rust · GPUI · libmpv</p>
+        <nav aria-label="页脚导航">
+          <a href={repository}>GitHub 仓库</a>
+          <a href={`${repository}/issues`}>问题反馈</a>
+          <a href={notes}>更新日志</a>
+        </nav>
+      </div>
+      <p class="disclaimer">GiliGili 是开源第三方客户端，与哔哩哔哩官方无隶属关系。部分功能取决于视频内容和账号权限。</p>
+    </footer>
+  </main>
+</body>
+</html>

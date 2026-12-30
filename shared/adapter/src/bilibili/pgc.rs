@@ -522,7 +522,23 @@ impl Seasons for Api {
                 "/pgc/web/follow/status/update"
             }
         };
-        self.web_post(endpoint, account.cookie, account.csrf.unwrap_or_default(), fields, [])
+        let csrf = account.csrf.unwrap_or_default();
+        self.web_post(endpoint, account.cookie, csrf, fields, [])?;
+        if previous == FollowStatus::Unfollowed
+            && !matches!(next, FollowStatus::Unfollowed | FollowStatus::Watching)
+        {
+            self.web_post(
+                "/pgc/web/follow/status/update",
+                account.cookie,
+                csrf,
+                [
+                    ("season_id", season.to_string()),
+                    ("status", follow_code(next).to_string()),
+                ],
+                [],
+            )?;
+        }
+        Ok(())
     }
 
     fn season_episode_relation(

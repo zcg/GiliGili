@@ -5,7 +5,7 @@ use std::{
 
 use app_core::{Application, NetworkPrefs, accounts::Purpose, backup::LocalData};
 use ui_account::SavedAccounts;
-use ui_core::{preferences::Settings, services::LocalHistory};
+use ui_core::{feed::LocalBlocks, preferences::Settings, services::LocalHistory};
 use ui_kit::ui::{
     theme::{InterfaceFonts, PreparedInterfaceFonts},
     wallpaper::{PreparedWallpaper, WallpaperFrame, navigation_texture},
@@ -34,6 +34,7 @@ pub(super) struct Data {
     pub wallpaper: Option<WallpaperJob>,
     pub api: Application,
     pub history: LocalHistory,
+    pub local_blocks: LocalBlocks,
 }
 
 impl Data {
@@ -76,26 +77,26 @@ impl Data {
                 local.record_error("无法保存观看同步设置", &error.kind().to_string());
             }
         }
-        let session = accounts
-            .as_ref()
-            .ok()
-            .filter(|_| restore_session && settings_error.is_none())
-            .and_then(|saved| {
-                let account = saved.selected_account(Purpose::Recommendations);
-                crate::navigation::Session::read(
-                    api.snapshots(),
-                    &settings,
-                    Purpose::ALL.map(|purpose| saved.selected(purpose)),
-                    settings.feed.source_for(account),
-                )
-            });
+        let session = accounts.as_ref().ok().and_then(|saved| {
+            let account = saved.selected_account(Purpose::Recommendations);
+            crate::navigation::Session::read(
+                api.snapshots(),
+                &settings,
+                Purpose::ALL.map(|purpose| saved.selected(purpose)),
+                settings.feed.source_for(account),
+                restore_session && settings_error.is_none(),
+            )
+        });
+        let history = LocalHistory::open(&api, local);
+        let local_blocks = LocalBlocks::load(&history);
         Ok(Self {
             settings,
             accounts,
             session,
             settings_error,
             wallpaper,
-            history: LocalHistory::open(&api, local),
+            history,
+            local_blocks,
             api,
         })
     }
@@ -127,6 +128,7 @@ pub(super) fn begin(
     connect: impl FnOnce(&NetworkPrefs) -> Result<Application, String> + Send + 'static,
     restore_session: bool,
 ) -> (gpui_kit::Application, Startup) {
+    ui_core::preferences::init_update_channel(env!("CARGO_PKG_VERSION"));
     let after_reset = Arc::new(LazyLock::new(move || {
         let reset_error = local.run_pending_reset().err().map(|error| {
             local.record_error("应用数据重置未完成", &error);

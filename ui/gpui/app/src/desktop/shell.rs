@@ -29,7 +29,8 @@ pub(crate) enum ShellAction {
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct AccountsMenu {
-    pub main: Option<String>,
+    #[cfg(target_os = "macos")]
+    pub choices: Vec<(Identity, String, bool)>,
     pub guest: Option<bool>,
 }
 
@@ -90,7 +91,8 @@ fn read_accounts(cx: &App) -> AccountsMenu {
 
 fn accounts_menu(saved: Option<&SavedAccounts>) -> AccountsMenu {
     saved.map_or_else(AccountsMenu::default, |accounts| AccountsMenu {
-        main: Some(accounts.label(accounts.selected(Purpose::Main))),
+        #[cfg(target_os = "macos")]
+        choices: accounts.switch_choices(),
         guest: Some(accounts.selected(Purpose::Recommendations) == Identity::Guest),
     })
 }

@@ -671,7 +671,7 @@ pub(super) fn material_style_changed(window: &Window, material: WindowMaterial) 
         .lock()
         .ok()
         .and_then(|map| map.get(&window.window_handle()).copied())
-        .map_or(true, |(prev, _)| prev != material)
+        .is_none_or(|(prev, _)| prev != material)
 }
 
 #[cfg(windows)]
@@ -688,7 +688,7 @@ pub(super) fn apply_window_material(window: &Window, material: WindowMaterial, d
         .ok()
         .and_then(|map| map.get(&window.window_handle()).copied());
     let dark_changed = previous.is_some_and(|(_, prev_dark)| prev_dark != dark);
-    let style_changed = previous.map_or(true, |(prev, _)| prev != material);
+    let style_changed = previous.is_none_or(|(prev, _)| prev != material);
     if dark_changed || previous.is_none() {
         unsafe {
             let dark_mode: i32 = i32::from(dark);

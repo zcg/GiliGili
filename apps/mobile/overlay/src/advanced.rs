@@ -38,6 +38,11 @@ impl Item {
     }
 
     pub fn next_change_ms(&self, now_ms: f64) -> Option<f64> {
+        if self.motion.horizontal_scale.abs() < f32::EPSILON
+            || (self.motion.alpha.0 <= 0. && self.motion.alpha.1 <= 0.)
+        {
+            return None;
+        }
         if now_ms < self.start_ms {
             return Some(self.start_ms);
         }
@@ -64,6 +69,8 @@ impl Item {
         if elapsed < 0.
             || elapsed >= self.motion.duration
             || self.motion.horizontal_scale.abs() < f32::EPSILON
+            || global_opacity <= 0.
+            || (self.motion.alpha.0 <= 0. && self.motion.alpha.1 <= 0.)
         {
             return None;
         }
@@ -128,7 +135,7 @@ pub(super) fn plan(values: &mut [f64]) -> bool {
     let Some((items_slice, path_data)) = body.split_at_mut_checked(items_len) else {
         return false;
     };
-    if !path_data.len().is_multiple_of(2) {
+    if !path_data.len().is_multiple_of(2) || path_data.len() > MAX_PATH_POINTS * 2 {
         return false;
     }
     let viewport = [viewport_w as f32, viewport_h as f32];
@@ -189,6 +196,20 @@ fn eval_row(
         return false;
     }
 
+    let end_ms = start_ms + duration_ms;
+    let hidden = (horizontal_scale as f32).abs() < f32::EPSILON
+        || global_opacity <= 0.
+        || (alpha_start <= 0. && alpha_end <= 0.)
+        || now_ms >= end_ms;
+    let Some(output) = row.get_mut(20..26) else {
+        return false;
+    };
+    let inactive = hidden || now_ms < start_ms;
+    if inactive {
+        let change = if hidden { -1. } else { start_ms };
+        output.copy_from_slice(&[0., 0., 0., 0., 0., change]);
+    }
+
     let trajectory = match kind {
         0. => {
             let coord = |val: f64, rel: f64| -> Option<Coordinate> {
@@ -206,6 +227,9 @@ fn eval_row(
             else {
                 return false;
             };
+            if inactive {
+                return true;
+            }
             Trajectory::Line {
                 from: [fx, fy],
                 to: [tx, ty],
@@ -235,8 +259,8 @@ fn eval_row(
             let Some(coords) = path_data.get(offset..end) else {
                 return false;
             };
-            if !coords.iter().all(|v| v.is_finite()) {
-                return false;
+            if inactive {
+                return coords.iter().all(|&v| (v as f32).is_finite());
             }
             let Some(polyline) = Polyline::new(
                 coords
@@ -270,27 +294,15 @@ fn eval_row(
         horizontal_scale: horizontal_scale as f32,
     };
 
-    let Some(output) = row.get_mut(20..26) else {
-        return false;
-    };
-    let end_ms = start_ms + duration_ms;
-    if now_ms < start_ms {
-        output.copy_from_slice(&[0., 0., 0., 0., 0., start_ms]);
-        return true;
-    }
-    if now_ms >= end_ms || motion.horizontal_scale.abs() < f32::EPSILON {
-        output.copy_from_slice(&[0., 0., 0., 0., 0., -1.]);
-        return true;
-    }
-
     let elapsed = (now_ms - start_ms) / 1000.;
     let ([x, y], alpha) = motion.sample(elapsed, viewport, [text_w as f32, text_h as f32]);
     let effective_alpha = (alpha * global_opacity).clamp(0., 1.);
     let animating = motion.animating(elapsed);
-    let next = motion
-        .movement_start()
-        .filter(|start| *start > elapsed)
-        .unwrap_or(motion.duration);
+    let next_ms = if motion.movement_start().is_some_and(|start| start > elapsed) {
+        start_ms + delay_ms
+    } else {
+        end_ms
+    };
 
     output.copy_from_slice(&[
         1.,
@@ -298,7 +310,7 @@ fn eval_row(
         f64::from(y),
         f64::from(effective_alpha),
         if animating { 1. } else { 0. },
-        start_ms + next * 1000.,
+        next_ms,
     ]);
     true
 }
@@ -473,5 +485,83 @@ mod tests {
         bad_path[HEADER..HEADER + 14]
             .copy_from_slice(&[0., 1000., 0., 0., 1., 1., 0., 10., 10., 0., 1., 1., 0., 2.]);
         assert!(!crate::plan(&mut bad_path));
+        bad_path[HEADER] = 1000.;
+        assert!(!crate::plan(&mut bad_path));
+    }
+
+    #[test]
+    fn permanently_hidden_items_skip_wakeups_and_exact_ms_boundaries_do_not_drift() {
+        let degenerate_scale = [
+            1000., 2000., 0., 0., 1., 1., 0., 50., 20., 0., 0., 0., 10., 0., 20., 0., 10., 0., 20.,
+            0.,
+        ];
+        let before_degenerate = line_batch(500., [1000., 500.], 1.0, degenerate_scale);
+        assert_eq!(before_degenerate[HEADER + 20], 0.);
+        assert_eq!(before_degenerate[HEADER + 25], -1.);
+
+        let zero_alpha = [
+            1000., 2000., 0., 1000., 0., 0., 0., 50., 20., 0., 1., 0., 0., 0., 0., 0., 100., 0.,
+            0., 0.,
+        ];
+        let before_zero_alpha = line_batch(500., [1000., 500.], 1.0, zero_alpha);
+        assert_eq!(before_zero_alpha[HEADER + 20], 0.);
+        assert_eq!(before_zero_alpha[HEADER + 25], -1.);
+        let during_zero_alpha = line_batch(1500., [1000., 500.], 1.0, zero_alpha);
+        assert_eq!(during_zero_alpha[HEADER + 20], 0.);
+        assert_eq!(during_zero_alpha[HEADER + 25], -1.);
+
+        let fade_in = [
+            1000., 2000., 0., 0., 0., 1., 0., 50., 20., 0., 1., 0., 10., 0., 20., 0., 10., 0., 20.,
+            0.,
+        ];
+        let at_fade_start = line_batch(1000., [1000., 500.], 1.0, fade_in);
+        assert_eq!(at_fade_start[HEADER + 20], 1.);
+        assert_eq!(at_fade_start[HEADER + 23], 0.);
+        assert_eq!(at_fade_start[HEADER + 24], 1.);
+        assert_eq!(at_fade_start[HEADER + 25], 3000.);
+
+        let zero_global = line_batch(1500., [1000., 500.], 0.0, fade_in);
+        assert_eq!(zero_global[HEADER + 20], 0.);
+        assert_eq!(zero_global[HEADER + 25], -1.);
+
+        let exact_delay = [
+            1000., 290., 29., 100., 1., 1., 0., 50., 20., 0., 1., 0., 0., 0., 0., 0., 100., 0., 0.,
+            0.,
+        ];
+        let during_delay = line_batch(1010., [1000., 500.], 1.0, exact_delay);
+        assert_eq!(during_delay[HEADER + 24], 0.);
+        assert_eq!(during_delay[HEADER + 25], 1029.);
+        let after_delay = line_batch(1029., [1000., 500.], 1.0, exact_delay);
+        assert_eq!(after_delay[HEADER + 24], 1.);
+        assert_eq!(after_delay[HEADER + 25], 1290.);
+
+        let hidden_item = Item {
+            start_ms: 1000.,
+            font_size: 36.,
+            color: 0xffffff,
+            text_size: [50., 20.],
+            motion: Advanced {
+                layer: Layer {
+                    segment: 1,
+                    order: 0,
+                },
+                text: "x".into(),
+                family: None,
+                trajectory: Trajectory::Line {
+                    from: [Coordinate::Absolute(0.); 2],
+                    to: [Coordinate::Absolute(0.); 2],
+                },
+                alpha: (0., 0.),
+                duration: 2.,
+                travel: 0.,
+                delay: 0.,
+                ease_in: false,
+                outline: true,
+                rotation: 0.,
+                horizontal_scale: 1.,
+            },
+        };
+        assert_eq!(hidden_item.next_change_ms(500.), None);
+        assert_eq!(hidden_item.sample(1500., [1000., 500.], 1.0), None);
     }
 }

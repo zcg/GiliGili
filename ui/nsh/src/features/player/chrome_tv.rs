@@ -44,6 +44,7 @@ impl Player {
                     }),
             )
             .child(self.buffering_message())
+            .child(self.partial_ending())
             .child(dynamic(move || {
                 let (message, cta) = self.error_snapshot()?.notice();
                 Some(status_overlay(
@@ -60,39 +61,18 @@ impl Player {
             ))
             .child(when(
                 move || is_full() && visible() && !overlay_open(),
-                move || self.tv_top_bar(),
+                move || self.tv_top_bar().map(crate::kit::transition::fade(150.)),
             ))
             .child(when(
                 move || is_full() && visible() && !overlay_open(),
-                move || self.large_controls(),
+                move || {
+                    self.large_controls(self.layout())
+                        .map(crate::kit::transition::fade(150.))
+                },
             ))
             .child(self.skip_button())
-            .child(dynamic(move || {
-                let PlaybackAccess::Partial { available, total } = self.access.get() else {
-                    return None;
-                };
-                (is_full() && visible() && !overlay_open()).then(|| {
-                    view()
-                        .test_id("partial-source")
-                        .absolute()
-                        .pointer_events(PointerEvents::None)
-                        .top(move || px(ctx.get().fullscreen_hud_insets().top + 68.))
-                        .left(move || px(ctx.get().fullscreen_hud_insets().left))
-                        .bg(tokens::player::floating_btn_bg())
-                        .border_1()
-                        .border_color(tokens::hairline)
-                        .rounded(px(tokens::radius::SM))
-                        .px(px(tokens::space::SM))
-                        .py(px(tokens::space::XS))
-                        .child(label(
-                            ui_model::format::partial_source(available, total),
-                            TypeScale::TEN_FOOT.meta,
-                            tokens::player::INK,
-                        ))
-                })
-            }))
             .child(self.resume_button())
-            .child(dynamic(move || self.hold.indicator()))
+            .child(dynamic(move || self.hold.indicator(true)))
             .child(dynamic(move || self.levels.indicator()))
             .child(dynamic(move || {
                 self.hint.get().map(|s| {
@@ -200,7 +180,7 @@ impl Player {
             .left_0()
             .right_0()
             .pt(move || px(ctx.get().fullscreen_hud_insets().top))
-            .child(top_scrim(132.))
+            .child(top_scrim(96.))
             .child(
                 hud_bar_container(ctx, true)
                     .child(
@@ -226,21 +206,7 @@ impl Player {
                                 },
                             )),
                     )
-                    .child(when(
-                        move || matches!(self.access.get(), PlaybackAccess::Preview { .. }),
-                        || {
-                            view()
-                                .px(px(tokens::space::SM))
-                                .py(px(tokens::space::XS))
-                                .rounded(px(tokens::radius::XS))
-                                .bg(tokens::status::WARNING_TINT)
-                                .child(label(
-                                    "试看",
-                                    TypeScale::TEN_FOOT.badge,
-                                    tokens::status::WARNING,
-                                ))
-                        },
-                    ))
+                    .child(self.access_badge())
                     .child(self.shell.sleep.badge(ctx)),
             )
     }

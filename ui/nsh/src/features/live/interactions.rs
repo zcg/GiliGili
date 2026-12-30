@@ -1,8 +1,8 @@
-use std::{num::NonZeroU64, sync::Arc, time::Duration};
+use std::{num::NonZeroU64, sync::Arc};
 
 use app_core::live_interaction::{MedalDisplayOption, ReportReason, ShieldEdit, ShieldUser};
 use mobile_client::{
-    live::{self, LikeBatcher, MedalListState},
+    live::{self, MedalListState},
     live_chat::{self, Row, ShieldRules},
 };
 use nsh_core::{SubmitBehavior, element::input};
@@ -14,16 +14,8 @@ use crate::kit::{
 };
 use crate::tokens::TypeScale;
 
-const LIKE_DEBOUNCE_MS: u64 = 800;
-const LIKE_CONFIRMED_MS: u64 = 1200;
-
 #[derive(Clone, Copy)]
 pub(super) struct Interactions {
-    pub likes: Stored<LikeBatcher>,
-    pub like_total: Signal<u32>,
-    pub like_confirmed: Signal<Option<u32>>,
-    like_debounce: Task,
-    like_clear: Task,
     pub shields: Signal<ShieldRules>,
     pub shields_version: Signal<u64>,
     pub shields_loading: Signal<bool>,
@@ -54,11 +46,6 @@ pub(super) struct Interactions {
 impl Interactions {
     pub fn new() -> Self {
         Self {
-            likes: stored(LikeBatcher::default()),
-            like_total: signal(0),
-            like_confirmed: signal(None),
-            like_debounce: Task::new(),
-            like_clear: Task::new(),
             shields: signal(ShieldRules::default()),
             shields_version: signal(0),
             shields_loading: signal(false),
@@ -89,8 +76,6 @@ impl Interactions {
 
     pub fn reset(self) {
         for task in [
-            self.like_debounce,
-            self.like_clear,
             self.shield_read,
             self.medal_read,
             self.medal_display_read,
@@ -98,9 +83,6 @@ impl Interactions {
         ] {
             task.cancel();
         }
-        self.likes.with(LikeBatcher::reset);
-        self.like_total.set(0);
-        self.like_confirmed.set(None);
         self.shields.set(ShieldRules::default());
         self.shields_version.update(|v| *v = v.wrapping_add(1));
         self.shields_loading.set(false);
@@ -121,76 +103,6 @@ impl Interactions {
         self.medals_error.set(None);
         self.medals_writing.set(false);
         self.auto_wear_attempted.replace(false);
-    }
-
-    pub fn tap_like(self, r: Room) {
-        let Some(room) = r.chat.room.get_untracked() else {
-            r.notify("直播间尚未就绪".into());
-            return;
-        };
-        if r.chat.actor.get_untracked().is_none() {
-            r.notify("登录主账号后可点赞".into());
-            return;
-        }
-        let start_timer = self.likes.with(LikeBatcher::tap);
-        self.like_total.set(self.likes.with(|b| b.total()));
-        if start_timer {
-            self.schedule_like_flush(r, room);
-        }
-    }
-
-    fn schedule_like_flush(self, r: Room, room: NonZeroU64) {
-        let generation = r.chat.generation_id();
-        self.like_debounce.start(async move {
-            timer(Duration::from_millis(LIKE_DEBOUNCE_MS)).await;
-            if r.chat.generation_id() != generation {
-                return;
-            }
-            self.flush_likes(r, room);
-        });
-    }
-
-    fn flush_likes(self, r: Room, room: NonZeroU64) {
-        let Some(actor) = r.chat.actor.get_untracked() else {
-            self.likes.with(LikeBatcher::reset);
-            self.like_total.set(0);
-            return;
-        };
-        let Some(count) = self.likes.with(LikeBatcher::take_ready) else {
-            return;
-        };
-        let anchor = r.chat.anchor_uid();
-        let generation = r.chat.generation_id();
-        let client = r.shell.client.get();
-        spawn(async move {
-            let result = client
-                .write(move |app| live::like(app, room, anchor, actor, count))
-                .await;
-            if r.chat.generation_id() != generation {
-                return;
-            }
-            let succeeded = match result {
-                Ok(()) => true,
-                Err(e) => {
-                    r.notify(describe(&e));
-                    false
-                }
-            };
-            let outcome = self.likes.with(|b| b.finish(succeeded));
-            self.like_total.set(self.likes.with(|b| b.total()));
-            if let Some(confirmed) = outcome.confirmed {
-                self.like_confirmed.set(Some(confirmed));
-                self.like_clear.start(async move {
-                    timer(Duration::from_millis(LIKE_CONFIRMED_MS)).await;
-                    if r.chat.generation_id() == generation {
-                        self.like_confirmed.set(None);
-                    }
-                });
-            }
-            if outcome.restart_debounce {
-                self.schedule_like_flush(r, room);
-            }
-        });
     }
 
     pub fn sync_shields(self, shell: Shell, room: NonZeroU64, on_updated: impl Fn() + 'static) {
@@ -243,7 +155,7 @@ impl Interactions {
             let submitted = edit.clone();
             let generation = r.chat.generation_id();
             let client = r.shell.client.get();
-            spawn(async move {
+            r.chat.spawn_write(async move {
                 let result = client
                     .write(move |app| live_chat::edit_shield(app, room, actor, &submitted))
                     .await;
@@ -345,13 +257,13 @@ impl Interactions {
         if self.reporting.get_untracked() {
             return;
         }
-        let (Some(room), Some(actor), Some(reason), Some(raw)) = (
+        let (Some(room), Some(actor), Some(reason), Some((key, raw))) = (
             r.chat.room.get_untracked(),
             r.chat.actor.get_untracked(),
             self.report_reason.get_untracked(),
             self.selected_row
                 .get_untracked()
-                .and_then(|row| row.report.clone()),
+                .and_then(|row| Some((row.key, row.report.clone()?))),
         ) else {
             self.report_error
                 .set(Some("无法提交举报，请检查登录状态和举报理由".into()));
@@ -361,7 +273,7 @@ impl Interactions {
         self.report_error.set(None);
         let generation = r.chat.generation_id();
         let client = r.shell.client.get();
-        spawn(async move {
+        r.chat.spawn_write(async move {
             let result = client
                 .write(move |app| live_chat::report(app, room, actor, &raw, reason))
                 .await;
@@ -369,16 +281,21 @@ impl Interactions {
                 return;
             }
             self.reporting.set(false);
+            let current = r.overlay.get_untracked() == LiveOverlay::ReportDanmaku
+                && self
+                    .selected_row
+                    .with_untracked(|row| row.as_ref().is_some_and(|row| row.key == key));
             match result {
                 Ok(()) => {
-                    self.selected_row.set(None);
-                    self.report_reason.set(None);
-                    r.set_overlay(LiveOverlay::None);
+                    if current {
+                        self.selected_row.set(None);
+                        self.report_reason.set(None);
+                        r.set_overlay(LiveOverlay::None);
+                    }
                     r.notify("举报已提交".into());
                 }
-                Err(e) => {
-                    self.report_error.set(Some(describe(&e)));
-                }
+                Err(e) if current => self.report_error.set(Some(describe(&e))),
+                Err(e) => r.notify(describe(&e)),
             }
         });
     }
@@ -462,7 +379,7 @@ impl Interactions {
         self.medals_error.set(None);
         let generation = r.chat.generation_id();
         let client = r.shell.client.get();
-        spawn(async move {
+        r.chat.spawn_write(async move {
             let result = client
                 .write(move |app| live::wear_medal(app, room, actor, medal))
                 .await;
@@ -501,7 +418,7 @@ impl Interactions {
         self.medals_error.set(None);
         let generation = r.chat.generation_id();
         let client = r.shell.client.get();
-        spawn(async move {
+        r.chat.spawn_write(async move {
             let result = client
                 .write(move |app| live::set_medal_display(app, room, actor, option, value))
                 .await;
@@ -685,13 +602,6 @@ impl Interactions {
         let ctx = r.shell.ui_ctx;
         let is_tv = r.shell.tv;
         let row = self.selected_row.get_untracked();
-        let preview = row.as_ref().map(|item| {
-            if item.author.is_empty() {
-                item.text.clone()
-            } else {
-                format!("{}：{}", item.author, item.text)
-            }
-        });
         let actions = self.message_action_entries(is_tv);
         let config = SheetConfig::new("live-message-actions", "弹幕操作")
             .with_back()
@@ -700,13 +610,47 @@ impl Interactions {
             .flex_1()
             .p(px(tokens::space::SM))
             .gap(px(tokens::space::XS))
-            .child(preview.map(|line| {
+            .child(row.as_ref().map(|item| {
+                let author = item.author.clone();
+                let medal = item.medal.clone();
+                let body_text = item.text.clone();
+                let has_sender = !author.is_empty() || medal.is_some();
                 view()
                     .p(px(tokens::space::SM))
+                    .gap(px(tokens::space::XS))
                     .rounded(px(tokens::radius::SM))
                     .bg(tokens::CHROME)
+                    .child(has_sender.then(move || {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .child((!author.is_empty()).then(|| {
+                                text(author)
+                                    .text_size(move || {
+                                        px(TypeScale::for_distance(ctx.get().distance).meta)
+                                    })
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tokens::INK)
+                            }))
+                            .child(medal.map(|label| {
+                                view()
+                                    .test_id("live-msg-medal")
+                                    .rounded(px(4.))
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .bg(move || tokens::ACCENT.rgba().opacity(0.12))
+                                    .child(
+                                        text(label)
+                                            .text_size(px(11.))
+                                            .text_color(tokens::ACCENT)
+                                            .number_of_lines(1),
+                                    )
+                            }))
+                    }))
                     .child(
-                        text(line)
+                        text(body_text)
                             .text_size(move || px(TypeScale::for_distance(ctx.get().distance).meta))
                             .text_color(tokens::MUTED)
                             .number_of_lines(3),
@@ -722,7 +666,7 @@ impl Interactions {
                         "live-msg-shield-user",
                     ),
                     MessageActionKind::ShieldText => (
-                        icons::CHAT_OFF,
+                        icons::DANMAKU_OFF,
                         "屏蔽此弹幕文本",
                         "将整条弹幕内容加入屏蔽词",
                         "live-msg-shield-text",
@@ -1267,7 +1211,7 @@ impl Interactions {
                         };
                         sheet_row(
                             ctx,
-                            Some(STAR),
+                            Some(MEDAL),
                             title,
                             detail,
                             || false,
@@ -1371,6 +1315,7 @@ mod tests {
             text: "测试弹幕".into(),
             sender,
             report,
+            historical: false,
         }
     }
 

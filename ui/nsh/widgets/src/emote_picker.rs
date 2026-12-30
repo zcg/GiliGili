@@ -14,10 +14,6 @@ fn picker(items: Vec<Emote>, disabled: bool, choose: impl Fn(&Emote) + Copy + 's
     let count = items.len();
     view()
         .w_full()
-        .rounded(px(8.))
-        .bg(POPOVER)
-        .border_1()
-        .border_color(BORDER)
         .p(px(6.))
         .gap(px(4.))
         .child(
@@ -89,7 +85,7 @@ pub(super) fn popover(
     send: impl Fn(Action) + Copy + 'static,
 ) -> impl IntoElement {
     let body = match panel {
-        Data::Loading => Notice::Loading.inline(style, "正在加载表情…"),
+        Data::Loading => Notice::spinner("正在加载表情"),
         Data::Failed(message) => Notice::Error.action(
             style,
             message,
@@ -108,6 +104,6 @@ pub(super) fn popover(
         .on_cancel(move || send(Action::Close))
         .child(
             body.w(move || px(width.get().clamp(180., 420.)))
-                .bg(POPOVER),
+                .map(crate::sheet::popover_surface),
         )
 }

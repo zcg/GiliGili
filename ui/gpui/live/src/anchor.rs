@@ -64,7 +64,7 @@ impl LiveView {
             anchor.profile_request = Some(cx.spawn(async move |view, cx| {
                 let result = cx
                     .background_executor()
-                    .spawn_read(Priority::Background, async move { api.space_client()?.profile(uid) })
+                    .spawn_read(Priority::Interactive, async move { api.space_client()?.profile(uid) })
                     .await;
                 let _ = view.update(cx, |view, cx| {
                     if let Some(anchor) = &mut view.anchor
@@ -101,7 +101,7 @@ impl LiveView {
         anchor.follow_request = Some(cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
-                .spawn_read(Priority::Background, async move {
+                .spawn_read(Priority::Interactive, async move {
                     let client = api.space_client()?;
                     let Some(account) = client.uid() else {
                         return Ok(Following::Guest);

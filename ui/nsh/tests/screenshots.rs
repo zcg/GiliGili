@@ -8,15 +8,19 @@ use nsh_testing::{Headless, windowed_root};
 use serde_json::json;
 
 #[test]
-fn screenshot_launch_opens_requested_settings_tab() -> Result<(), &'static str> {
-    let private = tempfile::tempdir().map_err(|_| "private storage")?;
+fn screenshot_launch_opens_requested_settings_surface() -> Result<(), &'static str> {
+    let private = mobile_client::IsolatedProcessGuard::new().map_err(|_| "private storage")?;
     let dir = private.path();
     let registry: serde_json::Value =
         serde_json::from_str(include_str!("../../../scripts/mobile/screenshot-ids.json"))
             .map_err(|_| "invalid registry")?;
-    for (width, height, id, tab) in [
-        (412, 892, "P005", "id:settings-cat-3"),
-        (1280, 800, "P008", "id:settings-keys"),
+    for (width, height, id, target) in [
+        (412, 892, "P003", "id:settings-subtitles"),
+        (412, 892, "P004", "id:danmaku-preview"),
+        (412, 892, "P005", "id:caption-preview"),
+        (412, 892, "P007", "id:settings-proxy"),
+        (1280, 800, "P008", "id:keys-help"),
+        (412, 892, "P009", "id:cache-settings"),
     ] {
         let root = windowed_root::<ui_nsh::App>()
         .app_id("io.github.giligili.test")
@@ -43,10 +47,10 @@ fn screenshot_launch_opens_requested_settings_tab() -> Result<(), &'static str> 
             .handle("giligili.codecs", |call| call.resolve(json!(["video/avc"])));
         let mut ui = Headless::start(cfg).map_err(|_| "headless start")?;
         ui.first_render().map_err(|_| "initial render")?;
-        ui.wait_until("selected tab", Duration::from_secs(5), |s| {
-            s.accessibility_state(tab).is_ok_and(|s| s.selected)
+        ui.wait_until("settings surface", Duration::from_secs(5), |s| {
+            s.id(target).is_ok()
         })
-        .map_err(|_| tab)?;
+        .map_err(|_| target)?;
     }
     Ok(())
 }

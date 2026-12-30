@@ -13,12 +13,13 @@ use crate::{
 mod button;
 mod filter_strip;
 mod segmented;
-pub(crate) use button::phone_hit_slop;
 pub use button::{
-    ButtonVariant, action_pill, button, check_button, checks_fit, icon_button, icon_button_base,
+    ButtonVariant, CheckStyle, action_pill, button, check_button, icon_button, icon_button_base,
     icon_hint, pill_button, render_icon_button, sized_icon_button,
 };
+pub(crate) use button::{phone_hit_slop, render_icon_button_outer};
 pub use filter_strip::{FilterItem, FilterStrip};
+pub(crate) use segmented::hold_feedback;
 pub use segmented::{SegmentedControl, SegmentedItem, segment_thumb_layer};
 
 pub(crate) trait ControlState {
@@ -82,7 +83,7 @@ impl Control {
         move || read(&*state)
     }
 
-    pub(crate) fn leading_icon(&self, source: &'static str) -> AnyElement {
+    pub(crate) fn leading_icon(&self, target: View, source: &'static str) -> View {
         let tint = self.bind(|s| {
             (if s.ring() || s.active() {
                 tokens::ACCENT
@@ -91,7 +92,7 @@ impl Control {
             })
             .rgba()
         });
-        dynamic(self.bind(move |s| icon(source, s.style().scale.icon * 0.85, tint.clone())))
+        self.with_icon(target, source, 0.85, tint)
     }
 
     pub(crate) fn chrome(&self, base: View, radius: Reactive<f32>) -> View {
@@ -176,7 +177,11 @@ fn card_menu_inner(
 }
 
 pub fn divider() -> View {
-    view().h(px(1.)).w_full().flex_none().bg(tokens::hairline)
+    view()
+        .h(tokens::hairline_width)
+        .w_full()
+        .flex_none()
+        .bg(tokens::hairline)
 }
 
 /// Internal inset hairline divider placed between rows inside [`grouped_surface`].
@@ -186,7 +191,12 @@ pub fn inset_divider(inset_left: f32) -> View {
         .flex_none()
         .pl(px(inset_left))
         .pr(px(tokens::space::LG))
-        .child(view().h(px(1.)).w_full().bg(tokens::hairline))
+        .child(
+            view()
+                .h(tokens::hairline_width)
+                .w_full()
+                .bg(tokens::hairline),
+        )
 }
 
 pub fn grouped_surface(
@@ -209,7 +219,7 @@ fn grouped_surface_inner(ctx: Memo<impl ControlContext>, content: AnyElement) ->
             })
         })
         .bg(tokens::SURFACE)
-        .border_1()
+        .border(tokens::hairline_width)
         .border_color(tokens::hairline)
         .overflow_hidden()
         .child(content)
@@ -258,6 +268,77 @@ pub(crate) fn touch_insets_for_height(height: f32, horizontal: Option<f32>) -> E
     }
 }
 
+pub fn field_surface(
+    input: nsh_core::element::Input,
+    ctx: Memo<impl ControlContext>,
+    focused: impl Fn() -> bool + Copy + 'static,
+) -> nsh_core::element::Input {
+    input
+        .min_w_0()
+        .px(px(tokens::space::MD))
+        .rounded(move || px(ctx.get().controls().radii.small))
+        .border(move || {
+            if shows_focus(ctx.get(), focused()) {
+                px(focus_border_width(ctx.get()))
+            } else {
+                tokens::hairline_width()
+            }
+        })
+        .border_color(move || {
+            if shows_focus(ctx.get(), focused()) {
+                tokens::FOCUS_RING
+            } else {
+                tokens::BORDER
+            }
+            .rgba()
+        })
+        .bg(tokens::BG)
+        .focus(|s| s.border_color(tokens::FOCUS_RING).bg(tokens::SURFACE))
+        .transition_colors()
+        .duration(tokens::motion::FEEDBACK_MS)
+        .ease_out()
+}
+
+pub fn selector(
+    ctx: Memo<impl ControlContext>,
+    value: impl IntoReactive<SharedString>,
+    max_text_width: impl Fn() -> f32 + 'static,
+    height: impl Fn() -> f32 + 'static,
+) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .min_w_0()
+        .min_h(move || px(height()))
+        .px(px(tokens::space::SM))
+        .gap(px(tokens::space::MD))
+        .rounded(move || px(ctx.get().controls().radii.small))
+        .border(tokens::hairline_width)
+        .border_color(tokens::BORDER)
+        .bg(tokens::BG)
+        .group_hover(|v| v.bg(tokens::HOVER))
+        .group_active(|v| v.bg(tokens::PRESSED))
+        .group_focus_visible(|v| v.border_color(tokens::FOCUS_RING))
+        .map(crate::focus::feedback)
+        .child(
+            text(value)
+                .min_w_0()
+                .flex_shrink(1.)
+                .max_w(move || px(max_text_width()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(tokens::INK)
+                .text_size(move || px(ctx.get().controls().typography.label))
+                .number_of_lines(1),
+        )
+        .child(dynamic(move || {
+            icon(
+                tokens::icons::CHEVRON_DOWN,
+                ctx.get().controls().scale.icon * 0.75,
+                || tokens::MUTED.rgba(),
+            )
+        }))
+}
+
 pub fn switch_state(checked: bool, focused: bool, enabled: bool) -> AccessibilityState {
     AccessibilityState {
         checked: Some(if checked {
@@ -273,61 +354,54 @@ pub fn switch_state(checked: bool, focused: bool, enabled: bool) -> Accessibilit
 
 pub const SPINNER_PERIOD_MS: f32 = 900.;
 
-pub fn switch_colors(
-    surface: Rgba,
-    accent: Rgba,
-    ink: Rgba,
-    checked: bool,
-    tv: bool,
-) -> (Rgba, Rgba) {
-    let track = if checked {
-        surface.blend(accent.opacity(0.72))
+pub(crate) fn switch_colors(palette: &tokens::UiPalette, checked: bool) -> (Rgba, Rgba) {
+    if let Some(fill) = palette.accent_fill {
+        return (
+            if checked { fill } else { palette.input },
+            palette.on_accent,
+        );
+    }
+    let tint = if checked {
+        palette.accent.opacity(0.62)
     } else {
-        ink.opacity(if tv { 0.24 } else { 0.16 })
+        palette.ink.opacity(0.24)
     };
-    (track, rgb(0xffffff))
+    let thumb = if palette.is_dark {
+        palette.ink
+    } else {
+        palette.surface
+    };
+    (palette.background.blend(tint), thumb)
 }
 
 pub fn loading_spinner(size: f32, color: impl Fn() -> Rgba + Copy + 'static) -> View {
-    let angle = signal(-std::f32::consts::FRAC_PI_2);
-    let owner = Owner::current();
-    let running: Stored<Option<Spawned<()>>> = stored(None);
-    let cancel = move || {
-        if let Some(task) = running.replace(None) {
-            task.cancel();
-        }
-    };
-    cleanup(cancel);
+    let turn = animated_value(0.0);
+    let spin = Animation::timing(&turn, 360.0, Timing::new(SPINNER_PERIOD_MS, Easing::Linear))
+        .looped(None);
+    let running = spin.clone();
     effect(move || {
-        cancel();
         if reduce_motion() {
-            angle.set(-std::f32::consts::FRAC_PI_2);
-            return;
+            running.stop();
+            turn.set(0.0);
+        } else {
+            turn.set(0.0);
+            let _ = running.start();
         }
-        let task = owner.run(|| {
-            spawn(async move {
-                let start = next_frame().await;
-                loop {
-                    let now = next_frame().await;
-                    let elapsed = now.saturating_duration_since(start).as_secs_f32();
-                    let turns = (elapsed * 1000. / SPINNER_PERIOD_MS).fract();
-                    angle.set(turns * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2);
-                }
-            })
-        });
-        running.replace(Some(task));
     });
+    cleanup(move || spin.stop());
+
     let center = size * 0.5;
     let stroke = 1.75_f32;
     let radius = (center - stroke).max(1.);
+    let start = -std::f32::consts::FRAC_PI_2;
+    let end = start + 0.75 * std::f32::consts::TAU;
     view()
         .test_id("loading-spinner")
         .size(px(size))
         .flex_none()
+        .bind_rotate(&turn)
         .child(
             canvas(move || {
-                let start = angle.get();
-                let end = start + 0.75 * std::f32::consts::TAU;
                 Painter::new()
                     .stroke_color(color())
                     .line_width(px(stroke))
@@ -361,47 +435,28 @@ fn switch_indicator_inner(state: &Control) -> View {
         ControlLayout::Desktop => 16.,
     };
     let desktop = |s: &dyn ControlState| s.style().layout == ControlLayout::Desktop;
-    let tv = |s: &dyn ControlState| s.style().layout == ControlLayout::Tv;
     let travel = move |s: &dyn ControlState| if desktop(s) { 13. } else { height(s) * 0.8 };
-    let colors = move |s: &dyn ControlState| {
-        switch_colors(
-            tokens::SURFACE.rgba(),
-            tokens::ACCENT.rgba(),
-            tokens::INK.rgba(),
-            s.active(),
-            tv(s),
-        )
-    };
+    let colors =
+        move |s: &dyn ControlState| crate::palette::with_palette(|p| switch_colors(p, s.active()));
     view()
         .flex_none()
         .w(state.bind(move |s| px(height(s) + travel(s))))
         .h(state.bind(move |s| px(height(s))))
         .rounded(px(tokens::radius::PILL))
         .bg(state.bind(move |s| colors(s).0))
-        .border_1()
-        .border_color(state.bind(|s| {
-            if s.active() {
-                tokens::transparent()
-            } else {
-                tokens::INK.rgba().opacity(0.08)
-            }
-        }))
-        .p(px(1.))
+        .transition_colors()
+        .duration(140.)
+        .ease_out()
+        .p(px(2.))
         .child(
             view()
                 .flex_none()
                 .size(state.bind(move |s| px(height(s) - 4.)))
-                .ml(state.bind(move |s| px(if s.active() { travel(s) } else { 0. })))
+                .translate_x(state.bind(move |s| px(if s.active() { travel(s) } else { 0. })))
+                .transition_transform()
+                .ease_spring(tokens::motion::selection())
                 .rounded(px(tokens::radius::PILL))
-                .bg(state.bind(move |s| colors(s).1))
-                .border(px(0.5))
-                .border_color(state.bind(|s| {
-                    if s.active() {
-                        tokens::transparent()
-                    } else {
-                        tokens::INK.rgba().opacity(0.10)
-                    }
-                })),
+                .bg(state.bind(move |s| colors(s).1)),
         )
 }
 
@@ -420,26 +475,14 @@ fn help_button(ctx: Memo<impl ControlContext>, id: &'static str, help: &'static 
     let anchor = element_ref();
     let open = signal(false);
     let panel = move || {
-        view()
-            .w(move || px(264_f32.min(ctx.get().controls().safe_width - 24.)))
-            .px(px(12.))
-            .py(px(9.))
-            .bg(tokens::POPOVER)
-            .rounded(px(9.))
-            .shadow([BoxShadow {
-                offset_x: px(0.),
-                offset_y: px(4.),
-                blur: px(14.),
-                spread: px(0.),
-                color: rgb(0).opacity(0.16).to_packed(),
-                inset: false,
-            }])
-            .border_1()
-            .border_color(tokens::hairline_strong)
+        crate::sheet::popover_surface(view())
+            .w(move || px((ctx.get().controls().safe_width - 24.).clamp(0., 264.)))
+            .px(px(tokens::space::MD))
+            .py(px(tokens::space::SM))
             .child(
                 text(help)
-                    .text_size(px(12.5))
-                    .line_height(px(18.))
+                    .text_size(move || px(ctx.get().controls().typography.label))
+                    .line_height(move || ctx.get().controls().typography.body_line())
                     .text_color(tokens::INK),
             )
     };
@@ -501,7 +544,11 @@ pub fn switch_row(
     .accessibility_state(move || {
         switch_state(checked(), shows_focus(ctx.get(), focused()), enabled())
     })
-    .on_press(on_press)
+    .on_press(move || {
+        if enabled() {
+            on_press();
+        }
+    })
 }
 
 pub fn control_row(
@@ -547,6 +594,7 @@ fn control_row_inner(
     stacked: bool,
 ) -> View {
     view()
+        .group()
         .w_full()
         .when(!stacked, |v| v.flex_row().items_center())
         .when(stacked, |v| v.flex_col().items_start())
@@ -562,9 +610,9 @@ fn control_row_inner(
                 ControlLayout::Phone => 48.,
             })
         }))
-        .px(px(tokens::space::LG - 4.))
+        .px(px(tokens::space::MD))
         .py(px(6.))
-        .rounded(state.bind(|s| px(s.style().radii.medium)))
+        .rounded(state.bind(|s| px(s.style().radii.small)))
         .border(state.bind(|s| px(s.style().scale.focus_border)))
         .border_color(state.bind(|s| {
             if s.ring() {
@@ -581,9 +629,10 @@ fn control_row_inner(
             }
         }))
         .hover(|s| s.bg(move || tokens::HOVER.rgba().opacity(0.6)))
-        .active(|s| s.bg(move || tokens::PRESSED.rgba().opacity(0.6)))
+        .active(|s| s.bg(tokens::PRESSED))
+        .map(crate::focus::feedback)
         .label(title.clone())
-        .children(leading_icon.map(|source| state.leading_icon(source)))
+        .when_some(leading_icon, |v, source| state.leading_icon(v, source))
         .child(
             view()
                 .when(!stacked, |v| v.flex_1())
@@ -600,6 +649,8 @@ fn control_row_inner(
                                 .min_w_0()
                                 .flex_shrink(1.)
                                 .text_size(state.bind(|s| px(s.style().typography.body)))
+                                .line_height(state.bind(|s| s.style().typography.body_line()))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(tokens::INK)
                                 .number_of_lines(1),
                         )
@@ -608,9 +659,11 @@ fn control_row_inner(
                 .children(subtitle.map(|sub| {
                     when(state.bind(move |s| !remote_help || s.focused()), {
                         let size = state.bind(|s| px(s.style().typography.meta));
+                        let line = state.bind(|s| s.style().typography.meta_line());
                         move || {
                             text(sub.clone())
                                 .text_size(size.clone())
+                                .line_height(line.clone())
                                 .text_color(tokens::MUTED)
                                 .number_of_lines(4)
                         }
@@ -694,6 +747,7 @@ pub fn speed_chip_grid(
                     let is_focused = move || enabled() && shows_focus(ctx.get(), focused(index));
                     view()
                         .test_id(&format!("{id_prefix}-{index}"))
+                        .element_ref(&crate::focus::reveal_focused(ctx, move || focused(index)))
                         .flex_1()
                         .min_w_0()
                         .h(move || {
@@ -741,7 +795,8 @@ pub fn speed_chip_grid(
                                 }
                             })
                         })
-                        .active(|s| s.opacity(0.76))
+                        .active(|s| s.bg(tokens::PRESSED))
+                        .map(crate::focus::feedback)
                         .role(AccessibilityRole::Button)
                         .label(caption.clone())
                         .disabled(move || !enabled())

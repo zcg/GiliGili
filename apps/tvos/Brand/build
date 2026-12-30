@@ -28,8 +28,7 @@ mac_sdk=$(xcrun --sdk macosx --show-sdk-path)
 SDKROOT="$mac_sdk" xcrun --sdk macosx swiftc -sdk "$mac_sdk" \
   -module-cache-path "$work/ModuleCache" "$root/tvos/Brand/Generate.swift" -o "$work/generate"
 "$work/generate" generate "$work/Brand.xcassets" \
-  "$root/../assets/brand/mobile/drawable/icon.xml" \
-  "$root/../assets/brand/mobile/drawable/banner.xml" "$identifier" "$platform"
+  "$root/../assets/brand/mobile/drawable" "$identifier" "$platform"
 xcrun --sdk "$sdk" actool --compile "$work/Compiled" \
   --platform "$sdk" "${devices[@]}" --minimum-deployment-target "$minimum" \
   --app-icon "$icon" \

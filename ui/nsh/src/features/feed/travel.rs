@@ -17,11 +17,16 @@ fn push(stack: &mut VecDeque<Origin>, entry: Origin) {
 
 impl Browser {
     pub(super) fn remember_visit(self, old: Browse, video: Option<detail::ReturnPath>) {
+        let mut video = video.or_else(|| self.departed.replace(None));
+        if let Some(path) = &mut video {
+            path.clear_forward();
+        }
         let entry = Origin {
             grid: self.capture(old),
-            video: video.or_else(|| self.departed.replace(None)),
+            video,
         };
         self.forward.with(VecDeque::clear);
+        self.detail.clear_forward();
         self.previous.with(|stack| push(stack, entry));
     }
     pub(super) fn can_travel(self, forward: bool) -> bool {
@@ -29,13 +34,12 @@ impl Browser {
         self.shell.identity_epoch.get();
         self.chrome.get();
         let stack = if forward { self.forward } else { self.previous };
-        stack.with(|s| !s.is_empty())
+        (forward && self.detail.can_forward()) || stack.with(|s| !s.is_empty())
     }
     pub(super) fn travel(self, forward: bool) -> bool {
-        self.travel_with(forward, None)
-    }
-
-    pub(super) fn travel_with(self, forward: bool, video: Option<detail::ReturnPath>) -> bool {
+        if forward && self.detail.forward() {
+            return true;
+        }
         let (from, to) = if forward {
             (self.forward, self.previous)
         } else {
@@ -45,13 +49,20 @@ impl Browser {
             return false;
         };
         if self.shell.family == UiFamily::LargeScreen {
+            let video = if self.detail.is_open_untracked() {
+                self.detail.depart()
+            } else {
+                self.departed
+                    .replace(None)
+                    .or_else(|| self.detail.take_forward())
+            };
             let current = self.capture(self.route.get_untracked());
             to.with(|stack| {
                 push(
                     stack,
                     Origin {
                         grid: current,
-                        video: video.or_else(|| self.departed.replace(None)),
+                        video,
                     },
                 )
             });

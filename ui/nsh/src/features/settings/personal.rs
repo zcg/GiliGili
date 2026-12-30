@@ -1,9 +1,9 @@
 use super::*;
-use crate::theme::local;
+use crate::theme::{dark_for, local};
 use fields::choices;
 use mobile_client::preferences::appearance::{Backdrop, EDGE, FONT_LIMIT, Import, Source};
 use nsh_core::picker::{FilePickRequest, PickRequest, PickedStatus};
-use ui_model::design::theme::generated;
+use ui_model::design::theme::{generated, wallpaper};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Visual {
@@ -80,8 +80,8 @@ impl Visual {
             Self::Wallpaper => ("settings-wallpaper", "选择壁纸"),
             Self::ClearWallpaper => ("settings-clear-wallpaper", "移除壁纸"),
             Self::Blur => ("settings-wallpaper-blur", "背景模糊"),
-            Self::Mask => ("settings-wallpaper-mask", "背景遮罩"),
-            Self::SurfaceOpacity => ("settings-wallpaper-surface", "面板不透明度"),
+            Self::Mask => ("settings-wallpaper-mask", "遮罩浓度"),
+            Self::SurfaceOpacity => ("settings-wallpaper-surface", "界面不透明度"),
             Self::ChromeOpacity => ("settings-wallpaper-chrome", "导航栏不透明度"),
             Self::Font => ("settings-font", "导入界面字体"),
             Self::ClearFont => ("settings-clear-font", "恢复系统字体"),
@@ -99,6 +99,7 @@ impl Visual {
 
     pub(super) fn field(self, p: &Preferences) -> Field {
         let a = p.appearance;
+        let adjust = move |p: &mut Preferences, x| self.adjust(&mut p.appearance.backdrop, x);
         let percent = |v| (v, format!("{v}%"));
         match self {
             Self::Colors => choices(
@@ -107,7 +108,7 @@ impl Visual {
                 |p, s| p.appearance.source = s,
             ),
             Self::Seed => Field::Link(a.seed.map(hex).unwrap_or_else(|| "设置".into())),
-            Self::Random => Field::Link("换色".into()),
+            Self::Random => Field::Action("换色", kit::controls::ButtonVariant::Outlined),
             Self::Wallpaper => Field::Link(
                 if p.visuals.wallpaper().is_some() {
                     "更换"
@@ -118,32 +119,30 @@ impl Visual {
             ),
             Self::Blur => choices(
                 a.backdrop.blur,
-                Backdrop::BLUR.map(|x| {
-                    (
-                        x,
-                        if x == 0 {
-                            "关闭".into()
-                        } else {
-                            format!("{x} dp")
-                        },
-                    )
-                }),
-                |p, x| p.appearance.backdrop.blur = x,
+                wallpaper::BLUR.map(|v| (v, v.to_string())),
+                adjust,
             ),
-            Self::Mask => choices(a.backdrop.mask, Backdrop::MASK.map(percent), |p, x| {
-                p.appearance.backdrop.mask = x
-            }),
+            Self::Mask => choices(a.backdrop.mask, wallpaper::MASK.map(percent), adjust),
             Self::SurfaceOpacity => choices(
-                a.backdrop.surface,
-                Backdrop::OPACITY.map(percent),
-                |p, x| p.appearance.backdrop.surface = x,
+                wallpaper::interface_opacity(a.backdrop.surface, dark_for(a.mode)),
+                wallpaper::OPACITY.map(percent),
+                adjust,
             ),
             Self::ChromeOpacity => {
-                choices(a.backdrop.chrome, Backdrop::OPACITY.map(percent), |p, x| {
-                    p.appearance.backdrop.chrome = x
-                })
+                choices(a.backdrop.chrome, wallpaper::OPACITY.map(percent), adjust)
             }
-            Self::ClearWallpaper | Self::ClearFont | Self::Font => Field::Link(String::new()),
+            Self::ClearFont => Field::Action("恢复", kit::controls::ButtonVariant::Outlined),
+            Self::ClearWallpaper | Self::Font => Field::Link(String::new()),
+        }
+    }
+
+    pub(super) fn adjust(self, backdrop: &mut Backdrop, value: u8) {
+        match self {
+            Self::Blur => backdrop.blur = value,
+            Self::Mask => backdrop.mask = value,
+            Self::SurfaceOpacity => backdrop.surface = Some(value),
+            Self::ChromeOpacity => backdrop.chrome = value,
+            _ => unreachable!(),
         }
     }
 
@@ -337,18 +336,5 @@ impl Editor {
         let next = client.install_visual(expected, import).await?;
         local::prepare_wallpaper(picture);
         Ok(Some(next))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn colors_require_all_three_hex_channels() {
-        assert_eq!(parse("#0651Fa"), Some([6, 81, 250]));
-        assert_eq!(parse(" 0651Fa "), Some([6, 81, 250]));
-        for bad in ["00", "red", "#12345678", "+#ffeeff", "中文", "++1234"] {
-            assert!(parse(bad).is_none());
-        }
     }
 }

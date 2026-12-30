@@ -1,15 +1,3 @@
-diff --git a/crates/nsh-platform-android/java/com/longbridge/nsh/Backdrop.java b/crates/nsh-platform-android/java/com/longbridge/nsh/Backdrop.java
-index a6ad420..b61c344 100644
---- a/crates/nsh-platform-android/java/com/longbridge/nsh/Backdrop.java
-+++ b/crates/nsh-platform-android/java/com/longbridge/nsh/Backdrop.java
-@@ -412,6 +412,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
-                 || v instanceof android.view.SurfaceView) {
-             return true;
-         }
-+        if (v instanceof ImageBox && ((ImageBox) v).usesHardwareBitmap() && overlapsRecorded(v)) return true;
-         if (Effects.layered(v) && overlapsRecorded(v)) return true;
-         if (v != view && Decor.under(v) instanceof Decor && Decor.of(v).backdrop != null
-                 && overlapsRecorded(v)) {
 diff --git a/crates/nsh-platform-android/java/com/longbridge/nsh/Caches.java b/crates/nsh-platform-android/java/com/longbridge/nsh/Caches.java
 index 4eca30f..ff4a7a9 100644
 --- a/crates/nsh-platform-android/java/com/longbridge/nsh/Caches.java
@@ -38,29 +26,8 @@ index 4eca30f..ff4a7a9 100644
          Images.clearCaches();
          Decor.clearCaches();
          CanvasShadows.clearCaches();
-diff --git a/crates/nsh-platform-android/java/com/longbridge/nsh/CanvasPainter.java b/crates/nsh-platform-android/java/com/longbridge/nsh/CanvasPainter.java
-index 4dd5342..3456ee4 100644
---- a/crates/nsh-platform-android/java/com/longbridge/nsh/CanvasPainter.java
-+++ b/crates/nsh-platform-android/java/com/longbridge/nsh/CanvasPainter.java
-@@ -1390,7 +1390,15 @@ final class CanvasPainter {
-                 source.set(Math.round(source.left * k), Math.round(source.top * k),
-                         Math.round(source.right * k), Math.round(source.bottom * k));
-             }
--            canvas.drawBitmap(bitmap, source, dest, paint);
-+            if (!canvas.isHardwareAccelerated() && bitmap.getConfig() == Bitmap.Config.HARDWARE) {
-+                Bitmap soft = bitmap.copy(Bitmap.Config.ARGB_8888, false);
-+                if (soft != null) {
-+                    try { canvas.drawBitmap(soft, source, dest, paint); }
-+                    finally { soft.recycle(); }
-+                }
-+            } else {
-+                canvas.drawBitmap(bitmap, source, dest, paint);
-+            }
-         } else if (image.content instanceof Drawable) {
-             Drawable d = (Drawable) image.content;
-             canvas.clipRect(dest);
 diff --git a/crates/nsh-platform-android/java/com/longbridge/nsh/ImageBox.java b/crates/nsh-platform-android/java/com/longbridge/nsh/ImageBox.java
-index 3b8438a..611be0e 100644
+index 3b8438a..a886a1f 100644
 --- a/crates/nsh-platform-android/java/com/longbridge/nsh/ImageBox.java
 +++ b/crates/nsh-platform-android/java/com/longbridge/nsh/ImageBox.java
 @@ -129,7 +129,10 @@ final class ImageBox extends View implements Node {
@@ -75,7 +42,7 @@ index 3b8438a..611be0e 100644
      }
  
      @Override
-@@ -172,6 +175,11 @@ final class ImageBox extends View implements Node {
+@@ -172,6 +175,12 @@ final class ImageBox extends View implements Node {
      int sharpenedSide;
      /** The current source load settled (either succeeded or failed): unrelated frames do not retry it. */
      boolean imageSettled;
@@ -84,22 +51,16 @@ index 3b8438a..611be0e 100644
 +    boolean deferredLoad;
 +    boolean inBatchQueue;
 +    boolean softReleased;
++    boolean flingDeferred;
      /** The current placeholder load settled (either succeeded or failed): unrelated frames do not retry it. */
      boolean placeholderSettled;
      /** The source or the placeholder is a pixel buffer (`ImageSrc::rgba`): copied into a bitmap, not decoded. */
-@@ -312,6 +320,30 @@ final class ImageBox extends View implements Node {
+@@ -312,6 +321,23 @@ final class ImageBox extends View implements Node {
          return current;
      }
  
 +    boolean isHidden() {
 +        return hidden;
-+    }
-+
-+    boolean usesHardwareBitmap() {
-+        return (current != null && current.content instanceof Bitmap
-+                && ((Bitmap) current.content).getConfig() == Bitmap.Config.HARDWARE)
-+                || (previous != null && previous.content instanceof Bitmap
-+                && ((Bitmap) previous.content).getConfig() == Bitmap.Config.HARDWARE);
 +    }
 +
 +    void softRelease() {
@@ -118,62 +79,8 @@ index 3b8438a..611be0e 100644
      /**
       * Whether it plays an animated image: an `AnimatedImageDrawable` on a hardware canvas is advanced by the
       * RenderThread, invalidating nothing on the UI thread ({@link BackdropWatch}).
-@@ -403,12 +435,25 @@ final class ImageBox extends View implements Node {
-         dest.set(dx, dy, dx + dw, dy + dh);
-         canvas.save();
-         canvas.clipRect(dest);
-+        Bitmap softCopy = null;
-+        Paint activePaint = paint;
-+        if (image instanceof Bitmap && !canvas.isHardwareAccelerated()
-+                && ((Bitmap) image).getConfig() == Bitmap.Config.HARDWARE) {
-+            softCopy = ((Bitmap) image).copy(Bitmap.Config.ARGB_8888, false);
-+            if (softCopy == null) {
-+                canvas.restore();
-+                return;
-+            }
-+            activePaint = new Paint(paint);
-+            activePaint.setShader(shader(softCopy));
-+        }
-+        try {
-         if (decor.rounded()) {
-             Path shape = decor.shape(new Rect(0, 0, getWidth(), getHeight()), 0, path());
-             if (image instanceof Bitmap) {
--                paint.getShader().setLocalMatrix(matrix);
--                paint.setAlpha(alpha);
--                canvas.drawPath(shape, paint);
-+                activePaint.getShader().setLocalMatrix(matrix);
-+                activePaint.setAlpha(alpha);
-+                canvas.drawPath(shape, activePaint);
-             } else {
-                 Drawable d = (Drawable) image;
-                 canvas.clipPath(shape);
-@@ -418,10 +463,10 @@ final class ImageBox extends View implements Node {
-                 d.draw(canvas);
-             }
-         } else if (image instanceof Bitmap) {
--            paint.getShader().setLocalMatrix(matrix);
--            paint.setAlpha(alpha);
--            if (regions != null && paint == this.paint) regions.draw(canvas, matrix, paint, vw, vh);
--            else canvas.drawRect(0, 0, vw, vh, paint);
-+            activePaint.getShader().setLocalMatrix(matrix);
-+            activePaint.setAlpha(alpha);
-+            if (regions != null && activePaint == this.paint) regions.draw(canvas, matrix, activePaint, vw, vh);
-+            else canvas.drawRect(0, 0, vw, vh, activePaint);
-         } else {
-             Drawable d = (Drawable) image;
-             canvas.clipRect(0, 0, vw, vh);
-@@ -430,6 +475,9 @@ final class ImageBox extends View implements Node {
-             d.setAlpha(alpha);
-             d.draw(canvas);
-         }
-+        } finally {
-+            if (softCopy != null) softCopy.recycle();
-+        }
-         canvas.restore();
-     }
- }
 diff --git a/crates/nsh-platform-android/java/com/longbridge/nsh/ImageTasks.java b/crates/nsh-platform-android/java/com/longbridge/nsh/ImageTasks.java
-index fc65110..5cee1c5 100644
+index fc65110..01d9af8 100644
 --- a/crates/nsh-platform-android/java/com/longbridge/nsh/ImageTasks.java
 +++ b/crates/nsh-platform-android/java/com/longbridge/nsh/ImageTasks.java
 @@ -1,6 +1,11 @@
@@ -259,7 +166,7 @@ index fc65110..5cee1c5 100644
      static final class Encoded implements AutoCloseable {
          final byte[] bytes;
          private final AtomicInteger owners = new AtomicInteger(1);
-@@ -88,19 +109,20 @@ final class ImageTasks {
+@@ -88,19 +109,23 @@ final class ImageTasks {
  
      private static final class Pool {
          final AtomicLong active = new AtomicLong();
@@ -269,8 +176,12 @@ index fc65110..5cee1c5 100644
          Pool(int workers, String name) {
              executor = new ThreadPoolExecutor(workers, workers, 0, TimeUnit.MILLISECONDS,
 -                    new ArrayBlockingQueue<>(QUEUED), r -> {
+-                        Thread thread = new Thread(r, name);
 +                    queue, r -> {
-                         Thread thread = new Thread(r, name);
++                        Thread thread = new Thread(() -> {
++                            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
++                            r.run();
++                        }, name);
                          thread.setDaemon(true);
                          return thread;
                      }, new ThreadPoolExecutor.AbortPolicy());
@@ -283,7 +194,7 @@ index fc65110..5cee1c5 100644
              try {
                  executor.execute(job);
              } catch (RejectedExecutionException error) {
-@@ -116,23 +138,40 @@ final class ImageTasks {
+@@ -116,23 +141,40 @@ final class ImageTasks {
          final Pool pool;
          final AtomicBoolean started = new AtomicBoolean();
          final AtomicReference<Runnable> released;
@@ -325,7 +236,7 @@ index fc65110..5cee1c5 100644
              boolean cancelled = super.cancel(interrupt);
              if (cancelled && !started.get()) {
                  if (pool.executor.remove(this)) CANCELLED_QUEUED.incrementAndGet();
-@@ -142,7 +181,175 @@ final class ImageTasks {
+@@ -142,7 +184,175 @@ final class ImageTasks {
          }
      }
  
@@ -503,7 +414,7 @@ index fc65110..5cee1c5 100644
          return new long[] { READS.executor.getQueue().size(), READS.active.get(), DECODES.executor.getQueue().size(), DECODES.active.get(),
                  ENCODED_BYTES.get(), REJECTED.get(), CANCELLED_QUEUED.get(), DECODED.get(),
 diff --git a/crates/nsh-platform-android/java/com/longbridge/nsh/Images.java b/crates/nsh-platform-android/java/com/longbridge/nsh/Images.java
-index ab2478c..85573dd 100644
+index ab2478c..71d77eb 100644
 --- a/crates/nsh-platform-android/java/com/longbridge/nsh/Images.java
 +++ b/crates/nsh-platform-android/java/com/longbridge/nsh/Images.java
 @@ -212,20 +212,22 @@ final class Images {
@@ -633,65 +544,8 @@ index ab2478c..85573dd 100644
      }
  
      /**
-@@ -556,11 +599,26 @@ final class Images {
-      */
-     private static void uploadSoon(Image image) {
-         if (image != null && image.content instanceof Bitmap) {
--            try { ((Bitmap) image.content).prepareToDraw(); }
-+            Bitmap bm = (Bitmap) image.content;
-+            if (bm.getConfig() == Bitmap.Config.HARDWARE) return;
-+            try { bm.prepareToDraw(); }
-             catch (RuntimeException | OutOfMemoryError error) { ImageTasks.PREPARE_ERRORS.incrementAndGet(); }
-         }
-     }
- 
-+    private static boolean isOpaqueStill(byte[] b, String mime) {
-+        if (b == null || b.length < 12) return false;
-+        if ("image/jpeg".equals(mime)) return true;
-+        if ("image/webp".equals(mime) && b.length >= 21
-+                && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F'
-+                && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P') {
-+            if (b[12] == 'V' && b[13] == 'P' && b[14] == '8' && b[15] == ' ') return true;
-+            if (b[12] == 'V' && b[13] == 'P' && b[14] == '8' && b[15] == 'X') return (b[20] & 0x10) == 0;
-+            return false;
-+        }
-+        return false;
-+    }
-+
-     /** The pixel size in a bitmap's header, as the image is shown ({@link #decode}); null when it has none. */
-     private static int[] bitmapSize(byte[] bytes) {
-         BitmapFactory.Options bounds = new BitmapFactory.Options();
-@@ -1045,6 +1103,28 @@ final class Images {
-         BitmapFactory.Options options = new BitmapFactory.Options();
-         options.inSampleSize = sample(width, height, maxPx, coverWidth, coverHeight);
-         boolean regions = orientation <= 1 && ImageRegions.eligible(width, height, bytes.length, maxPx, blurPx);
-+        if (!regions && blurPx == 0 && android.os.Build.VERSION.SDK_INT >= 28
-+                && isOpaqueStill(bytes, bounds.outMimeType)) {
-+            try {
-+                android.graphics.ImageDecoder.Source source =
-+                        android.graphics.ImageDecoder.createSource(ByteBuffer.wrap(bytes));
-+                Bitmap hw = android.graphics.ImageDecoder.decodeBitmap(source, (decoder, info, src) -> {
-+                    decoder.setAllocator(android.graphics.ImageDecoder.ALLOCATOR_HARDWARE);
-+                    decoder.setMemorySizePolicy(android.graphics.ImageDecoder.MEMORY_POLICY_DEFAULT);
-+                    int iw = info.getSize().getWidth(), ih = info.getSize().getHeight();
-+                    int[] target = CoverDecode.size(iw, ih, maxPx, coverWidth, coverHeight);
-+                    if (target != null && (target[0] < iw || target[1] < ih)
-+                            && (coverWidth > 0 || (long) iw * ih * 4 - 4L * target[0] * target[1] >= SCALE_SAVES)) {
-+                        decoder.setTargetSize(target[0], target[1]);
-+                    } else {
-+                        int s = sample(iw, ih, maxPx, coverWidth, coverHeight);
-+                        if (s > 1) decoder.setTargetSampleSize(s);
-+                    }
-+                });
-+                if (hw != null) return new Image(hw, width, height);
-+            } catch (Exception | OutOfMemoryError ignored) {
-+            }
-+        }
-         if (regions) {
-             // A power-of-two sample can exceed the requested area by almost 4x.
-             while ((long) (bounds.outWidth / options.inSampleSize) * (bounds.outHeight / options.inSampleSize)
 diff --git a/crates/nsh-platform-android/java/com/longbridge/nsh/Mounter.java b/crates/nsh-platform-android/java/com/longbridge/nsh/Mounter.java
-index 5a0bbf5..4b83085 100644
+index 5a0bbf5..49d80a6 100644
 --- a/crates/nsh-platform-android/java/com/longbridge/nsh/Mounter.java
 +++ b/crates/nsh-platform-android/java/com/longbridge/nsh/Mounter.java
 @@ -418,6 +418,15 @@ final class Mounter {
@@ -765,7 +619,7 @@ index 5a0bbf5..4b83085 100644
              return;
          }
          // A pixel buffer replacing a shown one is the next frame of a stream (a renderer, a camera): the shown frame
-@@ -3474,9 +3496,300 @@ final class Mounter {
+@@ -3474,9 +3496,336 @@ final class Mounter {
              if (wantsLoad(image)) unsizedImages.add(image);
              return;
          }
@@ -980,19 +834,14 @@ index 5a0bbf5..4b83085 100644
 +        }
 +    }
 +
-+    private boolean farOffscreenForRelease(ImageBox image, ScrollBox box) {
-+        int vp = box.axisViewport();
-+        if (vp <= 0) return false;
-+        int start = axisOffset(image, box.content, box.horizontal);
-+        if (start == Integer.MIN_VALUE) return false;
-+        start += box.axisPadStart();
-+        Box.Frame f = Box.frame(image);
-+        int size = box.horizontal ? (f.right - f.left) : (f.bottom - f.top);
-+        int end = start + Math.max(1, size);
-+        int scrollPos = box.axisScrollPos();
++    private int classifyRelative(int start, int end, int scrollPos, int vp, int dir, boolean fastFling, boolean forCancel) {
++        if (fastFling) {
++            return forCancel ? CLASS_CANCEL : CLASS_DEFER;
++        }
 +        int viewEnd = scrollPos + vp;
-+        if (end > scrollPos && start < viewEnd) return false;
-+        int dir = box.scrollDir();
++        if (end > scrollPos && start < viewEnd) {
++            return ImageTasks.PRI_VISIBLE << 24;
++        }
 +        boolean ahead;
 +        int gap;
 +        if (dir >= 0) {
@@ -1002,22 +851,62 @@ index 5a0bbf5..4b83085 100644
 +            ahead = end <= scrollPos;
 +            gap = ahead ? (scrollPos - end) : (start - viewEnd);
 +        }
-+        return ahead ? (gap > 1.5f * vp) : (gap > 0.85f * vp);
++        if (gap < 0) gap = 0;
++        float aheadBand = (dir == 0 ? 0.65f : 0.85f) * vp;
++        float behindBand = (dir == 0 ? 0.45f : 0.35f) * vp;
++        float cancelAhead = 1.15f * vp;
++        float cancelBehind = 0.55f * vp;
++        if (forCancel) {
++            if (ahead ? (gap > cancelAhead) : (gap > cancelBehind)) return CLASS_CANCEL;
++        } else {
++            if (ahead ? (gap > aheadBand) : (gap > behindBand)) return CLASS_DEFER;
++        }
++        int pri = ahead ? ImageTasks.PRI_AHEAD : ImageTasks.PRI_BEHIND;
++        int sc = Math.min(0x00ffffff, gap);
++        return (pri << 24) | (sc & 0x00ffffff);
 +    }
 +
 +    void onScrollMotion(ScrollBox box, boolean resumed) {
 +        if (allImages.isEmpty()) return;
++        int vp = box.axisViewport();
++        if (vp <= 0) return;
++        int scrollPos = box.axisScrollPos();
++        int viewEnd = scrollPos + vp;
++        int padStart = box.axisPadStart();
++        int dir = box.scrollDir();
++        boolean fastFling = box.isFastFling();
++        boolean horizontal = box.horizontal;
 +        java.util.ArrayList<ImageBox> visLoad = null;
 +        java.util.ArrayList<ImageBox> offLoad = null;
 +        for (int i = 0; i < allImages.size(); i++) {
 +            ImageBox img = allImages.get(i);
 +            if (img.uri == null || views.get(img.id) != img) continue;
-+            if (!isDescendantOf(img, box.content)) continue;
-+            if (img.shown() != null && (img.isHidden() || farOffscreenForRelease(img, box))) {
-+                img.softRelease();
++            int rawStart = axisOffset(img, box.content, horizontal);
++            if (rawStart == Integer.MIN_VALUE) continue;
++            int start = rawStart + padStart;
++            Box.Frame f = Box.frame(img);
++            int size = horizontal ? (f.right - f.left) : (f.bottom - f.top);
++            int end = start + Math.max(1, size);
++            boolean visible = end > scrollPos && start < viewEnd;
++            if (img.shown() != null) {
++                boolean release = img.isHidden();
++                if (!release && !visible) {
++                    boolean ahead;
++                    int gap;
++                    if (dir >= 0) {
++                        ahead = start >= viewEnd;
++                        gap = ahead ? (start - viewEnd) : (scrollPos - end);
++                    } else {
++                        ahead = end <= scrollPos;
++                        gap = ahead ? (scrollPos - end) : (start - viewEnd);
++                    }
++                    release = ahead ? (gap > 1.5f * vp) : (gap > 0.85f * vp);
++                }
++                if (release) img.softRelease();
 +            }
 +            if (img.requestedPx != 0) {
-+                int cls = classifyImage(img, true);
++                int cls = img.isHidden() ? CLASS_CANCEL
++                        : classifyRelative(start, end, scrollPos, vp, dir, fastFling, true);
 +                if (cls == CLASS_CANCEL) {
 +                    cancelImage(img);
 +                    img.deferredLoad = true;
@@ -1031,8 +920,8 @@ index 5a0bbf5..4b83085 100644
 +                                img.blurPx, img.pixelSource, pri, sc);
 +                    }
 +                }
-+            } else if (!img.imageSettled && (resumed || img.deferredLoad)) {
-+                int cls = classifyImage(img, false);
++            } else if (!img.imageSettled && !img.isHidden() && (resumed || img.deferredLoad)) {
++                int cls = classifyRelative(start, end, scrollPos, vp, dir, fastFling, false);
 +                if (cls >= 0) {
 +                    int pri = cls >>> 24;
 +                    if (pri == ImageTasks.PRI_VISIBLE) {
@@ -1048,6 +937,7 @@ index 5a0bbf5..4b83085 100644
 +        if (visLoad != null) {
 +            for (int i = 0; i < visLoad.size(); i++) {
 +                ImageBox img = visLoad.get(i);
++                if (resumed && img.deferredLoad) img.flingDeferred = true;
 +                img.deferredLoad = false;
 +                int maxPx = longestSide(img);
 +                if (maxPx > 0) loadImage(img, maxPx);
@@ -1066,7 +956,7 @@ index 5a0bbf5..4b83085 100644
      private static int longestSide(ImageBox image) {
          Box.Frame f = Box.frame(image);
          return Math.max(f.right - f.left, f.bottom - f.top);
-@@ -3517,20 +3830,36 @@ final class Mounter {
+@@ -3517,20 +3866,36 @@ final class Mounter {
          int coverWidth = cover ? f.right - f.left : maxPx > 0 && zoomsIn(image) ? CoverDecode.SAMPLED : 0;
          int coverHeight = cover ? f.bottom - f.top : 0;
          if (image.uri != null && !image.imageSettled && image.requestedPx == 0) {
@@ -1110,7 +1000,7 @@ index 5a0bbf5..4b83085 100644
              }
          }
          // The placeholder, until the image shows.
-@@ -3653,21 +3982,28 @@ final class Mounter {
+@@ -3653,21 +4018,30 @@ final class Mounter {
          boolean sharpened = image.sharpening;
          image.requestedPx = 0;
          image.sharpening = false;
@@ -1126,8 +1016,10 @@ index 5a0bbf5..4b83085 100644
 -            // which keeps the one shown until it arrives (`image`), replaces it without one.
 -            int fadeMs = image.imageShown ? 0 : image.fadeMs < 0 ? 300 : image.fadeMs;
 +            image.deferredLoad = false;
-+            int fadeMs = (image.imageShown || image.softReleased) ? 0 : image.fadeMs < 0 ? 300 : image.fadeMs;
++            int fadeMs = (image.imageShown || image.softReleased || image.flingDeferred)
++                    ? 0 : image.fadeMs < 0 ? 300 : image.fadeMs;
 +            image.softReleased = false;
++            image.flingDeferred = false;
              image.setImage(result, fadeMs, false);
              image.imageShown = true;
              image.placeholderSettled = true;
@@ -1145,20 +1037,26 @@ index 5a0bbf5..4b83085 100644
              if (wants(id, Native.LOAD_END)) event(id, Native.LOAD_END);
          }
 diff --git a/crates/nsh-platform-android/java/com/longbridge/nsh/ScrollBox.java b/crates/nsh-platform-android/java/com/longbridge/nsh/ScrollBox.java
-index 53cd579..3fd9b8c 100644
+index 53cd579..7f1127c 100644
 --- a/crates/nsh-platform-android/java/com/longbridge/nsh/ScrollBox.java
 +++ b/crates/nsh-platform-android/java/com/longbridge/nsh/ScrollBox.java
-@@ -75,6 +75,64 @@ final class ScrollBox extends FrameLayout implements Node {
+@@ -75,6 +75,83 @@ final class ScrollBox extends FrameLayout implements Node {
      private float startY;
      private android.animation.ValueAnimator settling;
      private boolean sideways, armed;
 +    private static final float FLING_ENTER_VP = 4.5f;
-+    private static final float FLING_RESUME_VP = 2.0f;
++    private static final float FLING_RESUME_VP = 3.2f;
 +    private int scrollDir;
 +    private float scrollSpeedVp;
 +    private boolean fastFling;
++    private boolean resumePosted;
 +    private long lastMotionMs;
 +    private int lastNotifyPos = Integer.MIN_VALUE;
++    private final Runnable deferredResume = this::runDeferredResume;
++    private void runDeferredResume() {
++        resumePosted = false;
++        if (mounter != null) mounter.onScrollMotion(this, true);
++    }
 +
 +    int scrollDir() { return scrollDir; }
 +    boolean isFastFling() { return fastFling; }
@@ -1195,7 +1093,7 @@ index 53cd579..3fd9b8c 100644
 +            fastFling = false;
 +        }
 +        boolean stepNotify = vp > 0 && (lastNotifyPos == Integer.MIN_VALUE
-+                || Math.abs(pos - lastNotifyPos) >= (fastFling ? vp / 2 : vp / 4));
++                || Math.abs(pos - lastNotifyPos) >= (fastFling ? vp / 2 : vp / 3));
 +        if (wasFast != fastFling || stepNotify) {
 +            lastNotifyPos = pos;
 +            if (mounter != null) mounter.onScrollMotion(this, wasFast && !fastFling);
@@ -1203,6 +1101,8 @@ index 53cd579..3fd9b8c 100644
 +    }
 +
 +    private void endMotion() {
++        removeCallbacks(deferredResume);
++        resumePosted = false;
 +        boolean wasFast = fastFling;
 +        fastFling = false;
 +        scrollSpeedVp = 0f;
@@ -1210,10 +1110,21 @@ index 53cd579..3fd9b8c 100644
 +        lastNotifyPos = axisScrollPos();
 +        if (mounter != null) mounter.onScrollMotion(this, wasFast);
 +    }
++
++    private void endMotionDeferred() {
++        fastFling = false;
++        scrollSpeedVp = 0f;
++        lastMotionMs = 0;
++        lastNotifyPos = axisScrollPos();
++        if (mounter != null && !resumePosted) {
++            resumePosted = true;
++            post(deferredResume);
++        }
++    }
      /** A touch is down on it (its dispatch saw the down and no up or cancel since): a pan gate around it blocks it. */
      boolean touching;
      /** The down time of the touch whose DOWN this view took (-1: none yet). */
-@@ -269,6 +327,26 @@ final class ScrollBox extends FrameLayout implements Node {
+@@ -269,6 +346,26 @@ final class ScrollBox extends FrameLayout implements Node {
                  momentum = false;
                  emit(Native.SCROLL_DRAG_START);
              }
@@ -1240,7 +1151,7 @@ index 53cd579..3fd9b8c 100644
              float d = mounter.density;
              mounter.scroll(id, x / d, y / d, applied);
              removeCallbacks(settled);
-@@ -683,6 +761,7 @@ final class ScrollBox extends FrameLayout implements Node {
+@@ -683,6 +780,7 @@ final class ScrollBox extends FrameLayout implements Node {
      /** The scroll view's own fling (px/s): snaps instead when snapping. */
      private boolean fling(int velocity) {
          flung = true;
@@ -1248,7 +1159,7 @@ index 53cd579..3fd9b8c 100644
          if (!snaps()) return false;
          snap(velocity);
          return true;
-@@ -919,11 +998,15 @@ final class ScrollBox extends FrameLayout implements Node {
+@@ -919,11 +1017,15 @@ final class ScrollBox extends FrameLayout implements Node {
              int y = glide.step(getScrollY());
              if (y != Integer.MIN_VALUE) {
                  scrollTo(getScrollX(), y);
@@ -1267,7 +1178,7 @@ index 53cd579..3fd9b8c 100644
              }
          }
  
-@@ -1037,11 +1120,15 @@ final class ScrollBox extends FrameLayout implements Node {
+@@ -1037,11 +1139,15 @@ final class ScrollBox extends FrameLayout implements Node {
              int x = glide.step(getScrollX());
              if (x != Integer.MIN_VALUE) {
                  scrollTo(x, getScrollY());
@@ -1286,15 +1197,15 @@ index 53cd579..3fd9b8c 100644
              }
          }
  
-@@ -1274,6 +1361,7 @@ final class ScrollBox extends FrameLayout implements Node {
+@@ -1274,6 +1380,7 @@ final class ScrollBox extends FrameLayout implements Node {
      /** Before the scroll view sees {@code e}: whether it ends the touch. */
      private boolean beforeTouch(MotionEvent e) {
          int action = e.getActionMasked();
-+        if (action == MotionEvent.ACTION_DOWN && fastFling) endMotion();
++        if (action == MotionEvent.ACTION_DOWN && fastFling) endMotionDeferred();
          boolean up = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL;
          if (up) flung = false;
          return up;
-@@ -1490,6 +1578,10 @@ final class ScrollBox extends FrameLayout implements Node {
+@@ -1490,6 +1597,10 @@ final class ScrollBox extends FrameLayout implements Node {
              return !curve.isFinished();
          }
  
@@ -1305,7 +1216,7 @@ index 53cd579..3fd9b8c 100644
          /** The position for this frame, or {@code Integer.MIN_VALUE} when not gliding. */
          int step(int current) {
              if (!curve.computeScrollOffset()) return Integer.MIN_VALUE;
-@@ -1595,6 +1687,11 @@ final class ScrollBox extends FrameLayout implements Node {
+@@ -1595,6 +1706,11 @@ final class ScrollBox extends FrameLayout implements Node {
          Glide glide = scroller instanceof VScroll ? ((VScroll) scroller).glide
                  : scroller instanceof HScroll ? ((HScroll) scroller).glide : null;
          if (glide != null) glide.stop();
@@ -1317,7 +1228,7 @@ index 53cd579..3fd9b8c 100644
          if (animated && glide != null) {
              if (horizontal) glide.scrollTo(scroller.getScrollX(), toX);
              else glide.scrollTo(scroller.getScrollY(), toY);
-@@ -1729,6 +1826,7 @@ final class ScrollBox extends FrameLayout implements Node {
+@@ -1729,6 +1845,7 @@ final class ScrollBox extends FrameLayout implements Node {
              momentum = false;
              emit(Native.MOMENTUM_END);
          }

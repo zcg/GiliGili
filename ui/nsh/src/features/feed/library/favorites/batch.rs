@@ -93,6 +93,7 @@ impl Directory {
                 .collect::<Vec<_>>()
         });
         let menu = Menu {
+            owner: Owner::current(),
             b,
             directory: self,
             picker: Picker::for_shell(b.shell),
@@ -134,6 +135,7 @@ enum Action {
 
 #[derive(Clone, Copy)]
 struct Menu {
+    owner: Owner,
     b: Browser,
     directory: Directory,
     picker: Picker,
@@ -212,7 +214,7 @@ impl Menu {
                                     format!("{} 个视频", f.media_count),
                                     false,
                                 ),
-                                Action::Confirm(if moving {
+                                Action::Apply(if moving {
                                     Batch::Move(f.id)
                                 } else {
                                     Batch::Copy(f.id)
@@ -229,31 +231,12 @@ impl Menu {
             }
             Action::Confirm(operation) => {
                 let count = self.resources.with(|v| v.len());
-                let (verb, desc) = match operation {
-                    Batch::Remove => ("移除", format!("移除 {count} 项？「{}」", self.name.get())),
-                    Batch::Move(id) | Batch::Copy(id) => {
-                        let verb = if matches!(operation, Batch::Copy(_)) {
-                            "复制"
-                        } else {
-                            "移动"
-                        };
-                        let Some(name) = self.directory.data.with(|d| {
-                            d.folders
-                                .iter()
-                                .find(|f| f.id == id)
-                                .map(|f| f.title.clone())
-                        }) else {
-                            return self.actions();
-                        };
-                        (verb, format!("将 {count} 项{verb}到「{name}」？"))
-                    }
-                };
                 self.show(
                     Stage::Confirm,
-                    desc,
+                    format!("移除 {count} 项？「{}」", self.name.get()),
                     vec![
                         (Choice::new("取消", "", false), Action::Cancel),
-                        (Choice::new(verb, "", false), Action::Apply(operation)),
+                        (Choice::new("移除", "", false), Action::Apply(operation)),
                     ],
                 );
             }
@@ -265,7 +248,6 @@ impl Menu {
         let b = self.b;
         let epoch = b.shell.identity_epoch.get_untracked();
         let client = b.shell.client.get();
-        let owner = Owner::current();
         let uid = self.uid;
         let source = self.source;
         let resources = self.resources.get();
@@ -283,7 +265,7 @@ impl Menu {
                 if b.shell.identity_epoch.try_get() != Some(epoch) {
                     return;
                 }
-                if owner.is_live() {
+                if self.owner.is_live() {
                     b.sheet.set(None);
                 }
                 if let Err(error) = result {

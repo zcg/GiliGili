@@ -1,5 +1,5 @@
 use super::Macos;
-use crate::{metrics::ProcessIdentity, platform::Display};
+use crate::{core::metrics::ProcessIdentity, platform::Display};
 use anyhow::{Result, anyhow};
 use objc2_core_foundation::{
     CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, ConcreteType,

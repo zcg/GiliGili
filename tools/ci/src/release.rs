@@ -107,9 +107,8 @@ fn package_key(platform: Platform, name: &str) -> Option<&'static str> {
             _ => None,
         },
         Platform::Android => match name {
-            "giligili-android-universal.apk" => Some("android-universal-apk"),
-            "giligili-android-arm64-v8a.apk" => Some("android-arm64-v8a-apk"),
-            "giligili-android-x86_64.apk" => Some("android-x86_64-apk"),
+            "giligili-android.apk" => Some("android-arm64-v8a-apk"),
+            "giligili-android-tv.apk" => Some("android-tv-arm64-v8a-apk"),
             _ => None,
         },
         Platform::Ios => match name {
@@ -223,6 +222,12 @@ pub fn build_manifest(args: &ManifestArgs<'_>) -> Result<Value> {
         args.platform.as_str(),
         args.assets_dir.display()
     );
+    if args.platform == Platform::Android {
+        for file in include_str!("../../../.github/android-installers").lines() {
+            let key = package_key(Platform::Android, file).context("Unknown Android installer")?;
+            ensure!(packages.contains_key(key), "Missing required Android package {file}");
+        }
+    }
     if args.platform == Platform::Desktop {
         for key in REQUIRED_DESKTOP_KEYS {
             ensure!(
@@ -429,18 +434,13 @@ pub fn render_release_notes(
     }
 
     if platforms.contains(&Platform::Android) {
-        let mut links = Vec::new();
-        for (file, label) in [
-            ("giligili-android-universal.apk", "通用安装包 (.apk)"),
-            ("giligili-android-arm64-v8a.apk", "ARM64 (.apk)"),
-            ("giligili-android-x86_64.apk", "x86_64 (.apk)"),
+        for (file, device) in [
+            ("giligili-android.apk", "Android 手机 / 平板"),
+            ("giligili-android-tv.apk", "Android TV"),
         ] {
             if present.contains(file) {
-                links.push(format!("[{label}]({base}/{file})"));
+                rows.push(format!("| **{device}** | ARM64 | [安装包 (.apk)]({base}/{file}) |"));
             }
-        }
-        if !links.is_empty() {
-            rows.push(format!("| **Android / TV** | Universal | {} |", links.join(" · ")));
         }
     }
 
@@ -785,7 +785,8 @@ mod tests {
     #[test]
     fn manifest_verifies_required_assets_and_blocks_downgrades() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        fs::write(dir.path().join("giligili-android-universal.apk"), b"apk-bytes")?;
+        fs::write(dir.path().join("giligili-android.apk"), b"apk-bytes")?;
+        fs::write(dir.path().join("giligili-android-tv.apk"), b"tv-apk")?;
 
         let first = build_manifest(&ManifestArgs {
             platform: Platform::Android,
@@ -801,7 +802,8 @@ mod tests {
         assert_eq!(first["schema"], 1);
         assert_eq!(first["platform"], "android");
         assert_eq!(first["build"], 3);
-        assert_eq!(first["packages"]["android-universal-apk"]["size"], 9);
+        assert_eq!(first["packages"]["android-arm64-v8a-apk"]["size"], 9);
+        assert_eq!(first["packages"]["android-tv-arm64-v8a-apk"]["size"], 6);
 
         let existing = dir.path().join("stable.json");
         fs::write(&existing, serde_json::to_string(&first)?)?;
@@ -837,7 +839,8 @@ mod tests {
     #[test]
     fn release_notes_categorize_commits_and_only_list_included_platforms() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        fs::write(dir.path().join("giligili-android-universal.apk"), b"apk")?;
+        fs::write(dir.path().join("giligili-android.apk"), b"apk")?;
+        fs::write(dir.path().join("giligili-android-tv.apk"), b"apk")?;
         fs::write(dir.path().join("giligili-macos-arm64.dmg"), b"dmg")?;
 
         let commits = vec![
@@ -856,7 +859,11 @@ mod tests {
         assert!(notes.contains("### 通用\n- fix shared cache"));
         assert!(notes.contains("### Android / Android TV\n- feat android pip"));
         assert!(!notes.contains("fix desktop tray"));
-        assert!(notes.contains("giligili-android-universal.apk"));
+        assert!(notes.contains("| **Android 手机 / 平板** | ARM64 |"));
+        assert!(notes.contains("| **Android TV** | ARM64 |"));
+        assert!(notes.contains("giligili-android.apk"));
+        assert!(notes.contains("giligili-android-tv.apk"));
+        assert!(!notes.contains("Universal"));
         assert!(!notes.contains("giligili-macos-arm64.dmg"));
         Ok(())
     }

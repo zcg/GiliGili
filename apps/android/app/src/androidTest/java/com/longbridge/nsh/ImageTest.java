@@ -217,19 +217,10 @@ public final class ImageTest {
             runner.runOnMainSync(cover::start);
             cover.await();
             Bitmap bitmap = cover.bitmap();
-            if (ImageTestProbe.bounded()) {
-                require(bitmap.getConfig() == Bitmap.Config.HARDWARE);
-            }
-            Bitmap soft = bitmap.getConfig() == Bitmap.Config.HARDWARE
-                    ? bitmap.copy(Bitmap.Config.ARGB_8888, false) : bitmap;
-            require(soft != null);
-            try {
-                int left = soft.getPixel(4, soft.getHeight() / 2);
-                int right = soft.getPixel(soft.getWidth() - 5, soft.getHeight() / 2);
-                require(((left >> 16) & 0xff) < 32 && ((right >> 16) & 0xff) > 220);
-            } finally {
-                if (soft != bitmap) soft.recycle();
-            }
+            require(bitmap.getConfig() == Bitmap.Config.ARGB_8888);
+            int left = bitmap.getPixel(4, bitmap.getHeight() / 2);
+            int right = bitmap.getPixel(bitmap.getWidth() - 5, bitmap.getHeight() / 2);
+            require(((left >> 16) & 0xff) < 32 && ((right >> 16) & 0xff) > 220);
             Bitmap rendered = Bitmap.createBitmap(120, 68, Bitmap.Config.ARGB_8888);
             try {
                 runner.runOnMainSync(() -> {

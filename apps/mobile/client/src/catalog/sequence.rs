@@ -1,6 +1,8 @@
 //! Local sequence navigation. A season has multiple independent sections.
 //! Never step from the last regular episode into extras or trailers.
 use super::*;
+use media_core::playlist::Order;
+use ui_model::playlist::playback_position;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Destination {
@@ -58,6 +60,7 @@ impl Detail {
         part: NonZeroU32,
         forward: bool,
         repeat: bool,
+        order: Order,
     ) -> Option<&app_core::Episode> {
         if !self.is_upload() || self.video.interactive || self.video.parts.len() != 1 {
             return None;
@@ -66,8 +69,9 @@ impl Detail {
         if episodes.len() < 2 {
             return None;
         }
-        let index = self.collection_index(part)?;
-        episodes.get(step(index, episodes.len(), forward, repeat)?)
+        let position = |index| playback_position(index, episodes.len(), order);
+        let row = position(self.collection_index(part)?);
+        episodes.get(position(step(row, episodes.len(), forward, repeat)?))
     }
 
     pub fn collection_index(&self, part: NonZeroU32) -> Option<usize> {

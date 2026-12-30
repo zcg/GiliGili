@@ -1,4 +1,5 @@
-use super::{MAX_REPORT, Operation, Runner, mobile, ssh};
+use super::{MAX_REPORT, Operation, Runner, ssh};
+use crate::core::process;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -68,7 +69,7 @@ impl Guest<'_> {
                 return Ok(());
             }
             ensure!(Instant::now() < deadline, "Windows 虚拟机采样超时");
-            mobile::sleep(2.)?;
+            process::sleep(2.)?;
         }
     }
 

@@ -40,6 +40,38 @@ pub struct ShortLink {
     comment: Option<CommentAnchor>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct Preview {
+    pub title: String,
+    pub cover: Option<String>,
+    pub owner: String,
+    pub duration: Option<std::time::Duration>,
+}
+
+pub fn preview(app: &Application, target: &Target) -> Option<Preview> {
+    let Target::Online(link) = target else {
+        return None;
+    };
+    let account = app.playback_account().ok()?;
+    let video = app
+        .catalog()
+        .detail_for_playback(&link.id, account.cookie.as_ref(), account.authenticated)
+        .ok()?;
+    if !video.matches_id(&link.id) || video.redirected_episode.is_some() {
+        return None;
+    }
+    let part = video
+        .parts
+        .iter()
+        .find(|part| link.part.is_none_or(|n| n == part.number))?;
+    Some(Preview {
+        title: video.title,
+        cover: crate::catalog::thumbnail(video.cover.as_deref(), 240),
+        owner: video.owner,
+        duration: part.duration,
+    })
+}
+
 fn content(target: Target) -> Option<Incoming> {
     if let Target::Online(video) | Target::Comment(video, _) = &target
         && video
@@ -80,6 +112,10 @@ pub fn parse(input: &str) -> Option<Incoming> {
 }
 
 impl ShortLink {
+    pub fn host(&self) -> &str {
+        self.url.host_str().unwrap_or_default()
+    }
+
     pub fn resolve(&self, app: &Application) -> Result<Target, RequestError> {
         let resolved = app.links().resolve_short_link(&self.url)?;
         self.destination(resolved)

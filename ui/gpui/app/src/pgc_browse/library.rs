@@ -17,7 +17,8 @@ use app_core::{
     accounts::{Identity, Purpose},
     pgc::{FollowStatus, SeasonLink},
     pgc_browse::{
-        FollowChange, FollowFilter, FollowLibrary, FollowSort, FollowWatchHistory, FollowedSeason,
+        FollowChange, FollowFilter, FollowLibrary, FollowSort, FollowWatchHistory, FollowWatchTargets,
+        FollowedSeason,
     },
     snapshots::{self, FOLLOW_POLICY, SnapshotStore},
 };
@@ -34,7 +35,7 @@ use gpui_kit::{
     px, relative, rems, rgb, size,
 };
 
-use super::{BrowseKind, CardList, FollowCardPresentation, PgcCardPreview, PgcCardStyle};
+use super::{BrowseKind, FollowCardPresentation, PgcCardPreview, PgcCardStyle};
 pub(super) use ui_core::format::episode_unit;
 use ui_core::accounts::VideoIdentity;
 use ui_core::content_links::SeasonOpen;
@@ -765,6 +766,24 @@ impl MainView {
         let is_cancelled = cancel.clone();
         let persist_revision = api.snapshots().revision();
         let task = cx.spawn(async move |view, cx| {
+            let targets = Arc::new(FollowWatchTargets::default());
+            let history_targets = targets.clone();
+            let history_stop = Arc::new(AtomicBool::new(false));
+            let history_stop_flag = history_stop.clone();
+            let history_cancel = is_cancelled.clone();
+            let history_request = api.clone();
+            let history_cookie = identity.account().cookie.clone();
+            let history_task = cx.background_executor().spawn_read(Priority::Interactive, async move {
+                FollowLibrary::watch_history_for(
+                    history_request.season_directory(),
+                    &history_cookie,
+                    &history_targets,
+                    || {
+                        history_cancel.load(Ordering::Relaxed)
+                            || history_stop_flag.load(Ordering::Relaxed)
+                    },
+                )
+            });
             let request = api.clone();
             let cancel = is_cancelled.clone();
             let result = cx
@@ -777,12 +796,13 @@ impl MainView {
                         FollowFilter::All,
                         || cancel.load(Ordering::Relaxed),
                     )
-                    .map(|library| library.map(|library| (identity, library)))
                 })
                 .await;
-            let (identity, library) = match result {
+            let library = match result {
                 Ok(Some(loaded)) => loaded,
                 Ok(None) => {
+                    history_stop.store(true, Ordering::Relaxed);
+                    drop(history_task);
                     let _ = view.update(cx, |view, cx| {
                         view.pgc_library.list_mut(kind).abort_fetch(None);
                         cx.notify();
@@ -790,6 +810,8 @@ impl MainView {
                     return;
                 }
                 Err(error) => {
+                    history_stop.store(true, Ordering::Relaxed);
+                    drop(history_task);
                     let _ = view.update(cx, |view, cx| {
                         view.pgc_library.list_mut(kind).abort_fetch(Some(error));
                         cx.notify();
@@ -798,6 +820,7 @@ impl MainView {
                 }
             };
             let seasons = library.items.iter().map(|item| item.id).collect();
+            targets.set(seasons);
             let Ok(replacement) = view.update(cx, |view, cx| {
                 let list = view.pgc_library.list_mut(kind);
                 let replacement = list.stage(library);
@@ -806,20 +829,11 @@ impl MainView {
                 }
                 replacement
             }) else {
+                history_stop.store(true, Ordering::Relaxed);
+                drop(history_task);
                 return;
             };
-            let request = api.clone();
-            let history = cx
-                .background_executor()
-                .spawn_read(Priority::Background, async move {
-                    FollowLibrary::watch_history(
-                        request.season_directory(),
-                        identity.account().cookie,
-                        seasons,
-                        || is_cancelled.load(Ordering::Relaxed),
-                    )
-                })
-                .await;
+            let history = history_task.await;
             let _ = view.update(cx, |view, cx| {
                 let list = view.pgc_library.list_mut(kind);
                 let complete = history.is_complete();
@@ -1230,6 +1244,7 @@ impl MainView {
     pub(super) fn continue_following(
         &self,
         page: &Rc<crate::PageState>,
+        kind: BrowseKind,
         grid: CardGrid,
         palette: Palette,
         window: &Window,
@@ -1240,16 +1255,20 @@ impl MainView {
             .read(cx)
             .snapshot()
             .is_ok_and(|saved| saved.selected(Purpose::Main) != Identity::Guest);
-        let state = self.pgc_library.anime.continue_watching(logged_in);
+        let state = self.pgc_library.list(kind).continue_watching(logged_in);
         let count = match &state {
             ContinueWatching::Ready(recent) => recent.len(),
             ContinueWatching::Loading(count) => *count,
             ContinueWatching::Hidden => return None,
         };
-        let style = PgcCardStyle::new(BrowseKind::Anime, grid, self.settings.scale(), window);
+        let style = PgcCardStyle::new(kind, grid, self.settings.scale(), window);
         let scale = style.scale;
         let CardGrid { width, gap, columns } = grid;
         let pane_width = width * f32::from(columns) + gap * f32::from(columns - 1);
+        let heading = match kind {
+            BrowseKind::Anime => "继续追番",
+            BrowseKind::Film => "继续追剧",
+        };
         let section = div()
             .flex()
             .flex_col()
@@ -1257,15 +1276,7 @@ impl MainView {
             .pb_3()
             .border_b_1()
             .border_color(palette.panel_border().opacity(0.65))
-            .child(Self::anime_section_header(
-                page,
-                "continue-following-all",
-                "继续追番",
-                "全部",
-                CardList::Follows,
-                palette,
-                cx,
-            ));
+            .child(Self::following_section_header(page, kind, heading, palette, cx));
         let ContinueWatching::Ready(recent) = state else {
             let skeleton = cx.theme().skeleton;
             let placeholders = (0..count).map(|_| {
@@ -1454,7 +1465,13 @@ impl MainView {
         let pending = self.pgc_library.list(kind).writes.contains_key(&id);
         let label = item.position().map_or_else(
             || "继续观看".to_owned(),
-            |position| format!("继续观看（第{}{}）", position.episode, episode_unit(kind)),
+            |position| match (position.episode, position.elapsed.filter(|t| !t.is_zero())) {
+                (Some(episode), _) => format!("继续观看（第{episode}{}）", episode_unit(kind)),
+                (None, Some(elapsed)) => {
+                    format!("继续观看（{}）", ui_core::format::format_follow_elapsed(elapsed))
+                }
+                (None, None) => "继续观看".to_owned(),
+            },
         );
         let view = cx.weak_entity();
         let visit = self.pgc_page().map(Rc::downgrade);
@@ -1515,12 +1532,18 @@ pub(super) fn follow_details(
         return total.map_or_else(|| "已看完".into(), |total| format!("已看完 · {total}"));
     }
     if let Some(position) = item.position() {
-        let mut label = format!("看到第{}{unit}", position.episode);
+        let mut label = if let Some(episode) = position.episode {
+            format!("看到第{episode}{unit}")
+        } else {
+            "看到".into()
+        };
         if let Some(time) = position.elapsed.filter(|time| !time.is_zero()) {
-            let seconds = time.as_secs();
-            label.push_str(&format!(" {:02}:{:02}", seconds / 60, seconds % 60));
+            label.push(' ');
+            label.push_str(&ui_core::format::format_follow_elapsed(time));
         }
-        if let Some(total) = total {
+        if position.episode.is_some()
+            && let Some(total) = total
+        {
             label.push_str(&format!(" / {total}"));
         }
         return label;
@@ -1557,8 +1580,8 @@ mod tests {
     use app_core::{
         list::HistoryPosition,
         pgc_browse::{
-            AirDay, CardPage, FollowPage, FollowPosition, IndexCategory, IndexFilters, PgcCard,
-            PgcWatch, PgcWatchPage, SeasonDirectory,
+            CardPage, FollowPage, FollowPosition, IndexCategory, IndexFilters, PgcCard, PgcWatch,
+            PgcWatchPage, SeasonDirectory,
         },
     };
     use chrono::{DateTime, Utc};
@@ -1574,7 +1597,9 @@ mod tests {
             _: Option<HistoryPosition>,
             _: &HeaderValue,
         ) -> Result<PgcWatchPage, RequestError> {
-            self.0.clone().map(|items| PgcWatchPage { items, next: None })
+            self.0
+                .clone()
+                .map(|items| PgcWatchPage { scanned: items.len(), items, next: None })
         }
 
         fn pgc_recommendations(
@@ -1614,10 +1639,6 @@ mod tests {
         ) -> Result<FollowPage, RequestError> {
             unreachable!()
         }
-
-        fn pgc_schedule(&self, _: Option<&HeaderValue>) -> Result<Vec<AirDay>, RequestError> {
-            unreachable!()
-        }
     }
 
     fn library(ids: &[u64]) -> FollowLibrary {
@@ -1643,8 +1664,10 @@ mod tests {
                         ongoing: true,
                         unread: false,
                         updated_at: None,
-                        position: Some(FollowPosition { episode: NonZeroU32::MIN, elapsed: None }),
+                        position: Some(FollowPosition { episode: Some(NonZeroU32::MIN), elapsed: None }),
                         watch: None,
+                        meta: None,
+                        progress_text: None,
                     }
                 })
                 .collect(),

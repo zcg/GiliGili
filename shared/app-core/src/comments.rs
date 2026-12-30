@@ -143,8 +143,10 @@ pub enum Pin {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReplyPreview {
     pub id: NonZeroU64,
+    pub author_id: Option<NonZeroU64>,
     pub author: String,
     pub message: String,
+    pub likes: u64,
     pub emotes: BTreeMap<String, Emote>,
 }
 
@@ -168,6 +170,7 @@ pub struct Comment {
     pub folded: bool,
     pub pin: Option<Pin>,
     pub author_liked: bool,
+    pub author_replied: bool,
     pub commercial: bool,
 }
 
@@ -185,14 +188,21 @@ pub enum CommentLinkKind {
     WordSearch { match_once: bool },
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FanMedal {
+    pub name: String,
+    pub level: u32,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Author {
     pub id: Option<NonZeroU64>,
     pub name: String,
     pub avatar: Option<String>,
-    pub level: Option<u32>,
+    pub level: Option<crate::space::UserLevel>,
     pub vip: bool,
     pub verified: bool,
+    pub medal: Option<FanMedal>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -211,8 +221,9 @@ pub struct Emote {
     pub size: EmoteSize,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum EmoteSize {
+    #[default]
     Small,
     Large,
 }
@@ -425,6 +436,7 @@ mod reply_export_tests {
             folded: false,
             pin: None,
             author_liked: false,
+            author_replied: false,
             commercial: false,
         }
     }
@@ -599,6 +611,19 @@ mod reply_export_tests {
         assert_eq!(rows.len(), ReplyExport::LIMIT);
         assert_eq!(rows.first().unwrap().id.get(), 2);
         assert_eq!(rows.last().unwrap().id.get(), 101);
+    }
+
+    #[test]
+    fn blocked_author_is_filtered_for_roots_and_replies() {
+        let uid = NonZeroU64::MIN;
+        let prefs = Preferences::default();
+        for root in [None, Some(uid)] {
+            let mut item = comment(2, 0);
+            item.root = root;
+            item.author.id = Some(uid);
+            assert!(!prefs.allows(&item, None, |id| id == uid));
+            assert!(prefs.allows(&item, None, |_| false));
+        }
     }
 }
 

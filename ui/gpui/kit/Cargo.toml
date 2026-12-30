@@ -1,6 +1,6 @@
 [package]
 name = "ui-kit"
-version.workspace = true
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
@@ -24,7 +24,6 @@ gpui-kit.workspace = true
 image.workspace = true
 jpeg-decoder.workspace = true
 libwebp-sys.workspace = true
-material-colors.workspace = true
 media-core.workspace = true
 media-output.workspace = true
 memory-allocator.workspace = true

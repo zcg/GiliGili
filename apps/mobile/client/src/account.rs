@@ -59,6 +59,34 @@ pub fn snapshot(app: &Application) -> Result<AccountSnapshot, AccountError> {
     Ok(AccountSnapshot { accounts, selected })
 }
 
+pub fn cached_avatar(app: &Application, mid: NonZeroU64) -> Option<String> {
+    use app_core::snapshots::{account_profile, mine_profile};
+
+    let store = app.snapshots();
+    account_profile(mid)
+        .read(store)
+        .into_value()
+        .and_then(|profile| profile.avatar)
+        .or_else(|| {
+            mine_profile(mid)
+                .read(store)
+                .into_value()
+                .filter(|profile| profile.uid == mid)
+                .and_then(|profile| profile.avatar)
+        })
+}
+
+pub fn refresh_avatar(
+    app: &Application,
+    mid: NonZeroU64,
+) -> Result<Option<String>, app_core::RequestError> {
+    let store = app.snapshots();
+    let revision = store.revision();
+    let summary = app.account_summary(mid)?;
+    app_core::snapshots::account_profile(mid).write_at(store, revision, &summary);
+    Ok(summary.avatar)
+}
+
 pub fn select(
     app: &Application,
     purpose: Option<Purpose>,
@@ -87,10 +115,6 @@ pub fn forget_local(app: &Application, mid: NonZeroU64) -> Result<(), AccountErr
 
 pub fn parse_device_login(raw: &str) -> Result<DeviceLoginTarget, DeviceAuthError> {
     DeviceLoginTarget::parse(raw).ok_or(DeviceAuthError::InvalidQr)
-}
-
-pub fn decode_qr_luma(width: usize, height: usize, luma: &[u8]) -> Option<String> {
-    qr::decode_luma(width, height, luma)
 }
 
 pub fn decode_qr_image_bytes(bytes: &[u8]) -> Option<String> {
@@ -458,17 +482,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cancelling_invalidates_every_clone() -> Result<(), AccountError> {
-        let flow = QrLogin::default();
-        let clone = flow.clone();
-        let generation = flow.state()?.generation;
-        clone.cancel();
-        assert_ne!(flow.state()?.generation, generation);
-        assert!(matches!(flow.state()?.state, QrFlowState::Closed));
-        Ok(())
-    }
-
-    #[test]
     fn closing_foreground_invalidates_in_flight_results() -> Result<(), AccountError> {
         let flow = QrLogin::default();
         let generation = flow.state()?.generation;
@@ -483,6 +496,7 @@ mod tests {
     fn qr_flow_state_rejects_finish_when_idle_or_closed_and_blocks_restart_after_close()
     -> Result<(), AccountError> {
         let flow = QrLogin::default();
+        let clone = flow.clone();
         assert_eq!(
             flow.state()?.take_confirmed(Instant::now()).err(),
             Some(AccountError::Cancelled)
@@ -490,7 +504,9 @@ mod tests {
         let gen1 = flow.state()?.reserve_generation()?;
         let gen2 = flow.state()?.reserve_generation()?;
         assert_ne!(gen1, gen2);
-        flow.cancel();
+        let before_cancel = flow.state()?.generation;
+        clone.cancel();
+        assert_ne!(flow.state()?.generation, before_cancel);
         assert_eq!(
             flow.state()?.reserve_generation().err(),
             Some(AccountError::Cancelled)

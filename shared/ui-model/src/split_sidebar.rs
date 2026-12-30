@@ -23,6 +23,10 @@ impl Tab {
         )
     }
 
+    pub fn same_group(self, other: Self) -> bool {
+        self == other || self.is_section() && other.is_section()
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Queue => "队列",
@@ -81,7 +85,7 @@ impl SplitSidebar {
         [Comments, Parts, Collection, About, Related]
             .into_iter()
             .chain(tabs.iter().copied())
-            .find(|&candidate| candidate != tab && tabs.contains(&candidate))
+            .find(|&candidate| !candidate.same_group(tab) && tabs.contains(&candidate))
     }
 
     pub fn reconcile(mut self, tabs: &[Tab]) -> Option<Self> {
@@ -89,10 +93,13 @@ impl SplitSidebar {
             self.top = tabs
                 .iter()
                 .copied()
-                .find(|&t| Some(t) != self.bottom)
+                .find(|&t| !self.bottom.is_some_and(|b| b.same_group(t)))
                 .unwrap_or(*tabs.first()?);
         }
-        if self.bottom.is_some_and(|t| t == self.top || !tabs.contains(&t)) {
+        if self
+            .bottom
+            .is_some_and(|t| t.same_group(self.top) || !tabs.contains(&t))
+        {
             self.bottom = Self::complement(self.top, tabs);
         }
         Some(self)
@@ -105,13 +112,13 @@ impl SplitSidebar {
     pub fn select(&mut self, bottom: bool, tab: Tab) {
         if let Some(other) = self.bottom {
             if bottom {
-                if self.top == tab {
+                if self.top.same_group(tab) {
                     self.top = other;
                 }
                 self.bottom = Some(tab);
                 return;
             }
-            if other == tab {
+            if other.same_group(tab) {
                 self.bottom = Some(self.top);
             }
         }
@@ -122,7 +129,7 @@ impl SplitSidebar {
         if !tabs.contains(&tab) {
             return;
         }
-        if self.top == tab {
+        if self.top.same_group(tab) {
             let Some(other) = Self::complement(tab, tabs) else {
                 return;
             };
@@ -261,6 +268,18 @@ mod tests {
         assert_eq!(s.bottom, Some(Related));
         s.dock(Comments, 0.5, MULTI);
         assert_eq!((s.top, s.bottom), (Parts, Some(Comments)));
+    }
+
+    #[test]
+    fn sections_share_a_single_tab_across_panes() {
+        let tabs = &[About, Parts, Collection, Chapters, Danmaku];
+        let mut layout = SplitSidebar::new(Collection);
+        layout.dock(Collection, 0.5, tabs);
+        assert_eq!((layout.top, layout.bottom), (About, Some(Collection)));
+        layout.select(true, Chapters);
+        assert_eq!((layout.top, layout.bottom), (About, Some(Chapters)));
+        layout.top = Parts;
+        assert_eq!(layout.reconcile(tabs).unwrap().bottom, Some(About));
     }
 
     #[test]

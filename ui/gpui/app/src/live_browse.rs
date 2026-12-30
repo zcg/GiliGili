@@ -1,6 +1,6 @@
 use ui_core::network::{Priority, ReadExecutor};
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::HashSet,
     num::{NonZeroU32, NonZeroU64},
     rc::Rc,
@@ -14,7 +14,9 @@ use app_core::{
     snapshots::LIVE_AREAS,
 };
 use gpui_kit::{
-    App, ClickEvent, Context, Div, Task, Window,
+    App, ClickEvent, Context, Div, FontWeight, ScrollHandle, Task, Window,
+    assets::IconName,
+    canvas,
     component::{
         WindowExt,
         button::{Button, ButtonVariants},
@@ -44,8 +46,12 @@ use crate::{
     shortcuts::GridCommand,
     ui::{
         self, DialogSize, Palette,
-        reveal::{CoverReveal, CoverStyle},
-        browse::{BrowseSections, StripPlacement, sub_tab, sub_tab_bar, sub_tab_row},
+        browse::{
+            BrowseSections, StripPlacement, horizontal_strip, scroll_by, sub_tab, sub_tab_bar,
+            sub_tab_row,
+        },
+        page::section_more_link,
+        reveal::{CoverBatch, CoverReveal, CoverStyle, CoverTile, CoverViewport, CoverVisual},
     },
 };
 
@@ -100,8 +106,41 @@ pub(crate) struct LiveBrowse {
     area: Option<AreaSelection>,
     areas: SnapshotRead<Vec<LiveArea>>,
     list: RoomList,
+    following_rail: FollowingRail,
     main_account_revision: u64,
     recommendations: BrowseIdentity,
+}
+
+#[derive(Default)]
+struct FollowingRail {
+    rooms: Vec<LiveRoomCard>,
+    covers: RefCell<CoverReveal>,
+    scroll: ScrollHandle,
+    loaded: bool,
+    task: Option<Task<()>>,
+}
+
+impl FollowingRail {
+    fn accept_rooms(&mut self, rooms: Vec<LiveRoomCard>) {
+        let previous = std::mem::take(&mut self.rooms);
+        let mut seen = HashSet::new();
+        self.rooms
+            .extend(rooms.into_iter().filter(|room| room.live && seen.insert(room.room)));
+        self.covers.get_mut().retain_shown(self.rooms.iter().map(|room| {
+            previous
+                .iter()
+                .position(|prior| prior.room == room.room && room_cover(prior) == room_cover(room))
+        }));
+        self.loaded = true;
+    }
+
+    fn reset(&mut self) {
+        self.rooms.clear();
+        *self.covers.get_mut() = CoverReveal::default();
+        self.scroll.set_offset(Default::default());
+        self.loaded = false;
+        self.task = None;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -256,6 +295,9 @@ impl MainView {
             Some(InitialLoad::Rooms) => Self::load_live_rooms(page, cx),
             None => {}
         }
+        if tab == LiveTab::Hot {
+            Self::load_following_rail(page, LoadMode::Open, cx);
+        }
     }
 
     pub(crate) fn refresh_live_browse_account(&mut self, cx: &mut Context<Self>) {
@@ -266,6 +308,9 @@ impl MainView {
                 let mut state = state.borrow_mut();
                 let previous = std::mem::replace(&mut state.main_account_revision, revision);
                 let prior = std::mem::replace(&mut state.recommendations, recommendations);
+                if revision != previous {
+                    state.following_rail.reset();
+                }
                 if prior.privacy_changed(recommendations) {
                     state.areas.retain_until_refresh();
                     if state.tab != LiveTab::Following {
@@ -374,6 +419,40 @@ impl MainView {
         }
     }
 
+    fn load_following_rail(page: &Rc<PageState>, mode: LoadMode, cx: &mut Context<Self>) {
+        let mut state = page.live().borrow_mut();
+        if mode == LoadMode::Open && (state.following_rail.loaded || state.following_rail.task.is_some())
+        {
+            return;
+        }
+        let visit = Rc::downgrade(page);
+        let identity = BrowseIdentity::recommendations(cx);
+        let api = crate::application(cx);
+        let task = cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn_read(Priority::Background, async move {
+                    Scope::Following.load(&api, NonZeroU32::MIN, identity)
+                })
+                .await;
+            let Some(visit) = visit.upgrade() else { return };
+            let _ = view.update(cx, |_, cx| {
+                let rail = &mut visit.live().borrow_mut().following_rail;
+                rail.task = None;
+                match result {
+                    Ok(Some(data)) => rail.accept_rooms(data.rooms),
+                    Ok(None) => {
+                        rail.rooms.clear();
+                        rail.loaded = true;
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        });
+        state.following_rail.task = Some(task);
+    }
+
     fn load_live_rooms(page: &Rc<PageState>, cx: &mut Context<Self>) {
         Self::request_live_rooms(page, LoadMode::Open, cx);
     }
@@ -455,8 +534,11 @@ impl MainView {
         let Some(page) = self.live_page() else {
             return;
         };
-        if page.live().borrow().tab == LiveTab::Area {
+        let tab = page.live().borrow().tab;
+        if tab == LiveTab::Area {
             Self::load_live_areas(page, LoadMode::Refresh, cx);
+        } else if tab == LiveTab::Hot {
+            Self::load_following_rail(page, LoadMode::Refresh, cx);
         }
         Self::request_live_rooms(page, LoadMode::Refresh, cx);
     }
@@ -547,18 +629,267 @@ impl MainView {
         };
         let state = page.live().borrow();
         let show_rooms = state.scope().is_some();
-        let area_tab = state.tab == LiveTab::Area;
+        let tab = state.tab;
+        let has_following_rail = tab == LiveTab::Hot && !state.following_rail.rooms.is_empty();
         drop(state);
-        let body = if area_tab {
-            let controls = Self::live_area_controls(page, palette, cx);
-            if !show_rooms {
-                return plain_browse_grid(self.settings.scale()).child(controls);
+        match tab {
+            LiveTab::Area => {
+                let controls = Self::live_area_controls(page, palette, cx);
+                if !show_rooms {
+                    return plain_browse_grid(self.settings.scale()).child(controls);
+                }
+                BrowseSections::tabbed(controls, palette)
+                    .render()
+                    .child(self.live_room_cards(page, grid, palette, window, cx))
             }
-            BrowseSections::tabbed(controls, palette).render()
-        } else {
-            plain_browse_grid(self.settings.scale())
+            LiveTab::Hot if has_following_rail => BrowseSections::new()
+                .render()
+                .children(self.live_following_rail(page, grid, palette, window, cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("热门直播"))
+                        .child(self.live_room_cards(page, grid, palette, window, cx)),
+                ),
+            LiveTab::Following => BrowseSections::new()
+                .render()
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("关注直播"))
+                .child(self.live_room_cards(page, grid, palette, window, cx)),
+            LiveTab::Hot => plain_browse_grid(self.settings.scale())
+                .child(self.live_room_cards(page, grid, palette, window, cx)),
+        }
+    }
+
+    fn live_following_rail(
+        &self,
+        page: &Rc<PageState>,
+        grid: CardGrid,
+        palette: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let (rooms, rail) = {
+            let state = page.live().borrow();
+            (state.following_rail.rooms.clone(), state.following_rail.scroll.clone())
         };
-        body.child(self.live_room_cards(page, grid, palette, window, cx))
+        let count = rooms.len();
+        if count == 0 {
+            return None;
+        }
+        let scale = self.settings.scale();
+        let layout = VideoTile::feed(grid.width, scale, window);
+        let size = [grid.width, f32::from(layout.cover_height)];
+        let style = CoverStyle::Sized {
+            size: ui::cover_size(px(grid.width), layout.cover_height, window.scale_factor()),
+            radius: ui::COVER_RADIUS,
+        };
+        let CardGrid { width, gap, columns } = grid;
+        let pane_width = width * f32::from(columns) + gap * f32::from(columns - 1);
+        let content_width = count as f32 * width + (count - 1) as f32 * gap;
+        let overflow = px(content_width - pane_width).max(px(0.));
+        let prepared = Rc::new(OnceCell::<CoverBatch>::new());
+        let coordinate_row = canvas(
+            {
+                let visit = Rc::downgrade(page);
+                let prepared = prepared.clone();
+                let rail = rail.clone();
+                move |_, window, cx| {
+                    let Some(page) = visit.upgrade() else {
+                        return;
+                    };
+                    let state = page.live().borrow();
+                    let count = state.following_rail.rooms.len();
+                    if count == 0 {
+                        return;
+                    }
+                    let batch = state.following_rail.covers.borrow_mut().prepare(
+                        CoverViewport {
+                            positions: 0..count,
+                            columns: count,
+                            offset: rail.offset().x,
+                        },
+                        style,
+                        |index| (index, room_cover(&state.following_rail.rooms[index])),
+                        window,
+                        cx,
+                    );
+                    let _ = prepared.set(batch);
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .w(px(content_width))
+        .h(layout.cover_height);
+        let offset = -rail.offset().x;
+        let arrows = [
+            ("live-following-prev", "向左翻页", IconName::ChevronLeft, 1., offset > px(0.5)),
+            (
+                "live-following-next",
+                "向右翻页",
+                IconName::ChevronRight,
+                -1.,
+                overflow - offset > px(0.5),
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, _, _, _, available)| *available)
+        .map(|(id, label, icon, direction, _)| {
+            let rail = rail.clone();
+            let arrow_size = px(28. * layout.scale);
+            div()
+                .id(id)
+                .absolute()
+                .top((layout.cover_height - arrow_size) / 2.)
+                .when(direction > 0., |arrow| arrow.left_2())
+                .when(direction < 0., |arrow| arrow.right_2())
+                .opacity(0.)
+                .group_hover("live-following", |arrow| arrow.opacity(1.))
+                .child(
+                    ui::page::icon_button("page", icon, label)
+                        .outline()
+                        .rounded_full()
+                        .p_0()
+                        .size(arrow_size)
+                        .bg(rgb(palette.popover))
+                        .border_color(palette.panel_border())
+                        .text_color(rgb(palette.ink))
+                        .tab_stop(false)
+                        .on_click(move |_, window, _| {
+                            scroll_by(&rail, rail.bounds().size.width * (direction * 0.75), window);
+                        }),
+                )
+        });
+        let view = cx.weak_entity();
+        let tiles: Vec<_> = rooms
+            .iter()
+            .enumerate()
+            .map(|(index, room)| {
+                let menu = ui_kit::gallery::CardMenu::live(room.room);
+                let opener = menu.window_opener();
+                let room_id = room.room;
+                let details = room
+                    .streamer
+                    .iter()
+                    .chain(room.area.iter())
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let card_room = room.clone();
+                let prepared = prepared.clone();
+                let view = view.clone();
+                let cover =
+                    div()
+                        .id(("live-following-cover", room_id.get()))
+                        .w_full()
+                        .h(layout.cover_height)
+                        .when(room.live, |el| {
+                            Self::live_card_hover(el, page, Some(Scope::Hot), room, size, cx)
+                        })
+                        .child(ui::deferred_content(move |_, window, cx| {
+                            let url = room_cover(&card_room);
+                            let tile = match prepared.get() {
+                                Some(batch) => batch.render(index, url, cx),
+                                None => CoverTile {
+                                    image: style.fallback(url),
+                                    visual: CoverVisual::EMPTY,
+                                },
+                            };
+                            let tile = view
+                                .read_with(cx, |view, cx| {
+                                    view.live_card_cover(&card_room, tile, size, window, cx)
+                                })
+                                .unwrap_or_else(|_| CoverTile {
+                                    image: style.fallback(url),
+                                    visual: CoverVisual::EMPTY,
+                                });
+                            let visual = tile.visual;
+                            tile.image.children(card_room.online.map(|online| {
+                                div().absolute().opacity(visual.opacity).right_2().bottom_2().child(
+                                    ui::badge(Palette::DARK, format!("{online} 人在线"), None, false),
+                                )
+                            }))
+                        }));
+                let button = Button::new(format!("live-following-room-{room_id}"))
+                    .ghost()
+                    .p_0()
+                    .h_auto()
+                    .w_full()
+                    .min_w_0()
+                    .accessibility_label(room.title.clone())
+                    .on_click({
+                        let open = Self::live_click(page, cx, move |view, _, window, cx| {
+                            view.open_live(room_id, window, cx)
+                        });
+                        move |event, window, cx| {
+                            if opener
+                                .as_ref()
+                                .is_some_and(|opener| opener.handle_click(event, window, cx))
+                            {
+                                return;
+                            }
+                            open(event, window, cx);
+                        }
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(cover)
+                            .child(
+                                layout
+                                    .title_container(layout.title_line * 2., palette)
+                                    .whitespace_normal()
+                                    .child(room.title.clone()),
+                            )
+                            .child(layout.metadata(palette, details).pr(ui::rem(24.))),
+                    );
+                let tile = div()
+                    .id(("live-following-card", room_id.get()))
+                    .relative()
+                    .flex_none()
+                    .w(px(width))
+                    .child(ui::wallpaper::card_background(palette))
+                    .child(button);
+                ui::page::scaled_content(layout.scale, menu.attach(tile))
+            })
+            .collect();
+        let row = div()
+            .id("live-following-rail")
+            .flex()
+            .w_full()
+            .gap(px(gap))
+            .child(coordinate_row)
+            .children(tiles);
+        let header =
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("关注直播"))
+                .child(section_more_link("live-following-all", "全部", palette, cx).on_click(
+                    Self::select_browse_tab(page, BrowseSubpage::Live(LiveTab::Following), cx),
+                ));
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .pb_3()
+                .border_b_1()
+                .border_color(palette.panel_border().opacity(0.65))
+                .child(header)
+                .child(
+                    horizontal_strip(div().id("live-following").group("live-following"), row, &rail)
+                        .children(arrows),
+                ),
+        )
     }
 
     pub(crate) fn open_live_room_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -833,13 +1164,7 @@ impl MainView {
     ) -> Button {
         let visual = cover.visual;
         let room = card.room;
-        let details = card
-            .streamer
-            .iter()
-            .chain(card.area.iter())
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join(" · ");
+        let details = card.streamer.clone().unwrap_or_default();
         Button::new(format!("live-room-{room}"))
             .ghost()
             .p_0()
@@ -980,9 +1305,39 @@ mod tests {
     }
 
     #[test]
+    fn following_rail_keeps_only_live_unique_rooms_and_preserves_covers() {
+        let room = |room, live, snapshot: &str| LiveRoomCard {
+            room: NonZeroU64::new(room).unwrap(),
+            title: String::new(),
+            streamer_id: None,
+            streamer: None,
+            area: None,
+            cover: None,
+            first_frame: Some(snapshot.into()),
+            live,
+            online: None,
+        };
+        let mut rail = FollowingRail::default();
+        rail.accept_rooms(vec![
+            room(1, true, "a"),
+            room(2, false, "offline"),
+            room(1, true, "dup"),
+            room(3, true, "c"),
+        ]);
+        assert!(rail.loaded);
+        assert_eq!(rail.rooms.len(), 2);
+        assert_eq!(rail.rooms[0].room.get(), 1);
+        assert_eq!(rail.rooms[1].room.get(), 3);
+        rail.covers.get_mut().mark_shown(0);
+        rail.accept_rooms(vec![room(3, true, "c"), room(1, true, "a")]);
+        assert!(rail.covers.get_mut().tracks(0));
+        assert!(!rail.covers.get_mut().tracks(1));
+    }
+
+    #[test]
     fn entering_the_saved_live_tab_only_loads_when_its_list_is_missing() {
         let mut page = LiveBrowse::default();
-        assert_eq!(page.initial_load(), Some(InitialLoad::Areas));
+        assert_eq!(page.initial_load(), Some(InitialLoad::Rooms));
 
         assert!(page.select_tab(LiveTab::Following));
         assert_eq!(page.initial_load(), Some(InitialLoad::Rooms));
@@ -991,7 +1346,7 @@ mod tests {
         assert!(!page.select_tab(LiveTab::Following));
         assert_eq!(page.initial_load(), None);
 
-        assert!(page.select_tab(LiveTab::Hot));
-        assert_eq!(page.initial_load(), Some(InitialLoad::Rooms));
+        assert!(page.select_tab(LiveTab::Area));
+        assert_eq!(page.initial_load(), Some(InitialLoad::Areas));
     }
 }

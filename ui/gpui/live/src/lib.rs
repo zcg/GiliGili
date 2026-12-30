@@ -164,6 +164,7 @@ pub struct LiveView {
     surface: PlaybackSurface,
     window_visible: bool,
     info: Option<Arc<LiveRoomInfo>>,
+    info_request: Option<(NonZeroU64, Task<()>)>,
     anchor: Option<Anchor>,
     state: State,
     focus: FocusHandle,
@@ -270,9 +271,18 @@ impl LiveView {
         let (room, theater) = visit.presentation(prefs.layouts.live);
         let snapshot = snapshot.filter(|snapshot| snapshot.room == room);
         let controls = snapshot.and_then(|snapshot| snapshot.playback.as_ref());
-        if let Some(controls) = controls {
-            volume.restore_mute(controls.muted, prefs.volume, window, cx);
-        }
+        let (start_paused, audio_only) = match visit {
+            LiveVisit::Resume { paused, muted, audio_only, .. } => {
+                volume.restore_mute(muted, prefs.volume, window, cx);
+                (paused, audio_only)
+            }
+            _ => {
+                if let Some(controls) = controls {
+                    volume.restore_mute(controls.muted, prefs.volume, window, cx);
+                }
+                (controls.is_some_and(|controls| controls.paused), false)
+            }
+        };
         let (info, anchor, messages) = if let Some(snapshot) = snapshot {
             let info = &snapshot.info;
             (
@@ -288,6 +298,7 @@ impl LiveView {
             surface: PlaybackSurface::Hidden,
             window_visible: window.is_visible(),
             info,
+            info_request: None,
             anchor,
             state: State::Idle,
             focus,
@@ -312,11 +323,11 @@ impl LiveView {
             hint: Default::default(),
             volume,
             fit: controls.map_or(PictureFit::Auto, |controls| controls.fit),
-            start_paused: controls.is_some_and(|controls| controls.paused),
+            start_paused,
             streams: None,
             quality: controls.and_then(|controls| controls.quality),
             cdn: controls.map_or(CdnChoice::Preferred, |controls| controls.cdn.clone()),
-            audio_only: false,
+            audio_only,
             shortcut_hints: Default::default(),
             control_menu: ControlMenu::default(),
             chat_panel: ui_kit::ui::player::CachedPanel::new(cx, |view, _, cx| view.chat_panel(cx)),
@@ -529,6 +540,7 @@ impl LiveView {
         self.hint.clear();
         self.volume.reset_input();
         self.state = State::Idle;
+        self.info_request = None;
         self.streams = None;
         self.close_control_panel();
         self.messages = Messages::default();
@@ -595,8 +607,13 @@ impl LiveView {
 
     pub fn audio_meter(&self) -> Option<media_output::OutputGate> {
         let active = self.active()?;
-        (self.audio_only && !active.paused && active.status.phase == Phase::Playing)
-            .then(|| active.player.output_gate())
+        let gate = active.player.output_gate();
+        (self.audio_only
+            && !active.paused
+            && active.status.phase == Phase::Playing
+            && self.player_volume().level > 0
+            && !gate.muted())
+        .then_some(gate)
     }
 
     pub fn background_audio(&self) -> Option<BackgroundAudio> {
@@ -857,10 +874,64 @@ impl LiveView {
         self.request(paused, 0, window, cx);
     }
 
+    fn fetch_room_info(&mut self, room: NonZeroU64, cx: &mut Context<Self>) {
+        if self.info_request.as_ref().is_some_and(|(target, _)| *target == room) {
+            return;
+        }
+        let api = application(cx);
+        let task = cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn_read(Priority::Interactive, async move {
+                    let account = api.playback_account()?;
+                    api.streams().live_room_info(room, account.cookie.as_ref())
+                })
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                if view.info_request.as_ref().is_some_and(|(target, _)| *target == room) {
+                    view.info_request = None;
+                }
+                if view.canonical_room() != room {
+                    return;
+                }
+                if let Ok(info) = result {
+                    let had_area = view.info.as_ref().and_then(|current| current.area).is_some();
+                    let merged = merge_live_info(view.info.as_deref(), info);
+                    let title = if merged.title.trim().is_empty() {
+                        format!("直播间 {}", merged.id)
+                    } else {
+                        merged.title.clone()
+                    };
+                    let cover = merged.cover.clone();
+                    let has_area = merged.area.is_some();
+                    view.info = Some(Arc::new(merged));
+                    view.sync_anchor(cx);
+                    if let State::Active(active) = &view.state {
+                        active
+                            .media_track
+                            .update_title_and_cover(title.into(), cover.map(Into::into));
+                    }
+                    if !had_area && has_area {
+                        view.load_related_rooms(false, cx);
+                    }
+                    cx.notify();
+                }
+            });
+        });
+        self.info_request = Some((room, task));
+    }
+
     fn request(&mut self, paused: bool, retry: u8, window: &mut Window, cx: &mut Context<Self>) {
         let api = application(cx);
         let room = self.info.as_ref().map_or(self.room, |info| info.id);
         self.stop_trace();
+        if retry == 0 && (self.info.is_some() || room.get() >= 100_000) {
+            self.start_chat(room, window, cx);
+            self.start_messages_eager(room, window, cx);
+            if self.info.as_ref().is_none_or(|info| info.title.is_empty()) {
+                self.fetch_room_info(room, cx);
+            }
+        }
         let quality = self.quality.or_else(|| self.prefs.stream.live.code());
         let audio_only = self.audio_only;
         if audio_only {
@@ -883,7 +954,7 @@ impl LiveView {
                     .background_executor()
                     .spawn_read(Priority::Playback, async move {
                         let account = api.playback_account()?;
-                        let room = api.streams().live_room(
+                        let room = api.streams().live_room_play(
                             room,
                             quality,
                             audio_only,
@@ -920,7 +991,12 @@ impl LiveView {
         cx: &mut Context<Self>,
     ) -> Result<(), RequestError> {
         let id = room.info.id;
-        self.info = Some(Arc::new(room.info));
+        let merged = merge_live_info(self.info.as_deref(), room.info);
+        let needs_info = merged.title.is_empty();
+        self.info = Some(Arc::new(merged));
+        if needs_info {
+            self.fetch_room_info(id, cx);
+        }
         self.load_related_rooms(false, cx);
         self.sync_anchor(cx);
         self.start_chat(id, window, cx);
@@ -1227,6 +1303,25 @@ impl LiveView {
     }
 }
 
+fn merge_live_info(existing: Option<&LiveRoomInfo>, incoming: LiveRoomInfo) -> LiveRoomInfo {
+    let Some(current) = existing.filter(|current| current.id == incoming.id) else {
+        return incoming;
+    };
+    LiveRoomInfo {
+        id: incoming.id,
+        title: if incoming.title.is_empty() {
+            current.title.clone()
+        } else {
+            incoming.title
+        },
+        anchor: incoming.anchor.or(current.anchor),
+        area: incoming.area.or(current.area),
+        area_name: incoming.area_name.or_else(|| current.area_name.clone()),
+        popularity: incoming.popularity.or(current.popularity),
+        cover: incoming.cover.or_else(|| current.cover.clone()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1234,6 +1329,50 @@ mod tests {
     use media_core::playback::{CdnEndpoint, PlaybackInfo, PlaybackStats, VideoStreamInfo};
 
     use super::*;
+
+    #[test]
+    fn merge_live_info_preserves_parallel_metadata_and_resets_on_room_change() {
+        let room_a = NonZeroU64::new(100_001).unwrap();
+        let room_b = NonZeroU64::new(100_002).unwrap();
+        let full = LiveRoomInfo {
+            id: room_a,
+            title: "直播标题".into(),
+            anchor: NonZeroU64::new(42),
+            area: None,
+            area_name: Some("游戏".into()),
+            popularity: Some(999),
+            cover: Some("https://example.org/cover.jpg".into()),
+        };
+        let play_only = LiveRoomInfo {
+            id: room_a,
+            title: String::new(),
+            anchor: NonZeroU64::new(42),
+            area: None,
+            area_name: None,
+            popularity: None,
+            cover: None,
+        };
+        let merged = merge_live_info(Some(&full), play_only);
+        assert_eq!(merged.title, "直播标题");
+        assert_eq!(merged.area_name.as_deref(), Some("游戏"));
+        assert_eq!(merged.popularity, Some(999));
+        assert_eq!(merged.cover.as_deref(), Some("https://example.org/cover.jpg"));
+
+        let different = merge_live_info(
+            Some(&full),
+            LiveRoomInfo {
+                id: room_b,
+                title: String::new(),
+                anchor: None,
+                area: None,
+                area_name: None,
+                popularity: None,
+                cover: None,
+            },
+        );
+        assert_eq!(different.id, room_b);
+        assert!(different.title.is_empty());
+    }
 
     #[test]
     fn live_audio_opens_lines_with_the_same_trigger_as_video_quality() {

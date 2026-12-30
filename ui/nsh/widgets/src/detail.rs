@@ -33,7 +33,7 @@ pub fn statistics_with_online(
         .gap(px(8.))
         .children(
             line.into_iter()
-                .zip([Some(PLAY), Some(CHAT), None])
+                .zip([Some(PLAY), Some(DANMAKU_ON), None])
                 .filter_map(|(value, glyph)| {
                     let value = value?;
                     Some(
@@ -67,6 +67,78 @@ pub fn warning(warning: Option<String>) -> Option<View> {
             .bg(tokens::ACCENT.rgba().opacity(0.09))
             .child(label(message, 11., tokens::ACCENT).test_id("detail-warning"))
     })
+}
+
+pub fn sidebar_follow(following: bool, press: impl Fn() + 'static) -> View {
+    let label = crate::follow::follow_label(following);
+    view()
+        .test_id("detail-follow")
+        .w(px(66.))
+        .h(px(29.))
+        .hit_slop(EdgeInsets {
+            top: px(6.),
+            bottom: px(6.),
+            ..Default::default()
+        })
+        .rounded(px(tokens::radius::SM))
+        .items_center()
+        .justify_center()
+        .role(AccessibilityRole::Button)
+        .label(label)
+        .accessibility_state(move || selection(following))
+        .hover(move |s| s.bg(tokens::HOVER.rgba()))
+        .active(|s| s.opacity(0.76))
+        .on_press(press)
+        .child(
+            text(label)
+                .text_size(px(14.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if following {
+                    tokens::MUTED
+                } else {
+                    tokens::INK
+                })
+                .number_of_lines(1),
+        )
+}
+
+pub fn sidebar_metadata(caption: Option<Text>, warning: Option<String>) -> View {
+    view()
+        .flex_1()
+        .min_w_0()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(8.))
+        .gap_y(px(4.))
+        .child(caption.map(|text| text.max_w_full().text_size(px(12.)).line_height(px(21.))))
+        .child(sidebar_warning(warning))
+}
+
+fn sidebar_warning(warning: Option<String>) -> Option<View> {
+    use tokens::status::{WARNING, WARNING_TINT};
+    let message = warning.filter(|s| !s.trim().is_empty())?;
+    Some(
+        view()
+            .max_w_full()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .rounded_full()
+            .px(px(8.))
+            .py(px(2.))
+            .bg(WARNING_TINT)
+            .child(icon(INFO, 12., || WARNING.rgba()))
+            .child(
+                text(message)
+                    .test_id("detail-warning")
+                    .min_w_0()
+                    .flex_shrink(1.)
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .text_color(WARNING),
+            ),
+    )
 }
 
 pub fn selectable_description(
@@ -197,28 +269,70 @@ impl Action {
             Self::Favorite => ("detail-favorite", "收藏", STAR),
             Self::Download => ("download-open", "下载", DOWNLOAD),
             Self::More => ("detail-more", "更多操作", MORE_HORIZ),
-            Self::Subscribe => ("detail-subscribe", "追番或追剧", PLUS),
+            Self::Subscribe => ("detail-subscribe", "追番或追剧", HEART),
             Self::Reviews => ("detail-reviews", "作品评价", STAR),
             Self::Share => ("detail-share", "分享", SHARE),
         }
     }
 
     pub fn glyph(self, active: bool) -> &'static str {
-        if self == Self::Like && active {
-            LIKED
-        } else {
-            self.info().2
+        if !active {
+            return self.info().2;
+        }
+        match self {
+            Self::Like => LIKED,
+            Self::Coin => COINS_SOLID,
+            Self::Favorite => STAR_SOLID,
+            Self::Download => DOWNLOAD_SOLID,
+            Self::Subscribe => HEART_SOLID,
+            _ => self.info().2,
         }
     }
 }
 
-pub fn reaction(
+mod triple;
+pub use triple::TripleMotion;
+
+pub fn reaction_target(
+    ctx: Memo<impl tokens::ControlContext>,
     button: Action,
+    focused: impl Fn() -> bool + Copy + 'static,
+    selected: impl Fn() -> bool + Copy + 'static,
+    tablet: bool,
+    content: View,
+) -> View {
+    let (id, name, _) = button.info();
+    crate::focus::compact_target(
+        view()
+            .test_id(id)
+            .flex_1()
+            .min_w_0()
+            .h(px(if tablet { 52. } else { 60. }))
+            .role(AccessibilityRole::Button)
+            .label(name)
+            .accessibility_state(move || selection(selected())),
+        content
+            .min_w(px(40.))
+            .px(px(6.))
+            .py(px(4.))
+            .gap(px(if tablet { 5. } else { 7. })),
+        ctx,
+        focused,
+    )
+    .when(button == Action::Like, |v| {
+        v.active(|s| s.bg(tokens::transparent()))
+    })
+}
+
+pub fn reaction(
+    triple: TripleMotion,
+    ctx: Memo<impl tokens::ControlContext>,
+    button: Action,
+    focused: impl Fn() -> bool + Copy + 'static,
     selected: impl Fn() -> bool + Copy + 'static,
     caption: impl Fn() -> String + 'static,
     tablet: bool,
 ) -> View {
-    let (id, name, _) = button.info();
     let tint = move || {
         (if selected() {
             tokens::ACCENT
@@ -227,37 +341,76 @@ pub fn reaction(
         })
         .rgba()
     };
-    view()
-        .test_id(id)
-        .flex_1()
-        .min_w_0()
-        .h(px(if tablet { 52. } else { 60. }))
-        .items_center()
-        .justify_center()
-        .gap(px(if tablet { 2. } else { 4. }))
-        .role(AccessibilityRole::Button)
-        .label(name)
-        .accessibility_state(move || selection(selected()))
-        .child(dynamic(move || {
-            icon(
-                button.glyph(selected()),
-                if tablet { 18. } else { 22. },
+    let size = if tablet { 18. } else { 22. };
+    let ink = move || {
+        if tablet && !selected() {
+            tokens::INK.rgba()
+        } else {
+            tint()
+        }
+    };
+    let motion = IconMotion::new();
+    let artwork = crate::icons::artwork(button.glyph(false));
+    let mark = if matches!(button, Action::Like | Action::Coin | Action::Favorite) {
+        triple
+            .icon(
+                button,
+                size,
+                selected,
                 move || {
-                    if tablet && !selected() {
+                    if tablet {
                         tokens::INK.rgba()
                     } else {
-                        tint()
+                        tokens::MUTED.rgba()
                     }
                 },
+                || tokens::ACCENT.rgba(),
             )
-        }))
-        .child(
-            text(caption)
-                .text_size(px(if tablet { 12. } else { 11. }))
-                .text_color(tint)
-                .number_of_lines(1),
+            .into_element()
+    } else if let Some(glyph) = artwork {
+        let prev = stored(untracked(selected));
+        effect(move || {
+            let now = selected();
+            if !prev.replace(now) && now {
+                motion.activate();
+            }
+        });
+        motion.draw_with(
+            glyph,
+            size,
+            false,
+            ink,
+            move || {
+                if selected() && button.glyph(true) != button.glyph(false) {
+                    button.glyph(true)
+                } else {
+                    glyph.svg(false)
+                }
+            },
+            None,
         )
+    } else {
+        pop_icon(selected, size, move |size| {
+            icon(button.glyph(selected()), size, ink)
+        })
+        .into_element()
+    };
+    let content = view().child(mark).child(
+        text(caption)
+            .text_size(px(if tablet { 12. } else { 11. }))
+            .text_color(tint)
+            .number_of_lines(1),
+    );
+    let target = reaction_target(ctx, button, focused, selected, tablet, content);
+    if matches!(button, Action::Share | Action::More | Action::Reviews) {
+        motion.attach(target, move || {
+            ctx.get().controls().layout != tokens::ControlLayout::Tv
+        })
+    } else {
+        target
+    }
 }
+
 pub fn split_sidebar(
     top: View,
     height: impl Fn() -> f32 + Copy + 'static,
@@ -568,16 +721,39 @@ pub fn tags(names: Vec<String>, s: f32, open: impl Fn(usize) + Copy + 'static) -
         )
 }
 
-pub fn identifier(value: String, font: f32, can_copy: bool, copied: bool) -> View {
-    let tone = if copied {
-        tokens::ACCENT
-    } else {
-        tokens::MUTED
+pub fn identifier(
+    value: String,
+    font: f32,
+    can_copy: bool,
+    copied: impl Fn() -> bool + Copy + 'static,
+) -> View {
+    let tone = move || {
+        if copied() {
+            tokens::ACCENT.rgba()
+        } else {
+            tokens::MUTED.rgba()
+        }
     };
     view()
         .flex_row()
         .gap(px(4.))
         .items_center()
-        .child(label(value, font, tone))
-        .child((can_copy && !copied).then(|| icon(COPY, font, move || tone.rgba())))
+        .child(
+            text(move || -> SharedString {
+                if copied() {
+                    "已复制".into()
+                } else {
+                    value.clone().into()
+                }
+            })
+            .text_size(px(font))
+            .text_color(tone)
+            .number_of_lines(1),
+        )
+        .children(can_copy.then(|| {
+            dynamic(move || {
+                let glyph = if copied() { DONE } else { COPY };
+                icon(glyph, font, tone)
+            })
+        }))
 }

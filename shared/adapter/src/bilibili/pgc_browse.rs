@@ -1,21 +1,17 @@
 use app_core::{
     list::HistoryPosition,
     pgc_browse::{
-        AirDay, BrowseKind, CardPage, FilmCategory, FollowPage, FollowPosition, FollowedSeason,
-        IndexCategory, IndexField, IndexFilters, IndexGroup, IndexOption, PgcCard, PgcWatchPage,
-        SeasonDirectory,
+        BrowseKind, CardPage, FilmCategory, FollowPage, FollowPosition, FollowedSeason, IndexCategory,
+        IndexField, IndexFilters, IndexGroup, IndexOption, PgcCard, PgcWatchPage, SeasonDirectory,
     },
 };
 use std::{
-    collections::BTreeMap,
     num::{NonZeroU32, NonZeroU64},
     time::Duration,
 };
 
-use crate::bilibili::network::ResponseRead;
-
 use super::{
-    Api, Flag, RequestError, SITE, api_error, http_error,
+    Api, Flag, RequestError, SITE,
     pgc::{FollowStatus, SeasonLink},
     image_url,
 };
@@ -45,28 +41,6 @@ impl Api {
             has_next: response.has_next == Some(1) && !items.is_empty(),
             cards: items.into_iter().filter_map(IndexItem::into_card).collect(),
         })
-    }
-
-    fn pgc_timeline(
-        &self,
-        timeline: Timeline,
-        cookie: Option<&HeaderValue>,
-    ) -> Result<Vec<TimelineDay>, RequestError> {
-        let response: TimelineResponse = self
-            .envelope_request(
-                "/pgc/web/timeline",
-                SITE,
-                [("types", timeline.code()), ("before", "6"), ("after", "6")],
-                cookie,
-            )
-            .call()
-            .map_err(http_error)?
-            .read_json()
-            .map_err(http_error)?;
-        if response.code != 0 {
-            return Err(api_error(response.code, response.message));
-        }
-        Ok(response.result.unwrap_or_default())
     }
 }
 
@@ -128,6 +102,9 @@ impl SeasonDirectory for Api {
         page: NonZeroU32,
         cookie: Option<&HeaderValue>,
     ) -> Result<CardPage, RequestError> {
+        if filters.has_multiple() {
+            return Err(RequestError::Unavailable("索引多选需要分批查询。".into()));
+        }
         let page = page.to_string();
         self.pgc_index_cards(
             filter_query(filters).chain([
@@ -148,7 +125,7 @@ impl SeasonDirectory for Api {
         cookie: &HeaderValue,
         status: Option<FollowStatus>,
     ) -> Result<FollowPage, RequestError> {
-        const PAGE_SIZE: u64 = 20;
+        const PAGE_SIZE: u64 = 30;
         let query = [
             ("vmid", uid.to_string()),
             ("type", follow_type(kind).to_owned()),
@@ -160,12 +137,14 @@ impl SeasonDirectory for Api {
             .get_envelope("/x/space/bangumi/follow/list", SITE, query, Some(cookie))?
             .into_data()?;
         let items = response.list.unwrap_or_default();
+        let page_size = response.ps.filter(|&ps| ps > 0).unwrap_or(PAGE_SIZE);
         let has_next = !items.is_empty()
-            && response.total.map_or(items.len() >= PAGE_SIZE as usize, |total| {
-                page.saturating_mul(PAGE_SIZE) < total
+            && response.total.map_or(items.len() as u64 >= page_size, |total| {
+                page.saturating_mul(page_size) < total
             });
         Ok(FollowPage {
             has_next,
+            total: response.total,
             items: items
                 .into_iter()
                 .map(|item| item.into_follow(status))
@@ -179,32 +158,6 @@ impl SeasonDirectory for Api {
         cookie: &HeaderValue,
     ) -> Result<PgcWatchPage, RequestError> {
         self.season_watch_history(after, cookie)
-    }
-
-    fn pgc_schedule(&self, cookie: Option<&HeaderValue>) -> Result<Vec<AirDay>, RequestError> {
-        let mut days = BTreeMap::new();
-        for timeline in [Timeline::Anime, Timeline::ChineseAnimation] {
-            for day in self.pgc_timeline(timeline, cookie)? {
-                let entry = days.entry(day.date_ts).or_insert_with(|| AirDay {
-                    timestamp: day.date_ts,
-                    date: day.date,
-                    weekday: day.day_of_week,
-                    today: day.is_today == 1,
-                    cards: Vec::new(),
-                });
-                entry.cards.extend(
-                    day.episodes
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter_map(AirEpisode::into_card),
-                );
-            }
-        }
-        for day in days.values_mut() {
-            day.cards
-                .sort_by(|left, right| left.details.first().cmp(&right.details.first()));
-        }
-        Ok(days.into_values().collect())
     }
 }
 
@@ -239,6 +192,7 @@ fn filter_query(filters: &IndexFilters) -> impl Iterator<Item = (&str, &str)> {
             IndexField::Region => REGION_KEY,
             IndexField::Style => STYLE_KEY,
             IndexField::Year => YEAR_KEY,
+            IndexField::ReleaseDate => "release_date",
             IndexField::Status => STATUS_KEY,
             IndexField::Version => VERSION_KEY,
             IndexField::Filter(field) => field,
@@ -284,6 +238,7 @@ impl IndexConditions {
                     REGION_KEY => IndexField::Region,
                     STYLE_KEY => IndexField::Style,
                     YEAR_KEY => IndexField::Year,
+                    "release_date" => IndexField::ReleaseDate,
                     STATUS_KEY => IndexField::Status,
                     VERSION_KEY => IndexField::Version,
                     _ => IndexField::Filter(filter.field),
@@ -347,7 +302,13 @@ impl IndexItem {
 #[derive(Deserialize)]
 struct FollowResponse {
     list: Option<Vec<FollowItem>>,
+    ps: Option<u64>,
     total: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct FollowArea {
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -356,6 +317,8 @@ struct FollowItem {
     title: String,
     cover: Option<String>,
     badge: Option<String>,
+    season_type_name: Option<String>,
+    areas: Option<Vec<FollowArea>>,
     new_ep: Option<FollowEpisode>,
     progress: Option<String>,
     renewal_time: Option<String>,
@@ -382,6 +345,7 @@ impl FollowItem {
             Some(1) => Some(FollowStatus::Plan),
             Some(2) => Some(FollowStatus::Watching),
             Some(3) => Some(FollowStatus::Finished),
+            Some(0) | None => Some(requested.unwrap_or(FollowStatus::Watching)),
             _ => requested,
         }
         .ok_or_else(|| RequestError::InvalidResponse("哔哩哔哩返回了未知的追番状态。".into()))?;
@@ -397,6 +361,16 @@ impl FollowItem {
             let offset = FixedOffset::east_opt(8 * 3600)?;
             Some(time.and_local_timezone(offset).single()?.to_utc())
         });
+        let progress_text = nonempty(self.progress);
+        let position = progress_text.as_deref().and_then(follow_position);
+        let index_show = self.new_ep.and_then(|episode| nonempty(episode.index_show));
+        let area = self
+            .areas
+            .into_iter()
+            .flatten()
+            .find_map(|area| nonempty(Some(area.name)));
+        let type_name = nonempty(self.season_type_name);
+        let meta = follow_meta(type_name.as_deref(), area.as_deref(), index_show.as_deref());
         Ok(FollowedSeason {
             id,
             status,
@@ -405,21 +379,39 @@ impl FollowItem {
             ongoing: complete.is_none() && self.is_finish.is_none_or(|flag| !flag.enabled()),
             unread: self.is_new.is_some_and(Flag::enabled),
             updated_at,
-            position: self.progress.as_deref().and_then(follow_position),
+            position,
             watch: None,
+            meta,
+            progress_text: progress_text.clone(),
             card: PgcCard {
                 target: SeasonLink::Season(id),
                 season_id: Some(id),
                 title: self.title,
                 cover: self.cover.as_deref().and_then(image_url).map(Into::into),
                 badge: nonempty(self.badge),
-                details: details([
-                    self.new_ep.and_then(|episode| episode.index_show),
-                    nonempty(self.progress).or(self.renewal_time),
-                ]),
+                details: details([index_show, progress_text.or(self.renewal_time)]),
             },
         })
     }
+}
+
+fn follow_meta(type_name: Option<&str>, area: Option<&str>, index_show: Option<&str>) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(kind) = type_name {
+        parts.push(kind);
+    }
+    if let Some(area) = area
+        && !parts.contains(&area)
+    {
+        parts.push(area);
+    }
+    if let Some(show) = index_show {
+        let release_only = show.trim().ends_with("上映");
+        if (!release_only || parts.is_empty()) && !parts.contains(&show) {
+            parts.push(show);
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 pub(super) fn episode_number(text: &str) -> Option<NonZeroU32> {
@@ -427,97 +419,43 @@ pub(super) fn episode_number(text: &str) -> Option<NonZeroU32> {
     text[..end].trim().parse().ok()
 }
 
+fn parse_elapsed(text: &str) -> Option<Duration> {
+    let token = text.split_whitespace().rev().find(|part| part.contains(':'))?;
+    let parts = token.trim().split(':').collect::<Vec<_>>();
+    let (hours, minutes, seconds) = match parts.as_slice() {
+        [minutes, seconds] => (0, minutes.parse::<u64>().ok()?, seconds.parse::<u64>().ok()?),
+        [hours, minutes, seconds] => (
+            hours.parse::<u64>().ok()?,
+            minutes.parse::<u64>().ok()?,
+            seconds.parse::<u64>().ok()?,
+        ),
+        _ => return None,
+    };
+    if seconds >= 60 || (parts.len() == 3 && minutes >= 60) {
+        return None;
+    }
+    Some(Duration::from_secs(
+        hours
+            .checked_mul(3600)?
+            .checked_add(minutes.checked_mul(60)?)?
+            .checked_add(seconds)?,
+    ))
+}
+
 fn follow_position(text: &str) -> Option<FollowPosition> {
-    let text = text.trim().strip_prefix("看到第")?;
-    let episode = episode_number(text)?;
-    let elapsed = text.split_once(['话', '集', '期', '節', '节']).and_then(|(_, time)| {
-        let parts = time.trim().split(':').collect::<Vec<_>>();
-        let (hours, minutes, seconds) = match parts.as_slice() {
-            [minutes, seconds] => (0, minutes.parse::<u64>().ok()?, seconds.parse::<u64>().ok()?),
-            [hours, minutes, seconds] => (
-                hours.parse::<u64>().ok()?,
-                minutes.parse::<u64>().ok()?,
-                seconds.parse::<u64>().ok()?,
-            ),
-            _ => return None,
-        };
-        if seconds >= 60 || (parts.len() == 3 && minutes >= 60) {
-            return None;
-        }
-        Some(Duration::from_secs(
-            hours
-                .checked_mul(3600)?
-                .checked_add(minutes.checked_mul(60)?)?
-                .checked_add(seconds)?,
-        ))
-    });
-    Some(FollowPosition { episode, elapsed })
-}
-
-#[derive(Clone, Copy)]
-enum Timeline {
-    Anime,
-    ChineseAnimation,
-}
-
-impl Timeline {
-    fn code(self) -> &'static str {
-        match self {
-            Self::Anime => "1",
-            Self::ChineseAnimation => "4",
-        }
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix("看到第") {
+        let episode = episode_number(rest)?;
+        let elapsed = rest
+            .split_once(['话', '集', '期', '節', '节'])
+            .and_then(|(_, time)| parse_elapsed(time));
+        return Some(FollowPosition { episode: Some(episode), elapsed });
     }
-}
-
-#[derive(Deserialize)]
-struct TimelineResponse {
-    code: i32,
-    message: Option<String>,
-    result: Option<Vec<TimelineDay>>,
-}
-
-#[derive(Deserialize)]
-struct TimelineDay {
-    date: String,
-    date_ts: u64,
-    day_of_week: u8,
-    is_today: u8,
-    episodes: Option<Vec<AirEpisode>>,
-}
-
-#[derive(Deserialize)]
-struct AirEpisode {
-    season_id: Option<u64>,
-    episode_id: Option<u64>,
-    published: Option<u8>,
-    title: String,
-    cover: Option<String>,
-    pub_index: Option<String>,
-    pub_time: Option<String>,
-    delay: Option<u8>,
-    delay_reason: Option<String>,
-}
-
-impl AirEpisode {
-    fn into_card(self) -> Option<PgcCard> {
-        let season_id = self.season_id.and_then(NonZeroU64::new);
-        let episode = self
-            .episode_id
-            .and_then(NonZeroU64::new)
-            .filter(|_| self.published != Some(0));
-        let target = match episode {
-            Some(episode) => SeasonLink::Episode(episode),
-            None => SeasonLink::Season(season_id?),
-        };
-        Some(PgcCard {
-            target,
-            season_id,
-            title: self.title,
-            cover: self.cover.as_deref().and_then(image_url).map(Into::into),
-            badge: (self.delay == Some(1)).then(|| "延期".into()),
-            details: details([self.pub_time, self.pub_index, self.delay_reason]),
-        })
+    if let Some(rest) = trimmed.strip_prefix("看到") {
+        let elapsed = parse_elapsed(rest)?;
+        return Some(FollowPosition { episode: None, elapsed: Some(elapsed) });
     }
+    None
 }
 
 fn details<const N: usize>(fields: [Option<String>; N]) -> Vec<String> {
@@ -537,17 +475,6 @@ fn nonempty(value: Option<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn scheduled_episode_keeps_its_season_for_follow_badges() {
-        let episode: AirEpisode = serde_json::from_value(serde_json::json!({
-            "season_id": 23, "episode_id": 42, "title": "追番测试", "published": 1,
-        }))
-        .unwrap();
-        let card = episode.into_card().unwrap();
-        assert_eq!(card.season_id, NonZeroU64::new(23));
-        assert_eq!(card.target, SeasonLink::Episode(NonZeroU64::new(42).unwrap()));
-    }
 
     #[test]
     fn followed_season_distinguishes_unwatched_updates_from_caught_up_and_ended_seasons() {
@@ -570,10 +497,37 @@ mod tests {
             let item = wire.into_follow(None).unwrap();
             assert_eq!(item.status, FollowStatus::Watching);
             assert_eq!(item.total.unwrap().get(), 12);
-            assert_eq!(item.position().unwrap().episode.get(), 7);
+            assert_eq!(item.position().unwrap().episode.unwrap().get(), 7);
             assert_eq!(item.position().unwrap().elapsed, Some(Duration::from_secs(471)));
             assert_eq!(item.has_update(), expected);
         }
+    }
+
+    #[test]
+    fn followed_movie_parses_timestamp_only_progress_and_metadata_without_failing_zero_status() {
+        let wire: FollowItem = serde_json::from_value(serde_json::json!({
+            "season_id": 99,
+            "title": "刀剑神域进击篇：无星之夜",
+            "season_type_name": "电影",
+            "areas": [{"name": "日本"}],
+            "follow_status": 0,
+            "total_count": 1,
+            "is_finish": 1,
+            "new_ep": {"index_show": "2021-10-30上映"},
+            "progress": "看到 0:01"
+        }))
+        .unwrap();
+        let item = wire.into_follow(None).unwrap();
+        assert_eq!(item.status, FollowStatus::Watching);
+        assert_eq!(item.meta.as_deref(), Some("电影 · 日本"));
+        assert_eq!(item.progress_text.as_deref(), Some("看到 0:01"));
+        assert_eq!(
+            item.position(),
+            Some(FollowPosition {
+                episode: None,
+                elapsed: Some(Duration::from_secs(1))
+            })
+        );
     }
 
     #[test]

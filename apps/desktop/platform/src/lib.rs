@@ -25,7 +25,7 @@ fn desktop_id() -> String {
     flatpak_id().unwrap_or_else(|| APP_ID.to_owned())
 }
 
-pub fn diagnostic_environment() -> &'static str {
+pub fn diagnostic_environment(app_version: &str) -> &'static str {
     static INFO: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     INFO.get_or_init(|| {
         let version = sysinfo::System::os_version().unwrap_or_else(|| "未知版本".into());
@@ -37,8 +37,7 @@ pub fn diagnostic_environment() -> &'static str {
             "wgpu"
         };
         format!(
-            "{APP_NAME} v{}\n系统：{} {version}\n应用架构：{}\n界面渲染：GPUI / {renderer}",
-            env!("CARGO_PKG_VERSION"),
+            "{APP_NAME} v{app_version}\n系统：{} {version}\n应用架构：{}\n界面渲染：GPUI / {renderer}",
             std::env::consts::OS,
             std::env::consts::ARCH,
         )

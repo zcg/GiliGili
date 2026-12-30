@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "adapter"
-version = "0.1.25"
+version = "0.1.0"
 dependencies = [
  "app-core",
  "async-channel",
@@ -128,7 +128,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "app-core"
-version = "0.1.25"
+version = "0.1.0"
 dependencies = [
  "async-channel",
  "chrono",
@@ -792,8 +792,9 @@ dependencies = [
 
 [[package]]
 name = "danmaku-core"
-version = "0.1.25"
+version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "app-core",
  "regex",
  "serde",
@@ -2313,7 +2314,7 @@ dependencies = [
 
 [[package]]
 name = "media-core"
-version = "0.1.25"
+version = "0.1.0"
 dependencies = [
  "fastrand",
  "regex",
@@ -2396,6 +2397,7 @@ dependencies = [
  "adapter",
  "app-core",
  "async-channel",
+ "base64 0.22.1",
  "chrono",
  "cosmic-text",
  "danmaku-core",
@@ -2486,7 +2488,7 @@ dependencies = [
 
 [[package]]
 name = "native-overlay"
-version = "0.2.0-dev"
+version = "0.1.0"
 dependencies = [
  "app-core",
  "danmaku-core",
@@ -4253,7 +4255,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "storage"
-version = "0.1.25"
+version = "0.1.0"
 dependencies = [
  "app-core",
  "chrono",
@@ -4889,7 +4891,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "ui-model"
-version = "0.1.25"
+version = "0.1.0"
 dependencies = [
  "app-core",
  "chrono",
@@ -4909,6 +4911,7 @@ version = "0.2.0-dev"
 dependencies = [
  "app-core",
  "chrono",
+ "futures-util",
  "image",
  "log",
  "media-core",

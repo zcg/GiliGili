@@ -171,7 +171,7 @@ fn ssh_keeps_env_and_paths_quoted_and_imports_reports() -> Result<()> {
         match op {
             Operation::Measure => {
                 assert_eq!(
-                    &argv[..10],
+                    &argv[..9],
                     &[
                         "cd",
                         "$HOME/src/my repo",
@@ -179,8 +179,7 @@ fn ssh_keeps_env_and_paths_quoted_and_imports_reports() -> Result<()> {
                         "env",
                         "CARGO_PROFILE_DIST_LTO=thin",
                         "CUSTOM_FLAG=hello '$world'",
-                        "cargo",
-                        "xtask",
+                        "scripts/bench",
                         "perf",
                         "ios"
                     ]
@@ -226,7 +225,7 @@ fn local_mobile_import_updates_baseline_only_after_success() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let store = PerfStore::new(tmp.path(), false);
     let plan = &args.plans()?[0];
-    super::super::report::save(&store.latest_path(&plan.profile), &serde_json::from_value(fixture())?)?;
+    crate::report::perf::save(&store.latest_path(&plan.profile), &serde_json::from_value(fixture())?)?;
     assert!(
         plan.collect(&store, &args, &mut |_, _| bail!("collector failed"))
             .is_err()

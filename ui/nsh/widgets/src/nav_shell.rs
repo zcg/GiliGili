@@ -1,10 +1,10 @@
 use crate::{
-    controls::{icon_button_base, icon_hint, selection},
+    controls::{icon_hint, render_icon_button_outer, selection},
     focus::{self, focus_chrome, navigation_button, shows_focus},
-    icons::{self, icon},
+    icons,
     tokens::{self, ControlContext, ControlLayout, ControlStyle},
 };
-use nsh_core::{TouchEvent, TouchPhase, element::ImageSrc, prelude::*};
+use nsh_core::{TouchEvent, TouchPhase, prelude::*};
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct RailLayout {
@@ -188,38 +188,46 @@ pub fn destinations<T: Copy + 'static>(
                                 computed(|| 0.),
                             )
                         });
+                        let motion = icons::IconMotion::new();
+                        let mark = move || dynamic(move || motion.icon(glyph, 23., active(), tint));
                         let visual = match profile {
                             Some(profile) => {
-                                dynamic(move || match profile.get().and_then(|p| p.avatar) {
-                                    Some(url) => view()
-                                        .test_id("bottom-nav-avatar")
-                                        .relative()
-                                        .size(px(24.))
-                                        .rounded_full()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(crate::UserCard::avatar(Some(url), 22.))
-                                        .child(
-                                            view()
-                                                .absolute()
-                                                .inset_0()
-                                                .rounded_full()
-                                                .pointer_events(PointerEvents::None)
-                                                .border(px(1.5))
-                                                .border_color(move || {
-                                                    if active() {
-                                                        tokens::ACCENT.rgba()
-                                                    } else {
-                                                        tokens::transparent()
-                                                    }
-                                                }),
-                                        )
-                                        .into_element(),
-                                    None => icon(glyph, 23., tint).into_element(),
-                                })
+                                let avatar = computed(move || profile.get().and_then(|p| p.avatar));
+                                when(
+                                    move || avatar.with(Option::is_some),
+                                    move || {
+                                        view()
+                                            .test_id("bottom-nav-avatar")
+                                            .relative()
+                                            .size(px(24.))
+                                            .rounded_full()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(crate::UserCard::reactive_avatar(
+                                                move || avatar.get(),
+                                                || 22.,
+                                            ))
+                                            .child(
+                                                view()
+                                                    .absolute()
+                                                    .inset_0()
+                                                    .rounded_full()
+                                                    .pointer_events(PointerEvents::None)
+                                                    .border(px(1.5))
+                                                    .border_color(move || {
+                                                        if active() {
+                                                            tokens::ACCENT.rgba()
+                                                        } else {
+                                                            tokens::transparent()
+                                                        }
+                                                    }),
+                                            )
+                                    },
+                                )
+                                .otherwise(mark)
                                 .into_element()
                             }
-                            None => icon(glyph, 23., tint).into_element(),
+                            None => mark(),
                         };
                         let icon_slot = view()
                             .w(px(36.))
@@ -235,14 +243,19 @@ pub fn destinations<T: Copy + 'static>(
                             .test_id(id)
                             .flex_1()
                             .h(move || px(ctx.get().bottom_height - 8.))
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(2.))
                             .role(AccessibilityRole::Button)
                             .label(label)
                             .accessibility_state(move || selection(active()))
-                            .on_press(move || press(value))
+                            .on_press(move || {
+                                if !active() {
+                                    motion.activate();
+                                }
+                                press(value)
+                            });
+                        let content = view()
+                            .min_w(px(tokens::MIN_TOUCH_TARGET))
+                            .p(px(2.))
+                            .gap(px(2.))
                             .child(icon_slot)
                             .child(
                                 text(label)
@@ -250,25 +263,11 @@ pub fn destinations<T: Copy + 'static>(
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(tint)
                                     .number_of_lines(1),
-                            )
+                            );
+                        focus::compact_target(button, content, ctx, focused)
                             .child(when(active, || {
-                                view()
-                                    .absolute()
-                                    .bottom(px(0.))
-                                    .left_0()
-                                    .right_0()
-                                    .items_center()
-                                    .pointer_events(PointerEvents::None)
-                                    .child(
-                                        view()
-                                            .test_id("bottom-nav-indicator")
-                                            .w(px(28.))
-                                            .h(px(2.))
-                                            .rounded(px(1.))
-                                            .bg(tokens::ACCENT),
-                                    )
-                            }));
-                        focus_chrome(button, ctx, focused, active, tokens::radius::SM)
+                                focus::tab_indicator().test_id("bottom-nav-indicator")
+                            }))
                     })),
             );
     }
@@ -359,9 +358,10 @@ pub fn destinations<T: Copy + 'static>(
             Reselect::Loading => "正在刷新".to_owned(),
             Reselect::Open => hint(),
         };
+        let motion = icons::IconMotion::new();
         let size = 20. * scale;
         let glyph = move || {
-            destination_icon(glyph, size, desktop, move || {
+            destination_icon(motion, glyph, size, desktop, move || {
                 active() || (!policy.is_tv() && shows_focus(ctx.get(), focused()))
             })
             .into_element()
@@ -370,17 +370,23 @@ pub fn destinations<T: Copy + 'static>(
         let visual = match profile {
             None if reselect.is_some() => dynamic(move || {
                 if hovered.get() && action() == Reselect::Top {
-                    icon(icons::MOVE_UP, size, || tokens::ACCENT.rgba()).into_element()
+                    motion.draw(&icons::glyph::BACK_TOP, size, false, || {
+                        tokens::ACCENT.rgba()
+                    })
                 } else {
                     glyph()
                 }
             })
             .into_element(),
-            Some(profile) => dynamic(move || match profile.get().and_then(|p| p.avatar) {
-                Some(url) => crate::UserCard::avatar(Some(url), size).into_element(),
-                None => glyph(),
-            })
-            .into_element(),
+            Some(profile) => {
+                let avatar = computed(move || profile.get().and_then(|p| p.avatar));
+                when(
+                    move || avatar.with(Option::is_some),
+                    move || crate::UserCard::reactive_avatar(move || avatar.get(), move || size),
+                )
+                .otherwise(glyph)
+                .into_element()
+            }
             None => glyph(),
         };
         let base = view()
@@ -412,12 +418,21 @@ pub fn destinations<T: Copy + 'static>(
             .role(AccessibilityRole::Button)
             .label(hint)
             .tooltip(icon_hint(tooltip))
-            .when(reselect.is_some(), |row| {
-                row.on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
-                    .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+            .when(!policy.is_tv(), |row| {
+                row.on_mouse_enter(move |_: &MouseEvent| {
+                    hovered.set(true);
+                    motion.hover(!active() || action() == Reselect::Top);
+                })
+                .on_mouse_leave(move |_: &MouseEvent| {
+                    hovered.set(false);
+                    motion.hover(false);
+                })
             })
             .accessibility_state(move || selection(shows_focus(ctx.get(), focused()) || active()))
             .on_press(move || {
+                if !policy.is_tv() && !active() {
+                    motion.activate();
+                }
                 press(value);
             })
             .child(visual);
@@ -597,16 +612,24 @@ pub fn toolbar_action(
     enabled: impl Fn() -> bool + Copy + 'static,
     press: impl Fn() + 'static,
 ) -> View {
-    let policy = ctx.get_untracked().controls();
-    let size = (policy.layout != ControlLayout::Phone).then_some(40.);
-    let button = icon_button_base(ctx, glyph, label, size, focused, active, enabled, press);
-    let focused = move || enabled() && focused();
-    if policy.layout != ControlLayout::Phone {
-        navigation_button(button, ctx, focused, active)
-    } else {
-        focus_chrome(button, ctx, focused, active, tokens::radius::MD)
-            .size(move || px(ctx.get().controls().scale.button.min(height())))
-    }
+    let phone = ctx.get_untracked().controls().layout == ControlLayout::Phone;
+    render_icon_button_outer(
+        ctx,
+        glyph,
+        label,
+        move |style| {
+            if phone {
+                style.scale.button.min(height())
+            } else {
+                40.
+            }
+        },
+        move |style| if phone { style.scale.icon } else { 20. },
+        focused,
+        active,
+        enabled,
+        press,
+    )
 }
 
 pub enum Resize {
@@ -704,17 +727,13 @@ pub fn width_handle(
 }
 
 fn destination_icon(
+    motion: icons::IconMotion,
     glyph: &'static str,
     size: f32,
     sidebar: bool,
-    active: impl Fn() -> bool + 'static,
+    active: impl Fn() -> bool + Copy + 'static,
 ) -> impl IntoElement {
-    let source = if sidebar {
-        ImageSrc::svg_markup(&glyph.replace(r#"stroke-width="1.5""#, r#"stroke-width="2""#))
-    } else {
-        ImageSrc::svg_markup(glyph)
-    };
-    svg(source).size(px(size)).flex_none().text_color(move || {
+    motion.icon(glyph, size, sidebar, move || {
         (if active() {
             tokens::ACCENT
         } else if sidebar {

@@ -27,7 +27,7 @@ use app_core::{
     history::ResumePoint,
     links::{CommentAnchor, LinkTarget, VideoId, VideoLink},
     list::{HistoryKey, Progress},
-    pgc::{Season, SeasonLink},
+    pgc::{Season, SeasonKind, SeasonLink},
     pgc_browse::BrowseKind,
     streams::{
         AudioQualityPreference, CatalogRequest, Codec, Selection, StreamCatalog,
@@ -100,6 +100,7 @@ pub enum Cursor {
     Library(library::Cursor),
     Uploads(creator::Position),
     Social(Box<social::Position>),
+    Index(Box<app_core::pgc_browse::IndexPosition>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +207,15 @@ pub struct Card {
 }
 
 impl Card {
+    pub(crate) const LIVE_BADGE: &str = "直播中";
+
+    pub fn active_live_room(&self) -> Option<NonZeroU64> {
+        match self.target {
+            Target::Live(id) if self.badge.as_deref() == Some(Self::LIVE_BADGE) => Some(id),
+            _ => None,
+        }
+    }
+
     pub fn published_label(&self) -> Option<String> {
         let date = chrono::DateTime::from_timestamp(self.published.filter(|v| *v > 0)?, 0)?;
         Some(ui_model::format::published_label(
@@ -270,27 +280,30 @@ impl Card {
         })
     }
 
-    fn live(room: live::LiveRoomCard) -> Self {
+    pub fn live(room: live::LiveRoomCard) -> Self {
         Self {
             target: Target::Live(room.room),
             title: room.title,
-            owner: [room.streamer, room.area]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" · "),
+            owner: room.streamer.unwrap_or_default(),
             cover: room.cover.or(room.first_frame),
             duration: None,
             views: room.online,
             document: None,
             post: None,
             published: None,
-            owner_id: None,
+            owner_id: room.streamer_id,
             danmaku: None,
             viewed_at: None,
             history_key: None,
             progress: None,
-            badge: Some(if room.live { "直播中" } else { "未开播" }.into()),
+            badge: Some(
+                if room.live {
+                    Self::LIVE_BADGE
+                } else {
+                    "未开播"
+                }
+                .into(),
+            ),
         }
     }
 
@@ -305,18 +318,23 @@ impl Card {
             document: None,
             post: None,
             published: None,
-            owner_id: None,
+            owner_id: item.owner_id,
             danmaku: None,
             viewed_at: item.viewed_at.map(|at| at.timestamp()),
             history_key: None,
             progress: item.progress,
-            badge: item.viewed_at.map(|at| {
-                ui_model::format::history_viewed(
-                    at.with_timezone(&chrono::Local),
-                    chrono::Local::now().date_naive(),
-                    true,
-                )
-            }),
+            badge: item
+                .is_live
+                .map(|live| if live { Self::LIVE_BADGE } else { "已下播" }.to_owned())
+                .or_else(|| {
+                    item.viewed_at.map(|at| {
+                        ui_model::format::history_viewed(
+                            at.with_timezone(&chrono::Local),
+                            chrono::Local::now().date_naive(),
+                            true,
+                        )
+                    })
+                }),
         })
     }
 }
@@ -361,11 +379,14 @@ pub struct Loaded {
     pub bios: search::Bios,
     pub favorite_ids: library::ResourceIds,
     pub watch_later_aids: library::WatchLaterIds,
+    pub follows: series::FollowMap,
+    pub follow_total: Option<usize>,
     pub issue: Option<app_core::feed::WeeklyIssue>,
     pub weekly_issues: Vec<app_core::feed::WeeklyIssue>,
     pub page: Page,
     pub identity: Option<Identity>,
     pub order: Option<social::Order>,
+    pub stale: bool,
 }
 
 impl From<Page> for Loaded {
@@ -375,11 +396,33 @@ impl From<Page> for Loaded {
             bios: Default::default(),
             favorite_ids: Default::default(),
             watch_later_aids: Default::default(),
+            follows: Default::default(),
+            follow_total: None,
             page,
             identity: None,
             issue: None,
             weekly_issues: Vec::new(),
             order: None,
+            stale: false,
+        }
+    }
+}
+
+impl From<library::Page> for Loaded {
+    fn from(page: library::Page) -> Self {
+        Self {
+            favorite_ids: page.resources,
+            watch_later_aids: page.watch_later_aids,
+            follows: page.follows,
+            follow_total: page.follow_total,
+            stale: page.stale,
+            ..Loaded::owned(
+                Page {
+                    items: page.items,
+                    next: page.next.map(Cursor::Library),
+                },
+                Identity::Saved(page.account),
+            )
         }
     }
 }
@@ -422,12 +465,51 @@ pub async fn load(
     route: Browse,
     cursor: Option<Cursor>,
     prefs: FeedPrefs,
+    refresh: bool,
+) -> Result<Loaded, RequestError> {
+    load_with_priority(
+        client,
+        route,
+        cursor,
+        prefs,
+        refresh,
+        app_core::network::Priority::Interactive,
+    )
+    .await
+}
+
+pub async fn load_with_priority(
+    client: &crate::Client,
+    route: Browse,
+    cursor: Option<Cursor>,
+    prefs: FeedPrefs,
+    refresh: bool,
+    priority: app_core::network::Priority,
 ) -> Result<Loaded, RequestError> {
     if matches!(
         &route,
-        Browse::History(_) | Browse::Library(library::Query::History { .. }, _)
+        Browse::History(_)
+            | Browse::Library(library::Query::History { .. }, _)
+            | Browse::Live(live::Browse::History, _)
     ) {
-        return load_history(client, route, cursor, None).await;
+        let mode = if refresh {
+            app_core::snapshots::SnapshotLoad::Refresh
+        } else {
+            app_core::snapshots::SnapshotLoad::Open
+        };
+        return load_history_at(client, route, cursor, None, mode, priority).await;
+    }
+    if !refresh
+        && cursor.is_none()
+        && let Browse::Library(library::Query::Collection(collection), _) = &route
+    {
+        let collection = collection.clone();
+        if let Some(page) = client
+            .read_local(move |app| library::cached_folder(app, &collection))
+            .await?
+        {
+            return Ok(page.into());
+        }
     }
     let filters = client
         .preferences
@@ -435,9 +517,27 @@ pub async fn load(
         .unwrap_or_else(|e| e.into_inner())
         .dynamics
         .clone();
+    if !refresh
+        && cursor.is_none()
+        && let Browse::Social(
+            query @ social::Query {
+                stream: social::Stream::Timeline(_),
+                ..
+            },
+        ) = &route
+    {
+        let query = query.clone();
+        let selection = filters.clone();
+        if let Some(page) = client
+            .read_local(move |app| social::cached_timeline(app, &query, &selection))
+            .await?
+        {
+            return Ok(page);
+        }
+    }
     client
-        .read(app_core::network::Priority::Interactive, move |app| {
-            browse_content(app, &route, cursor.as_ref(), &prefs, &filters)
+        .read(priority, move |app| {
+            browse_content(app, &route, cursor.as_ref(), &prefs, &filters, refresh)
         })
         .await
 }
@@ -448,6 +548,42 @@ pub async fn load_history(
     cursor: Option<Cursor>,
     previous: Option<Arc<library::HistoryPage>>,
 ) -> Result<Loaded, RequestError> {
+    load_history_with_mode(
+        client,
+        route,
+        cursor,
+        previous,
+        app_core::snapshots::SnapshotLoad::Open,
+    )
+    .await
+}
+
+pub async fn load_history_with_mode(
+    client: &crate::Client,
+    route: Browse,
+    cursor: Option<Cursor>,
+    previous: Option<Arc<library::HistoryPage>>,
+    mode: app_core::snapshots::SnapshotLoad,
+) -> Result<Loaded, RequestError> {
+    load_history_at(
+        client,
+        route,
+        cursor,
+        previous,
+        mode,
+        app_core::network::Priority::Interactive,
+    )
+    .await
+}
+
+pub(crate) async fn load_history_at(
+    client: &crate::Client,
+    route: Browse,
+    cursor: Option<Cursor>,
+    previous: Option<Arc<library::HistoryPage>>,
+    mode: app_core::snapshots::SnapshotLoad,
+    priority: app_core::network::Priority,
+) -> Result<Loaded, RequestError> {
     if let Browse::History(keyword) = route {
         return client
             .write(move |app| {
@@ -456,20 +592,41 @@ pub async fn load_history(
             })
             .await;
     }
+    let route = if matches!(route, Browse::Live(live::Browse::History, _)) {
+        Browse::Library(
+            library::Query::History {
+                merged: false,
+                category: library::HistoryFilter::Live,
+                keyword: String::new(),
+            },
+            String::new(),
+        )
+    } else {
+        route
+    };
     let Browse::Library(query @ library::Query::History { merged, .. }, _) = route else {
         return Err(RequestError::Unavailable("观看历史来源无效。".into()));
     };
     if merged {
         client.write(|_| Ok(())).await?;
     }
+    if cursor.is_none() && previous.is_none() && mode == app_core::snapshots::SnapshotLoad::Open {
+        let first = query.clone();
+        if let Some(loaded) = client
+            .read_local(move |app| library::cached_history(app, &first))
+            .await?
+        {
+            return Ok(loaded);
+        }
+    }
     let priority = if cursor.is_some() {
         app_core::network::Priority::Background
     } else {
-        app_core::network::Priority::Interactive
+        priority
     };
     client
         .read(priority, move |app| {
-            library::history_page(app, &query, cursor.as_ref(), previous)
+            library::history_page_with_mode(app, &query, cursor.as_ref(), previous, mode)
         })
         .await
 }
@@ -480,7 +637,7 @@ pub fn browse_with_feed(
     cursor: Option<&Cursor>,
     prefs: &FeedPrefs,
 ) -> Result<Loaded, RequestError> {
-    browse_content(app, route, cursor, prefs, &Default::default())
+    browse_content(app, route, cursor, prefs, &Default::default(), false)
 }
 
 fn browse_content(
@@ -489,10 +646,11 @@ fn browse_content(
     cursor: Option<&Cursor>,
     prefs: &FeedPrefs,
     filters: &app_core::dynamics::Filters,
+    refresh: bool,
 ) -> Result<Loaded, RequestError> {
     let mut bios = search::Bios::default();
     let mut issue = None;
-    let mut identity = None;
+    let identity = None;
     let mut page = match route {
         Browse::Home(home) => {
             let loaded = home_page(app, *home, cursor, prefs, None)?;
@@ -500,9 +658,11 @@ fn browse_content(
             loaded.page
         }
         Browse::Channel(channel) => {
-            let loaded = channel.page(app, cursor, &prefs.filters)?;
-            identity = loaded.identity;
-            loaded.page
+            let mut loaded = channel.page(app, cursor, &prefs.filters, refresh)?;
+            if route.filters_creators() {
+                loaded.page.hide_blocked(app)?;
+            }
+            return Ok(loaded);
         }
         Browse::Search(query) => {
             search::results_with_bios(app, query, page_number(cursor)?, &mut bios)?
@@ -521,7 +681,12 @@ fn browse_content(
                 None => None,
                 _ => return Err(RequestError::Unavailable("动态分页位置无效。".into())),
             };
-            return social::load(app, query, position, filters);
+            let mode = if refresh {
+                app_core::snapshots::SnapshotLoad::Refresh
+            } else {
+                app_core::snapshots::SnapshotLoad::Open
+            };
+            return social::load_with_mode(app, query, position, filters, mode);
         }
         Browse::Mine => return Err(RequestError::Unavailable("个人页没有视频列表。".into())),
         Browse::Live(section, _) => {
@@ -544,18 +709,8 @@ fn browse_content(
                 Some(Cursor::Library(token)) => Some(token),
                 _ => return Err(RequestError::Unavailable("内容库分页位置无效。".into())),
             };
-            let page = library::page(app, query, cursor)?;
-            return Ok(Loaded {
-                favorite_ids: page.resources,
-                watch_later_aids: page.watch_later_aids,
-                ..Loaded::owned(
-                    Page {
-                        items: page.items,
-                        next: page.next.map(Cursor::Library),
-                    },
-                    Identity::Saved(page.account),
-                )
-            });
+            let page = library::page_with_refresh(app, query, cursor, refresh)?;
+            return Ok(page.into());
         }
     };
     if route.filters_creators() {
@@ -575,6 +730,7 @@ pub fn direct(input: &str) -> Option<VideoLink> {
 
 pub struct Local {
     pub cover: Option<crate::downloads::Poster>,
+    season_kind: Option<SeasonKind>,
     pub key: app_core::offline::Key,
     pub metadata: Arc<app_core::offline::Metadata>,
     pub source: crate::playback::Source,
@@ -673,6 +829,14 @@ impl Detail {
         }
     }
 
+    pub fn season_kind(&self) -> Option<SeasonKind> {
+        match &self.content {
+            Content::Upload => None,
+            Content::Series(series) => Some(series.info.kind),
+            Content::Offline(local) => local.season_kind,
+        }
+    }
+
     pub fn is_anime(&self) -> bool {
         self.series()
             .is_some_and(|series| series.info.kind == app_core::pgc::SeasonKind::Anime)
@@ -741,7 +905,6 @@ impl Detail {
         video: VideoDetail,
         requested: VideoLink,
         remember: bool,
-        sync: bool,
     ) -> Result<Self, RequestError> {
         let (history, resume) = records::prepare(app, &video, remember)?;
         let part_history = history
@@ -757,7 +920,7 @@ impl Detail {
         let collection_history =
             if let (Some(session), Some(collection)) = (history, &video.collection) {
                 let rows = app
-                    .episode_history(&collection.episodes, session.identity, sync)
+                    .episode_history(&collection.episodes, session.identity, false)
                     .unwrap_or_default();
                 session.recording.check()?;
                 rows
@@ -858,7 +1021,7 @@ pub fn detail_with_sync(
             None,
         );
     }
-    Detail::online(app, Content::Upload, video, link, remember, sync)
+    Detail::online(app, Content::Upload, video, link, remember)
 }
 
 pub fn season(
@@ -920,7 +1083,7 @@ fn season_detail(
         selected,
         order,
     }));
-    Detail::online(app, content, video, requested, remember, false)
+    Detail::online(app, content, video, requested, remember)
 }
 
 pub fn online_total(
@@ -938,7 +1101,7 @@ pub fn related(
     video: &VideoDetail,
     filters: &Filters,
 ) -> Result<Page, RequestError> {
-    let local = creator::blocked(app)?;
+    let local = creator::blocked_uids(app)?;
     Ok(Page {
         items: Reader::selected(app, Purpose::Recommendations)?
             .related(app, &video.bvid, filters, &local)?
@@ -1007,13 +1170,26 @@ pub fn thumbnail(url: Option<&str>, width: u16) -> Option<String> {
     cover_url(url, width, false)
 }
 
+fn display_image(mut url: url::Url) -> String {
+    if url.query().is_none()
+        && let Some((path, _)) = url.path().split_once('@')
+        && path
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("gif"))
+    {
+        let path = path.to_owned();
+        url.set_path(&path);
+    }
+    url.into()
+}
+
 pub fn image_source(raw: &str) -> Option<String> {
     if raw.len() > 4096 {
         return None;
     }
     let url = app_core::image_url(raw)?;
     (app_core::bili_image_host(&url) && url.port().is_none() && url.query().is_none())
-        .then(|| url.into())
+        .then(|| display_image(url))
 }
 
 pub fn cover_url(url: Option<&str>, width: u16, portrait: bool) -> Option<String> {
@@ -1029,7 +1205,7 @@ pub fn cover_url(url: Option<&str>, width: u16, portrait: bool) -> Option<String
             height: height.try_into().ok()?,
         },
     )?;
-    app_core::bili_image_host(&url).then(|| url.into())
+    app_core::bili_image_host(&url).then(|| display_image(url))
 }
 
 impl Detail {
@@ -1040,6 +1216,22 @@ impl Detail {
     ) -> Result<Self, RequestError> {
         let recording = records::recording(remember);
         let offline = queue.local(&key, recording.is_some())?;
+        Self::from_offline(key, offline, recording)
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub fn offline_fixture(
+        key: app_core::offline::Key,
+        offline: crate::downloads::OfflinePlayback,
+    ) -> Result<Self, RequestError> {
+        Self::from_offline(key, offline, None)
+    }
+
+    fn from_offline(
+        key: app_core::offline::Key,
+        offline: crate::downloads::OfflinePlayback,
+        recording: Option<records::Recording>,
+    ) -> Result<Self, RequestError> {
         let position = Duration::from_millis(offline.position_ms);
         let source = crate::playback::Source::local(offline.media, position)?;
         let part = offline
@@ -1063,6 +1255,7 @@ impl Detail {
             recording,
             content: Content::Offline(Box::new(Local {
                 cover: offline.cover,
+                season_kind: offline.season_kind,
                 key,
                 metadata: Arc::new(offline.metadata),
                 source,
@@ -1099,7 +1292,10 @@ impl Detail {
             && let Ok(part) = self.video.part(Some(saved.part))
             && part.cid == saved.cid
         {
-            return Ok((part.number, saved.position));
+            return Ok((
+                part.number,
+                app_core::history::resumable_position(saved.position).unwrap_or_default(),
+            ));
         }
         let part = self
             .video
@@ -1112,6 +1308,26 @@ impl Detail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gif_previews_and_gallery_keep_the_animation_without_rewriting_other_images() {
+        let source = "https://i0.hdslb.com/bfs/new_dyn/example.GIF@320w_320h_1c.webp";
+        let original = "https://i0.hdslb.com/bfs/new_dyn/example.GIF";
+        assert_eq!(image_source(source).as_deref(), Some(original));
+        assert_eq!(
+            crate::rich::thumbnail(source, 160).as_deref(),
+            Some(original)
+        );
+        assert_eq!(
+            cover_url(Some(source), 160, false).as_deref(),
+            Some(original)
+        );
+        let still = "https://i0.hdslb.com/example.jpg@320w.webp";
+        assert_eq!(image_source(still).as_deref(), Some(still));
+        assert!(image_source("https://example.com/file.gif@320w.webp").is_none());
+        let signed = "https://i0.hdslb.com/example.gif@320w.webp?token=fixture";
+        assert_eq!(cover_url(Some(signed), 160, false).as_deref(), Some(signed));
+    }
 
     #[test]
     fn direct_links_keep_requested_part_and_start() {
@@ -1213,7 +1429,8 @@ mod tests {
         };
         let mut trail = Trail::default();
         let mut queue = Queue::collection(&collection, Continuation::First).unwrap();
-        let mut finish = |mode, part| trail.finish(mode, &detail, part, Some(&mut queue), &[]);
+        let mut finish =
+            |mode, part| trail.finish(mode, &detail, part, Some(&mut queue), &[], Order::Forward);
         assert!(matches!(
             finish(Some(EndBehavior::Stop), first),
             Finish::Stop
@@ -1234,11 +1451,11 @@ mod tests {
             let mut queue = Queue::collection(&collection, Continuation::First).unwrap();
             queue.set_order(order);
             assert!(matches!(
-                trail.finish(None, &detail, first, Some(&mut queue), &[]),
+                trail.finish(None, &detail, first, Some(&mut queue), &[], Order::Forward),
                 Finish::Local(Destination::Part(n)) if n == second
             ));
             assert_eq!(queue.list().current_index(), 0);
-            let next = trail.finish(None, &detail, second, Some(&mut queue), &[]);
+            let next = trail.finish(None, &detail, second, Some(&mut queue), &[], Order::Forward);
             if order == Order::Reverse {
                 assert!(matches!(next, Finish::Stop));
             } else {
@@ -1250,7 +1467,7 @@ mod tests {
         collection.episodes[0].link.part = Some(first);
         let mut queue = Queue::collection(&collection, Continuation::First).unwrap();
         assert!(matches!(
-            trail.finish(None, &detail, first, Some(&mut queue), &[]),
+            trail.finish(None, &detail, first, Some(&mut queue), &[], Order::Forward),
             Finish::Queue(Target::Online(link)) if link == entry.playback_link(true)
         ));
     }
@@ -1258,7 +1475,7 @@ mod tests {
     #[test]
     fn collection_navigation_advances_and_wraps_only_when_requested() {
         use crate::playlist::{Finish, Trail};
-        use media_core::playlist::EndBehavior;
+        use media_core::playlist::{EndBehavior, Order};
         let mut detail = fixture_detail();
         let part = NonZeroU32::MIN;
         let current = app_core::Episode {
@@ -1281,25 +1498,85 @@ mod tests {
             title: "Group".into(),
             episodes: vec![current, second.clone()],
         });
-        assert!(detail.collection_neighbor(part, true, false).is_none());
+        assert!(
+            detail
+                .collection_neighbor(part, true, false, Order::Forward)
+                .is_none()
+        );
         detail.video.parts.truncate(1);
         let mut trail = Trail::default();
         assert!(matches!(
-            trail.finish(None, &detail, part, None, &[]),
+            trail.finish(None, &detail, part, None, &[], Order::Forward),
             Finish::Stop
         ));
+        assert!(matches!(
+            trail.finish(Some(EndBehavior::Advance), &detail, part, None, &[], Order::Forward),
+            Finish::Queue(Target::Online(link)) if link == second.playback_link(true)
+        ));
         assert!(
-            matches!(trail.finish(Some(EndBehavior::Advance),&detail,part,None,&[]),Finish::Queue(Target::Online(link)) if link==second.playback_link(true))
+            detail
+                .collection_neighbor(part, true, false, Order::Reverse)
+                .is_none()
         );
+        assert!(matches!(
+            trail.finish(Some(EndBehavior::RepeatList), &detail, part, None, &[], Order::Reverse),
+            Finish::Queue(Target::Online(link)) if link == second.playback_link(true)
+        ));
         detail.video.collection.as_mut().unwrap().episodes.reverse();
-        assert!(detail.collection_neighbor(part, true, false).is_none());
+        assert!(matches!(
+            trail.finish(Some(EndBehavior::Advance), &detail, part, None, &[], Order::Reverse),
+            Finish::Queue(Target::Online(link)) if link == second.playback_link(true)
+        ));
+        assert!(
+            detail
+                .collection_neighbor(part, true, false, Order::Forward)
+                .is_none()
+        );
         assert_eq!(
-            detail.collection_neighbor(part, false, false).unwrap().cid,
+            detail
+                .collection_neighbor(part, false, false, Order::Forward)
+                .unwrap()
+                .cid,
             second.cid
         );
-        assert!(
-            matches!(trail.finish(Some(EndBehavior::RepeatList),&detail,part,None,&[]),Finish::Queue(Target::Online(link)) if link==second.playback_link(true))
-        );
+        assert!(matches!(
+            trail.finish(Some(EndBehavior::RepeatList), &detail, part, None, &[], Order::Forward),
+            Finish::Queue(Target::Online(link)) if link == second.playback_link(true)
+        ));
+    }
+
+    #[test]
+    fn reverse_collection_keeps_episode_numbers_and_starts_at_the_last_upload() {
+        use crate::playlist::{Queue, lookup::Index};
+        use media_core::playlist::Order;
+
+        let mut detail = fixture_detail();
+        let collection = app_core::Collection {
+            id: None,
+            owner: None,
+            title: "Group".into(),
+            episodes: ["One", "Two", "Three"]
+                .map(|title| app_core::Episode {
+                    link: detail.requested.clone(),
+                    cid: None,
+                    title: title.into(),
+                    cover: None,
+                    duration: None,
+                })
+                .to_vec(),
+        };
+        let start =
+            Queue::collection_start(&collection, &detail.collection_history, Order::Reverse);
+        let mut queue = Queue::collection(&collection, start).unwrap();
+        queue.set_order(Order::Reverse);
+        assert_eq!(queue.list().current().title(), "Three");
+        assert_eq!(queue.list().next_index(), Some(1));
+
+        detail.video.collection = Some(collection);
+        let directory = Index::Collection(Arc::new(detail), Order::Reverse);
+        assert_eq!(directory.search("#3"), [0]);
+        assert_eq!(directory.search("1"), [2]);
+        assert_eq!(directory.search("One"), [2]);
     }
 
     #[test]
@@ -1319,11 +1596,17 @@ mod tests {
         );
         detail.requested.part = NonZeroU32::new(u32::MAX);
         assert!(detail.start().is_err());
-    }
 
-    #[test]
-    fn explicit_time_and_interactive_videos_do_not_select_a_saved_different_part() {
         let mut detail = fixture_detail();
+        detail.resume = Some(ResumePoint {
+            part: NonZeroU32::new(2).unwrap(),
+            cid: NonZeroU64::new(2).unwrap(),
+            position: Duration::from_millis(800),
+        });
+        assert_eq!(
+            detail.start().unwrap(),
+            (NonZeroU32::new(2).unwrap(), Duration::ZERO)
+        );
         detail.resume = Some(ResumePoint {
             part: NonZeroU32::new(2).unwrap(),
             cid: NonZeroU64::new(2).unwrap(),
@@ -1464,6 +1747,69 @@ mod tests {
                 .share_address(NonZeroU32::MIN, Some(Duration::from_secs(10)))
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn only_live_history_entries_can_open_an_active_room() {
+        let room = NonZeroU64::new(42).unwrap();
+        let uid = NonZeroU64::new(77).unwrap();
+        for (is_live, badge, active) in [
+            (Some(true), Some(Card::LIVE_BADGE), Some(room)),
+            (Some(false), Some("已下播"), None),
+            (None, None, None),
+        ] {
+            let card = Card::from_list_item(app_core::list::ListItem {
+                key: None,
+                title: "直播回访".into(),
+                subtitle: "主播".into(),
+                owner_id: Some(uid),
+                cover: None,
+                target: LinkTarget::parse("https://live.bilibili.com/42"),
+                progress: None,
+                duration: None,
+                viewed_at: None,
+                is_live,
+                queueable: false,
+            })
+            .unwrap();
+            assert_eq!(card.owner_id, Some(uid));
+            assert_eq!(card.badge.as_deref(), badge);
+            assert_eq!(card.active_live_room(), active);
+        }
+    }
+
+    #[test]
+    fn live_grid_card_omits_area_from_owner() -> Result<(), &'static str> {
+        let room = NonZeroU64::new(42).ok_or("room")?;
+        let uid = NonZeroU64::new(77).ok_or("uid")?;
+        let card = Card::live(live::LiveRoomCard {
+            room,
+            title: "搞机聊天".into(),
+            streamer_id: Some(uid),
+            streamer: Some("林长枫".into()),
+            area: Some("AI应用".into()),
+            cover: None,
+            first_frame: None,
+            live: true,
+            online: Some(619),
+        });
+        assert_eq!(card.owner, "林长枫");
+        assert_eq!(card.owner_id, Some(uid));
+
+        let nameless = Card::live(live::LiveRoomCard {
+            room,
+            title: "搞机聊天".into(),
+            streamer_id: None,
+            streamer: None,
+            area: Some("AI应用".into()),
+            cover: None,
+            first_frame: None,
+            live: true,
+            online: None,
+        });
+        assert_eq!(nameless.owner, "");
+        assert_eq!(nameless.owner_id, None);
         Ok(())
     }
 }

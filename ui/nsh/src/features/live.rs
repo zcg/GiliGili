@@ -10,16 +10,21 @@ use std::{
     time::{Duration, Instant},
 };
 
+use media_core::playback::PictureFit;
 use mobile_client::live::{self, Playback, Transport};
+use nsh_core::{TouchEvent, TouchPhase};
 use serde_json::json;
 
 use super::*;
-use crate::features::output::{self, Levels};
+use crate::features::output::{
+    self, Channel, LevelDrag, Levels, PinchAction, PinchGesture, fit_index, in_edge_guard,
+    level_zone,
+};
 use crate::kit::{
     player_chrome::{
-        HudAction, ToolEntry, bottom_scrim, floating_pill_button, hud_action, hud_bar_container,
-        hud_chip, hud_icon_button, hud_switch, more_tools_key, status_overlay, tools_menu,
-        top_scrim,
+        AUTO_HIDE_DELAY, HudAction, ToolEntry, bottom_scrim, floating_pill_button, hud_action,
+        hud_bar_container, hud_chip, hud_icon_button, hud_switch, more_tools_key, status_overlay,
+        tools_menu, top_scrim,
     },
     sheet::{SheetConfig, adaptive_sheet, sheet_key, sheet_row},
 };
@@ -40,6 +45,7 @@ struct RawStatus {
     retries: u32,
     width: u32,
     height: u32,
+    system_light: Option<u8>,
     background_audio: bool,
     error_category: String,
     error: Option<String>,
@@ -77,6 +83,7 @@ struct LiveStatus {
     retries: u32,
     width: u32,
     height: u32,
+    system_light: Option<u8>,
     background_audio: bool,
 }
 
@@ -108,6 +115,7 @@ impl From<RawStatus> for LiveStatus {
             retries: raw.retries,
             width: raw.width,
             height: raw.height,
+            system_light: raw.system_light,
             background_audio: raw.background_audio,
         }
     }
@@ -130,6 +138,7 @@ impl LiveStatus {
             retries: 0,
             width: 0,
             height: 0,
+            system_light: None,
             background_audio: false,
         }
     }
@@ -164,7 +173,7 @@ impl LiveStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RouteOrigin {
     Automatic,
-    AutoFlvFallback,
+    AutoFallback,
     Manual,
 }
 
@@ -335,15 +344,25 @@ impl LiveStreamState {
         }
     }
 
-    fn can_auto_fallback_flv(&self, flv_supported: bool) -> bool {
+    fn auto_fallback_transport(&self, flv_supported: bool) -> Option<Transport> {
         match self {
+            Self::Active {
+                playback,
+                transport: Transport::Flv,
+                origin: RouteOrigin::Automatic,
+                ..
+            } => playback
+                .transports()
+                .contains(&Transport::Hls)
+                .then_some(Transport::Hls),
             Self::Active {
                 playback,
                 transport: Transport::Hls,
                 origin: RouteOrigin::Automatic,
                 ..
-            } => flv_supported && playback.transports().contains(&Transport::Flv),
-            Self::Active { .. } | Self::Loading { .. } | Self::Failed { .. } => false,
+            } => (flv_supported && playback.transports().contains(&Transport::Flv))
+                .then_some(Transport::Flv),
+            Self::Active { .. } | Self::Loading { .. } | Self::Failed { .. } => None,
         }
     }
 }
@@ -366,6 +385,7 @@ pub(super) enum LiveOverlay {
     Medals,
     MessageActions,
     ReportDanmaku,
+    Share,
     ShareDm,
     MoreTools,
     Menu {
@@ -384,6 +404,7 @@ impl LiveOverlay {
             | Self::Medals
             | Self::MessageActions
             | Self::ReportDanmaku
+            | Self::Share
             | Self::ShareDm
             | Self::MoreTools
             | Self::Menu { .. } => true,
@@ -401,6 +422,7 @@ impl LiveOverlay {
             | Self::Medals
             | Self::MessageActions
             | Self::ReportDanmaku
+            | Self::Share
             | Self::ShareDm
             | Self::MoreTools
             | Self::Menu { .. } => true,
@@ -418,6 +440,7 @@ impl LiveOverlay {
             | Self::Medals
             | Self::MessageActions
             | Self::ReportDanmaku
+            | Self::Share
             | Self::ShareDm
             | Self::MoreTools
             | Self::Menu { .. } => true,
@@ -436,6 +459,7 @@ impl LiveOverlay {
             | Self::Medals
             | Self::MessageActions
             | Self::ReportDanmaku
+            | Self::Share
             | Self::ShareDm => false,
         }
     }
@@ -452,6 +476,7 @@ impl LiveOverlay {
             | Self::Medals
             | Self::MessageActions
             | Self::ReportDanmaku
+            | Self::Share
             | Self::ShareDm => false,
         }
     }
@@ -467,6 +492,7 @@ impl LiveOverlay {
             | Self::Medals
             | Self::MessageActions
             | Self::ReportDanmaku
+            | Self::Share
             | Self::ShareDm
             | Self::MoreTools
             | Self::Menu { .. } => false,
@@ -483,6 +509,7 @@ impl LiveOverlay {
             | Self::Medals
             | Self::MessageActions
             | Self::ReportDanmaku
+            | Self::Share
             | Self::ShareDm
             | Self::MoreTools
             | Self::Menu { .. } => false,
@@ -500,6 +527,7 @@ impl LiveOverlay {
             | Self::Medals
             | Self::MessageActions
             | Self::ReportDanmaku
+            | Self::Share
             | Self::ShareDm
             | Self::Menu { .. } => false,
         }
@@ -510,6 +538,7 @@ impl LiveOverlay {
 enum Setting {
     AudioOnly(bool),
     Automatic,
+    ResetBrightness,
     Volume(u16),
     Quality(u32),
     Format(Transport, usize),
@@ -519,19 +548,12 @@ enum Setting {
 pub(super) enum MoreAction {
     Navigate(Tool),
     AudioOnly,
-    Like,
     Medals,
     Shields,
-    Quality,
-    Sound,
     AudioDelay,
-    ChatToggle,
     ChatTranscript,
-    Refresh,
     Statistics,
     Timer,
-    Picture,
-    Lock,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -658,6 +680,63 @@ impl QualityState {
 }
 
 #[derive(Clone, Copy)]
+enum LiveTouchGesture {
+    Idle {
+        suppress_click: bool,
+    },
+    Pending {
+        id: u32,
+        x: f32,
+        y: f32,
+        vertical: Option<LevelDrag>,
+    },
+    Vertical {
+        id: u32,
+        y: f32,
+        vertical: Option<LevelDrag>,
+    },
+    Pinch(PinchGesture),
+    PinchCooldown,
+}
+
+impl LiveTouchGesture {
+    fn pointer_id(self) -> Option<u32> {
+        match self {
+            Self::Idle { .. } | Self::Pinch(_) | Self::PinchCooldown => None,
+            Self::Pending { id, .. } | Self::Vertical { id, .. } => Some(id),
+        }
+    }
+
+    fn update(&mut self, x: f32, y: f32) {
+        if let Self::Pending {
+            id,
+            x: ox,
+            y: oy,
+            vertical,
+        } = *self
+        {
+            let dx = x - ox;
+            let dy = y - oy;
+            if dx.abs().max(dy.abs()) >= 14. {
+                *self = if dx.abs() > dy.abs() * 1.2 {
+                    Self::Vertical {
+                        id,
+                        y: oy,
+                        vertical: None,
+                    }
+                } else {
+                    Self::Vertical {
+                        id,
+                        y: oy,
+                        vertical,
+                    }
+                };
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Room {
     shell: Shell,
     on_back: Stored<Rc<dyn Fn()>>,
@@ -665,6 +744,7 @@ struct Room {
     room: Signal<NonZeroU64>,
     original: NonZeroU64,
     request: Task,
+    info_request: Task,
     stall: Task,
     policy: Stored<QualityState>,
     stream: Signal<LiveStreamState>,
@@ -677,7 +757,15 @@ struct Room {
     trace_target: Signal<Option<live::TraceTarget>>,
     trace_task: Task,
     full: Signal<bool>,
+    picture_fit: Signal<PictureFit>,
+    stage_size: Signal<[f32; 2]>,
+    gesture: Stored<LiveTouchGesture>,
+    pinch_by_touch: Stored<bool>,
     chat: chat::Chat,
+    danmaku_overlay: Signal<Value>,
+    danmaku_floor: Stored<u64>,
+    danmaku_session: Stored<Option<i64>>,
+    danmaku_was_active: Stored<bool>,
     hint: Signal<String>,
     clear_hint: Task,
     levels: Levels,
@@ -724,6 +812,7 @@ pub(super) fn page(
         room: signal(room),
         original: room,
         request: Task::new(),
+        info_request: Task::new(),
         stall: Task::new(),
         policy: stored(QualityState::new(
             saved
@@ -742,10 +831,20 @@ pub(super) fn page(
         trace_target: signal(None),
         trace_task: Task::new(),
         full: signal(false),
+        picture_fit: signal(PictureFit::Auto),
+        stage_size: signal([0., 0.]),
+        gesture: stored(LiveTouchGesture::Idle {
+            suppress_click: false,
+        }),
+        pinch_by_touch: stored(false),
         chat: chat::Chat::new(shell, overlay),
+        danmaku_overlay: signal(Value::Null),
+        danmaku_floor: stored(0),
+        danmaku_session: stored(None),
+        danmaku_was_active: stored(false),
         hint: signal(String::new()),
         clear_hint: Task::new(),
-        levels: Levels::new(saved.muted, None, None),
+        levels: Levels::new(shell, saved.muted, None),
         statistics: statistics::Statistics::new(shell),
         sleep_menu: sleep_timer::Menu::new(shell, false),
         video: element_ref(),
@@ -760,18 +859,10 @@ pub(super) fn page(
             if has_next {
                 list.push(Tool::Next);
             }
-            match shell.family {
-                UiFamily::LargeScreen => list.extend([
-                    Tool::Refresh,
-                    Tool::Chat,
-                    Tool::Quality,
-                    Tool::Sound,
-                    Tool::More,
-                ]),
-                UiFamily::Phone => {
-                    list.extend([Tool::Sound, Tool::Quality, Tool::Chat, Tool::More])
-                }
+            if shell.family != UiFamily::Phone || phone::inline_refresh(policy) {
+                list.push(Tool::Refresh);
             }
+            list.extend([Tool::Chat, Tool::Quality, Tool::Sound, Tool::More]);
             if !policy.is_tv() {
                 if shell.pip {
                     list.push(Tool::Picture);
@@ -821,10 +912,14 @@ pub(super) fn page(
         }
     });
     effect(move || {
-        if (lifecycle() == Lifecycle::Background || shell.in_pip.get())
-            && r.overlay.get().dismisses_on_background_or_pip()
-        {
-            untracked(|| r.set_overlay(LiveOverlay::None));
+        if lifecycle() == Lifecycle::Background || shell.in_pip.get() {
+            untracked(|| {
+                r.cancel_touch_gesture();
+                r.levels.flush_volume();
+            });
+            if r.overlay.get().dismisses_on_background_or_pip() {
+                untracked(|| r.set_overlay(LiveOverlay::None));
+            }
         }
     });
     let trace_key = computed(move || {
@@ -849,11 +944,15 @@ pub(super) fn page(
         let key = trace_key.get();
         untracked(|| r.sync_trace(key));
     });
+    effect(move || {
+        r.sync_live_danmaku();
+    });
     spawn(async move {
         host_post("giligili.fullscreen", Value::Bool(true));
         r.load(saved.autoplay);
     });
     on_leave(Rc::new(move || r.leave()));
+    kit::back::stationary(|| true);
     on_back_press(move || {
         r.back();
         true
@@ -881,7 +980,7 @@ pub(super) fn page(
                 r.set_audio_only(!r.audio_only.get_untracked())
             }
             Some(Shortcut::Fullscreen) if !shell.tv && !r.audio_only.get_untracked() => {
-                r.full.update(|v| *v = !*v)
+                r.set_full(!r.full.get_untracked())
             }
             Some(Shortcut::Lock) => r.activate(Tool::Lock),
             Some(Shortcut::Stats) => r.activate(Tool::Statistics),
@@ -899,6 +998,16 @@ pub(super) fn page(
         r.key(step_key(key, r.overlay.get_untracked().repeat_step_keys()));
     });
     r.render()
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum StageOverlay {
+    None,
+    Loading,
+    Buffering,
+    Paused,
+    Retry(String),
+    Notice(String),
 }
 
 fn format_label(transport: Transport) -> &'static str {
@@ -926,12 +1035,26 @@ impl Room {
             LiveOverlay::Locked => self.lock.set(false),
             LiveOverlay::SleepTimer => self.sleep_menu.dismiss(),
             LiveOverlay::Statistics => self.statistics.close(),
+            LiveOverlay::Menu {
+                kind: LiveMenuKind::Volume,
+                ..
+            } if !matches!(
+                next,
+                LiveOverlay::Menu {
+                    kind: LiveMenuKind::Volume,
+                    ..
+                }
+            ) =>
+            {
+                self.levels.flush_volume();
+            }
             LiveOverlay::None
             | LiveOverlay::ChatTranscript
             | LiveOverlay::Shields
             | LiveOverlay::Medals
             | LiveOverlay::MessageActions
             | LiveOverlay::ReportDanmaku
+            | LiveOverlay::Share
             | LiveOverlay::ShareDm
             | LiveOverlay::MoreTools
             | LiveOverlay::Menu { .. } => {}
@@ -965,6 +1088,7 @@ impl Room {
             | LiveOverlay::Medals
             | LiveOverlay::MessageActions
             | LiveOverlay::ReportDanmaku
+            | LiveOverlay::Share
             | LiveOverlay::ShareDm => {
                 self.hide.cancel();
                 self.levels.clear();
@@ -1023,8 +1147,10 @@ impl Room {
             return;
         }
         if enabled {
-            self.full.set(false);
+            self.set_full(false);
             self.set_locked(false);
+            self.levels.light.set(None);
+            self.cancel_touch_gesture();
             self.stall.cancel();
             self.policy.with(QualityState::cancel_downgrade);
         }
@@ -1128,13 +1254,31 @@ impl Room {
     fn notify(self, message: String) {
         self.hint.set(message);
         self.clear_hint.start(async move {
-            timer(Duration::from_secs(4)).await;
+            timer(Duration::from_millis(1500)).await;
             self.hint.set(String::new());
         });
     }
 
     fn load(self, play: bool) {
         self.load_with_transport(play, self.stream.with_untracked(LiveStreamState::transport));
+    }
+
+    fn apply_room_metadata(self, info: &app_core::streams::LiveRoomInfo) {
+        if !info.title.is_empty() {
+            self.title.set(info.title.clone());
+        }
+        let summary = [
+            info.area_name.clone(),
+            info.popularity.map(|v| format!("{} 人气", number(v))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("   ·   ");
+        if !summary.is_empty() {
+            self.info.set(summary);
+        }
+        self.chat.apply_room_info(info);
     }
 
     fn load_with_transport(self, play: bool, preferred_transport: Option<Transport>) {
@@ -1150,6 +1294,7 @@ impl Room {
             | LiveOverlay::Medals
             | LiveOverlay::MessageActions
             | LiveOverlay::ReportDanmaku
+            | LiveOverlay::Share
             | LiveOverlay::ShareDm
             | LiveOverlay::Menu { .. } => {}
         }
@@ -1167,10 +1312,27 @@ impl Room {
         self.source.set(Value::Null);
         let room = self.room.get_untracked();
         let shell = self.shell;
+        self.chat.prefetch_account(self);
+        if room.get() >= 100_000 && self.chat.room.get_untracked() != Some(room) {
+            self.chat.room.set(Some(room));
+        }
         let codecs = shell
             .preferences
             .with_untracked(|p| p.codecs(&shell.codecs.get()));
         let flv = shell.flv;
+        shell.load(
+            self.info_request,
+            Priority::Interactive,
+            move |app| live::room_info(app, room),
+            move |result| {
+                if let Ok(info) = result {
+                    self.apply_room_metadata(&info);
+                    if info.anchor.is_some() {
+                        self.chat.anchor(self, &info);
+                    }
+                }
+            },
+        );
         shell.load(
             self.request,
             Priority::Playback,
@@ -1185,21 +1347,7 @@ impl Room {
                     let info = data.info;
                     let trace_target = live::TraceTarget::from_info(&info);
                     self.chat.anchor(self, &info);
-                    self.title.set(if info.title.is_empty() {
-                        "直播间".into()
-                    } else {
-                        info.title
-                    });
-                    self.info.set(
-                        [
-                            info.area_name,
-                            info.popularity.map(|v| format!("{} 人气", number(v))),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .collect::<Vec<_>>()
-                        .join("   ·   "),
-                    );
+                    self.apply_room_metadata(&info);
                     let Some(catalog) = data.playback else {
                         self.chat.room.set(None);
                         self.trace_target.set(None);
@@ -1384,6 +1532,10 @@ impl Room {
     }
 
     fn event(self, event: &NativeEvent) {
+        if event.name.as_ref() == "systemBrightness" {
+            self.levels.follow_system_light();
+            return;
+        }
         if event.name.as_ref() == "backgroundUnavailable" {
             self.background_audio.set(false);
             self.notify("当前无法开启后台仅听".into());
@@ -1479,15 +1631,15 @@ impl Room {
                 LiveErrorKind::Other => {}
             }
             if !self.shell.in_pip.get_untracked()
-                && self
+                && let Some(fallback) = self
                     .stream
-                    .with_untracked(|state| state.can_auto_fallback_flv(self.shell.flv))
+                    .with_untracked(|state| state.auto_fallback_transport(self.shell.flv))
             {
                 self.start(
                     playback,
-                    Transport::Flv,
+                    fallback,
                     0,
-                    RouteOrigin::AutoFlvFallback,
+                    RouteOrigin::AutoFallback,
                     old.requested,
                 );
                 return;
@@ -1553,7 +1705,7 @@ impl Room {
             output::wheel_action(event, [size.width.0, size.height.0])
         {
             self.shell.note_touch_input();
-            self.levels.adjust(delta);
+            self.levels.adjust(delta, self.video);
         }
     }
 
@@ -1601,9 +1753,9 @@ impl Room {
         });
     }
 
-    fn step_audio_delay(self, delta: i32) {
-        let current = self.shell.preferences.with_untracked(|p| p.audio_delay_ms);
-        self.set_audio_delay(current.saturating_add(delta));
+    fn reset_audio_delay(self) {
+        self.set_audio_delay(0);
+        self.notify("音画同步已重置".into());
     }
 
     fn flush_audio_delay(self) {
@@ -1618,20 +1770,30 @@ impl Room {
         }
     }
 
-    fn show_sound(self, parent: Option<MoreAction>) {
+    fn show_sound(self) {
         let current = self.levels.volume.get_untracked().level;
         let steps = self.levels.choices();
-        let rows = steps
-            .iter()
-            .map(|&v| (Levels::label(v), String::new(), v == current))
-            .collect();
-        let settings = steps.into_iter().map(Setting::Volume).collect();
-        let title = if self.levels.muted.get_untracked() {
+        let reset_light = self.levels.light.get_untracked().is_some()
+            && !self.audio_only.get_untracked()
+            && !self.shell.tv;
+        let mut rows = Vec::with_capacity(steps.len() + usize::from(reset_light));
+        let mut settings = Vec::with_capacity(steps.len() + usize::from(reset_light));
+        if reset_light {
+            rows.push(("亮度恢复跟随系统".into(), String::new(), false));
+            settings.push(Setting::ResetBrightness);
+        }
+        rows.extend(
+            steps
+                .iter()
+                .map(|&v| (Levels::label(v), String::new(), v == current)),
+        );
+        settings.extend(steps.into_iter().map(Setting::Volume));
+        let title = if self.shell.tv && self.levels.muted.get_untracked() {
             "播放器音量 · 已静音"
         } else {
             "播放器音量"
         };
-        self.open_menu(LiveMenuKind::Volume, parent, title, rows, settings);
+        self.open_menu(LiveMenuKind::Volume, None, title, rows, settings);
     }
 
     fn show_picker(self, parent: Option<MoreAction>) {
@@ -1664,17 +1826,23 @@ impl Room {
                     settings.push(Setting::Automatic);
                     rows.push(("自动".into(), "画质与兼容性".into(), committed.automatic()));
                 }
-                for format in catalog.transports() {
+                let mut transports = catalog.transports();
+                if self.shell.flv {
+                    transports.sort_by_key(|format| *format != Transport::Flv);
+                }
+                let mut line_number = 0usize;
+                for format in transports {
                     if format == Transport::Flv && !self.shell.flv {
                         continue;
                     }
                     let Ok(source) = catalog.source(format) else {
                         continue;
                     };
-                    for (order, line) in source.lines().into_iter().enumerate() {
+                    for line in source.lines() {
+                        line_number += 1;
                         settings.push(Setting::Format(format, line));
                         rows.push((
-                            format!("{}   CDN {}", format_label(format), order + 1),
+                            format!("线路 {line_number}"),
                             "线路".into(),
                             active_transport == Some(format) && active_line == line,
                         ));
@@ -1699,47 +1867,22 @@ impl Room {
             actions.push(act);
         };
 
-        push(
-            ToolEntry::submenu(
-                "live-more-quality",
-                SETTINGS,
-                "画质与线路",
-                Some(if self.audio_only.get_untracked() {
-                    "仅听".into()
-                } else {
-                    self.quality.get_untracked()
-                }),
-            ),
-            Some(MoreAction::Quality),
-        );
         if !shell.tv {
             push(
                 ToolEntry::toggle(
                     "live-more-audio-only",
-                    BROADCAST,
+                    HEADSET,
                     "仅听直播",
                     self.audio_only.get_untracked(),
                 ),
                 Some(MoreAction::AudioOnly),
-            );
-            let like_title = {
-                let total = self.chat.interactions.like_total.get_untracked();
-                if total > 0 {
-                    format!("点赞直播间 ({total})")
-                } else {
-                    "点赞直播间".to_owned()
-                }
-            };
-            push(
-                ToolEntry::action("live-more-like", THUMB, like_title),
-                Some(MoreAction::Like),
             );
             let medal_summary = self.chat.interactions.medals.with_untracked(|m| {
                 m.wearing()
                     .map(|item| format!("{} Lv.{}", item.name, item.level))
             });
             push(
-                ToolEntry::submenu("live-more-medals", STAR, "粉丝勋章", medal_summary),
+                ToolEntry::submenu("live-more-medals", MEDAL, "粉丝勋章", medal_summary),
                 Some(MoreAction::Medals),
             );
         }
@@ -1751,69 +1894,38 @@ impl Room {
             ToolEntry::submenu("live-more-shields", SHIELD, "屏蔽直播消息", shield_summary),
             Some(MoreAction::Shields),
         );
-        let vol = if self.levels.silent() {
-            "静音".into()
-        } else {
-            format!("{}%", self.levels.volume.get_untracked().level)
-        };
-        push(
-            ToolEntry::submenu(
-                "live-more-sound",
-                if self.levels.silent() { MUTE } else { SOUND },
-                "播放器音量",
-                Some(vol),
-            ),
-            Some(MoreAction::Sound),
-        );
-        if !self.audio_only.get_untracked() {
-            let delay = shell
-                .preferences
-                .with_untracked(|p| media_core::playback::format_audio_delay_ms(p.audio_delay_ms));
-            push(
-                ToolEntry::submenu("live-more-audio-delay", ACTIVITY, "音画同步", Some(delay)),
-                Some(MoreAction::AudioDelay),
-            );
-        }
-        push(
-            ToolEntry::toggle(
-                "live-more-chat",
-                CHAT,
-                "直播消息",
-                self.chat.enabled.get_untracked(),
-            ),
-            Some(MoreAction::ChatToggle),
-        );
-        if self.chat.enabled.get_untracked() && self.expanded() {
+        if shell.tv && self.chat.enabled.get_untracked() && self.expanded() {
             push(
                 ToolEntry::action("live-more-transcript", LIST, "最近消息"),
                 Some(MoreAction::ChatTranscript),
             );
         }
         push(ToolEntry::divider(), None);
-        push(
-            ToolEntry::action("live-more-refresh", REFRESH, "重新连接直播"),
-            Some(MoreAction::Refresh),
-        );
-        if shell.pip {
+        if !self.audio_only.get_untracked() {
+            let delay = shell
+                .preferences
+                .with_untracked(|p| media_core::playback::format_audio_delay_ms(p.audio_delay_ms));
             push(
-                ToolEntry::action("live-more-pip", PICTURE, "画中画"),
-                Some(MoreAction::Picture),
+                ToolEntry::submenu("live-more-audio-delay", SOUND, "音画同步", Some(delay)),
+                Some(MoreAction::AudioDelay),
             );
         }
         push(
-            ToolEntry::submenu("live-more-timer", CLOCK, "定时暂停", shell.sleep.summary()),
+            ToolEntry::submenu("live-more-timer", TIMER, "定时暂停", shell.sleep.summary()),
             Some(MoreAction::Timer),
         );
         push(
             ToolEntry::action("live-more-stats", STATS, "播放统计"),
             Some(MoreAction::Statistics),
         );
-        push(
-            ToolEntry::action("live-more-lock", tokens::icons::LOCK, "锁定控件"),
-            Some(MoreAction::Lock),
-        );
 
         if shell.family == UiFamily::Phone {
+            if !phone::inline_refresh(shell.policy_untracked()) {
+                push(
+                    ToolEntry::action("live-more-refresh", REFRESH, "重新连接"),
+                    Some(MoreAction::Navigate(Tool::Refresh)),
+                );
+            }
             for (tool, id, icon, name) in [
                 (Tool::Previous, "live-more-prev", PREV, "上一个直播间"),
                 (Tool::Next, "live-more-next", NEXT, "下一个直播间"),
@@ -1825,26 +1937,6 @@ impl Room {
                     )
                 }
             }
-        }
-        if !shell.tv && shell.can_rotate.get_untracked() {
-            let locked = shell.orientation_locked_untracked();
-            push(
-                ToolEntry::action("live-more-rotate", ROTATE, "切换横竖屏"),
-                Some(MoreAction::Navigate(Tool::Rotate)),
-            );
-            push(
-                ToolEntry::toggle(
-                    "live-more-orientation-lock",
-                    if locked {
-                        tokens::icons::LOCK
-                    } else {
-                        tokens::icons::UNLOCK
-                    },
-                    "锁定屏幕方向",
-                    locked,
-                ),
-                Some(MoreAction::Navigate(Tool::OrientationLock)),
-            );
         }
         let first = focus_action
             .and_then(|parent| actions.iter().position(|action| *action == Some(parent)))
@@ -1869,22 +1961,15 @@ impl Room {
         match action {
             MoreAction::Navigate(t) => self.activate(t),
             MoreAction::AudioOnly => self.set_audio_only(!self.audio_only.get_untracked()),
-            MoreAction::Like => self.chat.interactions.tap_like(self),
             MoreAction::Medals => self.chat.interactions.open_medals(self),
             MoreAction::Shields => {
                 self.chat.interactions.shield_focus.set(0);
                 self.set_overlay(LiveOverlay::Shields);
             }
-            MoreAction::Quality => self.show_picker(parent),
-            MoreAction::Sound => self.show_sound(parent),
             MoreAction::AudioDelay => self.show_audio_delay(parent),
-            MoreAction::ChatToggle => self.activate(Tool::Chat),
             MoreAction::ChatTranscript => self.set_overlay(LiveOverlay::ChatTranscript),
-            MoreAction::Refresh => self.activate(Tool::Refresh),
             MoreAction::Statistics => self.activate(Tool::Statistics),
             MoreAction::Timer => self.activate(Tool::Timer),
-            MoreAction::Picture => self.activate(Tool::Picture),
-            MoreAction::Lock => self.activate(Tool::Lock),
         }
     }
 
@@ -1898,8 +1983,14 @@ impl Room {
             .with_untracked(LiveStreamState::should_play_on_switch);
         match setting {
             Setting::AudioOnly(enabled) => self.set_audio_only(enabled),
+            Setting::ResetBrightness => {
+                self.levels.light.set(None);
+                self.notify("亮度已恢复跟随系统".into());
+                self.reveal();
+            }
             Setting::Volume(level) => {
-                self.levels.set_level(level);
+                self.levels.set_level(level, self.video);
+                self.levels.flush_volume();
                 self.levels.flash_volume();
                 self.reveal();
             }
@@ -1949,7 +2040,7 @@ impl Room {
             && !self.overlay.get_untracked().blocks_auto_hide()
         {
             self.hide.start(async move {
-                timer(Duration::from_millis(3500)).await;
+                timer(AUTO_HIDE_DELAY).await;
                 self.visible.set(false);
                 self.focus.set(Tool::Play);
             });
@@ -1967,6 +2058,7 @@ impl Room {
             | LiveOverlay::Shields
             | LiveOverlay::Medals
             | LiveOverlay::MessageActions
+            | LiveOverlay::Share
             | LiveOverlay::ShareDm => {
                 self.set_overlay(LiveOverlay::None);
                 self.reveal();
@@ -2000,9 +2092,9 @@ impl Room {
             LiveOverlay::None => {
                 if self.chat.close_popup() {
                     self.reveal();
+                } else if self.chat.close_details() {
                 } else if self.full.get_untracked() {
-                    self.full.set(false);
-                    self.reveal();
+                    self.set_full(false);
                 } else {
                     if self.room.get_untracked() != self.original {
                         self.switch_room(self.original);
@@ -2016,8 +2108,10 @@ impl Room {
     }
 
     fn leave(self) {
+        self.levels.flush_volume();
         self.flush_audio_delay();
         self.request.cancel();
+        self.info_request.cancel();
         self.trace_task.cancel();
         self.trace_target.set(None);
         self.policy.with(QualityState::cancel_downgrade);
@@ -2027,6 +2121,8 @@ impl Room {
         self.chat.reset();
         self.audio_only.set(false);
         self.background_audio.set(false);
+        self.cancel_touch_gesture();
+        self.levels.light.set(None);
         self.levels.clear();
         self.set_overlay(LiveOverlay::None);
         self.video.command("stop", Value::Null);
@@ -2042,18 +2138,7 @@ impl Room {
                 .shell
                 .rotate_screen(move || self.notify("当前窗口无法旋转".into())),
             Tool::OrientationLock => self.shell.toggle_orientation_lock(
-                move |locked| {
-                    let msg = if locked {
-                        if self.shell.policy_untracked().is_landscape() {
-                            "已锁定横屏"
-                        } else {
-                            "已锁定竖屏"
-                        }
-                    } else {
-                        "已解除方向锁定"
-                    };
-                    self.notify(msg.into());
-                },
+                |_| {},
                 move || self.notify("当前窗口无法锁定方向".into()),
             ),
             Tool::Lock if self.audio_only.get_untracked() => {
@@ -2154,7 +2239,7 @@ impl Room {
             LiveOverlay::ReportDanmaku => {
                 self.chat.interactions.key_report(self, key);
             }
-            LiveOverlay::ShareDm => {
+            LiveOverlay::Share | LiveOverlay::ShareDm => {
                 if key == "back" {
                     self.back();
                 }
@@ -2174,33 +2259,27 @@ impl Room {
             }
             LiveOverlay::Menu { kind, .. } => {
                 if kind == LiveMenuKind::AudioDelay {
-                    use media_core::playback::{AUDIO_DELAY_COARSE_STEP_MS, AUDIO_DELAY_STEP_MS};
-                    let at = self.menu_focus.get_untracked();
-                    match key {
-                        "up" | "shiftTab" => self.menu_focus.set(0),
-                        "down" | "tab" => self.menu_focus.set(1),
-                        "left" if at == 0 => self.step_audio_delay(-AUDIO_DELAY_STEP_MS),
-                        "right" if at == 0 => self.step_audio_delay(AUDIO_DELAY_STEP_MS),
-                        "pageUp" => self.step_audio_delay(-AUDIO_DELAY_COARSE_STEP_MS),
-                        "pageDown" => self.step_audio_delay(AUDIO_DELAY_COARSE_STEP_MS),
-                        "ok" if at == 1 => {
-                            self.set_audio_delay(0);
-                            self.notify("音画同步已重置".into());
-                        }
-                        "ok" | "menu" | "back" => self.back(),
-                        _ => {}
-                    }
+                    crate::kit::sheet::audio_delay_key(
+                        key,
+                        self.shell.tv,
+                        self.menu_focus,
+                        self.shell.preferences.with_untracked(|p| p.audio_delay_ms),
+                        |ms| self.set_audio_delay(ms),
+                        || self.reset_audio_delay(),
+                        || self.back(),
+                    );
                     return;
                 }
                 if (self.use_popover() || !self.shell.tv) && kind == LiveMenuKind::Volume {
                     match key {
                         "left" | "right" => {
                             let current = self.levels.volume.get_untracked().level;
-                            self.levels.set_level(if key == "left" {
+                            let next = if key == "left" {
                                 current.saturating_sub(5)
                             } else {
                                 (current + 5).min(100)
-                            });
+                            };
+                            self.levels.set_level(next, self.video);
                         }
                         "ok" | "menu" | "back" => self.back(),
                         _ => {}
@@ -2226,7 +2305,7 @@ impl Room {
                     if self.visible.get_untracked()
                         && self.focus.get_untracked() == Tool::Sound =>
                 {
-                    self.show_sound(None)
+                    self.show_sound()
                 }
                 "menu" => self.open_more_tools(None),
                 "pageDown" | "down" => self.change.with(|change| change(true)),
@@ -2253,33 +2332,29 @@ impl Room {
         }
     }
 
-    fn status_message(self) -> String {
-        if self.is_loading() {
-            return "正在打开直播间…".into();
-        }
+    fn stage_overlay(self) -> StageOverlay {
         let hint = self.hint.get();
         if !hint.is_empty() {
-            return hint;
+            return StageOverlay::Notice(hint);
+        }
+        if self.is_loading() {
+            return StageOverlay::Loading;
         }
         self.stream.with(|state| match state {
-            LiveStreamState::Loading { .. } | LiveStreamState::Failed { .. } => String::new(),
-            LiveStreamState::Active {
-                transport, status, ..
-            } => match status.phase {
-                LiveNativePhase::Paused => "已暂停，继续播放将回到直播".into(),
-                LiveNativePhase::Ended => "直播已结束".into(),
-                LiveNativePhase::Buffering => "正在缓冲…".into(),
+            LiveStreamState::Loading { .. } | LiveStreamState::Failed { .. } => StageOverlay::None,
+            LiveStreamState::Active { status, .. } => match status.phase {
+                LiveNativePhase::Paused => StageOverlay::Paused,
+                LiveNativePhase::Ended => StageOverlay::Notice("直播已结束".into()),
+                LiveNativePhase::Buffering => StageOverlay::Buffering,
                 LiveNativePhase::Loading
                 | LiveNativePhase::Ready
                 | LiveNativePhase::Error { .. } => {
                     if !status.first_frame && status.retries > 0 {
-                        format!("正在连接备用线路 · 第 {} 次", status.retries)
-                    } else if !status.first_frame && *transport == Transport::Flv {
-                        "正在连接 FLV 直播…".into()
+                        StageOverlay::Retry(format!("正在连接备用线路 · 第 {} 次", status.retries))
                     } else if !status.first_frame {
-                        "正在连接直播…".into()
+                        StageOverlay::Loading
                     } else {
-                        String::new()
+                        StageOverlay::None
                     }
                 }
             },
@@ -2294,14 +2369,7 @@ impl Room {
             self.focus.set(tool);
             if self.use_popover() {
                 match (tool, self.overlay.get_untracked()) {
-                    (
-                        Tool::Sound,
-                        LiveOverlay::Menu {
-                            kind: LiveMenuKind::Volume,
-                            ..
-                        },
-                    )
-                    | (Tool::More, LiveOverlay::MoreTools)
+                    (Tool::More, LiveOverlay::MoreTools)
                     | (
                         Tool::Quality,
                         LiveOverlay::Menu {
@@ -2315,15 +2383,11 @@ impl Room {
                     _ => {}
                 }
             }
-            if tool == Tool::Sound && !self.shell.tv {
-                self.show_sound(None);
-            } else {
-                self.activate(tool);
-            }
+            self.activate(tool);
         };
         match tool {
             Tool::Lock => {
-                floating_pill_button(ctx, tokens::icons::LOCK, "锁定控件", focused, press)
+                floating_pill_button(ctx, tokens::icons::UNLOCK, "锁定控件", focused, press)
                     .test_id("lock-controls")
                     .into_element()
             }
@@ -2348,7 +2412,16 @@ impl Room {
                 .into_element(),
             Tool::Chat => hud_switch(
                 ctx,
-                || HudAction::new(CHAT, "直播消息"),
+                move || {
+                    HudAction::new(
+                        CHAT,
+                        if self.expanded() {
+                            "直播弹幕"
+                        } else {
+                            "直播消息"
+                        },
+                    )
+                },
                 focused,
                 move || self.chat.enabled.get(),
                 press,
@@ -2377,8 +2450,10 @@ impl Room {
                     move || {
                         if playing.get() {
                             HudAction::new(PAUSE, "暂停直播")
+                                .with_motion(tokens::icons::ToggleMotion::Pulse)
                         } else {
-                            HudAction::new(PLAY, "回到直播")
+                            HudAction::new(PLAY_SOLID, "回到直播")
+                                .with_motion(tokens::icons::ToggleMotion::Pulse)
                         }
                     },
                     focused,
@@ -2411,7 +2486,11 @@ impl Room {
                     }
                 })
                 .element_ref(&self.volume_button)
-                .on_long_press(move || self.activate(Tool::Sound))
+                .on_long_press(move || {
+                    self.shell.note_touch_input();
+                    self.focus.set(Tool::Sound);
+                    self.show_sound();
+                })
                 .into_element()
             }
             Tool::Quality => hud_chip(
@@ -2427,7 +2506,14 @@ impl Room {
                 move || self.audio_only.get(),
                 press,
             )
-            .max_w(move || px(if ctx.get().is_tv() { 144. } else { 92. }))
+            .max_w(move || {
+                px(if ctx.get().is_tv() {
+                    144.
+                } else {
+                    phone::QUALITY_WIDTH
+                })
+            })
+            .when(self.shell.family == UiFamily::Phone, |v| v.flex_shrink(1.))
             .element_ref(&self.quality_button)
             .test_id("live-quality")
             .into_element(),
@@ -2441,106 +2527,21 @@ impl Room {
         let popup = self.use_popover();
         let has_parent = parent.is_some();
         if kind == LiveMenuKind::AudioDelay {
-            use media_core::playback::{
-                AUDIO_DELAY_COARSE_STEP_MS, AUDIO_DELAY_MAX_MS, AUDIO_DELAY_MIN_MS,
-                AUDIO_DELAY_STEP_MS, format_audio_delay_ms, normalize_audio_delay_ms,
-            };
-            let steps = ((AUDIO_DELAY_MAX_MS - AUDIO_DELAY_MIN_MS) / AUDIO_DELAY_STEP_MS) as u16;
-            let current = move || self.shell.preferences.with(|p| p.audio_delay_ms);
-            let step_buttons = (!self.shell.tv).then(|| {
-                let btn = |id: &'static str, label: &'static str, delta: i32| {
-                    kit::controls::button(
-                        ctx,
-                        None,
-                        label,
-                        kit::controls::ButtonVariant::Ghost,
-                        || false,
-                        || false,
-                        move || {
-                            let cur = current();
-                            normalize_audio_delay_ms(cur.saturating_add(delta)) != cur
-                        },
-                        move || {
-                            self.shell.note_touch_input();
-                            self.step_audio_delay(delta);
-                        },
-                    )
-                    .test_id(id)
-                    .h(px(32.))
-                };
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(4.))
-                    .px(px(12.))
-                    .pb(px(6.))
-                    .child(btn(
-                        "live-audio-delay-minus-100",
-                        "-100",
-                        -AUDIO_DELAY_COARSE_STEP_MS,
-                    ))
-                    .child(btn(
-                        "live-audio-delay-minus-25",
-                        "-25",
-                        -AUDIO_DELAY_STEP_MS,
-                    ))
-                    .child(btn("live-audio-delay-plus-25", "+25", AUDIO_DELAY_STEP_MS))
-                    .child(btn(
-                        "live-audio-delay-plus-100",
-                        "+100",
-                        AUDIO_DELAY_COARSE_STEP_MS,
-                    ))
-            });
-            let body = view()
-                .px(px(4.))
-                .child(
-                    crate::kit::sheet::step_slider(
-                        ctx,
-                        "音画同步",
-                        steps,
-                        move || {
-                            ((current() - AUDIO_DELAY_MIN_MS) / AUDIO_DELAY_STEP_MS)
-                                .clamp(0, i32::from(steps)) as u16
-                        },
-                        move || format_audio_delay_ms(current()),
-                        move || self.menu_focus.get() == 0,
-                        move |step| {
-                            self.shell.note_touch_input();
-                            self.set_audio_delay(
-                                AUDIO_DELAY_MIN_MS + i32::from(step) * AUDIO_DELAY_STEP_MS,
-                            );
-                        },
-                    )
-                    .test_id("live-audio-delay"),
-                )
-                .children(step_buttons)
-                .child(
-                    view().px(px(12.)).pb(px(6.)).child(
-                        text("声音偏慢调负值 (−)，声音偏快调正值 (+)")
-                            .text_size(move || px(TypeScale::for_distance(ctx.get().distance).meta))
-                            .text_color(tokens::MUTED),
-                    ),
-                )
-                .child(
-                    sheet_row(
-                        ctx,
-                        None,
-                        "恢复同步",
-                        Some(SharedString::from("0 ms")),
-                        move || self.menu_focus.get() == 1,
-                        || false,
-                        false,
-                        true,
-                        move || {
-                            self.shell.note_touch_input();
-                            self.set_audio_delay(0);
-                            self.notify("音画同步已重置".into());
-                        },
-                    )
-                    .test_id("live-audio-delay-reset"),
-                );
-            let rows = if self.shell.tv { 4 } else { 5 };
+            let body = crate::kit::sheet::audio_delay_controls(
+                ctx,
+                "live-audio-delay",
+                move || self.shell.preferences.with(|p| p.audio_delay_ms),
+                self.menu_focus,
+                move |ms| {
+                    self.shell.note_touch_input();
+                    self.set_audio_delay(ms);
+                },
+                move || {
+                    self.shell.note_touch_input();
+                    self.reset_audio_delay();
+                },
+            );
+            let rows = if self.shell.tv { 4 } else { 3 };
             return if popup {
                 self.menu_popover(title, self.more_button, rows, kind, has_parent, body)
             } else {
@@ -2552,17 +2553,16 @@ impl Room {
             };
         }
         if (popup || !self.shell.tv) && kind == LiveMenuKind::Volume {
-            let slider = crate::kit::sheet::percent_slider(
+            let slider = crate::kit::sheet::volume_slider(
                 ctx,
-                "播放器音量",
+                "live-volume",
                 move || self.levels.volume.get().level,
                 || true,
                 move |v| {
                     self.shell.note_touch_input();
-                    self.levels.set_level(v);
+                    self.levels.set_level(v, self.video);
                 },
-            )
-            .test_id("live-volume");
+            );
             if self.shell.tv {
                 return self.menu_popover(title, self.volume_button, 2, kind, has_parent, slider);
             }
@@ -2707,6 +2707,7 @@ impl Room {
     }
 
     fn switch_room(self, id: NonZeroU64) {
+        self.info_request.cancel();
         self.trace_task.cancel();
         self.trace_target.set(None);
         self.audio_only.set(false);
@@ -2737,9 +2738,64 @@ impl Room {
             || self.full.get()
             || self.shell.in_pip.get()
             || self.overlay.get() == LiveOverlay::Locked
+            || (ctx.floating_player_only()
+                && !self.audio_only.get()
+                && keyboard_height().0 <= ctx.safe_area.bottom)
             || (!self.split()
                 && ctx.safe_height() < 420.
                 && keyboard_height().0 <= ctx.safe_area.bottom)
+    }
+
+    fn danmaku_active(self) -> bool {
+        self.expanded()
+            && self.chat.enabled.get()
+            && self.chat.room.get().is_some()
+            && !self.audio_only.get()
+            && !self.shell.in_pip.get()
+            && lifecycle() != Lifecycle::Background
+    }
+
+    fn sync_live_danmaku(self) {
+        let active = self.danmaku_active();
+        let session = self.stream.with(LiveStreamState::session_id);
+        let playing = self.stream.with(LiveStreamState::is_playing);
+        let actor = self.chat.actor.get();
+        let prefs = self.shell.preferences.with(|p| p.danmaku.clone());
+        let latest = self.chat.latest_danmaku_seq();
+
+        let Some(id) = session.filter(|_| active) else {
+            self.danmaku_was_active.replace(false);
+            self.danmaku_session.replace(None);
+            self.danmaku_floor.replace(latest);
+            if self.danmaku_overlay.with_untracked(|v| !v.is_null()) {
+                self.danmaku_overlay.set(Value::Null);
+            }
+            return;
+        };
+
+        let session_changed = self.danmaku_session.get() != Some(id);
+        let just_activated = !self.danmaku_was_active.get();
+        if session_changed || just_activated {
+            self.danmaku_was_active.replace(true);
+            self.danmaku_session.replace(Some(id));
+            self.danmaku_floor.replace(latest);
+        }
+        let floor = self.danmaku_floor.get();
+        let comments = if playing {
+            self.chat.live_danmaku_since(floor, actor, 48)
+        } else {
+            self.danmaku_floor.replace(latest);
+            Vec::new()
+        };
+        if let Ok(json) = mobile_client::overlay::live_frame(id, &comments, &prefs, true) {
+            let next = Value::String(json);
+            if self
+                .danmaku_overlay
+                .with_untracked(|current| *current != next)
+            {
+                self.danmaku_overlay.set(next);
+            }
+        }
     }
 
     fn sidebar(self) -> f32 {
@@ -2759,6 +2815,335 @@ impl Room {
         }
     }
 
+    fn active_fit(self) -> usize {
+        if self.shell.in_pip.get() || self.audio_only.get() {
+            fit_index(PictureFit::Auto)
+        } else {
+            fit_index(self.picture_fit.get())
+        }
+    }
+
+    fn set_full(self, yes: bool) {
+        self.cancel_touch_gesture();
+        self.full.set(yes);
+        if !yes {
+            self.shell.release_orientation();
+        } else if !self.audio_only.get_untracked() {
+            let aspect = self.stream.with_untracked(|state| {
+                state
+                    .status()
+                    .filter(|s| s.width > 0 && s.height > 0)
+                    .map_or(media_core::playback::ASPECT_RATIO, |s| {
+                        s.width as f32 / s.height as f32
+                    })
+            });
+            if self
+                .shell
+                .policy_untracked()
+                .auto_landscape_fullscreen(self.shell.can_rotate.get_untracked(), aspect)
+            {
+                host_post("giligili.rotate", Value::String("landscape".into()));
+            }
+        }
+        self.reveal();
+    }
+
+    fn can_stage_touch(self) -> bool {
+        self.shell.policy_untracked().touch_gestures_enabled()
+            && !self.audio_only.get_untracked()
+            && !self.shell.in_pip.get_untracked()
+            && !self.stream.with_untracked(LiveStreamState::is_failed)
+            && self.overlay.get_untracked() == LiveOverlay::None
+    }
+
+    fn suppress_click(self) -> bool {
+        match self.gesture.get() {
+            LiveTouchGesture::Idle {
+                suppress_click: true,
+            } => {
+                self.gesture.replace(LiveTouchGesture::Idle {
+                    suppress_click: false,
+                });
+                true
+            }
+            LiveTouchGesture::Pinch(_) | LiveTouchGesture::PinchCooldown => true,
+            LiveTouchGesture::Idle {
+                suppress_click: false,
+            }
+            | LiveTouchGesture::Pending { .. }
+            | LiveTouchGesture::Vertical { .. } => false,
+        }
+    }
+
+    fn cancel_touch_gesture(self) {
+        let suppress_click = match self.gesture.get() {
+            LiveTouchGesture::Idle { suppress_click } => suppress_click,
+            LiveTouchGesture::Pending { .. }
+            | LiveTouchGesture::Vertical { .. }
+            | LiveTouchGesture::Pinch(_)
+            | LiveTouchGesture::PinchCooldown => false,
+        };
+        if let LiveTouchGesture::Vertical {
+            vertical: Some(drag),
+            ..
+        } = self
+            .gesture
+            .replace(LiveTouchGesture::Idle { suppress_click })
+        {
+            match drag.channel() {
+                Channel::Volume => {
+                    self.levels.preview_level(drag.initial());
+                }
+                Channel::Brightness => self.levels.light.set(drag.previous_light()),
+            }
+            self.levels.clear();
+        }
+    }
+
+    fn start_level(self, fraction: f32, height: f32) -> Option<LevelDrag> {
+        if !self.can_stage_touch() {
+            return None;
+        }
+        let previous_light = self.levels.light.get_untracked();
+        let (channel, initial) = match level_zone(fraction)? {
+            Channel::Volume => (Channel::Volume, self.levels.volume.get_untracked().level),
+            Channel::Brightness => {
+                let value = previous_light.or_else(|| {
+                    self.stream
+                        .with_untracked(|state| state.status().and_then(|s| s.system_light))
+                })?;
+                (Channel::Brightness, u16::from(value.clamp(5, 100)))
+            }
+        };
+        Some(LevelDrag::new(channel, initial, previous_light, height))
+    }
+
+    fn handle_pinch(self, action: PinchAction) {
+        if !self.can_stage_touch() {
+            return;
+        }
+        self.shell.note_touch_input();
+        let expanded = untracked(|| self.expanded());
+        let full = self.full.get_untracked();
+        if !full && !expanded {
+            if action == PinchAction::Spread {
+                crate::kit::trigger_haptic(
+                    self.shell.policy_untracked(),
+                    Haptic::Impact(HapticImpact::Light),
+                );
+                self.set_full(true);
+            }
+            return;
+        }
+        match action {
+            PinchAction::Spread => {
+                if self.picture_fit.get_untracked() != PictureFit::Crop {
+                    self.picture_fit.set(PictureFit::Crop);
+                    crate::kit::trigger_haptic(
+                        self.shell.policy_untracked(),
+                        Haptic::Impact(HapticImpact::Light),
+                    );
+                    self.notify("画面比例  ·  铺满全屏".into());
+                } else {
+                    self.notify("已是铺满画面".into());
+                }
+            }
+            PinchAction::Pinch => {
+                if self.picture_fit.get_untracked() != PictureFit::Auto {
+                    self.picture_fit.set(PictureFit::Auto);
+                    crate::kit::trigger_haptic(
+                        self.shell.policy_untracked(),
+                        Haptic::Impact(HapticImpact::Light),
+                    );
+                    self.notify("画面比例  ·  完整画面".into());
+                } else if full {
+                    crate::kit::trigger_haptic(
+                        self.shell.policy_untracked(),
+                        Haptic::Impact(HapticImpact::Light),
+                    );
+                    self.set_full(false);
+                }
+            }
+        }
+    }
+
+    fn pinch_end_fallback(self, scale: f32) {
+        if self.pinch_by_touch.replace(false) {
+            return;
+        }
+        if let Some(action) = output::pinch_action_from_scale(scale) {
+            self.handle_pinch(action);
+        }
+    }
+
+    fn stage_touch(self, event: &TouchEvent) {
+        if event.points.len() >= 2 {
+            self.pinch_by_touch.replace(true);
+            if event.phase == TouchPhase::Cancel {
+                self.cancel_touch_gesture();
+                self.gesture.replace(LiveTouchGesture::Idle {
+                    suppress_click: true,
+                });
+                return;
+            }
+            if event.phase == TouchPhase::End {
+                let remaining = event.points.iter().filter(|p| !p.changed).count();
+                if remaining == 0 {
+                    self.cancel_touch_gesture();
+                    self.gesture.replace(LiveTouchGesture::Idle {
+                        suppress_click: true,
+                    });
+                } else if remaining == 1 {
+                    self.cancel_touch_gesture();
+                    self.gesture.replace(LiveTouchGesture::PinchCooldown);
+                }
+                return;
+            }
+            if !self.can_stage_touch() {
+                self.cancel_touch_gesture();
+                self.gesture.replace(LiveTouchGesture::PinchCooldown);
+                return;
+            }
+            match self.gesture.get() {
+                LiveTouchGesture::Pinch(mut pinch) => {
+                    if event.phase == TouchPhase::Move {
+                        let action = pinch.update(&event.points);
+                        self.gesture.replace(LiveTouchGesture::Pinch(pinch));
+                        if let Some(action) = action {
+                            self.handle_pinch(action);
+                            self.gesture.replace(LiveTouchGesture::PinchCooldown);
+                        }
+                    }
+                }
+                LiveTouchGesture::PinchCooldown => {}
+                _ => {
+                    self.cancel_touch_gesture();
+                    self.levels.clear();
+                    let pinch = PinchGesture::start(&event.points[0], &event.points[1]);
+                    self.gesture.replace(LiveTouchGesture::Pinch(pinch));
+                }
+            }
+            return;
+        }
+        let [point] = event.points.as_slice() else {
+            self.cancel_touch_gesture();
+            self.gesture.replace(LiveTouchGesture::Idle {
+                suppress_click: true,
+            });
+            return;
+        };
+        if matches!(
+            self.gesture.get(),
+            LiveTouchGesture::Pinch(_) | LiveTouchGesture::PinchCooldown
+        ) && event.phase != TouchPhase::Start
+        {
+            if matches!(event.phase, TouchPhase::End | TouchPhase::Cancel) {
+                self.gesture.replace(LiveTouchGesture::Idle {
+                    suppress_click: true,
+                });
+            }
+            return;
+        }
+        if event.phase == TouchPhase::Cancel {
+            self.cancel_touch_gesture();
+            self.gesture.replace(LiveTouchGesture::Idle {
+                suppress_click: true,
+            });
+            return;
+        }
+        if event.phase == TouchPhase::Start {
+            self.pinch_by_touch.replace(false);
+            if !self.can_stage_touch()
+                || (point.pointer_type == PointerType::Touch
+                    && self.shell.policy_untracked().touch_gestures_enabled()
+                    && in_edge_guard(
+                        point.page.x.0,
+                        self.shell.ui_ctx.get_untracked().viewport.width.0,
+                    ))
+            {
+                self.gesture.replace(LiveTouchGesture::Idle {
+                    suppress_click: false,
+                });
+                return;
+            }
+            self.cancel_touch_gesture();
+            self.levels.clear();
+            let [mut width, mut height] = self.stage_size.get_untracked();
+            if width <= 1. || height <= 1. {
+                let ctx = self.shell.ui_ctx.get_untracked();
+                width = (ctx.viewport.width.0 - untracked(|| self.sidebar())).max(1.);
+                height = untracked(|| self.stage_height()).max(1.);
+            }
+            let fraction = point.location.x.0 / width;
+            let vertical = self.start_level(fraction, height);
+            self.gesture.replace(LiveTouchGesture::Pending {
+                id: point.id,
+                x: point.page.x.0,
+                y: point.page.y.0,
+                vertical,
+            });
+        }
+        let mut gesture = self.gesture.get();
+        let Some(gesture_id) = gesture.pointer_id() else {
+            return;
+        };
+        if gesture_id != point.id {
+            self.cancel_touch_gesture();
+            return;
+        }
+        gesture.update(point.page.x.0, point.page.y.0);
+        let moved = !matches!(gesture, LiveTouchGesture::Pending { .. });
+        if let LiveTouchGesture::Vertical {
+            y,
+            vertical: Some(drag),
+            ..
+        } = &mut gesture
+        {
+            let dy = point.page.y.0 - *y;
+            let (next, hit_edge) = drag.step(dy);
+            if !self.levels.dragging(drag.channel()) {
+                self.shell.keys.set(false);
+                self.clear_hint.cancel();
+                self.hint.set(String::new());
+            }
+            if hit_edge {
+                crate::kit::trigger_haptic(self.shell.policy_untracked(), Haptic::Selection);
+            }
+            match drag.channel() {
+                Channel::Volume => {
+                    self.levels.preview_level(next);
+                }
+                Channel::Brightness => {
+                    self.levels.light.set(if next == drag.initial() {
+                        drag.previous_light()
+                    } else {
+                        Some(next as u8)
+                    });
+                }
+            }
+            if drag.channel() == Channel::Brightness && self.levels.light.get_untracked().is_none()
+            {
+                self.levels.clear();
+            } else {
+                self.levels.preview(drag.channel());
+            }
+        }
+        if event.phase == TouchPhase::End {
+            self.gesture.replace(LiveTouchGesture::Idle {
+                suppress_click: moved,
+            });
+            if let LiveTouchGesture::Vertical {
+                vertical: Some(drag),
+                ..
+            } = gesture
+            {
+                self.levels.finish_drag(drag, self.video);
+            }
+        } else {
+            self.gesture.replace(gesture);
+        }
+    }
+
     fn expand_button(self) -> View {
         hud_action(
             self.shell.ui_ctx,
@@ -2773,8 +3158,7 @@ impl Room {
             || false,
             move || {
                 self.shell.note_touch_input();
-                self.full.update(|v| *v = !*v);
-                self.reveal();
+                self.set_full(!self.full.get_untracked());
             },
         )
         .test_id("live-fullscreen")
@@ -2784,7 +3168,7 @@ impl Room {
         let ctx = self.shell.ui_ctx;
         let state_text = move || {
             if self.is_loading() {
-                "正在连接仅听直播…".to_owned()
+                "仅听直播".to_owned()
             } else if self.stream.with(LiveStreamState::is_playing) {
                 if self.background_audio.get() {
                     "仅听直播 · 后台播放已开启".to_owned()
@@ -2819,8 +3203,18 @@ impl Room {
                             .flex_row()
                             .items_center()
                             .gap(px(tokens::space::XS))
-                            .child(ui_nsh_widgets::icons::icon(BROADCAST, 20., || {
-                                tokens::ACCENT.rgba()
+                            .child(dynamic(move || {
+                                if self.is_loading() {
+                                    ui_nsh_widgets::controls::loading_spinner(18., || {
+                                        tokens::ACCENT.rgba()
+                                    })
+                                    .into_element()
+                                } else {
+                                    ui_nsh_widgets::icons::icon(BROADCAST, 20., || {
+                                        tokens::ACCENT.rgba()
+                                    })
+                                    .into_element()
+                                }
                             }))
                             .child(
                                 text(state_text)
@@ -2895,10 +3289,24 @@ impl Room {
                     .child(
                         native("giligili.video")
                             .test_id("live-player")
+                            .prop("prepareSurface", move || json!(!self.audio_only.get()))
                             .prop("volume", move || json!(self.levels.volume.get().fraction()))
                             .prop("audioDelayMs", move || {
                                 json!(self.shell.preferences.with(|p| p.audio_delay_ms))
                             })
+                            .prop("windowBrightness", move || {
+                                let override_level = !ctx.get().is_tv()
+                                    && !self.audio_only.get()
+                                    && !self.shell.in_pip.get();
+                                json!(if override_level {
+                                    self.levels.light.get().unwrap_or_default()
+                                } else {
+                                    0
+                                })
+                            })
+                            .prop("pictureFit", move || json!(self.active_fit()))
+                            .prop("overlay", self.danmaku_overlay)
+                            .prop("danmaku", move || Value::Bool(self.danmaku_active()))
                             .element_ref(&self.video)
                             .absolute()
                             .inset_0()
@@ -2984,6 +3392,7 @@ impl Room {
                             LiveOverlay::ReportDanmaku => {
                                 Some(self.chat.interactions.report_sheet(self).into_element())
                             }
+                            LiveOverlay::Share => Some(self.chat.share_sheet(self).into_element()),
                             LiveOverlay::ShareDm => {
                                 let id = self.room.get_untracked();
                                 let card = app_core::messages::ShareCard {
@@ -3026,14 +3435,8 @@ impl Room {
         text(move || {
             self.stream
                 .with(|state| {
-                    let format = state.transport()?;
-                    let label = format_label(format);
-                    Some(match state.status() {
-                        Some(s) if s.width > 0 && s.height > 0 => {
-                            format!("{label} · {} × {}", s.width, s.height)
-                        }
-                        _ => label.to_owned(),
-                    })
+                    let s = state.status()?;
+                    (s.width > 0 && s.height > 0).then(|| format!("{} × {}", s.width, s.height))
                 })
                 .unwrap_or_default()
         })
@@ -3044,7 +3447,7 @@ impl Room {
 
     fn chrome(self) -> View {
         let ctx = self.shell.ui_ctx;
-        let message = computed(move || self.status_message());
+        let stage_overlay = computed(move || self.stage_overlay());
         view()
             .absolute()
             .inset_0()
@@ -3055,6 +3458,9 @@ impl Room {
                     .items_center()
                     .justify_center()
                     .test_id("live-stage")
+                    .on_layout(move |b: &Bounds<Points>| {
+                        self.stage_size.set([b.size.width.0, b.size.height.0]);
+                    })
                     .when(self.shell.supports_playback_wheel(), |v| {
                         v.on_wheel(move |e: &WheelEvent| self.wheel(e))
                     })
@@ -3067,6 +3473,9 @@ impl Room {
                         }
                     })
                     .on_press(move |e: &PressEvent| {
+                        if self.suppress_click() {
+                            return;
+                        }
                         self.shell.note_touch_input();
                         if e.clicks == 2 {
                             self.activate(Tool::Play);
@@ -3079,30 +3488,111 @@ impl Room {
                             self.reveal();
                         }
                     })
-                    .child(when(
-                        move || {
-                            !self.audio_only.get()
-                                && !self.stream.with(LiveStreamState::is_failed)
-                                && !message.get().is_empty()
-                        },
-                        move || {
-                            view()
-                                .px(px(tokens::space::LG))
-                                .py(px(tokens::space::SM + 2.))
-                                .bg(tokens::player::floating_btn_bg())
-                                .border_1()
-                                .border_color(tokens::hairline_strong)
-                                .rounded(px(tokens::radius::MD))
-                                .child(
-                                    text(move || message.get())
-                                        .text_size(move || {
-                                            px(TypeScale::for_distance(ctx.get().distance).body)
-                                        })
-                                        .text_color(rgb(tokens::player::INK))
-                                        .number_of_lines(2),
+                    .on_touch(move |e: &TouchEvent| self.stage_touch(e))
+                    .on_pinch_end(move |e: &GestureEvent| self.pinch_end_fallback(e.value))
+                    .child(dynamic(move || {
+                        if self.audio_only.get() || self.stream.with(LiveStreamState::is_failed) {
+                            return None;
+                        }
+                        match stage_overlay.get() {
+                            StageOverlay::None => None,
+                            StageOverlay::Loading => Some(
+                                ui_nsh_widgets::player::waiting_spinner(
+                                    ctx.get().is_tv(),
+                                    "加载中",
                                 )
-                        },
-                    )),
+                                .into_element(),
+                            ),
+                            StageOverlay::Buffering => Some(
+                                ui_nsh_widgets::player::waiting_spinner(
+                                    ctx.get().is_tv(),
+                                    "缓冲中",
+                                )
+                                .into_element(),
+                            ),
+                            StageOverlay::Paused => Some(
+                                view()
+                                    .test_id("live-paused-icon")
+                                    .role(AccessibilityRole::Button)
+                                    .label("继续直播")
+                                    .size(move || {
+                                        px(if ctx.get().is_tv() {
+                                            64.
+                                        } else {
+                                            tokens::MIN_TOUCH_TARGET
+                                        })
+                                    })
+                                    .rounded(px(tokens::radius::PILL))
+                                    .when(ctx.get().is_tv(), |v| {
+                                        v.bg(tokens::player::floating_btn_bg())
+                                            .border_1()
+                                            .border_color(tokens::hairline_strong)
+                                    })
+                                    .when(!ctx.get().is_tv(), |v| {
+                                        v.bg(rgb(tokens::player::SCRIM)
+                                            .opacity(tokens::player::COVER_ICON_BG_ALPHA))
+                                    })
+                                    .items_center()
+                                    .justify_center()
+                                    .active(|s| s.opacity(0.76))
+                                    .on_press(move || {
+                                        self.shell.note_touch_input();
+                                        self.activate(Tool::Play);
+                                    })
+                                    .child(ui_nsh_widgets::icons::icon(
+                                        PLAY_SOLID,
+                                        if ctx.get().is_tv() { 26. } else { 22. },
+                                        || rgb(tokens::player::INK),
+                                    ))
+                                    .into_element(),
+                            ),
+                            StageOverlay::Retry(message) => Some(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(tokens::space::SM))
+                                    .px(px(tokens::space::LG))
+                                    .py(px(tokens::space::SM + 2.))
+                                    .bg(tokens::player::floating_btn_bg())
+                                    .border_1()
+                                    .border_color(tokens::hairline_strong)
+                                    .rounded(px(tokens::radius::MD))
+                                    .child(ui_nsh_widgets::controls::loading_spinner(15., || {
+                                        rgb(tokens::player::INK)
+                                    }))
+                                    .child(
+                                        text(message)
+                                            .text_size(move || {
+                                                px(TypeScale::for_distance(ctx.get().distance).body)
+                                            })
+                                            .text_color(rgb(tokens::player::INK))
+                                            .number_of_lines(2),
+                                    )
+                                    .into_element(),
+                            ),
+                            StageOverlay::Notice(message) if !ctx.get().is_tv() => Some(
+                                ui_nsh_widgets::player::hud_notice(message, ctx).into_element(),
+                            ),
+                            StageOverlay::Notice(message) => Some(
+                                view()
+                                    .px(px(tokens::space::LG))
+                                    .py(px(tokens::space::SM + 2.))
+                                    .bg(tokens::player::floating_btn_bg())
+                                    .border_1()
+                                    .border_color(tokens::hairline_strong)
+                                    .rounded(px(tokens::radius::MD))
+                                    .child(
+                                        text(message)
+                                            .text_size(move || {
+                                                px(TypeScale::for_distance(ctx.get().distance).body)
+                                            })
+                                            .text_color(rgb(tokens::player::INK))
+                                            .number_of_lines(2),
+                                    )
+                                    .into_element(),
+                            ),
+                        }
+                    })),
             )
             .child(when(
                 move || self.audio_only.get() && !self.stream.with(LiveStreamState::is_failed),
@@ -3123,9 +3613,10 @@ impl Room {
                         && self.chat.enabled.get()
                         && self.chat.room.get().is_some()
                         && self.overlay.get().shows_chat_preview()
+                        && self.chat.has_fullscreen_notice()
                 },
                 move || {
-                    self.chat.preview(ctx, self.visible, move || {
+                    self.chat.fullscreen_notice(ctx, self.visible, move || {
                         self.set_overlay(LiveOverlay::ChatTranscript);
                     })
                 },
@@ -3143,7 +3634,15 @@ impl Room {
                             view()
                                 .w_full()
                                 .pt(move || px(ctx.get().fullscreen_hud_insets().top))
-                                .child(top_scrim(118.))
+                                .child(dynamic(move || {
+                                    let policy = ctx.get();
+                                    let height = if policy.is_tv() {
+                                        96.
+                                    } else {
+                                        72. + policy.safe_area.top
+                                    };
+                                    top_scrim(height)
+                                }))
                                 .child(
                                     hud_bar_container(ctx, true)
                                         .child(when(
@@ -3212,6 +3711,31 @@ impl Room {
                                                     )
                                             },
                                         ))
+                                        .child(when(
+                                            move || {
+                                                self.expanded()
+                                                    && self.chat.enabled.get()
+                                                    && !ctx.get().is_tv()
+                                            },
+                                            move || {
+                                                hud_chip(
+                                                    ctx,
+                                                    "互动消息",
+                                                    || false,
+                                                    move || {
+                                                        self.overlay.get()
+                                                            == LiveOverlay::ChatTranscript
+                                                    },
+                                                    move || {
+                                                        self.shell.note_touch_input();
+                                                        self.set_overlay(
+                                                            LiveOverlay::ChatTranscript,
+                                                        );
+                                                    },
+                                                )
+                                                .test_id("live-chat")
+                                            },
+                                        ))
                                         .child(self.shell.sleep.badge(ctx))
                                         .child(when(
                                             move || self.shell.pip && !ctx.get().is_tv(),
@@ -3225,7 +3749,15 @@ impl Room {
                                 .pb(move || px(ctx.get().fullscreen_hud_insets().bottom))
                                 .pl(move || px(ctx.get().fullscreen_hud_insets().left))
                                 .pr(move || px(ctx.get().fullscreen_hud_insets().right))
-                                .child(bottom_scrim(116.))
+                                .child(dynamic(move || {
+                                    let policy = ctx.get();
+                                    let height = if policy.is_tv() {
+                                        88.
+                                    } else {
+                                        68. + policy.safe_area.bottom
+                                    };
+                                    bottom_scrim(height)
+                                }))
                                 .child(match self.shell.family {
                                     UiFamily::Phone => self.phone_controls(),
                                     UiFamily::LargeScreen => self.large_controls(),
@@ -3308,7 +3840,7 @@ mod tests {
             &[Codec::Avc],
         ));
 
-        let automatic = LiveStreamState::Active {
+        let automatic_hls = LiveStreamState::Active {
             session_id: 1,
             playback: playback.clone(),
             transport: Transport::Hls,
@@ -3316,8 +3848,24 @@ mod tests {
             origin: RouteOrigin::Automatic,
             status: LiveStatus::initial(1, true),
         };
-        assert!(automatic.can_auto_fallback_flv(true));
-        assert!(!automatic.can_auto_fallback_flv(false));
+        assert_eq!(
+            automatic_hls.auto_fallback_transport(true),
+            Some(Transport::Flv)
+        );
+        assert_eq!(automatic_hls.auto_fallback_transport(false), None);
+
+        let automatic_flv = LiveStreamState::Active {
+            session_id: 4,
+            playback: playback.clone(),
+            transport: Transport::Flv,
+            line: 0,
+            origin: RouteOrigin::Automatic,
+            status: LiveStatus::initial(4, true),
+        };
+        assert_eq!(
+            automatic_flv.auto_fallback_transport(true),
+            Some(Transport::Hls)
+        );
 
         let manual = LiveStreamState::Active {
             session_id: 2,
@@ -3327,24 +3875,24 @@ mod tests {
             origin: RouteOrigin::Manual,
             status: LiveStatus::initial(2, true),
         };
-        assert!(!manual.can_auto_fallback_flv(true));
+        assert_eq!(manual.auto_fallback_transport(true), None);
 
         let already_fallback = LiveStreamState::Active {
             session_id: 3,
             playback,
             transport: Transport::Flv,
             line: 0,
-            origin: RouteOrigin::AutoFlvFallback,
+            origin: RouteOrigin::AutoFallback,
             status: LiveStatus::initial(3, true),
         };
-        assert!(!already_fallback.can_auto_fallback_flv(true));
+        assert_eq!(already_fallback.auto_fallback_transport(true), None);
     }
 
     #[test]
     fn live_overlay_variants_keep_typed_menu_and_consistent_gating() {
         let quality = LiveOverlay::Menu {
             kind: LiveMenuKind::Quality,
-            parent: Some(MoreAction::Quality),
+            parent: None,
         };
         let volume = LiveOverlay::Menu {
             kind: LiveMenuKind::Volume,
@@ -3531,7 +4079,7 @@ mod tests {
             message: "network".into(),
         };
         assert!(failed.should_play_on_switch());
-        assert!(!failed.can_auto_fallback_flv(true));
+        assert_eq!(failed.auto_fallback_transport(true), None);
     }
 
     #[component]
@@ -3553,6 +4101,7 @@ mod tests {
                 room: signal(room_id),
                 original: room_id,
                 request: Task::new(),
+                info_request: Task::new(),
                 stall: Task::new(),
                 policy: stored(QualityState::new(live::Quality::default())),
                 stream: signal(LiveStreamState::Active {
@@ -3568,10 +4117,20 @@ mod tests {
                 info: signal(String::new()),
                 quality: signal("原画".into()),
                 full: signal(true),
+                picture_fit: signal(PictureFit::Auto),
+                stage_size: signal([0., 0.]),
+                gesture: stored(LiveTouchGesture::Idle {
+                    suppress_click: false,
+                }),
+                pinch_by_touch: stored(false),
                 chat: chat::Chat::new(shell, overlay),
+                danmaku_overlay: signal(Value::Null),
+                danmaku_floor: stored(0),
+                danmaku_session: stored(None),
+                danmaku_was_active: stored(false),
                 hint: signal(String::new()),
                 clear_hint: Task::new(),
-                levels: Levels::new(false, None, None),
+                levels: Levels::new(shell, false, None),
                 statistics: statistics::Statistics::new(shell),
                 sleep_menu: sleep_timer::Menu::new(shell, false),
                 video: element_ref(),
@@ -3595,9 +4154,24 @@ mod tests {
                 audio_delay_save: Task::new(),
                 audio_delay_dirty: stored(None),
             };
+            r.chat
+                .seed_follow(mobile_client::catalog::engagement::Follow {
+                    actor: NonZeroU64::MIN,
+                    owner: NonZeroU64::new(2).unwrap(),
+                    following: false,
+                    blocked: false,
+                });
+            on_back_press(move || {
+                r.back();
+                true
+            });
             on_host_event("giligili.testLock", move |_| {
                 r.set_locked(true);
                 r.lock.hide_hint();
+            });
+            on_host_event("giligili.testResetVolume", move |_| {
+                r.levels.set_level(100, r.video);
+                r.levels.flush_volume();
             });
             shell.on_shortcut(move |key| {
                 if key == "l" {
@@ -3611,16 +4185,18 @@ mod tests {
         })
     }
 
-    fn open_live_fixture(width: u16) -> Result<(tempfile::TempDir, nsh_testing::Headless), String> {
+    fn open_live_fixture(
+        storage: &mobile_client::IsolatedProcessGuard,
+        width: u16,
+    ) -> Result<(tempfile::TempDir, nsh_testing::Headless), String> {
         use nsh_core::platform::Os;
         use nsh_engine::EngineConfig;
         use nsh_testing::{Headless, windowed_root};
 
         let private = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let dir = crate::fixture_storage();
         let root = windowed_root::<LiveWheelFixture>()
             .app_id("io.github.giligili.live-wheel")
-            .capabilities_json(r#"{"host":["giligili.environment","giligili.getEnvironment","giligili.key","giligili.shortcut","giligili.codecs","giligili.fullscreen","giligili.testLock"]}"#);
+            .capabilities_json(r#"{"host":["giligili.environment","giligili.getEnvironment","giligili.key","giligili.shortcut","giligili.codecs","giligili.fullscreen","giligili.testLock","giligili.testResetVolume"]}"#);
         let mut cfg = EngineConfig::new(root);
         cfg.environment.os = Os::Android;
         cfg.viewport = Size {
@@ -3636,8 +4212,9 @@ mod tests {
                 "device_kind": "handheld",
                 "smallest_width_dp": width,
                 "secure_storage": false,
-                "files": dir.join("files"),
-                "cache": dir.join("cache")
+                "offline_replay": true,
+                "files": storage.files(),
+                "cache": storage.cache()
             }),
         )?;
         cfg.host
@@ -3657,11 +4234,50 @@ mod tests {
             .ok_or_else(|| "missing live volume".to_owned())
     }
 
+    fn wait_live_volume_saved(ui: &mut nsh_testing::Headless, expected: u16) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if mobile_client::preferences::Preferences::load()
+                .is_ok_and(|p| p.volume_level == expected)
+            {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                let actual = mobile_client::preferences::Preferences::load()
+                    .map(|p| p.volume_level)
+                    .ok();
+                return Err(format!(
+                    "expected persisted live volume {expected}, got {actual:?}"
+                ));
+            }
+            let _ = ui.wait_until("pump", Duration::from_millis(25), |_| false);
+        }
+    }
+
+    fn reset_live_volume(ui: &mut nsh_testing::Headless) -> Result<(), String> {
+        ui.send_host_event("giligili.testResetVolume", json!(true))?;
+        wait_live_volume_saved(ui, 100)
+    }
+
+    #[test]
+    fn phone_live_follow_recovers_when_account_changed() -> Result<(), String> {
+        let storage = crate::fixture_root();
+        let (_private, mut ui) = open_live_fixture(&storage, 412)?;
+        ui.press("id:live-fullscreen")?;
+        ui.wait_for("id:live-follow")?;
+        ui.press("id:live-follow")?;
+        ui.wait_for("text:无法更改关注状态，请检查主账号")?;
+        assert!(ui.shows("+ 关注"));
+        assert!(!ui.shows("处理中"));
+        Ok(())
+    }
+
     #[test]
     fn phone_live_ignores_wheel_and_keyboard_while_tablet_keeps_wheel() -> Result<(), String> {
         use nsh_core::geometry::point;
 
-        let (_phone_dir, mut phone) = open_live_fixture(412)?;
+        let storage = crate::fixture_root();
+        let (_phone_dir, mut phone) = open_live_fixture(&storage, 412)?;
         assert_eq!(live_volume(&phone)?, 1.);
         phone.wheel("id:live-stage", point(px(0.), px(24.)))?;
         assert_eq!(live_volume(&phone)?, 1.);
@@ -3678,7 +4294,7 @@ mod tests {
         phone.wheel("id:locked-stage", point(px(0.), px(24.)))?;
         assert!(phone.screen().id("id:unlock-controls").is_err());
 
-        let (_tablet_dir, mut tablet) = open_live_fixture(800)?;
+        let (_tablet_dir, mut tablet) = open_live_fixture(&storage, 800)?;
         assert_eq!(live_volume(&tablet)?, 1.);
         tablet.wheel("id:live-stage", point(px(0.), px(24.)))?;
         assert!(live_volume(&tablet)? < 1.);
@@ -3689,6 +4305,284 @@ mod tests {
         assert!(tablet.screen().id("id:unlock-controls").is_err());
         tablet.wheel("id:locked-stage", point(px(0.), px(24.)))?;
         tablet.wait_for("id:unlock-controls")?;
+        reset_live_volume(&mut tablet)?;
+        Ok(())
+    }
+
+    #[test]
+    fn live_touch_pinch_and_vertical_levels_work_on_phone_and_tablet() -> Result<(), String> {
+        use nsh_core::geometry::point;
+        use nsh_testing::{Headless, TouchAction, TouchPointer};
+
+        fn prop_f64(ui: &Headless, name: &str) -> Result<f64, String> {
+            ui.screen()
+                .native_component("id:live-player")?
+                .and_then(|player| player.props.get(name)?.as_f64())
+                .ok_or_else(|| format!("missing live {name}"))
+        }
+
+        fn pinch(ui: &mut Headless, spread: bool) -> Result<(), String> {
+            let stage = "id:live-stage";
+            let bounds = ui
+                .screen()
+                .layout(stage)?
+                .ok_or("missing live-stage")?
+                .bounds;
+            let cx = bounds.size.width.0 * 0.5;
+            let cy = bounds.size.height.0 * 0.5;
+            let (start, end) = if spread { (40., 120.) } else { (120., 40.) };
+            ui.touch(&[
+                TouchPointer::new(
+                    1,
+                    vec![
+                        TouchAction::Down {
+                            target: stage.into(),
+                            position: Some(point(px(cx - start), px(cy))),
+                        },
+                        TouchAction::Move {
+                            position: point(px(cx - end), px(cy)),
+                        },
+                        TouchAction::Up,
+                    ],
+                ),
+                TouchPointer::new(
+                    2,
+                    vec![
+                        TouchAction::Down {
+                            target: stage.into(),
+                            position: Some(point(px(cx + start), px(cy))),
+                        },
+                        TouchAction::Move {
+                            position: point(px(cx + end), px(cy)),
+                        },
+                        TouchAction::Up,
+                    ],
+                ),
+            ])
+        }
+
+        fn vertical_drag(
+            ui: &mut Headless,
+            x_fraction: f32,
+            dy: f32,
+            end: TouchAction,
+        ) -> Result<(), String> {
+            let stage = "id:live-stage";
+            let bounds = ui
+                .screen()
+                .layout(stage)?
+                .ok_or("missing live-stage")?
+                .bounds;
+            let x = bounds.size.width.0 * x_fraction;
+            let y = bounds.size.height.0 * 0.5;
+            ui.touch(&[TouchPointer::new(
+                1,
+                vec![
+                    TouchAction::Down {
+                        target: stage.into(),
+                        position: Some(point(px(x), px(y))),
+                    },
+                    TouchAction::Move {
+                        position: point(px(x), px(y + dy)),
+                    },
+                    end,
+                ],
+            )])
+        }
+
+        let auto_fit = fit_index(PictureFit::Auto) as f64;
+        let crop_fit = fit_index(PictureFit::Crop) as f64;
+
+        let storage = crate::fixture_root();
+        let (_dir, mut ui) = open_live_fixture(&storage, 412)?;
+        ui.native_event(
+            "id:live-player",
+            "status",
+            json!({
+                "id": 1,
+                "phase": "ready",
+                "requested": true,
+                "playing": true,
+                "foreground": true,
+                "firstFrame": true,
+                "systemLight": 60,
+                "width": 1920,
+                "height": 1080
+            }),
+        )?;
+        assert_eq!(prop_f64(&ui, "pictureFit")?, auto_fit);
+
+        pinch(&mut ui, false)?;
+        assert_eq!(prop_f64(&ui, "pictureFit")?, auto_fit);
+        assert!(ui.screen().id("id:live-follow").is_ok());
+
+        pinch(&mut ui, true)?;
+        assert_eq!(prop_f64(&ui, "pictureFit")?, auto_fit);
+
+        pinch(&mut ui, true)?;
+        assert_eq!(prop_f64(&ui, "pictureFit")?, crop_fit);
+        pinch(&mut ui, false)?;
+        assert_eq!(prop_f64(&ui, "pictureFit")?, auto_fit);
+        pinch(&mut ui, false)?;
+        assert_eq!(prop_f64(&ui, "pictureFit")?, auto_fit);
+
+        vertical_drag(&mut ui, 0.8, 80., TouchAction::Cancel)?;
+        assert_eq!(prop_f64(&ui, "volume")?, 1.);
+        let bounds = ui
+            .screen()
+            .layout("id:live-stage")?
+            .ok_or("missing live-stage")?
+            .bounds;
+        let rx = bounds.size.width.0 * 0.8;
+        let ry = bounds.size.height.0 * 0.5;
+        ui.touch(&[TouchPointer::new(
+            1,
+            vec![
+                TouchAction::Down {
+                    target: "id:live-stage".into(),
+                    position: Some(point(px(rx), px(ry))),
+                },
+                TouchAction::Move {
+                    position: point(px(rx), px(ry + 80.)),
+                },
+            ],
+        )])?;
+        let volume = prop_f64(&ui, "volume")?;
+        assert!(volume < 1. && volume > 0.);
+        ui.wait_for("id:player-level")?;
+        ui.touch(&[TouchPointer::new(1, vec![TouchAction::Up])])?;
+
+        vertical_drag(&mut ui, 0.2, -70., TouchAction::Cancel)?;
+        assert_eq!(prop_f64(&ui, "windowBrightness")?, 0.);
+        vertical_drag(&mut ui, 0.2, -70., TouchAction::Up)?;
+        let brightness = prop_f64(&ui, "windowBrightness")?;
+        assert!(brightness > 60. && brightness <= 100.);
+
+        vertical_drag(&mut ui, 0.5, -90., TouchAction::Up)?;
+        assert_eq!(prop_f64(&ui, "volume")?, volume);
+        assert_eq!(prop_f64(&ui, "windowBrightness")?, brightness);
+
+        ui.native_event("id:live-player", "systemBrightness", json!({"level": 35}))?;
+        ui.native_event(
+            "id:live-player",
+            "status",
+            json!({
+                "id": 1,
+                "phase": "ready",
+                "requested": true,
+                "playing": true,
+                "foreground": true,
+                "firstFrame": true,
+                "systemLight": 35,
+                "width": 1920,
+                "height": 1080
+            }),
+        )?;
+        assert_eq!(prop_f64(&ui, "windowBrightness")?, 0.);
+        assert_eq!(prop_f64(&ui, "volume")?, volume);
+
+        ui.send_host_event("giligili.testLock", json!(true))?;
+        ui.wait_for("id:locked-stage")?;
+        assert_eq!(prop_f64(&ui, "pictureFit")?, auto_fit);
+        reset_live_volume(&mut ui)?;
+        Ok(())
+    }
+
+    #[test]
+    fn live_toggles_sound_on_press_and_opens_volume_on_hold() -> Result<(), String> {
+        let storage = crate::fixture_root();
+        for width in [320, 840] {
+            let (_dir, mut ui) = open_live_fixture(&storage, width)?;
+            ui.wait_for("id:live-mute")?;
+            let button = ui.screen().layout("id:live-mute")?.ok_or("live mute")?;
+            assert!(!button.hidden && !button.clipped);
+            if width == 320 {
+                let full = ui
+                    .screen()
+                    .layout("id:live-fullscreen")?
+                    .ok_or("fullscreen")?;
+                assert!(full.bounds.right().0 <= f32::from(width) - 12.);
+                ui.press("id:live-more")?;
+                ui.wait_for("id:live-more-refresh")?;
+                ui.back()?;
+                ui.wait_for_gone("id:live-more-refresh", Duration::from_secs(2))?;
+            }
+            ui.clear_commands();
+            for (button, muted) in [("id:live-mute", true), ("id:live-unmute", false)] {
+                ui.press(button)?;
+                assert!(ui.screen().id("id:live-options").is_err());
+                assert!(ui.screen().commands().iter().any(|(_, cmd)| {
+                    matches!(cmd, nsh_core::Command::Native { name, args }
+                        if name.as_ref() == "mute" && args.as_bool() == Some(muted))
+                }));
+                ui.clear_commands();
+            }
+            ui.long_press("id:live-mute")?;
+            ui.wait_for("id:live-volume")?;
+            assert!(!ui.screen().commands().iter().any(|(_, cmd)| {
+                matches!(cmd, nsh_core::Command::Native { name, .. } if name.as_ref() == "mute")
+            }));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_remembers_volume_across_reopen_and_ignores_cancelled_drag() -> Result<(), String> {
+        use nsh_core::geometry::point;
+        use nsh_testing::{TouchAction, TouchPointer};
+
+        let drag_volume =
+            |ui: &mut nsh_testing::Headless, dy: f32, end: TouchAction| -> Result<(), String> {
+                let bounds = ui
+                    .screen()
+                    .layout("id:live-stage")?
+                    .ok_or("missing live-stage")?
+                    .bounds;
+                let x = bounds.size.width.0 * 0.8;
+                let y = bounds.size.height.0 * 0.5;
+                ui.touch(&[TouchPointer::new(
+                    1,
+                    vec![
+                        TouchAction::Down {
+                            target: "id:live-stage".into(),
+                            position: Some(point(px(x), px(y))),
+                        },
+                        TouchAction::Move {
+                            position: point(px(x), px(y + dy)),
+                        },
+                        end,
+                    ],
+                )])
+            };
+
+        let storage = crate::fixture_root();
+        let expected = {
+            let (_dir, mut phone) = open_live_fixture(&storage, 412)?;
+            assert_eq!(live_volume(&phone)?, 1.);
+
+            drag_volume(&mut phone, 80., TouchAction::Cancel)?;
+            assert_eq!(live_volume(&phone)?, 1.);
+            assert_eq!(
+                mobile_client::preferences::Preferences::load()
+                    .map_err(|e| e.to_string())?
+                    .volume_level,
+                100
+            );
+
+            drag_volume(&mut phone, 80., TouchAction::Up)?;
+            let lowered = live_volume(&phone)?;
+            assert!(lowered > 0. && lowered < 1.);
+            let expected_level = (lowered * 100.).round() as u16;
+            wait_live_volume_saved(&mut phone, expected_level)?;
+            lowered
+        };
+
+        {
+            let (_dir, mut reopened) = open_live_fixture(&storage, 800)?;
+            assert_eq!(live_volume(&reopened)?, expected);
+            reset_live_volume(&mut reopened)?;
+        }
+
         Ok(())
     }
 
@@ -3711,6 +4605,7 @@ mod tests {
                 room: signal(room_id),
                 original: room_id,
                 request: Task::new(),
+                info_request: Task::new(),
                 stall: Task::new(),
                 policy: stored(QualityState::new(live::Quality::default())),
                 stream: signal(LiveStreamState::Active {
@@ -3726,10 +4621,20 @@ mod tests {
                 info: signal(String::new()),
                 quality: signal("原画".into()),
                 full: signal(false),
+                picture_fit: signal(PictureFit::Auto),
+                stage_size: signal([0., 0.]),
+                gesture: stored(LiveTouchGesture::Idle {
+                    suppress_click: false,
+                }),
+                pinch_by_touch: stored(false),
                 chat: chat::Chat::new(shell, overlay),
+                danmaku_overlay: signal(Value::Null),
+                danmaku_floor: stored(0),
+                danmaku_session: stored(None),
+                danmaku_was_active: stored(false),
                 hint: signal(String::new()),
                 clear_hint: Task::new(),
-                levels: Levels::new(false, None, None),
+                levels: Levels::new(shell, false, None),
                 statistics: statistics::Statistics::new(shell),
                 sleep_menu: sleep_timer::Menu::new(shell, false),
                 video: element_ref(),
@@ -3782,9 +4687,9 @@ mod tests {
         use nsh_engine::EngineConfig;
         use nsh_testing::{Headless, windowed_root};
 
+        let storage = crate::fixture_root();
         let open = |tv: bool, width: f32| -> Result<(tempfile::TempDir, Headless), String> {
             let private = tempfile::tempdir().map_err(|e| e.to_string())?;
-            let dir = crate::fixture_storage();
             let root = windowed_root::<LiveAudioDelayFixture>()
                 .app_id("io.github.giligili.live-delay")
                 .capabilities_json(r#"{"host":["giligili.environment","giligili.getEnvironment","giligili.key","giligili.shortcut","giligili.codecs","giligili.fullscreen"]}"#);
@@ -3803,8 +4708,9 @@ mod tests {
                     "device_kind": if tv { "android_tv" } else { "handheld" },
                     "smallest_width_dp": width as u16,
                     "secure_storage": false,
-                    "files": dir.join("files"),
-                    "cache": dir.join("cache")
+                    "offline_replay": true,
+                    "files": storage.files(),
+                    "cache": storage.cache()
                 }),
             )?;
             cfg.host
@@ -3820,15 +4726,33 @@ mod tests {
         let (_tablet_dir, mut tablet) = open(false, 840.)?;
         assert_eq!(live_audio_delay(&tablet)?, 0);
         tablet.send_host_event("giligili.key", json!("menu"))?;
-        tablet.wait_for("id:live-more-sound")?;
+        assert!(tablet.screen().id("id:live-more-sound").is_err());
         tablet.wait_for("id:live-more-audio-delay")?;
         tablet.press("id:live-more-audio-delay")?;
         tablet.wait_for("id:live-audio-delay")?;
-        tablet.press("id:live-audio-delay-minus-25")?;
-        assert_eq!(live_audio_delay(&tablet)?, -25);
-        tablet.press("id:live-audio-delay-minus-100")?;
+        assert!(tablet.screen().id("id:live-audio-delay-reset").is_err());
+        tablet.press("id:live-audio-delay-value")?;
+        tablet.wait_for("id:live-audio-delay-input")?;
+        tablet.clear("id:live-audio-delay-input")?;
+        tablet.type_text("id:live-audio-delay-input", "-117")?;
+        tablet.submit("id:live-audio-delay-input")?;
         assert_eq!(live_audio_delay(&tablet)?, -125);
-        tablet.press("id:live-audio-delay-plus-100")?;
+        tablet.send_host_event("giligili.key", json!("pageUp"))?;
+        assert_eq!(live_audio_delay(&tablet)?, -225);
+        tablet.send_host_event("giligili.key", json!("pageDown"))?;
+        assert_eq!(live_audio_delay(&tablet)?, -125);
+        tablet.send_host_event("giligili.key", json!("pageDown"))?;
+        assert_eq!(live_audio_delay(&tablet)?, -25);
+        tablet.send_host_event("giligili.key", json!("right"))?;
+        assert_eq!(live_audio_delay(&tablet)?, 0);
+        assert!(tablet.screen().id("id:live-audio-delay-reset").is_err());
+        tablet.send_host_event("giligili.key", json!("down"))?;
+        tablet.send_host_event("giligili.key", json!("left"))?;
+        assert_eq!(live_audio_delay(&tablet)?, -25);
+        tablet.send_host_event("giligili.key", json!("down"))?;
+        tablet.send_host_event("giligili.key", json!("ok"))?;
+        assert_eq!(live_audio_delay(&tablet)?, 0);
+        tablet.send_host_event("giligili.key", json!("left"))?;
         assert_eq!(live_audio_delay(&tablet)?, -25);
         tablet.press("id:live-audio-delay-reset")?;
         assert_eq!(live_audio_delay(&tablet)?, 0);
@@ -3866,6 +4790,409 @@ mod tests {
         );
         tv.send_host_event("giligili.key", json!("back"))?;
         assert!(tv.screen().id("id:live-more-audio-delay").is_err());
+        Ok(())
+    }
+
+    #[component]
+    fn LiveDanmakuFixture() -> impl IntoElement {
+        crate::with_shell(|shell| {
+            let room_id = NonZeroU64::new(42).unwrap();
+            let overlay = signal(LiveOverlay::None);
+            let mut status = LiveStatus::initial(7, true);
+            status.first_frame = true;
+            status.foreground = true;
+            status.playing = true;
+            let chat = chat::Chat::new(shell, overlay);
+            chat.room.set(Some(room_id));
+            chat.actor.set(NonZeroU64::new(999));
+            chat.push_test_row(1, "进全屏前的旧消息", None);
+            let r = Room {
+                audio_only: signal(false),
+                background_audio: signal(false),
+                trace_target: signal(None),
+                trace_task: Task::new(),
+                shell,
+                on_back: stored(Rc::new(|| {})),
+                change: stored(Rc::new(|_| {})),
+                room: signal(room_id),
+                original: room_id,
+                request: Task::new(),
+                info_request: Task::new(),
+                stall: Task::new(),
+                policy: stored(QualityState::new(live::Quality::default())),
+                stream: signal(LiveStreamState::Active {
+                    session_id: 7,
+                    playback: Rc::new(sample_playback(10000)),
+                    transport: Transport::Hls,
+                    line: 0,
+                    origin: RouteOrigin::Manual,
+                    status,
+                }),
+                overlay,
+                title: signal("测试直播间".into()),
+                info: signal(String::new()),
+                quality: signal("原画".into()),
+                full: signal(false),
+                picture_fit: signal(PictureFit::Auto),
+                stage_size: signal([0., 0.]),
+                gesture: stored(LiveTouchGesture::Idle {
+                    suppress_click: false,
+                }),
+                pinch_by_touch: stored(false),
+                chat,
+                danmaku_overlay: signal(Value::Null),
+                danmaku_floor: stored(0),
+                danmaku_session: stored(None),
+                danmaku_was_active: stored(false),
+                hint: signal(String::new()),
+                clear_hint: Task::new(),
+                levels: Levels::new(shell, false, None),
+                statistics: statistics::Statistics::new(shell),
+                sleep_menu: sleep_timer::Menu::new(shell, false),
+                video: element_ref(),
+                source: signal(json!({"id": 7})),
+                tools: computed(move || {
+                    vec![
+                        Tool::Play,
+                        Tool::Refresh,
+                        Tool::Chat,
+                        Tool::Quality,
+                        Tool::Sound,
+                        Tool::More,
+                    ]
+                }),
+                focus: signal(Tool::Play),
+                lock: control_lock::ControlLock::new(false),
+                visible: signal(true),
+                hide: Task::new(),
+                quality_button: element_ref(),
+                volume_button: element_ref(),
+                more_button: element_ref(),
+                menu_title: signal(SharedString::from("画质与线路")),
+                menu_rows: stored(Vec::new()),
+                menu_focus: signal(0),
+                menu_list: element_ref(),
+                settings: stored(vec![]),
+                more_entries: signal(Vec::new()),
+                more_actions: stored(Vec::new()),
+                more_focus: signal(0),
+                audio_delay_save: Task::new(),
+                audio_delay_dirty: stored(None),
+            };
+            effect(move || {
+                r.sync_live_danmaku();
+            });
+            on_back_press(move || {
+                r.back();
+                true
+            });
+            on_host_event("giligili.testChat", move |event| {
+                let Some(kind) = event.as_str() else { return };
+                match kind {
+                    "old" => r.chat.push_test_row(1, "进全屏前的旧消息", None),
+                    "history" => r.chat.push_test_history_row(1, "历史补拉弹幕", None),
+                    "other" => r.chat.push_test_row(2, "全屏新弹幕", None),
+                    "own" => r
+                        .chat
+                        .push_test_row(3, "自己发的弹幕", NonZeroU64::new(999)),
+                    _ => {}
+                }
+            });
+            r.render()
+        })
+    }
+
+    #[test]
+    fn phone_fullscreen_live_plays_new_chat_as_danmaku_without_bottom_left_popup()
+    -> Result<(), String> {
+        use nsh_core::platform::Os;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::{Headless, windowed_root};
+
+        let private = crate::fixture_root();
+        let root = windowed_root::<LiveDanmakuFixture>()
+            .app_id("io.github.giligili.live-danmaku")
+            .capabilities_json(r#"{"host":["giligili.environment","giligili.getEnvironment","giligili.key","giligili.shortcut","giligili.codecs","giligili.fullscreen","giligili.testChat"]}"#);
+        let mut cfg = EngineConfig::new(root);
+        cfg.environment.os = Os::Android;
+        cfg.viewport = Size {
+            width: px(390.),
+            height: px(844.),
+        };
+        cfg.support_dir = Some(private.runtime());
+        cfg.data_dir = Some(private.state());
+        cfg.host.send(
+            "giligili.environment",
+            json!({
+                "tv": false,
+                "device_kind": "handheld",
+                "smallest_width_dp": 390,
+                "secure_storage": false,
+                "offline_replay": true,
+                "files": private.files(),
+                "cache": private.cache()
+            }),
+        )?;
+        cfg.host
+            .handle("giligili.codecs", |call| call.resolve(json!(["video/avc"])));
+        cfg.host
+            .handle("giligili.fullscreen", |call| call.resolve(Value::Null));
+        let mut ui = Headless::start(cfg).map_err(|e| e.to_string())?;
+        ui.first_render()?;
+        ui.wait_for("id:live-fullscreen")?;
+
+        let read_player = |ui: &Headless| -> Result<(bool, Option<serde_json::Value>), String> {
+            let player = ui
+                .screen()
+                .native_component("id:live-player")?
+                .ok_or_else(|| "missing live-player".to_owned())?;
+            let enabled = player
+                .props
+                .get("danmaku")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let overlay = player
+                .props
+                .get("overlay")
+                .and_then(Value::as_str)
+                .map(|raw| serde_json::from_str(raw).map_err(|e| e.to_string()))
+                .transpose()?;
+            Ok((enabled, overlay))
+        };
+
+        let (enabled, overlay) = read_player(&ui)?;
+        assert!(
+            !enabled,
+            "portrait docked mode must not enable video danmaku"
+        );
+        assert!(overlay.is_none());
+        ui.send_host_event("giligili.testChat", json!("old"))?;
+
+        ui.press("id:live-fullscreen")?;
+        let (enabled, overlay) = read_player(&ui)?;
+        assert!(enabled, "fullscreen must enable video danmaku");
+        let initial = overlay.ok_or_else(|| "missing live overlay json".to_owned())?;
+        assert_eq!(initial["id"], 7);
+        assert_eq!(initial["live"], true);
+        assert_eq!(initial["danmaku"].as_array().map(Vec::len), Some(0));
+        assert!(
+            ui.screen().id("id:live-chat-notice").is_err(),
+            "normal live chat must not render a floating notice card"
+        );
+
+        ui.send_host_event("giligili.testChat", json!("other"))?;
+        ui.send_host_event("giligili.testChat", json!("own"))?;
+        let (_, overlay) = read_player(&ui)?;
+        let payload = overlay.ok_or_else(|| "missing updated live overlay".to_owned())?;
+        let items = payload["danmaku"]
+            .as_array()
+            .ok_or_else(|| "missing danmaku array".to_owned())?;
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["text"], "全屏新弹幕");
+        assert_eq!(items[0]["own"], false);
+        assert_eq!(items[1]["text"], "自己发的弹幕");
+        assert_eq!(items[1]["own"], true);
+        assert!(items[1]["seq"].as_u64() > items[0]["seq"].as_u64());
+        assert!(ui.screen().id("id:live-chat-notice").is_err());
+
+        ui.press("id:live-chat")?;
+        ui.wait_for("id:live-input")?;
+        ui.back()?;
+        ui.wait_for("id:live-chat-toggle")?;
+
+        ui.press("id:live-chat-toggle")?;
+        let (enabled, overlay) = read_player(&ui)?;
+        assert!(!enabled);
+        assert!(overlay.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn floating_player_only_live_expands_and_collapses_chat() -> Result<(), String> {
+        use nsh_core::platform::Os;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::{Headless, windowed_root};
+
+        let private = crate::fixture_root();
+        let root = windowed_root::<LiveDanmakuFixture>()
+            .app_id("io.github.giligili.live-floating")
+            .capabilities_json(r#"{"host":["giligili.environment","giligili.getEnvironment","giligili.multiWindow","giligili.key","giligili.shortcut","giligili.codecs","giligili.fullscreen","giligili.testChat"]}"#);
+        let mut cfg = EngineConfig::new(root);
+        cfg.environment.os = Os::Android;
+        cfg.viewport = Size {
+            width: px(390.),
+            height: px(844.),
+        };
+        cfg.support_dir = Some(private.runtime());
+        cfg.data_dir = Some(private.state());
+        cfg.host.send(
+            "giligili.environment",
+            json!({
+                "tv": false,
+                "device_kind": "handheld",
+                "smallest_width_dp": 390,
+                "secure_storage": false,
+                "offline_replay": true,
+                "files": private.files(),
+                "cache": private.cache()
+            }),
+        )?;
+        cfg.host
+            .handle("giligili.codecs", |call| call.resolve(json!(["video/avc"])));
+        cfg.host
+            .handle("giligili.fullscreen", |call| call.resolve(Value::Null));
+        let mut ui = Headless::start(cfg).map_err(|e| e.to_string())?;
+        ui.first_render()?;
+        ui.wait_for("id:live-fullscreen")?;
+
+        let danmaku_enabled = |ui: &Headless| -> Result<bool, String> {
+            let player = ui
+                .screen()
+                .native_component("id:live-player")?
+                .ok_or_else(|| "missing live-player".to_owned())?;
+            Ok(player
+                .props
+                .get("danmaku")
+                .and_then(Value::as_bool)
+                .unwrap_or(false))
+        };
+
+        assert!(!danmaku_enabled(&ui)?);
+        assert!(ui.screen().id("id:live-chat").is_err());
+
+        ui.send_host_event("giligili.multiWindow", json!(true))?;
+        ui.set_viewport(Size {
+            width: px(450.),
+            height: px(450.),
+        })?;
+        assert!(danmaku_enabled(&ui)?);
+        assert!(ui.screen().id("id:live-chat").is_ok());
+
+        ui.set_viewport(Size {
+            width: px(300.),
+            height: px(560.),
+        })?;
+        assert!(!danmaku_enabled(&ui)?);
+        assert!(ui.screen().id("id:live-chat").is_err());
+
+        ui.send_host_event("giligili.multiWindow", json!(false))?;
+        ui.set_viewport(Size {
+            width: px(390.),
+            height: px(844.),
+        })?;
+        assert!(!danmaku_enabled(&ui)?);
+        assert!(ui.screen().id("id:live-chat").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn floating_live_focus_loss_keeps_chat_and_ignores_history_in_overlay() -> Result<(), String> {
+        use nsh_core::platform::{Lifecycle, Os};
+        use nsh_engine::EngineConfig;
+        use nsh_testing::{Headless, windowed_root};
+
+        let private = crate::fixture_root();
+        let root = windowed_root::<LiveDanmakuFixture>()
+            .app_id("io.github.giligili.live-floating-focus")
+            .capabilities_json(r#"{"host":["giligili.environment","giligili.getEnvironment","giligili.multiWindow","giligili.key","giligili.shortcut","giligili.codecs","giligili.fullscreen","giligili.testChat"]}"#);
+        let mut cfg = EngineConfig::new(root);
+        cfg.environment.os = Os::Android;
+        cfg.viewport = Size {
+            width: px(390.),
+            height: px(844.),
+        };
+        cfg.support_dir = Some(private.runtime());
+        cfg.data_dir = Some(private.state());
+        cfg.host.send(
+            "giligili.environment",
+            json!({
+                "tv": false,
+                "device_kind": "handheld",
+                "smallest_width_dp": 390,
+                "secure_storage": false,
+                "offline_replay": true,
+                "files": private.files(),
+                "cache": private.cache()
+            }),
+        )?;
+        cfg.host
+            .handle("giligili.codecs", |call| call.resolve(json!(["video/avc"])));
+        cfg.host
+            .handle("giligili.fullscreen", |call| call.resolve(Value::Null));
+        let mut ui = Headless::start(cfg).map_err(|e| e.to_string())?;
+        ui.first_render()?;
+        ui.wait_for("id:live-fullscreen")?;
+
+        let read_overlay = |ui: &Headless| -> Result<(bool, Option<serde_json::Value>), String> {
+            let player = ui
+                .screen()
+                .native_component("id:live-player")?
+                .ok_or_else(|| "missing live-player".to_owned())?;
+            let enabled = player
+                .props
+                .get("danmaku")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let overlay = player
+                .props
+                .get("overlay")
+                .and_then(Value::as_str)
+                .map(|raw| serde_json::from_str(raw).map_err(|e| e.to_string()))
+                .transpose()?;
+            Ok((enabled, overlay))
+        };
+
+        ui.send_host_event("giligili.multiWindow", json!(true))?;
+        ui.set_viewport(Size {
+            width: px(450.),
+            height: px(450.),
+        })?;
+        ui.send_host_event("giligili.testChat", json!("other"))?;
+        let (enabled, before) = read_overlay(&ui)?;
+        assert!(enabled);
+        let before_items = before
+            .as_ref()
+            .and_then(|v| v["danmaku"].as_array())
+            .ok_or_else(|| "missing initial overlay items".to_owned())?;
+        assert_eq!(before_items.len(), 1);
+        let seq_before = before_items[0]["seq"].as_u64();
+
+        ui.set_environment("inactive", |env| env.lifecycle = Lifecycle::Inactive)?;
+        ui.set_environment("active", |env| env.lifecycle = Lifecycle::Active)?;
+        let (enabled, after_focus) = read_overlay(&ui)?;
+        assert!(enabled);
+        let after_items = after_focus
+            .as_ref()
+            .and_then(|v| v["danmaku"].as_array())
+            .ok_or_else(|| "missing overlay items after focus return".to_owned())?;
+        assert_eq!(after_items.len(), 1);
+        assert_eq!(after_items[0]["seq"].as_u64(), seq_before);
+
+        ui.set_environment("background", |env| env.lifecycle = Lifecycle::Background)?;
+        let (enabled, bg_overlay) = read_overlay(&ui)?;
+        assert!(!enabled);
+        assert!(bg_overlay.is_none());
+
+        ui.set_environment("foreground", |env| env.lifecycle = Lifecycle::Active)?;
+        ui.send_host_event("giligili.testChat", json!("history"))?;
+        let (enabled, after_history) = read_overlay(&ui)?;
+        assert!(enabled);
+        assert_eq!(
+            after_history
+                .as_ref()
+                .and_then(|v| v["danmaku"].as_array())
+                .map(Vec::len),
+            Some(0)
+        );
+
+        ui.send_host_event("giligili.testChat", json!("own"))?;
+        let (_, after_live) = read_overlay(&ui)?;
+        let live_items = after_live
+            .as_ref()
+            .and_then(|v| v["danmaku"].as_array())
+            .ok_or_else(|| "missing live items".to_owned())?;
+        assert_eq!(live_items.len(), 1);
+        assert_eq!(live_items[0]["text"], "自己发的弹幕");
         Ok(())
     }
 }

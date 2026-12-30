@@ -150,13 +150,24 @@ impl PlaybackRestriction {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PartialReason {
+    Unknown,
+    SupporterPreview,
+    PaidPreview,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum PlaybackAccess {
     #[default]
     Full,
     /// The server returned less media than the total in the same
     /// manifest without declaring a trial. Do not infer an entitlement.
-    Partial { available: Duration, total: Duration },
+    Partial {
+        available: Duration,
+        total: Duration,
+        reason: PartialReason,
+    },
     Preview {
         restriction: PlaybackRestriction,
         limit: Option<Duration>,
@@ -699,6 +710,24 @@ pub trait StreamsPort {
         audio_only: bool,
         cookie: Option<&HeaderValue>,
     ) -> Result<LiveRoom, RequestError>;
+
+    fn live_room_play(
+        &self,
+        room: NonZeroU64,
+        quality: Option<u32>,
+        audio_only: bool,
+        cookie: Option<&HeaderValue>,
+    ) -> Result<LiveRoom, RequestError> {
+        self.live_room(room, quality, audio_only, cookie)
+    }
+
+    fn live_room_info(
+        &self,
+        room: NonZeroU64,
+        cookie: Option<&HeaderValue>,
+    ) -> Result<LiveRoomInfo, RequestError> {
+        Ok(self.live_room(room, None, false, cookie)?.info)
+    }
 }
 
 #[cfg(test)]
@@ -772,6 +801,7 @@ mod tests {
     fn a_partial_stream_cannot_resume_beyond_the_available_media() {
         let at = |ms| Some(Duration::from_millis(ms));
         let partial = PlaybackAccess::Partial {
+            reason: PartialReason::Unknown,
             available: Duration::from_millis(814998),
             total: Duration::from_millis(2577109),
         };

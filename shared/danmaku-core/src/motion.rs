@@ -141,6 +141,37 @@ impl Planner {
         })
     }
 
+    pub fn seed(
+        &mut self,
+        lane: usize,
+        start: u64,
+        end: u64,
+        width: f64,
+        left: f64,
+        velocity: f64,
+    ) -> bool {
+        if lane >= self.lanes
+            || end <= start
+            || self.active.len() >= MAX_VISIBLE
+            || !width.is_finite()
+            || width <= 0.
+            || width > self.stage.width * 2.
+            || !left.is_finite()
+            || !velocity.is_finite()
+        {
+            return false;
+        }
+        let duration_ms = end - start;
+        let placement = Placement {
+            left,
+            y: lane as f64 * self.stage.step,
+            velocity,
+            duration_ms,
+        };
+        self.active.push((lane, Motion { start, end, width, placement }));
+        true
+    }
+
     /// Supply measured cues in nondecreasing media time. A missing placement
     /// drops just this row, with no waiting list retained for later frames.
     pub fn place(&mut self, start: u64, mode: Mode, width: f64, own: bool) -> Option<Placement> {
@@ -250,5 +281,244 @@ mod tests {
         assert!(p.place(u64::MAX, Mode::Reverse, 100., false).is_none());
         let mut tiny = Planner::new(Viewport { height: 49., ..STAGE }).unwrap();
         assert!(tiny.place(0, Mode::Top, 30., true).is_none());
+    }
+
+    #[test]
+    fn seeded_active_lanes_prevent_incremental_overlap_and_reuse_expired_lanes() {
+        let mut p = Planner::new(Viewport { height: 100., ..STAGE }).unwrap();
+        let first = p.place(1000, Mode::Scroll, 120., false).unwrap();
+        assert_eq!(first.y, 0.);
+
+        let mut incremental = Planner::new(Viewport { height: 100., ..STAGE }).unwrap();
+        assert!(incremental.seed(0, 1000, 1000 + first.duration_ms, 120., first.left, first.velocity,));
+        let second = incremental.place(1200, Mode::Scroll, 120., false).unwrap();
+        assert_eq!(second.y, 50.);
+
+        let third = incremental
+            .place(1000 + first.duration_ms, Mode::Scroll, 120., false)
+            .unwrap();
+        assert_eq!(third.y, 0.);
+    }
+
+    mod property_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        #[derive(Clone, Copy, Debug)]
+        struct StageSpec {
+            width: f64,
+            height: f64,
+            step: f64,
+            scroll_ms: f64,
+            fixed_ms: f64,
+            fixed_speed: bool,
+            massive: bool,
+        }
+
+        impl From<StageSpec> for Viewport {
+            fn from(spec: StageSpec) -> Self {
+                Self {
+                    width: spec.width,
+                    height: spec.height,
+                    step: spec.step,
+                    scroll_ms: spec.scroll_ms,
+                    fixed_ms: spec.fixed_ms,
+                    fixed_speed: spec.fixed_speed,
+                    massive: spec.massive,
+                }
+            }
+        }
+
+        fn arb_viewport() -> impl Strategy<Value = StageSpec> {
+            (
+                100.0f64..=4000.0,
+                20.0f64..=2000.0,
+                10.0f64..=200.0,
+                1000.0f64..=20000.0,
+                1000.0f64..=20000.0,
+                any::<bool>(),
+                any::<bool>(),
+            )
+                .prop_map(
+                    |(width, height, step, scroll_ms, fixed_ms, fixed_speed, massive)| StageSpec {
+                        width,
+                        height,
+                        step,
+                        scroll_ms,
+                        fixed_ms,
+                        fixed_speed,
+                        massive,
+                    },
+                )
+        }
+
+        fn arb_mode() -> impl Strategy<Value = Mode> {
+            prop_oneof![
+                Just(Mode::Scroll),
+                Just(Mode::Reverse),
+                Just(Mode::Top),
+                Just(Mode::Bottom),
+                Just(Mode::Advanced),
+                Just(Mode::Other(7)),
+            ]
+        }
+
+        fn arb_width() -> impl Strategy<Value = f64> {
+            prop_oneof![
+                8 => 1.0f64..=1200.0,
+                1 => Just(0.0),
+                1 => Just(-10.0),
+                1 => Just(f64::NAN),
+                1 => Just(f64::INFINITY),
+                1 => Just(1e6),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 96,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn planner_obeys_bounds_visibility_cap_and_no_nan(
+                spec in arb_viewport(),
+                cues in prop::collection::vec((0u64..=2500, arb_mode(), arb_width(), any::<bool>()), 0..=64),
+                tail_max_start in any::<bool>(),
+            ) {
+                let stage = Viewport::from(spec);
+                let mut planner = Planner::new(stage).unwrap();
+                let mut accepted: Vec<(u64, u64, f64, Placement)> = Vec::new();
+                let mut now = 0u64;
+
+                for (dt, mode, width, own) in cues {
+                    now = now.saturating_add(dt);
+                    let Some(p) = planner.place(now, mode, width, own) else {
+                        continue;
+                    };
+                    prop_assert!(p.left.is_finite());
+                    prop_assert!(p.y.is_finite());
+                    prop_assert!(p.velocity.is_finite());
+                    prop_assert!(p.y >= 0.0);
+                    prop_assert!(p.y + stage.step <= stage.height + 1e-9);
+                    prop_assert!(p.duration_ms > 0);
+                    let end = now.checked_add(p.duration_ms);
+                    prop_assert!(end.is_some());
+                    match mode {
+                        Mode::Scroll => prop_assert!(p.velocity < 0.0),
+                        Mode::Reverse => prop_assert!(p.velocity > 0.0),
+                        Mode::Top | Mode::Bottom => prop_assert_eq!(p.velocity, 0.0),
+                        _ => prop_assert!(false),
+                    }
+                    accepted.push((now, end.unwrap(), width, p));
+                    let active_count = accepted
+                        .iter()
+                        .filter(|&&(s, e, _, _)| s <= now && e > now)
+                        .count();
+                    prop_assert!(active_count <= MAX_VISIBLE);
+                }
+
+                if tail_max_start {
+                    prop_assert!(planner.place(u64::MAX, Mode::Scroll, 50.0, false).is_none());
+                }
+            }
+
+            #[test]
+            fn planner_prevents_horizontal_collisions_when_not_massive_or_own(
+                spec in arb_viewport(),
+                cues in prop::collection::vec(
+                    (
+                        0u64..=2000,
+                        prop_oneof![
+                            Just(Mode::Scroll),
+                            Just(Mode::Reverse),
+                            Just(Mode::Top),
+                            Just(Mode::Bottom),
+                        ],
+                        10.0f64..=800.0,
+                    ),
+                    0..=56,
+                ),
+            ) {
+                let stage = Viewport { massive: false, ..Viewport::from(spec) };
+                let mut planner = Planner::new(stage).unwrap();
+                let mut accepted: Vec<(u64, u64, f64, Placement)> = Vec::new();
+                let mut now = 0u64;
+
+                for (dt, mode, width) in cues {
+                    now = now.saturating_add(dt);
+                    let Some(p) = planner.place(now, mode, width, false) else {
+                        continue;
+                    };
+                    let end = now + p.duration_ms;
+                    for &(prev_s, prev_e, prev_w, prev_p) in &accepted {
+                        if (prev_p.y - p.y).abs() > 1e-9 {
+                            continue;
+                        }
+                        let overlap_start = now.max(prev_s);
+                        let overlap_end = end.min(prev_e);
+                        if overlap_start >= overlap_end {
+                            continue;
+                        }
+                        let mid = 0.5 * (overlap_start as f64 + overlap_end as f64);
+                        for t in [overlap_start as f64, mid, overlap_end as f64] {
+                            let x1 = prev_p.left + (t - prev_s as f64) * prev_p.velocity;
+                            let x2 = p.left + (t - now as f64) * p.velocity;
+                            let separated =
+                                x1 + prev_w + 2.0 <= x2 + 1e-6 || x2 + width + 2.0 <= x1 + 1e-6;
+                            prop_assert!(separated);
+                        }
+                    }
+                    accepted.push((now, end, width, p));
+                }
+            }
+
+            #[test]
+            fn swept_overlap_obeys_endpoint_and_observer_symmetries(
+                first in -1e5f64..=1e5,
+                last in -1e5f64..=1e5,
+                w1 in 0.1f64..=1e4,
+                w2 in 0.1f64..=1e4,
+            ) {
+                let forward = swept_overlap(first, last, w1, w2);
+                prop_assert_eq!(forward, swept_overlap(last, first, w1, w2));
+                prop_assert_eq!(forward, swept_overlap(-first, -last, w2, w1));
+            }
+
+            #[test]
+            fn trajectory_scales_linearly_with_space_and_preserves_duration(
+                mode in prop_oneof![
+                    Just(Mode::Scroll),
+                    Just(Mode::Reverse),
+                    Just(Mode::Top),
+                    Just(Mode::Bottom),
+                ],
+                viewport in 50.0f64..=4000.0,
+                width in 1.0f64..=2000.0,
+                scroll_ms in 1000.0f64..=20000.0,
+                fixed_ms in 1000.0f64..=20000.0,
+                fixed_speed in any::<bool>(),
+                k in 0.25f64..=4.0,
+            ) {
+                let base = Trajectory::new(mode, viewport, width, scroll_ms, fixed_ms, fixed_speed);
+                let scaled = Trajectory::new(
+                    mode,
+                    viewport * k,
+                    width * k,
+                    scroll_ms,
+                    fixed_ms,
+                    fixed_speed,
+                );
+                prop_assert!((scaled.left - base.left * k).abs() <= 1e-6 * (1.0 + scaled.left.abs()));
+                prop_assert!(
+                    (scaled.velocity - base.velocity * k).abs()
+                        <= 1e-9 * (1.0 + scaled.velocity.abs())
+                );
+                prop_assert!(
+                    (scaled.duration - base.duration).abs() <= 1e-9 * (1.0 + scaled.duration.abs())
+                );
+            }
+        }
     }
 }

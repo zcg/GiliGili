@@ -140,7 +140,7 @@ impl MainView {
                     let view = view.clone();
                     menu = menu
                         .child(item("audio-quality", "音质", "sound-high", Quality))
-                        .child(item("audio-shutdown", "定时关闭", "clock", Timer))
+                        .child(item("audio-shutdown", "定时关闭", "timer", Timer))
                         .child(
                             player::menu_row(
                                 Button::new("audio-repeat")
@@ -157,7 +157,7 @@ impl MainView {
                 } else {
                     menu = menu
                         .child(item("audio-lines", "音频线路", "sound-high", Quality))
-                        .child(item("audio-shutdown", "定时关闭", "clock", Timer));
+                        .child(item("audio-shutdown", "定时关闭", "timer", Timer));
                 }
                 menu.child(
                     item("audio-stats", player::statistics::AUDIO_TITLE, "chart-pie", Stats)

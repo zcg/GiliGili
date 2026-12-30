@@ -60,10 +60,15 @@ android {
             shrinkResources = true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
+        tv {
+            initWith release
+            matchingFallbacks = ['release']
+        }
     }
 }
 
 dependencies {
+    implementation 'com.google.zxing:core:3.5.4'
     compileOnly "androidx.annotation:annotation:1.9.1"
     implementation 'androidx.media3:media3-exoplayer:1.11.1'
     implementation 'androidx.media3:media3-exoplayer-hls:1.11.1'

@@ -1,6 +1,8 @@
 #[cfg(target_os = "linux")]
 mod entry;
 mod geometry;
+#[cfg(unix)]
+pub mod launchers;
 pub mod links;
 mod native_window;
 #[cfg(all(target_os = "macos", feature = "screenshots"))]

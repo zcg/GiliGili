@@ -5,7 +5,7 @@ mod panels;
 use ui_core::network::{Priority, ReadExecutor};
 use std::{
     cell::{Cell, OnceCell},
-    collections::BTreeMap,
+    collections::HashSet,
     num::{NonZeroU32, NonZeroU64},
     rc::Rc,
     time::Duration,
@@ -21,7 +21,8 @@ use gpui_kit::{
     Animation, AnimationExt, AnyElement, App, AvailableSpace, ClipboardItem, Context, Div, FocusHandle,
     FontWeight, IntoElement, RenderOnce, Task, Window,
     component::{
-        ActiveTheme, Disableable, FocusableExt, Icon, Sizable, WindowExt,
+        tooltip::{ManagedTooltipExt, Tooltip},
+        ActiveTheme, Disableable, FocusableExt, Icon, Sizable,
         button::{Button, ButtonVariants},
     },
     canvas, div, size,
@@ -52,7 +53,7 @@ pub(super) fn related_videos(
     bvid: &Bvid,
     identity: ui_core::feed::BrowseIdentity,
     filters: &Filters,
-    local: &BTreeMap<NonZeroU64, String>,
+    local: &HashSet<NonZeroU64>,
 ) -> Result<Vec<VideoCard>, RequestError> {
     Ok(identity
         .reader(api)?
@@ -103,16 +104,16 @@ struct CopyFeedback {
     _expiry: Task<()>,
 }
 
-pub(super) struct OnlineViewers {
+struct OnlineViewers {
     cid: NonZeroU64,
-    pub(super) total: Option<String>,
+    total: Option<String>,
     _refresh: Task<()>,
 }
 
 #[derive(Default)]
 pub(super) struct VideoTools {
     pub(super) load_secondary_content: bool,
-    pub(super) online_viewers: Option<OnlineViewers>,
+    online_viewers: Option<OnlineViewers>,
     tags: Read<Rc<[Tag]>>,
     tags_expanded: bool,
     panel: Option<OpenPanel>,
@@ -354,7 +355,7 @@ impl DetailView {
             .aria_expanded(details_open)
             .child(self.shortcut_hints.icon(
                 Shortcut::VideoDetails,
-                details_chevron(details_open),
+                details_chevron("video-details-chevron", details_open),
                 14.,
                 cx,
             ))
@@ -427,8 +428,7 @@ impl DetailView {
                 )
             }
         };
-        let warning = video.warning.as_ref().map(|message| {
-            let warning = palette.warning;
+        let badge = |icon, ink, tint| {
             div()
                 .min_w_0()
                 .max_w_full()
@@ -437,15 +437,25 @@ impl DetailView {
                 .py_0p5()
                 .text_xs()
                 .line_height(gpui_kit::relative(1.4))
-                .text_color(rgb(warning.ink))
-                .bg(rgb(warning.tint).opacity(palette.interface_alpha()))
+                .text_color(rgb(ink))
+                .bg(rgb(tint).opacity(palette.interface_alpha()))
                 .flex()
                 .items_center()
                 .gap_1()
-                .child(video_icon("info-circle", 12.).flex_none())
+                .child(video_icon(icon, 12.).flex_none())
+        };
+        let warning = video.warning.as_ref().map(|message| {
+            badge("info-circle", palette.warning.ink, palette.warning.tint)
                 .child(div().min_w_0().child(message.clone()))
         });
-        (text.is_some() || warning.is_some()).then(|| {
+        let supporter = ui_core::format::supporter_info(video.supporter, self.media.stream_access())
+            .map(|info| {
+                badge("flash", palette.info.ink, palette.info.tint)
+                    .id(("supporter-badge", usize::from(compact)))
+                    .child("充电专属")
+                    .managed_tooltip(move |window, cx| Tooltip::new(info.clone()).build(window, cx))
+            });
+        (text.is_some() || warning.is_some() || supporter.is_some()).then(|| {
             button_row()
                 .gap_y_1()
                 .children(text.map(|text| {
@@ -454,6 +464,7 @@ impl DetailView {
                         .min_w_0()
                         .max_w_full()
                 }))
+                .children(supporter)
                 .children(warning)
         })
     }
@@ -532,8 +543,7 @@ impl DetailView {
             let label = match status {
                 Read::Loading { .. } => "查询中",
                 Read::Failed(_) => "重试",
-                Read::Ready(true) => "已关注",
-                _ => "关注",
+                _ => ui_core::space::follow_label(following),
             };
             let button = ui::player::follow_chip("follow-owner", label, following, palette)
                 .disabled(self.owner_follow_pending())
@@ -721,7 +731,7 @@ impl DetailView {
                 } else {
                     format!("展开其余 {hidden} 个标签")
                 })
-                .child(details_chevron(expanded))
+                .child(details_chevron("video-tags-chevron", expanded))
                 .on_click(move |_, _, cx| {
                     let _ = view.update(cx, |view, cx| {
                         view.tools.tags_expanded = !expanded;
@@ -802,14 +812,29 @@ impl DetailView {
         cx.notify();
     }
 
+    fn show_viewer_overlay(&self) -> bool {
+        use media_core::playback::Phase;
+
+        self.media_prefs.show_online_viewers
+            && !self.media.audio_only
+            && !self.player_window.shows_placeholder()
+            && self.playback.active().is_some_and(|active| {
+                matches!(active.status.phase, Phase::Playing | Phase::Paused | Phase::Buffering)
+            })
+    }
+
+    pub(super) fn overlay_viewer_count(&self) -> Option<&str> {
+        let viewers = self.tools.online_viewers.as_ref()?;
+        viewers.total.as_deref().filter(|_| self.show_viewer_overlay())
+    }
+
     pub(super) fn sync_online_viewers(&mut self, visible: bool, cx: &mut Context<Self>) {
         let selection = match &self.detail {
             Load::Ready(video)
                 if visible
-                    && (self.media_prefs.online_viewers
-                        != ui_core::preferences::media::OnlineViewersPosition::Off
-                        || matches!(self.tools.panel(), Some(Panel::Details)))
-                    && self.playback_kind().is_online() =>
+                    && self.playback_kind().is_online()
+                    && (self.show_viewer_overlay()
+                        || matches!(self.tools.panel(), Some(Panel::Details))) =>
             {
                 self.interaction
                     .active_cid()
@@ -989,7 +1014,7 @@ impl DetailView {
         self.player_hint(ui_kit::ui::feedback::COPIED_LABEL, window, cx);
     }
 
-    fn save_video_cover(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn save_video_cover(&mut self, prompt: bool, window: &Window, cx: &mut Context<Self>) {
         if self.tools.cover_request.is_some() {
             return;
         }
@@ -998,51 +1023,27 @@ impl DetailView {
             return;
         };
         let name = ui_core::export::cover_filename(Some(&video.title), video.bvid.as_str(), "png");
-        let directory = ui_kit::ui::export::prompt_directory(ui_kit::ui::export::ExportKind::Cover);
-        let prompt = cx.prompt_for_new_path(&directory, Some(&name));
         let api = self.api.clone();
         self.tools.error = None;
         self.tools.cover_request = Some(cx.spawn_in(window, async move |view, cx| {
-            let result = match prompt.await {
-                Ok(Ok(Some(path))) => Some(
-                    cx.background_executor()
-                        .spawn(async move {
-                            if !path
-                                .extension()
-                                .and_then(|value| value.to_str())
-                                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
-                            {
-                                return Err("文件名需以 .png 结尾。".into());
-                            }
-                            let bytes = api
-                                .catalog()
-                                .original_cover(&cover)
-                                .map_err(|error| error.to_string())?;
-                            let image =
-                                image::load_from_memory(&bytes).map_err(|error| error.to_string())?;
-                            let directory = path.parent().ok_or("找不到保存目录。")?;
-                            let mut file = tempfile::NamedTempFile::new_in(directory)
-                                .map_err(|error| error.to_string())?;
-                            image
-                                .write_to(file.as_file_mut(), image::ImageFormat::Png)
-                                .map_err(|error| error.to_string())?;
-                            file.persist(&path).map_err(|error| error.to_string())?;
-                            Ok::<_, String>(format!(
-                                "封面已保存到 {}",
-                                ui_kit::ui::export::display_path(&path)
-                            ))
-                        })
-                        .await,
-                ),
-                Ok(Ok(None)) => None,
-                _ => Some(Err("无法打开保存封面对话框。".into())),
-            };
+            let result =
+                ui::export::save_file(ui::export::ExportKind::Png, name, prompt, cx, move |file| {
+                    let bytes = api
+                        .catalog()
+                        .original_cover(&cover)
+                        .map_err(|error| error.to_string())?;
+                    let image = image::load_from_memory(&bytes).map_err(|error| error.to_string())?;
+                    image
+                        .write_to(file, image::ImageFormat::Png)
+                        .map_err(|error| error.to_string())
+                })
+                .await;
             let _ = view.update_in(cx, |view, window, cx| {
                 view.tools.cover_request = None;
                 match result {
-                    Some(Ok(message)) => window.push_notification(message, cx),
-                    Some(Err(error)) => view.tools.error = Some(format!("保存封面失败。{error}")),
-                    None => {}
+                    Ok(Some(path)) => ui::export::notify_saved("封面", &path, window, cx),
+                    Err(error) => view.tools.error = Some(format!("保存封面失败。{error}")),
+                    Ok(None) => {}
                 }
                 cx.notify();
             });

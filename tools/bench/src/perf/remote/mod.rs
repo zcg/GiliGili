@@ -2,9 +2,11 @@ mod qga;
 #[cfg(test)]
 mod tests;
 
-use super::{
-    PerfStore, Report, Scene, metrics, mobile, ordered_scenes, run_baseline, run_import, import_report,
+use crate::{
     android,
+    core::{cli_profile, metrics, process},
+    platform::check_interrupted,
+    report::perf::{PerfStore, Report, Scene, import_report, ordered_scenes, run_baseline, run_import},
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, ValueEnum};
@@ -32,7 +34,7 @@ pub(super) struct Options {
     baseline: bool,
     #[arg(long, help = "只展示执行计划")]
     dry_run: bool,
-    #[arg(long, value_parser = mobile::profile)]
+    #[arg(long, value_parser = cli_profile)]
     profile: Option<String>,
     #[arg(long, value_parser = ["exo", "mpv"], default_value = "exo")]
     engine: String,
@@ -44,7 +46,7 @@ pub(super) struct Options {
     android_serial: Option<String>,
     #[arg(long, env = "GILIGILI_PERF_ANDROID_DEVICE", hide_env_values = true)]
     android_device: Option<String>,
-    #[arg(long, env = "GILIGILI_PERF_ANDROID_PROFILE", hide_env_values = true, value_parser = mobile::profile)]
+    #[arg(long, env = "GILIGILI_PERF_ANDROID_PROFILE", hide_env_values = true, value_parser = cli_profile)]
     android_profile: Option<String>,
     #[arg(long, env = "GILIGILI_PERF_MAC_HOST", hide_env_values = true)]
     ssh_host: Option<String>,
@@ -219,7 +221,7 @@ impl Options {
             }
         };
         let profile =
-            mobile::profile(self.profile.as_deref().unwrap_or(&default)).map_err(anyhow::Error::msg)?;
+            cli_profile(self.profile.as_deref().unwrap_or(&default)).map_err(anyhow::Error::msg)?;
         args.extend(["--profile".into(), profile.clone()]);
         if mobile {
             args.extend(["--out".into(), format!("outputs/perf/latest/{profile}.json")]);
@@ -330,12 +332,12 @@ fn execute(command: &mut Command, operation: Operation) -> Result<Vec<u8>> {
             } else {
                 &mut sink
             };
-            mobile::stream(command, Duration::from_secs(3600), MAX_REPORT, &[], &mut output, true)?;
+            process::stream(command, Duration::from_secs(3600), MAX_REPORT, &[], &mut output, true)?;
             Ok(vec![])
         }
-        Operation::Fetch => mobile::capture(command, Duration::from_secs(120), MAX_REPORT),
-        Operation::Guest => mobile::capture(command, Duration::from_secs(60), 8 * 1024 * 1024),
-        Operation::Close => mobile::capture_cleanup(command, Duration::from_secs(60), 65536),
+        Operation::Fetch => process::capture(command, Duration::from_secs(120), MAX_REPORT),
+        Operation::Guest => process::capture(command, Duration::from_secs(60), 8 * 1024 * 1024),
+        Operation::Close => process::capture_cleanup(command, Duration::from_secs(60), 65536),
     }
 }
 
@@ -356,7 +358,7 @@ impl Plan<'_> {
         let argv = prefix
             .into_iter()
             .chain(vars.iter().map(String::as_str))
-            .chain(["cargo", "xtask", "perf"])
+            .chain(["scripts/bench", "perf"])
             .chain(self.args.iter().map(String::as_str));
         Ok(shlex::try_join(argv)?)
     }
@@ -479,7 +481,7 @@ pub(super) fn run(args: Options) -> Result<()> {
     let mut rows = vec![];
     let mut failed = false;
     for plan in plans {
-        super::check_interrupted()?;
+        check_interrupted()?;
         let (status, scenes, info) = if args.dry_run {
             plan.preview(args.baseline)?;
             let only = if args.only.is_empty() {

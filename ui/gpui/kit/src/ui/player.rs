@@ -24,11 +24,13 @@ use gpui_kit::{
     App, Context, Div, ElementId, PathBuilder, Pixels, SharedString, Stateful, Task, Window,
     assets::IconName,
     base::motion::{Presence, PresenceSample, Transition},
+    base::slider::{SliderEvent, SliderState},
     black, canvas,
     component::{
         ActiveTheme, Disableable, Icon, Selectable, Sizable, Size,
         button::{Button, ButtonCustomVariant, ButtonVariants},
         kbd::Kbd,
+        tooltip::{ManagedTooltipExt as _, Tooltip},
     },
     div, point,
     prelude::*,
@@ -37,7 +39,7 @@ use gpui_kit::{
 use media_core::playback::Phase;
 use ui_core::{services::CurrentSettings, shortcuts::Shortcut};
 
-use super::{Palette, rem, theme::player as color};
+use super::{Palette, numeric, rem, theme::player as color};
 
 pub use panel::CachedPanel;
 pub use fullscreen::{FULLSCREEN_HEADER_HEIGHT, FullscreenHeader};
@@ -97,7 +99,7 @@ pub mod vod {
         component::button::Button, div, prelude::*,
     };
 
-    use super::{control, control_glyph, rem};
+    use super::{control, rem};
 
     pub const CONTROL_SIZE: f32 = 28.;
     pub const WAVE_TOP: f32 = 2.;
@@ -158,7 +160,7 @@ pub mod vod {
             .px_0()
             .map(|button| match hint {
                 Some(key) => button.child(crate::ui::keycaps::hint_cap(key, 1., cx)),
-                None => button.child(control_glyph(icon)),
+                None => crate::ui::icons::motion::player(button, icon, 16.),
             })
             .accessibility_label(label)
     }
@@ -230,6 +232,106 @@ pub fn danmaku_setting(label: impl IntoElement) -> Div {
         .items_center()
         .gap_2()
         .child(div().w(rem(74.)).flex_none().child(label))
+}
+
+#[derive(Clone, Copy)]
+pub enum QuickNumber {
+    Danmaku(danmaku_core::preferences::Numeric),
+    Linear {
+        id: &'static str,
+        range: (u16, u16, u16),
+        unit: &'static str,
+    },
+}
+
+pub fn danmaku_slider<T: 'static>(
+    kind: QuickNumber,
+    label: &'static str,
+    value: u16,
+    palette: Palette,
+    window: &mut Window,
+    cx: &mut Context<T>,
+    change: impl Fn(&mut T, u16, bool, &mut Context<T>) + Copy + 'static,
+) -> Div {
+    use danmaku_core::preferences::{Numeric, Prefs};
+    let speed = matches!(kind, QuickNumber::Danmaku(Numeric::ScrollDuration));
+    let (id, (minimum, maximum, step), display) = match kind {
+        QuickNumber::Danmaku(kind) => {
+            let setting = kind.setting();
+            let display = if speed {
+                Prefs::format_scroll_speed(value)
+            } else {
+                (setting.format)(value)
+            };
+            (setting.label, (setting.minimum, setting.maximum, setting.step), display)
+        }
+        QuickNumber::Linear { id, range, unit } => (id, range, format!("{value}{unit}")),
+    };
+    let position = move |value| {
+        if speed {
+            Prefs::scroll_speed_slider_position(value)
+        } else {
+            value
+        }
+    };
+    let selected = f32::from(position(value));
+    let view = cx.weak_entity();
+    let slider = window
+        .use_keyed_state(id, cx, |_, cx| {
+            let slider = cx.new(|_| {
+                SliderState::new()
+                    .min(f32::from(minimum))
+                    .max(f32::from(maximum))
+                    .step(f32::from(step))
+                    .default_value(selected)
+            });
+            let events = cx.subscribe(&slider, move |_, _, event, cx| {
+                let (value, released) = match event {
+                    SliderEvent::Change(value) => (value, false),
+                    SliderEvent::Release(value) => (value, true),
+                };
+                let _ = view.update(cx, |view, cx| {
+                    change(view, position(value.end().round() as u16), released, cx);
+                });
+            });
+            (slider, events)
+        })
+        .read(cx)
+        .0
+        .clone();
+    if slider.read(cx).value().end() != selected {
+        slider.update(cx, |slider, cx| slider.set_value(selected, window, cx));
+    }
+    let readout = numeric::readout(
+        "value",
+        label,
+        display,
+        palette,
+        cx.processor(move |view, number, _, cx| {
+            let next = match kind {
+                QuickNumber::Danmaku(kind) => kind.from_display(number),
+                QuickNumber::Linear { range, .. } => ui_core::settings::snap_numeric(number, range),
+            };
+            change(view, next, true, cx);
+        }),
+    );
+    let row = danmaku_setting(label)
+        .id(id)
+        .h(rem(28.))
+        .when(speed, |row| {
+            row.managed_tooltip(move |window, cx| {
+                Tooltip::new(Prefs::scroll_speed_tooltip(value)).build(window, cx)
+            })
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .px(rem(6.))
+                .child(numeric::slider(&slider, label, palette).accessibility_id(id)),
+        )
+        .child(readout);
+    div().child(row)
 }
 
 pub fn danmaku_presets(palette: Palette) -> Div {
@@ -339,27 +441,44 @@ pub fn follow_chip(
     following: bool,
     palette: Palette,
 ) -> Button {
+    follow_chip_base(id, label, false, palette).text_color(rgb(if following {
+        palette.muted
+    } else {
+        palette.ink
+    }))
+}
+
+pub fn season_chip(label: impl Into<SharedString>, following: bool, palette: Palette) -> Button {
     let accent = rgb(palette.accent);
-    super::chip(id, label, !following, palette)
-        .flex_none()
-        .w(rem(56.))
-        .h(rem(24.))
-        .px_2()
-        .rounded(px(5.))
-        .text_xs()
+    follow_chip_base("season-follow", label, !following, palette)
         .border_1()
-        .when(!following, |button| {
-            button
-                .bg(accent.opacity(0.14))
-                .border_color(accent.opacity(0.32))
-                .text_color(rgb(palette.selection_ink()))
-        })
         .when(following, |button| {
             button
                 .bg(palette.subtle_fill())
                 .border_color(palette.panel_border().opacity(0.45))
                 .text_color(rgb(palette.muted))
         })
+        .when(!following, |button| {
+            button
+                .bg(accent.opacity(0.14))
+                .border_color(accent.opacity(0.32))
+                .text_color(rgb(palette.selection_ink()))
+        })
+}
+
+fn follow_chip_base(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    selected: bool,
+    palette: Palette,
+) -> Button {
+    super::chip(id, label, selected, palette)
+        .flex_none()
+        .w(rem(56.))
+        .h(rem(24.))
+        .px_2()
+        .rounded(px(5.))
+        .text_xs()
 }
 
 pub fn detail_tool_button(id: impl Into<ElementId>, icon: &'static str, label: &str) -> Button {
@@ -368,7 +487,7 @@ pub fn detail_tool_button(id: impl Into<ElementId>, icon: &'static str, label: &
         .rounded(px(16.))
         .h(px(32.))
         .flex_none()
-        .icon(control_glyph(icon).size(px(18.)))
+        .map(|button| super::icons::motion::player(button, icon, 18.))
         .tooltip(label.to_owned())
         .accessibility_label(label.to_owned())
 }
@@ -378,7 +497,7 @@ pub fn sidebar_tool_button(
     icon: &'static str,
     label: impl Into<SharedString>,
 ) -> Button {
-    sidebar_tool_control(id, control_glyph(icon).size(rem(14.)), label)
+    super::icons::motion::player(sidebar_tool(id, label), icon, 14.)
 }
 
 pub fn sidebar_tool_control(
@@ -386,6 +505,10 @@ pub fn sidebar_tool_control(
     icon: impl IntoElement,
     label: impl Into<SharedString>,
 ) -> Button {
+    sidebar_tool(id, label).child(icon)
+}
+
+fn sidebar_tool(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
     let label = label.into();
     Button::new(id)
         .ghost()
@@ -393,7 +516,6 @@ pub fn sidebar_tool_control(
         .px_0()
         .rounded(px(4.))
         .flex_none()
-        .child(icon)
         .accessibility_label(label.clone())
         .tooltip(label)
 }
@@ -426,7 +548,7 @@ pub fn menu_button(button: Button) -> Button {
 }
 
 pub fn menu_row(button: Button, icon: &'static str) -> Button {
-    menu_button(button).icon(control_glyph(icon)).child(div().flex_1())
+    super::icons::motion::player(menu_button(button), icon, 16.).child(div().flex_1())
 }
 
 pub fn menu_shortcut(shortcut: Shortcut, cx: &App) -> Option<Kbd> {
@@ -471,7 +593,8 @@ pub fn icon_button(
     label: impl Into<SharedString>,
     cx: &App,
 ) -> Button {
-    icon_button_with(id, control_glyph(icon), label, cx)
+    let label = label.into();
+    icon_control(id, icon, label.clone(), cx).tooltip(label)
 }
 
 pub(crate) fn icon_button_with(
@@ -498,7 +621,7 @@ pub fn icon_control(
     control(id, CONTROL_SIZE, cx)
         .w(rem(CONTROL_SIZE))
         .px_0()
-        .icon(control_glyph(icon))
+        .map(|button| super::icons::motion::player(button, icon, 16.))
         .accessibility_label(label)
 }
 
@@ -841,16 +964,26 @@ impl Hint {
 const WAIT_DELAY: Duration = Duration::from_millis(200);
 const WAIT_SPINNER_PERIOD: Duration = Duration::from_millis(900);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WaitKind {
+    Spinner,
+    Labeled(SharedString),
+}
+
 #[derive(IntoElement)]
-pub struct Waiting(Option<SharedString>);
+pub struct Waiting(Option<WaitKind>);
 
 impl Waiting {
+    pub fn none() -> Self {
+        Self(None)
+    }
+
     pub fn loading() -> Self {
-        Self::from_label(Some("加载中"))
+        Self(Some(WaitKind::Spinner))
     }
 
     pub fn from_label(label: Option<&'static str>) -> Self {
-        Self(label.map(SharedString::from))
+        Self(label.map(|label| WaitKind::Labeled(SharedString::from(label))))
     }
 
     pub fn video(
@@ -861,10 +994,10 @@ impl Waiting {
         match phase {
             Phase::Ended | Phase::Failed(_) => Self(None),
             _ if waiting_for_first_paint => match quality_switch {
-                Some(quality) => Self(Some(format!("切换 {quality}").into())),
+                Some(quality) => Self(Some(WaitKind::Labeled(format!("切换 {quality}").into()))),
                 None => Self::loading(),
             },
-            Phase::Buffering => Self::from_label(Some("缓冲中")),
+            Phase::Buffering => Self::loading(),
             _ => Self(None),
         }
     }
@@ -906,51 +1039,57 @@ impl gpui_kit::RenderOnce for Waiting {
             .when(scrim.should_render(), |waiting| {
                 waiting.bg(black().opacity(0.25 * scrim.progress))
             })
-            .children(visible.map(|(label, elapsed)| {
+            .children(visible.map(|(kind, elapsed)| {
                 let angle = if !window.is_window_active() || !window.is_visible() || cx.reduce_motion() {
                     -TAU / 4.
                 } else {
                     window.request_animation_frame();
                     TAU * (elapsed.as_secs_f32() / WAIT_SPINNER_PERIOD.as_secs_f32()).fract() - TAU / 4.
                 };
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(white().opacity(0.12))
-                    .bg(rgba(color::OVERLAY))
-                    .text_color(white())
-                    .child(
-                        canvas(
-                            |_, _, _| (),
-                            move |bounds, _, window, _| {
-                                let center = bounds.center();
-                                let radius = px(5.75);
-                                let at = |angle: f32| {
-                                    center + point(radius * angle.cos(), radius * angle.sin())
-                                };
-                                let mut arc = PathBuilder::stroke(px(1.5));
-                                arc.move_to(at(angle));
-                                arc.arc_to(
-                                    point(radius, radius),
-                                    px(0.),
-                                    true,
-                                    true,
-                                    at(angle + 0.75 * TAU),
-                                );
-                                if let Ok(arc) = arc.build() {
-                                    window.paint_path(arc, white());
-                                }
-                            },
-                        )
-                        .size(px(14.))
-                        .flex_none(),
-                    )
-                    .child(label)
+                let (box_size, radius, stroke) = match &kind {
+                    WaitKind::Spinner => (20., px(8.25), px(1.8)),
+                    WaitKind::Labeled(_) => (14., px(5.75), px(1.5)),
+                };
+                let spinner = canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let center = bounds.center();
+                        let at = |angle: f32| center + point(radius * angle.cos(), radius * angle.sin());
+                        let mut arc = PathBuilder::stroke(stroke);
+                        arc.move_to(at(angle));
+                        arc.arc_to(point(radius, radius), px(0.), true, true, at(angle + 0.75 * TAU));
+                        if let Ok(arc) = arc.build() {
+                            window.paint_path(arc, white());
+                        }
+                    },
+                )
+                .size(px(box_size))
+                .flex_none();
+                match kind {
+                    WaitKind::Spinner => div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p(px(10.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(white().opacity(0.12))
+                        .bg(rgba(color::OVERLAY))
+                        .child(spinner),
+                    WaitKind::Labeled(label) => div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(white().opacity(0.12))
+                        .bg(rgba(color::OVERLAY))
+                        .text_color(white())
+                        .child(spinner)
+                        .child(label),
+                }
             }))
     }
 }
@@ -1014,11 +1153,25 @@ pub fn audio_delay_panel<V: 'static>(
                 .text_sm()
                 .text_color(rgb(palette.ink))
                 .child("当前偏移")
+                .child(div().flex_1())
+                .when(adjusted, |row| {
+                    row.child(
+                        numeric::reset((prefix, 4_usize), "恢复同步 · 0 ms")
+                            .debug_selector(move || format!("{prefix}-reset"))
+                            .on_click(cx.listener(move |view, _, _, cx| on_set(view, 0, cx))),
+                    )
+                })
                 .child(
-                    div()
-                        .font_features(super::tabular_numbers())
-                        .when(adjusted, |value| value.text_color(rgb(palette.accent)))
-                        .child(format_audio_delay_ms(current)),
+                    numeric::readout(
+                        (prefix, 5_usize),
+                        "音画同步偏移（毫秒）",
+                        format_audio_delay_ms(current),
+                        palette,
+                        cx.processor(move |view, value: f64, _, cx| {
+                            on_set(view, normalize_audio_delay_ms(value.round() as i32), cx);
+                        }),
+                    )
+                    .w(rem(84.)),
                 ),
         )
         .child(
@@ -1037,23 +1190,65 @@ pub fn audio_delay_panel<V: 'static>(
         .child(super::caption(palette).px_2().text_xs().child(format!(
             "声音偏慢调负值 (−)，偏快调正值 (+)，范围 {AUDIO_DELAY_MIN_MS} ~ +{AUDIO_DELAY_MAX_MS} ms"
         )))
-        .child(
-            div().pt_1().border_t_1().border_color(rgb(palette.border)).child(
-                menu_row(
-                    super::button((prefix, 4_usize), "恢复同步", false)
-                        .debug_selector(move || format!("{prefix}-reset"))
-                        .disabled(!adjusted)
-                        .on_click(cx.listener(move |view, _, _, cx| on_set(view, 0, cx))),
-                    "refresh",
-                )
-                .child(super::caption(palette).text_xs().child("0 ms")),
-            ),
-        )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn danmaku_size_slider_previews_then_commits_and_reaches_both_limits() {
+        use danmaku_core::preferences::Numeric;
+        use gpui_kit::{Modifiers, MouseButton, TestAppContext, TestDispatcher};
+
+        struct Form {
+            current: u16,
+            saved: Vec<u16>,
+        }
+        impl Render for Form {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                window.set_rem_size(crate::ui::BASE_REM_SIZE);
+                div().child(div().w(px(300.)).child(danmaku_slider(
+                    QuickNumber::Danmaku(Numeric::WindowSize),
+                    "弹幕字号",
+                    self.current,
+                    Palette::LIGHT.player(),
+                    window,
+                    cx,
+                    |form, value, released, cx| {
+                        form.current = value;
+                        if released {
+                            form.saved.push(value);
+                        }
+                        cx.notify();
+                    },
+                )))
+            }
+        }
+
+        let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+        app.update(gpui_kit::init);
+        let (form, cx) = app.add_window_view(|_, _| Form { current: 100, saved: Vec::new() });
+        let track = cx.update(|window, _| {
+            use gpui_kit::{Role, test::TestQueryExt};
+            let controls = window.find_all_by_role(Role::Slider);
+            assert_eq!(controls[0].numeric_value(), Some(100.));
+            controls[0].bounds()
+        });
+        let at = track.center();
+        cx.simulate_mouse_move(at, None, Modifiers::default());
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+        let end = point(track.right(), at.y);
+        cx.simulate_mouse_move(point(at.x + px(10.), at.y), MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(cx.read(|cx| form.read(cx).current), 200);
+        assert!(cx.read(|cx| form.read(cx).saved.is_empty()));
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        cx.simulate_keystrokes("home right end");
+        assert_eq!(cx.read(|cx| form.read(cx).saved.clone()), [200, 50, 51, 200]);
+    }
 
     #[cfg(debug_assertions)]
     #[test]
@@ -1078,6 +1273,11 @@ mod tests {
                             .debug_selector(|| "play".into())
                             .child(vod::icon_control("play", "play", "播放", cx)),
                     )
+                    .child(div().flex().debug_selector(|| "mirror".into()).child(crate::ui::switch(
+                        "mirror-picture",
+                        "水平镜像",
+                        false,
+                    )))
             }
         }
 
@@ -1100,21 +1300,17 @@ mod tests {
                 assert!((play.size.width - px(28. * scale)).abs() <= px(1.));
                 assert_eq!(play.size.height, speed.size.height);
                 assert!(play.left() >= speed.right());
+                let mirror = cx.debug_bounds("mirror").unwrap();
+                assert!((mirror.size.width - px(28. * scale)).abs() <= px(1.));
+                assert!((mirror.size.height - px(16. * scale)).abs() <= px(1.));
             }
         }
     }
 
     #[test]
-    fn current_speed_preserves_normal_and_fractional_labels() {
-        assert_eq!(current_rate_label(100), "1.0×");
-        assert_eq!(current_rate_label(125), "1.25×");
-        assert_eq!(current_rate_label(150), "1.5×");
-    }
-
-    #[test]
-    fn start_and_rebuffering_use_distinct_labels() {
-        assert_eq!(Waiting::video(&Phase::Buffering, true, None).0.as_deref(), Some("加载中"));
-        assert_eq!(Waiting::video(&Phase::Buffering, false, None).0.as_deref(), Some("缓冲中"));
+    fn start_and_rebuffering_use_spinner_without_copy() {
+        assert_eq!(Waiting::video(&Phase::Buffering, true, None).0, Some(WaitKind::Spinner));
+        assert_eq!(Waiting::video(&Phase::Buffering, false, None).0, Some(WaitKind::Spinner));
         assert!(Waiting::video(&Phase::Playing, false, None).0.is_none());
     }
 
@@ -1122,12 +1318,12 @@ mod tests {
     fn a_quality_switch_uses_its_target_until_the_first_frame() {
         let target = SharedString::from("4K");
         assert_eq!(
-            Waiting::video(&Phase::Buffering, true, Some(&target)).0.as_deref(),
-            Some("切换 4K")
+            Waiting::video(&Phase::Buffering, true, Some(&target)).0,
+            Some(WaitKind::Labeled(SharedString::from("切换 4K")))
         );
         assert_eq!(
-            Waiting::video(&Phase::Buffering, false, Some(&target)).0.as_deref(),
-            Some("缓冲中")
+            Waiting::video(&Phase::Buffering, false, Some(&target)).0,
+            Some(WaitKind::Spinner)
         );
         assert!(Waiting::video(&Phase::Ended, true, Some(&target)).0.is_none());
     }

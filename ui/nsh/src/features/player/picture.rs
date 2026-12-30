@@ -1,16 +1,13 @@
 //! Session geometry. Keep transformed video separate from captions, input
 //! and the physical orientation of the window.
 use super::*;
+use crate::features::output::{PinchAction, fit_index};
 use media_core::playback::{FITS, PictureFit};
 
 const RESET: usize = 0;
 pub(super) const MIRROR: usize = 1;
 const ROTATE: usize = 2;
 pub(super) const FIT_START: usize = 3;
-
-fn fit_index(fit: PictureFit) -> usize {
-    FITS.iter().position(|p| p.0 == fit).unwrap_or_default()
-}
 
 impl Player {
     pub(super) fn active_picture(self) -> Picture {
@@ -96,6 +93,75 @@ impl Player {
                 if let Some(&(fit, label)) = FITS.get(index - FIT_START) {
                     self.picture.update(|p| p.fit = fit);
                     self.message(format!("画面比例  ·  {label}"));
+                }
+            }
+        }
+    }
+
+    pub(super) fn can_stage_pinch(self) -> bool {
+        self.shell.policy_untracked().touch_gestures_enabled()
+            && !self.audio_only()
+            && !self.shell.in_pip.get_untracked()
+            && !self.has_error_untracked()
+            && !self.is_locked_untracked()
+            && !self.showing_story()
+            && self.surface.get_untracked() == PlayerSurface::None
+    }
+
+    pub(super) fn handle_pinch(self, action: PinchAction) {
+        if !self.can_stage_pinch() {
+            return;
+        }
+        self.shell.note_touch_input();
+        self.tool.set(None);
+        if !self.is_fullscreen_untracked() {
+            match action {
+                PinchAction::Spread => {
+                    crate::kit::trigger_haptic(
+                        self.shell.policy_untracked(),
+                        Haptic::Impact(HapticImpact::Light),
+                    );
+                    self.set_full(true);
+                }
+                PinchAction::Pinch if self.is_theater_untracked() => {
+                    crate::kit::trigger_haptic(
+                        self.shell.policy_untracked(),
+                        Haptic::Impact(HapticImpact::Light),
+                    );
+                    self.set_theater(false);
+                    self.message("已退出影院模式");
+                }
+                PinchAction::Pinch => {}
+            }
+            return;
+        }
+        match action {
+            PinchAction::Spread => {
+                if self.picture.get_untracked().fit != PictureFit::Crop {
+                    self.picture.update(|p| p.fit = PictureFit::Crop);
+                    crate::kit::trigger_haptic(
+                        self.shell.policy_untracked(),
+                        Haptic::Impact(HapticImpact::Light),
+                    );
+                    self.message("画面比例  ·  铺满全屏");
+                } else {
+                    self.message("已是铺满画面");
+                }
+            }
+            PinchAction::Pinch => {
+                if self.picture.get_untracked().fit != PictureFit::Auto {
+                    self.picture.update(|p| p.fit = PictureFit::Auto);
+                    crate::kit::trigger_haptic(
+                        self.shell.policy_untracked(),
+                        Haptic::Impact(HapticImpact::Light),
+                    );
+                    self.message("画面比例  ·  完整画面");
+                } else {
+                    crate::kit::trigger_haptic(
+                        self.shell.policy_untracked(),
+                        Haptic::Impact(HapticImpact::Light),
+                    );
+                    self.set_full(false);
                 }
             }
         }

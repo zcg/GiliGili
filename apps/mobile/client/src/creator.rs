@@ -74,6 +74,7 @@ pub enum Shelf {
     Favorites,
     Subscriptions,
     Series,
+    Cinema,
     List(CollectionId),
     RecentCoins,
     RecentLikes,
@@ -81,11 +82,12 @@ pub enum Shelf {
 
 impl Shelf {
     pub const MAIN: [Self; 4] = [Self::Videos, Self::Collections, Self::Articles, Self::Posts];
-    pub const EXTRA: [Self; 4] = [
+    pub const EXTRA: [Self; 5] = [
         Self::Books,
         Self::Favorites,
         Self::Subscriptions,
         Self::Series,
+        Self::Cinema,
     ];
 
     pub fn label(self) -> &'static str {
@@ -116,6 +118,7 @@ impl Shelf {
             Self::Favorites => "收藏夹",
             Self::Subscriptions => "订阅",
             Self::Series => "追番",
+            Self::Cinema => "追剧",
             Self::List(CollectionId::Series(_) | CollectionId::Season(_)) => "合集与列表",
             Self::List(CollectionId::Article(_)) => "专栏文集",
             Self::List(CollectionId::Favorite(_)) => "收藏夹",
@@ -346,6 +349,15 @@ pub fn blocked(app: &Application) -> Result<app_core::history::BlockedCreators, 
     app.history()
         .map_err(block_error)?
         .blocked_creators()
+        .map_err(block_error)
+}
+
+pub fn blocked_uids(
+    app: &Application,
+) -> Result<std::collections::HashSet<NonZeroU64>, RequestError> {
+    app.history()
+        .map_err(block_error)?
+        .blocked_author_uids()
         .map_err(block_error)
 }
 
@@ -669,6 +681,7 @@ pub(crate) fn filtered_page(
         Shelf::Favorites => get(ContentKind::Favorites),
         Shelf::Subscriptions => get(ContentKind::FavoriteSubscriptions),
         Shelf::Series => get(ContentKind::Bangumi),
+        Shelf::Cinema => get(ContentKind::Cinema),
         Shelf::List(id) => space.collection(uid, id, cursor),
     }?;
     app.verify_reader(
@@ -886,7 +899,16 @@ pub fn edit_connections(
     }
     let space = require_owner_space(app, owner)?;
     let requested = targets.len();
+    let affects_following = matches!(
+        edit,
+        ConnectionEdit::Relationship(
+            RelationshipChange::Follow | RelationshipChange::Unfollow | RelationshipChange::Block
+        )
+    );
     let result = space.edit_connections(owner, edit, targets)?;
+    if affects_following {
+        crate::social::invalidate_following(app, owner);
+    }
     app.verify_reader(Purpose::Main, Identity::Saved(owner))?;
     Ok(BatchSummary::from_result(requested, result))
 }
@@ -1033,7 +1055,14 @@ mod tests {
 
     #[test]
     fn space_links_keep_the_creator_id_without_capturing_plain_numeric_searches() {
-        for (path, shelf) in [("", Shelf::Start), ("/video", Shelf::Videos)] {
+        for (path, shelf) in [
+            ("", Shelf::Start),
+            ("/video", Shelf::Videos),
+            ("/article", Shelf::Articles),
+            ("/dynamic", Shelf::Posts),
+            ("/favlist", Shelf::Favorites),
+            ("/cheese", Shelf::Courses),
+        ] {
             assert_eq!(
                 direct(&format!("https://space.bilibili.com/42{path}"))
                     .unwrap()
@@ -1041,6 +1070,13 @@ mod tests {
                 shelf
             );
         }
+        assert!(matches!(
+            direct("https://space.bilibili.com/42/lists/3?type=series"),
+            Some(Location {
+                shelf: Shelf::List(CollectionId::Series(_)),
+                ..
+            })
+        ));
         for link in [
             "https://space.bilibili.com/42",
             "https://space.bilibili.com/42/video?from=share",
@@ -1104,32 +1140,6 @@ mod tests {
     }
 
     #[test]
-    fn link_keeps_a_specific_collection_and_scope() {
-        assert!(matches!(
-            direct("https://space.bilibili.com/42/lists/3?type=series"),
-            Some(Location {
-                shelf: Shelf::List(CollectionId::Series(_)),
-                ..
-            })
-        ));
-        assert_eq!(
-            direct("space.bilibili.com/42/article").unwrap().shelf,
-            Shelf::Articles
-        );
-        assert_eq!(
-            direct("space.bilibili.com/42/dynamic").unwrap().shelf,
-            Shelf::Posts
-        );
-        assert_eq!(
-            direct("space.bilibili.com/42/favlist").unwrap().shelf,
-            Shelf::Favorites
-        );
-        assert_eq!(
-            direct("space.bilibili.com/42/cheese").unwrap().shelf,
-            Shelf::Courses
-        );
-    }
-    #[test]
     fn follow_group_validation_and_batch_summary_cover_partial_failures_and_pauses() {
         assert_eq!(validate_group_name(" 技术 ").unwrap(), "技术");
         assert!(validate_group_name("   ").is_err());
@@ -1181,7 +1191,7 @@ mod tests {
 
     #[test]
     fn follow_group_and_batch_mutations_validate_inputs_and_require_sign_in() {
-        let client = crate::catalog::engagement::test_client();
+        let (_guard, client) = crate::tests::client();
         let owner = NonZeroU64::MIN;
         let other = NonZeroU64::new(2).unwrap();
 

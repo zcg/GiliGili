@@ -7,10 +7,10 @@ use app_core::{
 };
 use gpui_kit::{
     App, Context, Div, Entity, EntityInputHandler, EventEmitter, Focusable, FontWeight, HighlightStyle,
-    KeyDownEvent, MouseButton, Render, ScrollHandle, Subscription, Task, Window,
+    KeyDownEvent, MouseButton, PathBuilder, Render, ScrollHandle, Subscription, Task, Window,
     assets::IconName,
     base::{
-        Button as BaseButton, ElementExt,
+        Button as BaseButton, ElementExt, MotionReveal,
         input::{InputEvent, InputState},
     },
     component::{
@@ -18,7 +18,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         input::Input,
     },
-    div,
+    canvas, div, linear_color_stop, linear_gradient, point,
     prelude::*,
     px, rgb,
 };
@@ -94,6 +94,7 @@ pub struct SearchPrompt {
     input: Entity<InputState>,
     open: bool,
     width: f32,
+    expansion: f32,
     palette: Palette,
     scroll: ScrollHandle,
     recent: Recent,
@@ -130,6 +131,7 @@ impl SearchPrompt {
             input,
             open: false,
             width: 0.,
+            expansion: 0.,
             palette: Palette::LIGHT,
             scroll: ScrollHandle::new(),
             recent: Recent::default(),
@@ -166,6 +168,11 @@ impl SearchPrompt {
                 .update(cx, |input, cx| input.set_value(keyword.to_owned(), window, cx));
         }
         cx.notify();
+    }
+
+    #[cfg(feature = "playback-test")]
+    pub fn input_bounds(&self, cx: &App) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+        self.input.read(cx).input_bounds()
     }
 
     pub fn toolbar_input(
@@ -212,8 +219,9 @@ impl SearchPrompt {
             })
     }
 
-    pub fn set_layout(&mut self, width: f32, palette: Palette, cx: &mut Context<Self>) {
-        if (self.width, self.palette) != (width, palette) {
+    pub fn set_layout(&mut self, width: f32, palette: Palette, expansion: f32, cx: &mut Context<Self>) {
+        if (self.width, self.palette, self.expansion) != (width, palette, expansion) {
+            self.expansion = expansion;
             self.width = width;
             self.palette = palette;
             cx.notify();
@@ -821,6 +829,50 @@ fn chips() -> Div {
     div().flex().flex_wrap().gap_2().px_1().pb_1()
 }
 
+fn toolbar_join(palette: Palette, expansion: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let top = bounds.top();
+            let bottom = bounds.bottom();
+            let reach = bounds.size.height * 1.5;
+            let mut fill = PathBuilder::fill();
+            let mut edge = PathBuilder::stroke(px(1.));
+            for (x, sign) in [(bounds.left(), -1.), (bounds.right(), 1.)] {
+                let side = x - px(0.5) * sign;
+                let start = point(side + reach * sign, top + px(0.5));
+                let end = point(side, bottom);
+                let corner = point(side, start.y);
+                edge.move_to(start);
+                edge.curve_to(end, corner);
+                if sign < 0. {
+                    fill.move_to(point(start.x, top));
+                    fill.curve_to(end, corner);
+                } else {
+                    fill.line_to(end);
+                    fill.curve_to(point(start.x, top), corner);
+                }
+            }
+            fill.close();
+            if let Ok(path) = fill.build() {
+                window.paint_path(
+                    path,
+                    linear_gradient(
+                        180.,
+                        linear_color_stop(rgb(palette.popover).blend(palette.navigation_center()), 0.),
+                        linear_color_stop(rgb(palette.popover), 1.),
+                    ),
+                );
+            }
+            if let Ok(path) = edge.build() {
+                window.paint_path(path, palette.panel_border());
+            }
+        },
+    )
+    .w_full()
+    .h(ui::rem(14. * expansion))
+}
+
 impl Render for SearchPrompt {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.open {
@@ -850,31 +902,45 @@ impl Render for SearchPrompt {
             content = content.child(self.typed(term, cx));
         }
         self.reveal = false;
+        let candidates = div()
+            .id("search-candidates")
+            .w_full()
+            .max_h(window.viewport_size().height * 0.7)
+            .text_size(ui::rem(13.))
+            .pb_4()
+            .px(ui::rem(if width < 420. { 8. } else { 16. }))
+            .opacity(self.expansion)
+            .track_scroll(&self.scroll)
+            .overflow_y_scroll()
+            .child(content)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .into_any_element();
+        let candidates = if self.expansion < 1. {
+            MotionReveal::new("search-reveal", self.expansion, candidates).into_any_element()
+        } else {
+            candidates
+        };
         div()
             .w_full()
             .min_w_0()
             .bg(self.palette.popover_fill())
             .text_color(rgb(self.palette.ink))
-            .rounded_lg()
+            .rounded_b_lg()
             .shadow_lg()
-            .border_1()
-            .border_color(self.palette.panel_border())
-            .overflow_hidden()
             .occlude()
+            .child(toolbar_join(self.palette, self.expansion))
             .child(
                 div()
-                    .id("search-candidates")
                     .w_full()
-                    .max_h(window.viewport_size().height * 0.7)
-                    .text_size(ui::rem(13.))
-                    .pt_3()
-                    .pb_4()
-                    .px(ui::rem(if width < 420. { 8. } else { 16. }))
-                    .track_scroll(&self.scroll)
-                    .overflow_y_scroll()
-                    .child(content)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation()),
+                    .bg(self.palette.popover_fill())
+                    .text_color(rgb(self.palette.ink))
+                    .rounded_b_lg()
+                    .border_x_1()
+                    .border_b_1()
+                    .border_color(self.palette.panel_border())
+                    .overflow_hidden()
+                    .child(candidates),
             )
     }
 }

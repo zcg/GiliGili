@@ -45,7 +45,7 @@ impl Details {
         self.observe_episode();
         effect(move || {
             let wide = self.inline.get().two_pane;
-            let visible = !self.player.fills_window();
+            let visible = !self.player_fills_window();
             untracked(|| {
                 if wide
                     && visible
@@ -154,7 +154,7 @@ impl Details {
 
     pub(super) fn workspace_nav_key(self, key: &str) -> bool {
         if !self.inline.get_untracked().two_pane
-            || self.player.fills_window()
+            || untracked(|| self.player_fills_window())
             || self.player.showing_story()
         {
             return false;
@@ -263,6 +263,9 @@ impl Details {
                 actions.push(Focus::Action(Button::More));
             }
         }
+        if self.shell.tv && self.supporter_info().is_some() {
+            actions.push(Focus::Supporter);
+        }
         if self.inline.get().two_pane {
             if self.shell.tv && self.workspace.notes().is_some() {
                 actions.push(Focus::Notes);
@@ -286,6 +289,7 @@ impl Details {
                 }
             }
             Focus::Download => self.player.request_download(),
+            Focus::Supporter => self.show_supporter(),
             Focus::Notes => self.toggle_notes(),
             Focus::Description => {
                 self.about_expanded.update(|open| *open = !*open);
@@ -514,6 +518,7 @@ impl Details {
             | Focus::Author
             | Focus::Action(_)
             | Focus::Notes
+            | Focus::Supporter
             | Focus::Description => {
                 self.main_comments.scroll_to_offset(px(0.), false);
             }

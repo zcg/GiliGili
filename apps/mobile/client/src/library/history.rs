@@ -122,11 +122,42 @@ fn filter_local(mut page: ListPage, category: HistoryFilter) -> ListPage {
     page
 }
 
+fn local_page(
+    app: &Application,
+    identity: Identity,
+    keyword: &str,
+    before: Option<NonZeroU64>,
+    category: HistoryFilter,
+) -> Result<ListPage, RequestError> {
+    let page = app
+        .history()
+        .map_err(RequestError::Unavailable)?
+        .local_history(identity, keyword, before)
+        .map_err(|_| RequestError::Retryable("无法读取本机观看记录".into()))?;
+    Ok(filter_local(page, category))
+}
+
 pub(crate) fn history_page(
     app: &Application,
     query: &Query,
     cursor: Option<&catalog::Cursor>,
     previous: Option<Arc<HistoryPage>>,
+) -> Result<Loaded, RequestError> {
+    history_page_with_mode(
+        app,
+        query,
+        cursor,
+        previous,
+        app_core::snapshots::SnapshotLoad::Open,
+    )
+}
+
+pub(crate) fn history_page_with_mode(
+    app: &Application,
+    query: &Query,
+    cursor: Option<&catalog::Cursor>,
+    previous: Option<Arc<HistoryPage>>,
+    mode: app_core::snapshots::SnapshotLoad,
 ) -> Result<Loaded, RequestError> {
     let Query::History {
         merged,
@@ -166,14 +197,8 @@ pub(crate) fn history_page(
     {
         return Err(changed());
     }
-    let local = |before| {
-        let page = app
-            .history()
-            .map_err(RequestError::Unavailable)?
-            .local_history(identity, keyword, before)
-            .map_err(|_| RequestError::Retryable("无法读取本机观看记录".into()))?;
-        Ok(filter_local(page, *category))
-    };
+    let local = |before| local_page(app, identity, keyword, before, *category);
+    let cloud_stale = std::cell::Cell::new(false);
     let cloud = |before: Option<&SourceCursor>| {
         let account = capture(app, Purpose::History)?;
         if account.uid != uid {
@@ -181,13 +206,20 @@ pub(crate) fn history_page(
         }
         let cookie = account.source.cookie.as_ref().ok_or_else(sign_in)?;
         let category = category.category();
-        let result =
+        let result = if before.is_none() {
+            app.library_first_page(List::History(category.as_ref()), keyword, cookie, uid, mode)
+                .map(|(page, is_stale)| {
+                    cloud_stale.set(is_stale);
+                    page
+                })
+        } else {
             app.library()
-                .content_list(List::History(category.as_ref()), keyword, before, cookie);
+                .content_list(List::History(category.as_ref()), keyword, before, cookie)
+        };
         check(app, Purpose::History, &account)?;
         result
     };
-    let (mut state, page) = match (cursor, previous) {
+    let (state, page) = match (cursor, previous) {
         (
             Some(Cursor {
                 position: Position::List(before),
@@ -220,6 +252,61 @@ pub(crate) fn history_page(
         ) if !merged => HistoryPage::start(None, cloud(Some(before)), *category)?,
         _ => return Err(changed()),
     };
+    finish(app, query, uid, cursor, state, page, cloud_stale.get())
+}
+
+pub(crate) fn cached_history(
+    app: &Application,
+    query: &Query,
+) -> Result<Option<Loaded>, RequestError> {
+    let Query::History {
+        merged,
+        category: HistoryFilter::All,
+        keyword,
+    } = query
+    else {
+        return Ok(None);
+    };
+    if !keyword.is_empty() {
+        return Ok(None);
+    }
+    let identity = crate::history::identity(app)?;
+    let Identity::Saved(uid) = identity else {
+        if !merged {
+            return Err(sign_in());
+        }
+        let (owner, page) = catalog::history(app, keyword, None)?;
+        if identity != owner {
+            return Err(changed());
+        }
+        return Ok(Some(Loaded {
+            identity: Some(owner),
+            ..page.into()
+        }));
+    };
+    let (cached, stale) = app_core::snapshots::SnapshotLoad::Open
+        .plan(|| app_core::snapshots::history(uid).read(app.snapshots()));
+    let Some(cloud) = cached else { return Ok(None) };
+    let account = capture(app, Purpose::History)?;
+    if account.uid != uid {
+        return Err(changed());
+    }
+    let local = merged.then(|| local_page(app, identity, "", None, HistoryFilter::All));
+    let (state, page) = HistoryPage::start(local, Ok(cloud), HistoryFilter::All)?;
+    check(app, Purpose::History, &account)?;
+    finish(app, query, uid, None, state, page, stale).map(Some)
+}
+
+fn finish(
+    app: &Application,
+    query: &Query,
+    uid: NonZeroU64,
+    cursor: Option<&Cursor>,
+    mut state: HistoryPage,
+    page: ListPage,
+    stale: bool,
+) -> Result<Loaded, RequestError> {
+    let identity = Identity::Saved(uid);
     if crate::history::identity(app)? != identity {
         return Err(changed());
     }
@@ -245,6 +332,7 @@ pub(crate) fn history_page(
     Ok(Loaded {
         identity: Some(identity),
         history: Some(Arc::new(state)),
+        stale,
         ..page.into()
     })
 }
@@ -265,6 +353,7 @@ mod tests {
             progress: None,
             duration: None,
             viewed_at: chrono::DateTime::from_timestamp(at, 0),
+            is_live: None,
             queueable: false,
         }
     }

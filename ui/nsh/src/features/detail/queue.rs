@@ -3,6 +3,48 @@ use mobile_client::playlist::Move;
 use ui_model::playlist::{ORDERS, playback_position};
 
 impl Details {
+    pub(super) fn load_queue_history(self) {
+        let Some(session) = self.data.get().history else {
+            return;
+        };
+        let Some(entries) = self.nav.playlist.queue.with(|queue| {
+            queue
+                .as_ref()?
+                .list()
+                .entries()
+                .iter()
+                .map(|clip| match clip {
+                    mobile_client::playlist::Clip::Online(episode) => Some(episode.clone()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+        }) else {
+            return;
+        };
+        let sync = self.shell.preferences.with_untracked(|p| p.watch_sync);
+        let epoch = self.shell.identity_epoch.get_untracked();
+        let task = Task::new();
+        effect(move || {
+            if self.shell.identity_epoch.get() != epoch {
+                task.cancel();
+                self.queue_history.set(Default::default());
+            }
+        });
+        self.shell.load(
+            task,
+            Priority::Background,
+            move |app| app.episode_history(&entries, session.identity, sync),
+            move |result| {
+                if session.recording.is_current()
+                    && epoch == self.shell.identity_epoch.get_untracked()
+                    && let Ok(history) = result
+                {
+                    self.queue_history.set(history);
+                }
+            },
+        );
+    }
+
     pub(super) fn observe_order(self) {
         effect(move || {
             let Some(old) = self.player.order_changed.get() else {

@@ -4,7 +4,24 @@
 //! `Memo<UiContext>` and never perform network, storage, or DTO logic.
 
 use crate::policy::UiContext;
-use nsh_core::prelude::{Memo, Signal};
+use nsh_core::prelude::{Haptic, Memo, Signal, haptic};
+
+pub(crate) fn user_level(
+    level: app_core::space::UserLevel,
+) -> Option<ui_nsh_widgets::space::Level> {
+    let badge = ui_model::space::level_badge(level)?;
+    Some(ui_nsh_widgets::space::Level {
+        label: badge.label,
+        svg: badge.svg,
+        width: badge.width,
+    })
+}
+
+pub(crate) fn trigger_haptic(policy: UiContext, effect: Haptic) {
+    if policy.is_touch() && policy.touch_gestures_enabled() {
+        haptic(effect);
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct InputContext {
@@ -40,6 +57,7 @@ impl InputContext {
     }
 }
 
+pub(crate) mod back;
 pub mod controls;
 pub mod focus;
 pub mod media;
@@ -47,6 +65,7 @@ pub mod navigation;
 pub mod paging;
 pub(crate) mod picker;
 pub mod player_chrome;
+pub(crate) mod reveal;
 pub mod search;
 pub mod sheet;
 pub mod status;

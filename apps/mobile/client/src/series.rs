@@ -1,20 +1,36 @@
-use std::num::{NonZeroU32, NonZeroU64};
+use std::{
+    collections::HashMap,
+    num::{NonZeroU32, NonZeroU64},
+};
 
 use app_core::{
     Application, RequestError, VideoDetail,
     accounts::{Identity, PlaybackAccount, Purpose},
-    feed::Reader,
     network::ReadContext,
     pgc::{FollowStatus, Season, SeasonEpisode, SeasonLink},
     pgc_browse::{
-        AirDay, BrowseKind, CardPage, FollowFilter, FollowLibrary, FollowResume, IndexCategory,
-        IndexFilters, PgcCard,
+        BrowseKind, CardPage, FollowChange, FollowFilter, FollowLibrary, FollowResume, FollowSort,
+        IndexCategory, IndexFilters, IndexPageSnapshot, PgcCard,
     },
+    snapshots::{self, SnapshotLoad},
     streams::{CatalogRequest, StreamCatalog},
     video::VideoIdentity,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct FollowMeta {
+    pub kind: BrowseKind,
+    pub season: NonZeroU64,
+    pub status: FollowStatus,
+    pub meta: Option<String>,
+    pub progress: String,
+    pub has_update: bool,
+    pub resume: Option<FollowResume>,
+}
+
+pub type FollowMap = HashMap<String, FollowMeta>;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Page {
@@ -60,92 +76,263 @@ pub struct RecentAnime {
     pub resume: FollowResume,
 }
 
-pub fn recent_anime(app: &Application) -> Result<Vec<RecentAnime>, RequestError> {
+fn load_follow_library(
+    app: &Application,
+    kind: BrowseKind,
+    refresh: bool,
+) -> Result<Option<(NonZeroU64, FollowLibrary, bool)>, RequestError> {
     let Some(identity) = VideoIdentity::selected(app)? else {
-        return Ok(vec![]);
+        return Ok(None);
     };
+    let uid = identity.mid();
+    let key = snapshots::follows(kind, uid);
+    let mode = if refresh {
+        SnapshotLoad::Refresh
+    } else {
+        SnapshotLoad::Open
+    };
+    let (cached, stale) = mode.plan(|| {
+        key.read(app.snapshots())
+            .and_then(|library| (library.account == uid).then_some(library))
+    });
+    if let Some(library) = cached {
+        return Ok(Some((uid, library, stale)));
+    }
     let context = ReadContext::current();
     let directory = app.season_directory();
     let account = identity.account();
-    let Some(mut library) = FollowLibrary::load(
-        directory,
-        BrowseKind::Anime,
-        &account,
-        FollowFilter::Watching,
-        || context.cancelled(),
-    )?
+    let revision = app.snapshots().revision();
+    let Some(library) =
+        FollowLibrary::load_with_history(directory, kind, &account, FollowFilter::All, || {
+            context.cancelled()
+        })?
     else {
-        return Ok(vec![]);
+        return Ok(None);
     };
-    let seasons = library.items.iter().map(|item| item.id).collect();
-    library.merge_history(FollowLibrary::watch_history(
-        directory,
-        account.cookie,
-        seasons,
-        || context.cancelled(),
-    ));
-    app.verify_reader(Purpose::Main, Identity::Saved(account.mid))?;
-    if let Some(error) = library.history_error {
-        return Err(error);
+    let complete = library.history_error.is_none();
+    app.verify_reader(Purpose::Main, Identity::Saved(uid))?;
+    if complete
+        && key.write_at(app.snapshots(), revision, &library) != snapshots::SnapshotWrite::Skipped
+    {
+        snapshots::recent_follows(kind, uid).remove(app.snapshots());
     }
-    Ok(library
+    Ok(Some((uid, library, false)))
+}
+
+fn recent_from_library(
+    uid: NonZeroU64,
+    kind: BrowseKind,
+    library: &FollowLibrary,
+) -> Vec<RecentAnime> {
+    library
         .continue_watching()
         .into_iter()
         .map(|item| RecentAnime {
             id: item.id,
             title: item.card.title.clone(),
             cover: item.card.cover.clone(),
-            badge: item.card.badge.clone(),
-            progress: ui_model::format::compact_follow_details(item, BrowseKind::Anime),
-            resume: item.resume(account.mid),
+            badge: if item.has_update() {
+                Some("有更新".into())
+            } else {
+                item.card.badge.clone()
+            },
+            progress: ui_model::format::compact_follow_details(item, kind),
+            resume: item.resume(uid),
         })
-        .collect())
+        .collect()
+}
+
+pub fn cached_recent_follows(
+    app: &Application,
+    kind: BrowseKind,
+) -> Result<(Option<Vec<RecentAnime>>, bool), RequestError> {
+    let Some(identity) = VideoIdentity::selected(app)? else {
+        return Ok((Some(Vec::new()), false));
+    };
+    let uid = identity.mid();
+    let (cached, refresh) = SnapshotLoad::Open.plan(|| {
+        let read = |key: snapshots::Snapshot<FollowLibrary>| {
+            key.read(app.snapshots())
+                .and_then(|library| (library.account == uid).then_some(library))
+        };
+        match read(snapshots::recent_follows(kind, uid)) {
+            snapshots::SnapshotLookup::Miss => read(snapshots::follows(kind, uid)),
+            recent => recent,
+        }
+    });
+    Ok((
+        cached.map(|library| recent_from_library(uid, kind, &library)),
+        refresh,
+    ))
+}
+
+pub fn recent_follows(
+    app: &Application,
+    kind: BrowseKind,
+    refresh: bool,
+) -> Result<Vec<RecentAnime>, RequestError> {
+    if !refresh && let (Some(items), _) = cached_recent_follows(app, kind)? {
+        return Ok(items);
+    }
+    let Some(identity) = VideoIdentity::selected(app)? else {
+        return Ok(vec![]);
+    };
+    let uid = identity.mid();
+    let context = ReadContext::current();
+    let revision = app.snapshots().revision();
+    let Some(library) =
+        FollowLibrary::load_recent(app.season_directory(), kind, &identity.account(), || {
+            context.cancelled()
+        })?
+    else {
+        return Ok(vec![]);
+    };
+    app.verify_reader(Purpose::Main, Identity::Saved(uid))?;
+    if library.history_error.is_none() && !context.cancelled() {
+        snapshots::recent_follows(kind, uid).write_at(app.snapshots(), revision, &library);
+    }
+    Ok(recent_from_library(uid, kind, &library))
+}
+
+pub(crate) struct FollowListing {
+    pub cards: Vec<crate::catalog::Card>,
+    pub follows: FollowMap,
+    pub total: usize,
+    pub identity: Identity,
+    pub stale: bool,
 }
 
 pub(crate) fn following(
     app: &Application,
     kind: BrowseKind,
-    status: Option<FollowStatus>,
-    number: NonZeroU32,
-) -> Result<(Page, Identity), RequestError> {
-    let reader = Reader::selected(app, Purpose::Main)?;
-    let (Some(uid), Some(cookie)) = (reader.uid(), reader.cookie()) else {
+    filter: FollowFilter,
+    updates_only: bool,
+    sort: FollowSort,
+    refresh: bool,
+) -> Result<FollowListing, RequestError> {
+    let Some((uid, library, stale)) = load_follow_library(app, kind, refresh)? else {
         return Err(RequestError::SignIn("请登录并选择主账号".into()));
     };
-    let result =
-        app.season_directory()
-            .pgc_follows(kind, u64::from(number.get()), uid, &cookie, status)?;
-    let identity = Identity::Saved(uid);
-    app.verify_reader(Purpose::Main, identity)?;
-    let cards = result
-        .items
-        .into_iter()
-        .map(|item| {
-            let update = item.has_update();
-            let mut card = item.card;
-            if update {
-                card.details.insert(0, "有更新".into());
-            }
-            card
-        })
-        .collect();
-    let loaded = page(
-        CardPage {
-            cards,
-            has_next: result.has_next,
-        },
-        number,
-    )?;
-    Ok((loaded, identity))
+    let total = library.items.len();
+    let mut follows = FollowMap::new();
+    let mut cards = Vec::new();
+    for item in library.select(filter, updates_only, sort) {
+        let has_update = item.has_update();
+        let progress = ui_model::format::follow_progress_label(item, kind);
+        let target = crate::catalog::Target::Series(item.card.target);
+        let key = target.key();
+        let meta = item.meta.clone().or_else(|| {
+            item.card
+                .details
+                .first()
+                .filter(|detail| *detail != &progress)
+                .cloned()
+        });
+        follows.insert(
+            key,
+            FollowMeta {
+                kind,
+                season: item.id,
+                status: item.status,
+                meta: meta.clone(),
+                progress: progress.clone(),
+                has_update,
+                resume: Some(item.resume(uid)),
+            },
+        );
+        let owner = if has_update {
+            format!("有更新 · {progress}")
+        } else {
+            progress
+        };
+        let badge = if has_update {
+            Some("有更新".into())
+        } else {
+            item.card.badge.clone()
+        };
+        cards.push(crate::catalog::Card {
+            target,
+            title: item.card.title.clone(),
+            owner,
+            badge,
+            cover: item.card.cover.clone(),
+            duration: None,
+            views: None,
+            document: None,
+            post: None,
+            published: None,
+            owner_id: None,
+            danmaku: None,
+            viewed_at: None,
+            history_key: None,
+            progress: None,
+        });
+    }
+    Ok(FollowListing {
+        cards,
+        follows,
+        total,
+        identity: Identity::Saved(uid),
+        stale,
+    })
+}
+
+pub fn set_follow_status(
+    app: &Application,
+    kind: BrowseKind,
+    season: NonZeroU64,
+    previous: FollowStatus,
+    next: FollowStatus,
+) -> Result<(), RequestError> {
+    let user = VideoIdentity::required(app)?;
+    let uid = user.mid();
+    app.seasons()
+        .set_season_follow(season, previous, next, &user.account())?;
+    app.verify_reader(Purpose::Main, Identity::Saved(uid))?;
+    FollowChange::new(uid, season, next, Some(kind))
+        .write_through(app.snapshots(), app.snapshots().revision());
+    Ok(())
+}
+
+fn pgc_reader(app: &Application) -> Option<NonZeroU64> {
+    match app
+        .accounts()
+        .ok()?
+        .selected(Purpose::Recommendations)
+        .ok()?
+    {
+        Identity::Saved(uid) => Some(uid),
+        Identity::Guest => None,
+    }
 }
 
 pub fn index_filters(
     app: &Application,
     category: IndexCategory,
 ) -> Result<IndexFilters, RequestError> {
+    index_filters_with_mode(app, category, SnapshotLoad::Open).map(|(filters, _)| filters)
+}
+
+pub fn index_filters_with_mode(
+    app: &Application,
+    category: IndexCategory,
+    mode: SnapshotLoad,
+) -> Result<(IndexFilters, bool), RequestError> {
+    let uid = pgc_reader(app);
+    let snapshot = snapshots::index_filters(category).for_reader(uid);
+    let revision = app.snapshots().revision();
+    let (cached, refresh) = mode.plan(|| snapshot.read(app.snapshots()));
+    if let Some(filters) = cached {
+        return Ok((filters, refresh));
+    }
     let cookie = app.search_cookie(false)?;
-    app.season_directory()
-        .pgc_index_filters(category, cookie.as_ref())
+    let filters = app
+        .season_directory()
+        .pgc_index_filters(category, cookie.as_ref())?;
+    if pgc_reader(app) == uid {
+        snapshot.write_at(app.snapshots(), revision, &filters);
+    }
+    Ok((filters, false))
 }
 
 pub fn index_page(
@@ -154,17 +341,42 @@ pub fn index_page(
     filters: &IndexFilters,
     number: NonZeroU32,
 ) -> Result<Page, RequestError> {
-    let cookie = app.search_cookie(false)?;
-    page(
-        app.season_directory()
-            .pgc_index_page(category, filters, number, cookie.as_ref())?,
-        number,
-    )
+    index_page_with_mode(app, category, filters, number, SnapshotLoad::Open).map(|(page, _)| page)
 }
 
-pub fn schedule(app: &Application) -> Result<Vec<AirDay>, RequestError> {
+pub fn index_page_with_mode(
+    app: &Application,
+    category: IndexCategory,
+    filters: &IndexFilters,
+    number: NonZeroU32,
+    mode: SnapshotLoad,
+) -> Result<(Page, bool), RequestError> {
+    let cacheable = number == NonZeroU32::MIN && filters.is_default();
+    let uid = cacheable.then(|| pgc_reader(app)).flatten();
+    let snapshot = snapshots::index_page(category).for_reader(uid);
+    let revision = app.snapshots().revision();
+    if cacheable {
+        let (cached, refresh) = mode.plan(|| {
+            snapshot
+                .read(app.snapshots())
+                .and_then(|entry| entry.for_query(filters))
+        });
+        if let Some(cached) = cached {
+            return Ok((page(cached, number)?, refresh));
+        }
+    }
     let cookie = app.search_cookie(false)?;
-    app.season_directory().pgc_schedule(cookie.as_ref())
+    let raw = app
+        .season_directory()
+        .pgc_index_page(category, filters, number, cookie.as_ref())?;
+    if cacheable && pgc_reader(app) == uid {
+        snapshot.write_at(
+            app.snapshots(),
+            revision,
+            &IndexPageSnapshot::new(filters.clone(), raw.clone()),
+        );
+    }
+    Ok((page(raw, number)?, false))
 }
 
 pub fn direct(input: &str) -> Option<SeasonLink> {
@@ -443,7 +655,7 @@ mod tests {
             account: main,
             watch: None,
             position: Some(FollowPosition {
-                episode: NonZeroU32::MIN.saturating_add(1),
+                episode: Some(NonZeroU32::MIN.saturating_add(1)),
                 elapsed,
             }),
         };

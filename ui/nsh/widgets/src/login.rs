@@ -1,6 +1,6 @@
 use crate::{
     controls::{ButtonVariant, button},
-    focus::{focus_border_width, focus_chrome, shows_focus},
+    focus::{compact_target, focus_border_width, focus_chrome, shows_focus, tab_indicator},
     icons::*,
     tokens::{self, ControlContext, ControlLayout, ControlStyle},
 };
@@ -87,8 +87,8 @@ impl Qr {
     pub fn message(&self) -> &str {
         match self {
             Self::Loading => "正在生成登录二维码…",
-            Self::Ready(_) => "请用哔哩哔哩 App 扫码",
-            Self::Scanned => "已扫码，请在手机确认登录。",
+            Self::Ready(_) => "请用哔哩哔哩或 GiliGili 扫码",
+            Self::Scanned => "等待确认登录",
             Self::Expired => "二维码已过期，请重新生成。",
             Self::Error(message) => message,
             Self::Saving => "已确认，正在安全保存账号…",
@@ -186,8 +186,6 @@ pub fn tabs(
             };
             let active = move || mode.get() == method;
             let tab = view()
-                .items_center()
-                .justify_center()
                 .flex_1()
                 .min_w_0()
                 .h(move || px(ctx.get().controls().scale.tab_height))
@@ -204,35 +202,22 @@ pub fn tabs(
                     if enabled() {
                         select(method)
                     }
-                })
-                .child(
-                    text(name)
-                        .text_size(move || px(ctx.get().controls().typography.body + 1.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || {
-                            if active() {
-                                tokens::ACCENT.rgba()
-                            } else {
-                                tokens::MUTED.rgba()
-                            }
-                        }),
-                )
-                .child(when(active, || {
-                    view()
-                        .absolute()
-                        .bottom(px(-2.))
-                        .w(px(32.))
-                        .h(px(3.))
-                        .rounded(px(2.))
-                        .bg(tokens::ACCENT)
-                }));
-            focus_chrome(
-                tab,
-                ctx,
-                move || focused(method),
-                || false,
-                tokens::radius::SM,
-            )
+                });
+            let content = view().py(px(5.)).px(px(4.)).child(
+                text(name)
+                    .number_of_lines(1)
+                    .text_size(move || px(ctx.get().controls().typography.body + 1.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || {
+                        if active() {
+                            tokens::ACCENT.rgba()
+                        } else {
+                            tokens::MUTED.rgba()
+                        }
+                    }),
+            );
+            compact_target(tab, content, ctx, move || enabled() && focused(method))
+                .child(when(active, tab_indicator))
         }))
 }
 
@@ -304,12 +289,20 @@ pub enum FieldEvent {
     InvalidateTicket,
     Touch,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Progress {
+    Ready,
+    Sending,
+    Submitting,
+}
+
 #[derive(Clone, Copy)]
 pub struct Manual<F> {
     pub ctx: Memo<ControlStyle>,
     pub form: Fields,
     pub phone_confirm: Memo<Option<String>>,
-    pub busy: Memo<bool>,
+    pub progress: Memo<Progress>,
     pub message: Signal<String>,
     pub keys: Signal<bool>,
     pub event: F,
@@ -320,7 +313,8 @@ impl<F: Fn(FieldEvent) + Copy + 'static> Manual<F> {
     }
 
     fn enabled(self, item: Item) -> bool {
-        !self.busy.get() && (item != Item::Send || self.form.cooldown.get() == 0)
+        self.progress.get() == Progress::Ready
+            && (item != Item::Send || self.form.cooldown.get() == 0)
     }
 
     fn focused(self, item: Item) -> bool {
@@ -442,7 +436,7 @@ impl<F: Fn(FieldEvent) + Copy + 'static> Manual<F> {
                 ReturnKeyType::Next
             })
             .masked(move || item == Item::Secret && self.is_password() && !f.reveal.get())
-            .disabled(move || self.busy.get())
+            .disabled(move || self.progress.get() == Progress::Submitting)
             .value(move || value.get())
             .on_focus(move || {
                 (self.event)(FieldEvent::Manual);
@@ -682,6 +676,9 @@ impl<F: Fn(FieldEvent) + Copy + 'static> Manual<F> {
                                         .px(px(2.))
                                         .child(
                                             text(move || match f.cooldown.get() {
+                                                0 if self.progress.get() == Progress::Sending => {
+                                                    "发送中…".to_owned()
+                                                }
                                                 0 => "获取验证码".to_owned(),
                                                 left => format!("{left}s 重发"),
                                             })
@@ -729,7 +726,7 @@ impl<F: Fn(FieldEvent) + Copy + 'static> Manual<F> {
                     ctx,
                     None,
                     move || {
-                        if self.busy.get() {
+                        if self.progress.get() == Progress::Submitting {
                             "验证中…"
                         } else {
                             "登录"

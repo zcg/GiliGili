@@ -1,12 +1,18 @@
-use gpui_kit::{Context, Div, Entity, FocusHandle, Subscription, Window, div, prelude::*, px, rgb};
+use gpui_kit::{
+    Context, Div, Entity, FocusHandle, Subscription, Window,
+    base::{Presence, Transition},
+    div,
+    prelude::*,
+    px, rgb,
+};
 use ui_core::playback::Departure;
 use ui_search::{PromptEvent, SearchPrompt};
 
 use super::{Destination, Page, Route};
-use crate::{MainView, PageContent, Palette};
+use crate::{MainView, PageContent, Palette, ui};
 
 pub(crate) struct SearchBar {
-    pub(super) prompt: Entity<SearchPrompt>,
+    pub(crate) prompt: Entity<SearchPrompt>,
     restore: Option<FocusHandle>,
     _events: Subscription,
 }
@@ -129,15 +135,21 @@ impl MainView {
         &self,
         width: f32,
         palette: Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let prompt = self.active_prompt()?;
-        prompt.update(cx, |prompt, cx| prompt.set_layout(width, palette, cx));
+        let progress = Presence::new("search-panel", true)
+            .transition(Transition::new(ui::motion::DIALOG))
+            .sample(window, cx)
+            .progress;
+        prompt.update(cx, |prompt, cx| prompt.set_layout(width, palette, progress, cx));
         Some(
             div()
                 .absolute()
                 .inset_0()
-                .top(px(self.toolbar_height()))
+                .top(px(self.toolbar_height() - 1.))
+                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .items_center()
@@ -145,15 +157,16 @@ impl MainView {
                     div()
                         .absolute()
                         .inset_0()
+                        .top(px(1.))
                         .occlude()
-                        .bg(rgb(0x000000).opacity(0.18))
+                        .bg(rgb(0x000000).opacity(0.18 * progress))
                         .on_any_mouse_down(cx.listener(|view, _, window, cx| {
                             window.prevent_default();
                             cx.stop_propagation();
                             view.close_search(window, cx);
                         })),
                 )
-                .child(div().mt_1p5().w(px(width)).occlude().child(prompt.clone())),
+                .child(div().w(px(width)).occlude().child(prompt.clone())),
         )
     }
 }

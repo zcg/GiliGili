@@ -1,18 +1,17 @@
 use std::num::NonZeroU64;
 
-use app_core::accounts::{Identity, Purpose};
-use mobile_client::account::{
-    self, AuthorizeDecision, AuthorizeError, AuthorizeScene, AuthorizeTarget,
-};
+use crate::picker::{Choice, Picker};
+use app_core::accounts::Purpose;
+use mobile_client::account::{self, AuthorizeError, AuthorizeScene, AuthorizeTarget};
 use nsh_core::{
     element::{clipboard_image, clipboard_text, host_call_with},
     host_channel::HostCallOptions,
 };
-use ui_model::qr;
+use ui_model::device_login;
 use ui_nsh_widgets::{
-    controls::{ButtonVariant, button, check_button, grouped_surface, section_header},
+    controls::{ButtonVariant, button, check_button},
     icons,
-    sheet::option_row,
+    sheet::{modal_backdrop, option_row},
 };
 
 use super::*;
@@ -49,19 +48,23 @@ pub(super) struct Authorize {
     transient: Signal<bool>,
     env_index: Signal<Option<usize>>,
     error: Signal<String>,
-    pending_target: Stored<Option<AuthorizeTarget>>,
+    pub(super) picking: Signal<bool>,
+    picker: Picker,
+    feedback: Option<Signal<String>>,
     work: Task,
 }
 
 impl Authorize {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(shell: Shell, feedback: Option<Signal<String>>) -> Self {
         Self {
             stage: signal(AuthorizeStage::Entry),
             selected_account: signal(None),
             transient: signal(false),
             env_index: signal(None),
             error: signal(String::new()),
-            pending_target: stored(None),
+            picking: signal(false),
+            picker: Picker::for_shell(shell),
+            feedback,
             work: Task::new(),
         }
     }
@@ -76,8 +79,15 @@ impl Authorize {
         self.transient.set(false);
         self.env_index.set(None);
         self.error.set(String::new());
-        self.pending_target.replace(None);
+        self.picking.set(false);
     }
+}
+
+fn action_slot(button: View) -> View {
+    button
+        .flex_1()
+        .min_w_0()
+        .min_h(px(tokens::MIN_TOUCH_TARGET))
 }
 
 impl AccountPage {
@@ -88,26 +98,28 @@ impl AccountPage {
     fn default_authorize_account(self) -> Option<NonZeroU64> {
         self.snapshot.with(|saved| {
             let saved = saved.as_ref()?;
-            if let Identity::Saved(uid) = saved.selected[Purpose::Main.index()].1
-                && saved.accounts.iter().any(|account| account.mid == uid)
-            {
-                return Some(uid);
-            }
-            saved.accounts.first().map(|account| account.mid)
+            device_login::default_account(&saved.accounts, saved.selected[Purpose::Main.index()].1)
         })
     }
 
     pub(super) fn begin_authorize(self) {
-        if !self.can_authorize_device() {
-            return;
-        }
-        let Some(default_mid) = self.default_authorize_account() else {
-            self.message.set("请先登录至少一个本机账号。".into());
+        let Some(default_mid) = self
+            .default_authorize_account()
+            .filter(|_| self.can_authorize_device())
+        else {
+            let mut error = self.message.get_untracked();
+            if error.is_empty() {
+                error = "无法扫码授权，请检查登录状态".into();
+            }
+            self.authorize.feedback.unwrap_or(self.message).set(error);
+            if self.from_prompt.replace(false) {
+                self.close.get()();
+            }
             return;
         };
         self.stop_qr();
         self.authorize.reset();
-        self.authorize.selected_account.set(Some(default_mid));
+        self.select_authorizer(default_mid);
         self.message.set(String::new());
         self.mode.set(AccountMode::Authorize);
         if self.shell.qr_scan {
@@ -163,29 +175,15 @@ impl AccountPage {
             .await;
             match result {
                 Ok(Value::String(raw)) => self.accept_scanned_text(&raw),
-                Ok(Value::Null) => {
-                    self.authorize.stage.set(AuthorizeStage::Entry);
-                    if self.authorize.error.get_untracked().is_empty() {
-                        self.mode.set(AccountMode::Directory { remove: None });
-                    }
+                Ok(Value::Object(action))
+                    if action.get("paste") == Some(&Value::Bool(true)) && self.shell.clipboard =>
+                {
+                    self.paste_device_qr()
                 }
-                Ok(_) => {
+                Ok(Value::Null) => self.cancel_authorize(),
+                _ => {
                     self.authorize.stage.set(AuthorizeStage::Entry);
-                    self.authorize
-                        .error
-                        .set("无法读取扫码结果，请重试。".into());
-                }
-                Err(reason) => {
-                    self.authorize.stage.set(AuthorizeStage::Entry);
-                    let detail = reason.to_string();
-                    let message = if detail.contains("permission") {
-                        "未授予相机权限，可在系统设置中开启或改用剪贴板识别。"
-                    } else if detail.contains("camera") {
-                        "当前设备相机不可用，可改用相册选图或剪贴板识别。"
-                    } else {
-                        "扫码失败，请重试。"
-                    };
-                    self.authorize.error.set(message.into());
+                    self.authorize.error.set("无法扫码，请重试".into());
                 }
             }
         });
@@ -195,54 +193,51 @@ impl AccountPage {
         if !self.shell.clipboard {
             return;
         }
-        self.authorize.work.cancel();
+        let client = self.shell.client.get();
         self.authorize.error.set(String::new());
         self.authorize.stage.set(AuthorizeStage::Inspecting);
         self.authorize.work.start(async move {
             let text = clipboard_text().await;
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                self.accept_scanned_text(trimmed);
+            if let Ok(target) = account::parse_device_login(&text) {
+                self.accept_target(target);
                 return;
             }
             if let Some(image) = clipboard_image().await {
-                let decoded = nsh_core::image::decode_data_uri(&image.url)
-                    .ok()
-                    .and_then(|(_, bytes)| qr::decode_image_bytes(&bytes));
-                if let Some(raw) = decoded {
-                    self.accept_scanned_text(&raw);
-                    return;
+                let url = image.url.to_string();
+                let decoded = client
+                    .read_local(move |_| {
+                        Ok(nsh_core::image::decode_data_uri(&url)
+                            .ok()
+                            .and_then(|(_, bytes)| account::decode_qr_image_bytes(&bytes)))
+                    })
+                    .await;
+                match decoded {
+                    Ok(Some(raw)) => return self.accept_scanned_text(&raw),
+                    Ok(None) => self.authorize.error.set(device_login::INVALID.into()),
+                    Err(error) => self.authorize.error.set(message(&error)),
                 }
+            } else {
+                self.authorize.error.set("请先复制登录二维码或链接".into());
             }
             self.authorize.stage.set(AuthorizeStage::Entry);
-            self.authorize
-                .error
-                .set("剪贴板中未找到哔哩哔哩登录链接或二维码图片。".into());
         });
     }
 
     fn accept_scanned_text(self, raw: &str) {
         match account::parse_device_login(raw) {
-            Ok(target) => {
-                let Some(mid) = self
-                    .authorize
-                    .selected_account
-                    .get_untracked()
-                    .or_else(|| self.default_authorize_account())
-                else {
-                    self.authorize.stage.set(AuthorizeStage::Entry);
-                    self.authorize
-                        .error
-                        .set("请先登录至少一个本机账号。".into());
-                    return;
-                };
-                self.authorize.selected_account.set(Some(mid));
-                self.inspect_device(mid, target);
-            }
+            Ok(target) => self.accept_target(target),
             Err(error) => {
                 self.authorize.stage.set(AuthorizeStage::Entry);
-                self.authorize.error.set(error.to_string());
+                self.authorize.error.set(device_login::error(error));
             }
+        }
+    }
+
+    fn accept_target(self, target: AuthorizeTarget) {
+        if let Some(mid) = self.authorize.selected_account.get_untracked() {
+            self.inspect_device(mid, target);
+        } else {
+            self.cancel_authorize();
         }
     }
 
@@ -250,14 +245,13 @@ impl AccountPage {
         self.authorize.error.set(String::new());
         self.authorize.transient.set(false);
         self.authorize.env_index.set(None);
-        self.authorize.pending_target.replace(Some(target.clone()));
         self.authorize.stage.set(AuthorizeStage::Inspecting);
         self.shell.load(
             self.authorize.work,
             Priority::Interactive,
             move |app| {
                 account::inspect_device_login(app, mid, &target)
-                    .map_err(|error| RequestError::Unavailable(error.to_string()))
+                    .map_err(|error| RequestError::Unavailable(device_login::error(error)))
             },
             move |result| match result {
                 Ok(scene) => {
@@ -271,7 +265,57 @@ impl AccountPage {
         );
     }
 
-    fn switch_authorize_account(self, next_mid: NonZeroU64) {
+    fn select_authorizer(self, mid: NonZeroU64) {
+        let auth = self.authorize;
+        auth.selected_account.set(Some(mid));
+        auth.error.set(String::new());
+    }
+
+    fn open_authorize_picker(self) {
+        let auth = self.authorize;
+        if auth.is_busy() {
+            return;
+        }
+        self.shell.note_touch_input();
+        let current = auth.selected_account.get_untracked();
+        self.snapshot.with(|saved| {
+            if let Some(saved) = saved {
+                let choices = saved
+                    .accounts
+                    .iter()
+                    .map(|account| {
+                        Choice::new(account.name.clone(), "", current == Some(account.mid))
+                    })
+                    .collect();
+                auth.picker.set("切换账号", choices, None);
+                auth.picking.set(true);
+            }
+        });
+    }
+
+    pub(super) fn authorize_picker(self) -> View {
+        self.authorize.picker.view(
+            move || self.authorize.picking.set(false),
+            move |index| self.switch_authorize_account(index),
+        )
+    }
+
+    pub(super) fn authorize_picker_key(self, key: &str) {
+        self.authorize.picker.key(
+            key,
+            move || self.authorize.picking.set(false),
+            move |index| self.switch_authorize_account(index),
+        );
+    }
+
+    fn switch_authorize_account(self, index: usize) {
+        self.authorize.picking.set(false);
+        let Some(next_mid) = self
+            .snapshot
+            .with(|saved| Some(saved.as_ref()?.accounts.get(index)?.mid))
+        else {
+            return;
+        };
         let current = self.authorize.selected_account.get_untracked();
         if current == Some(next_mid) || self.authorize.is_busy() {
             return;
@@ -281,7 +325,7 @@ impl AccountPage {
                 .scene()
                 .map(|scene| (scene.checked, scene.target.clone()))
         });
-        self.authorize.selected_account.set(Some(next_mid));
+        self.select_authorizer(next_mid);
         if let Some((checked, target)) = target {
             if checked && let Some(prev_mid) = current {
                 self.fire_cancel_device_login(prev_mid, target.clone());
@@ -302,27 +346,11 @@ impl AccountPage {
         }) else {
             return;
         };
-        if scene.requires_phone_verification {
-            self.authorize
-                .error
-                .set(AuthorizeError::RequiresPhoneVerification.to_string());
+        let Some(decision) = scene.confirmation(
+            self.authorize.env_index.get_untracked(),
+            self.authorize.transient.get_untracked(),
+        ) else {
             return;
-        }
-        if !scene.environments.is_empty() && self.authorize.env_index.get_untracked().is_none() {
-            self.authorize
-                .error
-                .set("请先选择本次登录的网络环境。".into());
-            return;
-        }
-        let env_key = self
-            .authorize
-            .env_index
-            .get_untracked()
-            .and_then(|index| scene.environments.get(index))
-            .map(|option| option.key.clone());
-        let decision = AuthorizeDecision {
-            transient: scene.supports_transient && self.authorize.transient.get_untracked(),
-            env_key,
         };
         let target = scene.target.clone();
         self.authorize.error.set(String::new());
@@ -332,301 +360,257 @@ impl AccountPage {
         self.shell.load(
             self.authorize.work,
             Priority::Interactive,
-            move |app| {
-                account::confirm_device_login(app, mid, &target, &decision)
-                    .map_err(|error| RequestError::Unavailable(error.to_string()))
-            },
-            move |result| match result {
-                Ok(()) => {
-                    let name = self.snapshot.with(|saved| {
-                        saved
-                            .as_ref()
-                            .and_then(|s| s.accounts.iter().find(|a| a.mid == mid))
-                            .map(|a| a.name.clone())
-                    });
-                    self.authorize.reset();
-                    self.mode.set(AccountMode::Directory { remove: None });
-                    self.message.set(match name {
-                        Some(name) => format!("已授权其他设备登录（{name}）。"),
-                        None => "已授权其他设备登录。".into(),
-                    });
-                    self.focus.set(2);
-                }
-                Err(error) => {
-                    self.authorize.error.set(message(&error));
-                    self.authorize.stage.set(AuthorizeStage::Ready(scene));
-                }
+            move |app| Ok(account::confirm_device_login(app, mid, &target, &decision)),
+            move |result| {
+                let auth = self.authorize;
+                let error = match result {
+                    Ok(Ok(())) => {
+                        auth.reset();
+                        self.mode.set(AccountMode::Directory { remove: None });
+                        if self.from_prompt.replace(false) {
+                            if let Some(feedback) = auth.feedback {
+                                feedback.set("已授权登录".into());
+                            }
+                            self.close.get()();
+                        } else {
+                            self.message.set("已授权登录".into());
+                            self.focus.set(2);
+                        }
+                        return;
+                    }
+                    Ok(Err(AuthorizeError::Expired)) => {
+                        auth.stage.set(AuthorizeStage::Entry);
+                        auth.error.set(device_login::error(AuthorizeError::Expired));
+                        return;
+                    }
+                    Ok(Err(error)) => device_login::error(error),
+                    Err(error) => message(&error),
+                };
+                auth.error.set(error);
+                auth.stage.set(AuthorizeStage::Ready(scene));
             },
         );
     }
 
     pub(super) fn authorize_view(self) -> View {
         let ctx = self.shell.ui_ctx;
-        let auth = self.authorize;
-        view().flex_1().min_h_0().child(
-            scroll().flex_1().min_h_0().child(
-                view()
-                    .w_full()
-                    .px(px(tokens::space::LG))
-                    .py(px(tokens::space::MD))
-                    .pb(move || px(ctx.get().overscan_padding().bottom + tokens::space::XL))
-                    .gap(px(tokens::space::MD))
-                    .child(dynamic(move || match auth.stage.get() {
-                        AuthorizeStage::Scanning => view()
-                            .py(px(tokens::space::XL))
-                            .items_center()
-                            .gap(px(tokens::space::SM))
-                            .child(
-                                text("正在打开扫码界面…")
-                                    .text_size(move || {
-                                        px(TypeScale::for_distance(ctx.get().distance).body)
-                                    })
-                                    .text_color(tokens::INK),
-                            ),
-                        AuthorizeStage::Inspecting => view()
-                            .py(px(tokens::space::XL))
-                            .items_center()
-                            .gap(px(tokens::space::SM))
-                            .child(
-                                text("正在获取登录信息…")
-                                    .text_size(move || {
-                                        px(TypeScale::for_distance(ctx.get().distance).body)
-                                    })
-                                    .text_color(tokens::INK),
-                            ),
-                        AuthorizeStage::Entry => self.authorize_entry_view(),
-                        AuthorizeStage::Ready(scene) => self.authorize_confirm_view(scene, false),
-                        AuthorizeStage::Submitting(scene) => {
-                            self.authorize_confirm_view(scene, true)
-                        }
-                    })),
-            ),
+        modal_backdrop(rgb(tokens::player::SCRIM).opacity(0.65), move || {
+            self.shell.note_touch_input();
+            self.leave();
+        })
+        .pt(move || px(ctx.get().overscan_padding().top + tokens::space::SM))
+        .pb(move || px(ctx.get().overscan_padding().bottom + tokens::space::SM))
+        .pl(move || px(ctx.get().overscan_padding().left + tokens::space::LG))
+        .pr(move || px(ctx.get().overscan_padding().right + tokens::space::LG))
+        .items_center()
+        .justify_center()
+        .accessibility_elements_hidden(move || self.authorize.picking.get())
+        .child(
+            view()
+                .test_id("authorize-dialog")
+                .map(crate::kit::transition::dialog(ctx))
+                .on_press(|| {})
+                .w_full()
+                .max_w(px(360.))
+                .max_h(move || px((ctx.get().content_height() - 2. * tokens::space::SM).max(0.)))
+                .rounded(px(tokens::radius::XL))
+                .bg(tokens::POPOVER)
+                .border_1()
+                .border_color(tokens::hairline)
+                .overflow_hidden()
+                .child(dynamic(move || self.authorize_card())),
         )
     }
 
-    fn authorize_entry_view(self) -> View {
+    fn authorize_card(self) -> View {
         let ctx = self.shell.ui_ctx;
         let auth = self.authorize;
-        let can_scan = self.shell.qr_scan;
-        let can_clip = self.shell.clipboard;
-        view()
+        let stage = auth.stage.get();
+        let scene = stage.scene();
+        let busy = stage.is_busy();
+        let verify = scene.is_some_and(|s| s.requires_phone_verification);
+        let title = match stage {
+            AuthorizeStage::Scanning => "正在打开相机…",
+            AuthorizeStage::Inspecting => "正在识别…",
+            _ => scene.map_or(device_login::TITLE, device_login::title),
+        };
+        let mut body = view()
             .w_full()
-            .max_w(px(tokens::space::SETTINGS_MAX_WIDTH))
+            .items_center()
             .gap(px(tokens::space::MD))
+            .pt(px(tokens::space::XL))
+            .pb(px(tokens::space::LG))
             .child(
-                text("扫码授权其他设备登录")
-                    .text_size(move || px(TypeScale::for_distance(ctx.get().distance).section))
+                text(title)
+                    .test_id("authorize-title")
+                    .w_full()
+                    .text_center()
+                    .text_size(move || px(TypeScale::for_distance(ctx.get().distance).page_title))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(tokens::INK),
-            )
-            .child(
-                text("扫描或粘贴桌面端、TV 端或网页端的哔哩哔哩登录二维码，即可使用本机账号完成授权。")
-                    .text_size(move || px(TypeScale::for_distance(ctx.get().distance).meta))
-                    .text_color(tokens::MUTED),
-            )
-            .child(when(
-                move || !auth.error.get().is_empty(),
-                move || {
-                    view()
-                        .p(px(tokens::space::MD))
-                        .rounded(px(tokens::radius::SM))
-                        .bg(tokens::status::DANGER.rgba().opacity(0.12))
-                        .border_1()
-                        .border_color(tokens::status::DANGER.rgba().opacity(0.35))
-                        .child(
-                            text(move || auth.error.get())
-                                .text_size(move || px(TypeScale::for_distance(ctx.get().distance).meta))
-                                .text_color(tokens::INK),
-                        )
-                },
-            ))
-            .child(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(tokens::space::SM))
-                    .children(can_scan.then(|| {
-                        button(
-                            ctx,
-                            Some(icons::CAMERA),
-                            "打开相机扫码",
-                            ButtonVariant::Primary,
-                            || false,
-                            || false,
-                            move || !auth.is_busy(),
-                            move || {
-                                self.shell.note_touch_input();
-                                self.scan_device_qr();
-                            },
-                        )
-                        .test_id("authorize-scan")
-                    }))
-                    .children(can_clip.then(|| {
-                        button(
-                            ctx,
-                            None,
-                            "从剪贴板识别",
-                            if can_scan {
-                                ButtonVariant::Outlined
-                            } else {
-                                ButtonVariant::Primary
-                            },
-                            || false,
-                            || false,
-                            move || !auth.is_busy(),
-                            move || {
-                                self.shell.note_touch_input();
-                                self.paste_device_qr();
-                            },
-                        )
-                        .test_id("authorize-paste")
-                    }))
-                    .child(
-                        button(
-                            ctx,
-                            None,
-                            "返回",
-                            ButtonVariant::Ghost,
-                            || false,
-                            || false,
-                            || true,
-                            move || {
-                                self.shell.note_touch_input();
-                                self.cancel_authorize();
-                            },
-                        )
-                        .test_id("authorize-entry-back"),
-                    ),
-            )
-    }
-
-    fn authorize_confirm_view(self, scene: AuthorizeScene, submitting: bool) -> View {
-        let ctx = self.shell.ui_ctx;
-        let auth = self.authorize;
-        let target_name = scene
-            .app_title
-            .clone()
-            .unwrap_or_else(|| scene.target.device_label().to_owned());
-        let location = scene.location.clone();
-        let location_diff = scene.location_diff;
-        let requires_phone = scene.requires_phone_verification;
-        let supports_transient = scene.supports_transient;
-        let environments = scene.environments.clone();
-        let has_environments = !environments.is_empty();
-        let accounts = self.snapshot.with(|saved| {
-            saved
-                .as_ref()
-                .map(|s| s.accounts.clone())
-                .unwrap_or_default()
-        });
-
-        let mut summary = view()
-            .w_full()
-            .p(px(tokens::space::MD))
-            .gap(px(tokens::space::XS))
-            .child(
-                text(format!("即将登录 {target_name}"))
-                    .text_size(move || px(TypeScale::for_distance(ctx.get().distance).section))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(tokens::INK),
-            )
-            .child(
-                text("请确认正在登录的设备为您本人操作。")
-                    .text_size(move || px(TypeScale::for_distance(ctx.get().distance).meta))
-                    .text_color(tokens::MUTED),
             );
-        if let Some(loc) = location {
-            summary = summary.child(
-                text(format!("登录地点：{loc}"))
+        if scene.is_some() || !busy {
+            body = body.child(self.authorizer(!verify && !busy));
+        }
+        if let Some(scene) = scene
+            && let Some(details) = device_login::details(scene)
+        {
+            body = body.child(
+                text(details)
+                    .test_id("authorize-details")
+                    .w_full()
+                    .text_center()
                     .text_size(move || px(TypeScale::for_distance(ctx.get().distance).meta))
-                    .text_color(if location_diff {
+                    .text_color(if scene.location_diff {
                         tokens::status::DANGER
                     } else {
-                        tokens::INK
+                        tokens::MUTED
                     }),
             );
         }
-
-        let mut root = view()
-            .w_full()
-            .max_w(px(tokens::space::SETTINGS_MAX_WIDTH))
-            .gap(px(tokens::space::MD))
-            .child(grouped_surface(ctx, summary));
-
-        if location_diff {
-            root = root.child(
-                view()
+        let error = auth.error.get();
+        if !error.is_empty() {
+            body = body.child(
+                text(error)
                     .w_full()
-                    .p(px(tokens::space::MD))
-                    .rounded(px(tokens::radius::SM))
-                    .bg(tokens::status::DANGER.rgba().opacity(0.14))
-                    .border_1()
-                    .border_color(tokens::status::DANGER.rgba().opacity(0.4))
+                    .text_center()
+                    .text_size(move || px(TypeScale::for_distance(ctx.get().distance).meta))
+                    .text_color(tokens::status::DANGER),
+            );
+        }
+        if let Some(scene) = scene
+            && !verify
+            && (!scene.environments.is_empty() || scene.supports_transient)
+        {
+            body = body.child(self.authorize_options(scene, busy));
+        }
+        let actions = match scene {
+            Some(scene) => Some(self.authorize_actions(scene, busy)),
+            None if !busy => Some(self.authorize_inputs()),
+            _ => None,
+        };
+        view()
+            .w_full()
+            .min_h_0()
+            .flex_shrink(1.)
+            .px(px(tokens::space::LG))
+            .child(scroll().flex_shrink(1.).min_h_0().child(body))
+            .child(actions.map(|actions| actions.flex_none().mb(px(tokens::space::LG))))
+    }
+
+    fn authorizer(self, enabled: bool) -> View {
+        let auth = self.authorize;
+        let ctx = self.shell.ui_ctx;
+        let mid = auth.selected_account.get();
+        let Some((name, multiple)) = self.snapshot.with(|saved| {
+            let accounts = &saved.as_ref()?.accounts;
+            let current = accounts.iter().find(|a| Some(a.mid) == mid)?;
+            Some((current.name.clone(), accounts.len() > 1))
+        }) else {
+            return view();
+        };
+        view()
+            .w_full()
+            .items_center()
+            .gap(px(tokens::space::XS))
+            .child(mid.map(|mid| self.avatar(mid, 48.)))
+            .child(
+                view()
+                    .max_w(Percentage(1.))
+                    .flex_row()
+                    .justify_center()
+                    .items_center()
                     .gap(px(tokens::space::XS))
                     .child(
-                        text("异地扫码风险提示")
-                            .text_size(move || px(TypeScale::for_distance(ctx.get().distance).body))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(tokens::status::DANGER),
+                        text(name.clone())
+                            .min_w_0()
+                            .flex_shrink(1.)
+                            .number_of_lines(1)
+                            .text_center()
+                            .text_color(tokens::INK)
+                            .text_size(
+                                move || px(TypeScale::for_distance(ctx.get().distance).body),
+                            ),
                     )
-                    .child(
-                        text("请确认目标设备就在您身边或是本人操作。未经核实授权继续登录可能导致账号被盗。")
-                            .text_size(move || px(TypeScale::for_distance(ctx.get().distance).meta))
-                            .text_color(tokens::INK),
+                    .children(
+                        (multiple && enabled).then(|| {
+                            icons::icon(icons::CHEVRON_DOWN, 16., || tokens::MUTED.rgba())
+                        }),
                     ),
-            );
-        }
-
-        if requires_phone {
-            root = root.child(
-                view()
-                    .w_full()
-                    .p(px(tokens::space::MD))
+            )
+            .when(multiple && enabled, |row| {
+                row.test_id("authorize-account")
+                    .role(AccessibilityRole::Button)
+                    .label(format!("切换账号，当前为{name}"))
                     .rounded(px(tokens::radius::SM))
-                    .bg(tokens::status::DANGER.rgba().opacity(0.14))
-                    .border_1()
-                    .border_color(tokens::status::DANGER.rgba().opacity(0.4))
-                    .child(
-                        text(AuthorizeError::RequiresPhoneVerification.to_string())
-                            .text_size(move || px(TypeScale::for_distance(ctx.get().distance).meta))
-                            .text_color(tokens::INK),
-                    ),
-            );
-        }
+                    .active(|style| style.bg(tokens::PRESSED))
+                    .on_press(move || self.open_authorize_picker())
+            })
+    }
 
-        if !accounts.is_empty() {
-            let mut list_body = view().w_full().p(px(tokens::space::XS)).gap(px(2.));
-            for account in accounts {
-                let mid = account.mid;
-                let name = account.name;
-                list_body = list_body.child(option_row(
+    fn authorize_inputs(self) -> View {
+        let ctx = self.shell.ui_ctx;
+        let can_scan = self.shell.qr_scan;
+        view()
+            .w_full()
+            .flex_row()
+            .gap(px(tokens::space::SM))
+            .children(self.shell.clipboard.then(|| {
+                button(
                     ctx,
                     None,
-                    name,
-                    format!("UID {mid}"),
+                    "粘贴二维码",
+                    if can_scan {
+                        ButtonVariant::Outlined
+                    } else {
+                        ButtonVariant::Primary
+                    },
                     || false,
-                    move || auth.selected_account.get() == Some(mid),
-                    false,
-                    move || !submitting,
+                    || false,
+                    move || !self.authorize.is_busy(),
                     move || {
                         self.shell.note_touch_input();
-                        self.switch_authorize_account(mid);
+                        self.paste_device_qr();
                     },
-                ));
-            }
-            root = root
-                .child(section_header("授权账号", ctx))
-                .child(grouped_surface(ctx, list_body));
-        }
+                )
+                .map(action_slot)
+                .test_id("authorize-paste")
+            }))
+            .children(can_scan.then(|| {
+                button(
+                    ctx,
+                    Some(icons::SCAN_LINE),
+                    "扫码",
+                    ButtonVariant::Primary,
+                    || false,
+                    || false,
+                    move || !self.authorize.is_busy(),
+                    move || {
+                        self.shell.note_touch_input();
+                        self.scan_device_qr();
+                    },
+                )
+                .map(action_slot)
+                .test_id("authorize-scan")
+            }))
+    }
 
-        if has_environments {
-            let mut env_body = view().w_full().p(px(tokens::space::XS)).gap(px(2.));
-            for (index, option) in environments.into_iter().enumerate() {
-                env_body = env_body.child(option_row(
+    fn authorize_options(self, scene: &AuthorizeScene, submitting: bool) -> View {
+        let ctx = self.shell.ui_ctx;
+        let auth = self.authorize;
+        let mut root = view().w_full().items_center().gap(px(tokens::space::SM));
+        if !scene.environments.is_empty() {
+            root = root.child(
+                text("登录环境")
+                    .text_size(move || px(TypeScale::for_distance(ctx.get().distance).meta))
+                    .text_color(tokens::MUTED),
+            );
+            for (index, option) in scene.environments.iter().enumerate() {
+                root = root.child(option_row(
                     ctx,
                     None,
-                    option.description,
-                    String::new(),
+                    option.description.clone(),
+                    "",
                     || false,
                     move || auth.env_index.get() == Some(index),
                     false,
@@ -638,96 +622,176 @@ impl AccountPage {
                     },
                 ));
             }
-            root = root
-                .child(section_header("登录环境", ctx))
-                .child(grouped_surface(ctx, env_body));
         }
-
-        if supports_transient {
-            root = root.child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .child(check_button(
-                        ctx,
-                        "短期登录（24 小时后自动失效）",
-                        || false,
-                        move || auth.transient.get(),
-                        move || !submitting,
-                        move || {
-                            self.shell.note_touch_input();
-                            auth.transient.set(!auth.transient.get_untracked());
-                        },
-                    )),
-            );
-        }
-
-        root = root
-            .child(when(
-                move || !auth.error.get().is_empty(),
+        if scene.supports_transient {
+            root = root.child(check_button(
+                ctx,
+                device_login::SHORT_LOGIN,
+                || false,
+                move || auth.transient.get(),
+                move || !submitting,
                 move || {
-                    view()
-                        .w_full()
-                        .p(px(tokens::space::SM))
-                        .rounded(px(tokens::radius::SM))
-                        .bg(tokens::status::DANGER.rgba().opacity(0.12))
-                        .child(
-                            text(move || auth.error.get())
-                                .text_size(move || {
-                                    px(TypeScale::for_distance(ctx.get().distance).meta)
-                                })
-                                .text_color(tokens::INK),
-                        )
+                    self.shell.note_touch_input();
+                    auth.transient.set(!auth.transient.get_untracked());
                 },
-            ))
-            .child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .gap(px(tokens::space::SM))
-                    .child(
-                        button(
-                            ctx,
-                            None,
-                            if submitting {
-                                "正在确认…"
-                            } else {
-                                "确认登录"
-                            },
-                            ButtonVariant::Primary,
-                            || false,
-                            || false,
-                            move || {
-                                !submitting
-                                    && !requires_phone
-                                    && (!has_environments || auth.env_index.get().is_some())
-                            },
-                            move || {
-                                self.shell.note_touch_input();
-                                self.submit_authorize();
-                            },
-                        )
-                        .test_id("authorize-confirm"),
-                    )
-                    .child(
-                        button(
-                            ctx,
-                            None,
-                            "取消",
-                            ButtonVariant::Outlined,
-                            || false,
-                            || false,
-                            move || !submitting,
-                            move || {
-                                self.shell.note_touch_input();
-                                self.cancel_authorize();
-                            },
-                        )
-                        .test_id("authorize-cancel"),
-                    ),
-            );
-
+            ));
+        }
         root
+    }
+
+    fn authorize_actions(self, scene: &AuthorizeScene, submitting: bool) -> View {
+        let ctx = self.shell.ui_ctx;
+        let auth = self.authorize;
+        let remote = scene.location_diff;
+        let verify = scene.requires_phone_verification;
+        let needs_env = !scene.environments.is_empty();
+        view()
+            .w_full()
+            .flex_row()
+            .gap(px(tokens::space::SM))
+            .child(
+                button(
+                    ctx,
+                    None,
+                    if verify { "关闭" } else { "取消" },
+                    if remote && !verify {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Outlined
+                    },
+                    || false,
+                    || false,
+                    move || !submitting,
+                    move || {
+                        self.shell.note_touch_input();
+                        self.cancel_authorize();
+                    },
+                )
+                .map(action_slot)
+                .test_id("authorize-cancel"),
+            )
+            .children((!verify).then(|| {
+                button(
+                    ctx,
+                    None,
+                    device_login::confirm_label(remote, submitting),
+                    if remote {
+                        ButtonVariant::Outlined
+                    } else {
+                        ButtonVariant::Primary
+                    },
+                    || false,
+                    || false,
+                    move || !submitting && (!needs_env || auth.env_index.get().is_some()),
+                    move || {
+                        self.shell.note_touch_input();
+                        self.submit_authorize();
+                    },
+                )
+                .map(action_slot)
+                .test_id("authorize-confirm")
+            }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{directory, start};
+    use super::*;
+
+    #[component]
+    fn Authorization() -> impl IntoElement {
+        crate::with_shell(|shell| test_page(shell, false))
+    }
+
+    #[component]
+    fn Confirmation() -> impl IntoElement {
+        crate::with_shell(|shell| test_page(shell, true))
+    }
+
+    fn test_page(shell: Shell, confirm: bool) -> View {
+        let page = directory(shell);
+        if confirm {
+            page.mode.set(AccountMode::Authorize);
+            page.authorize.selected_account.set(Some(NonZeroU64::MIN));
+            page.authorize
+                .stage
+                .set(AuthorizeStage::Ready(AuthorizeScene {
+                    target: AuthorizeTarget::parse(concat!(
+                        "https://account.bilibili.com/h5/account-h5/auth/scan-web?",
+                        "qrcode_key=0123456789abcdef0123456789abcdef"
+                    ))
+                    .unwrap(),
+                    app_title: Some("Mac".into()),
+                    location: Some("上海".into()),
+                    location_diff: true,
+                    supports_transient: true,
+                    environments: vec![account::AuthorizeEnvironment {
+                        key: "public".into(),
+                        description: "公共设备".into(),
+                    }],
+                    requires_phone_verification: false,
+                    checked: false,
+                }));
+        } else {
+            page.begin_authorize();
+        }
+        view().size_full().child(page.authorize_view()).child(when(
+            move || page.authorize.picking.get(),
+            move || page.authorize_picker(),
+        ))
+    }
+
+    #[test]
+    fn confirmation_is_centered_and_actions_stay_visible() -> Result<(), String> {
+        let dir = crate::fixture_root();
+        let mut ui = start::<Confirmation>(&dir)?;
+        ui.wait_for("id:authorize-confirm")?;
+        assert!(ui.shows("确认登录"));
+        assert!(ui.shows("仍允许登录"));
+        for (width, height) in [(320., 600.), (632., 1390.), (690., 280.)] {
+            ui.set_viewport(Size {
+                width: px(width),
+                height: px(height),
+            })?;
+            let bounds = |id: &str| ui.screen().layout(id).unwrap().unwrap().bounds;
+            let cancel = bounds("id:authorize-cancel");
+            let confirm = bounds("id:authorize-confirm");
+            assert_eq!(cancel.size, confirm.size);
+            assert!(cancel.size.height >= px(tokens::MIN_TOUCH_TARGET));
+            assert_eq!(cancel.origin.y, confirm.origin.y);
+            assert!((cancel.origin.x.0 + confirm.right().0 - width).abs() <= 1.);
+            let dialog = bounds("id:authorize-dialog");
+            let title = bounds("id:authorize-title");
+            let account = bounds("id:authorize-account");
+            let details = bounds("id:authorize-details");
+            assert!(title.bottom() <= account.origin.y && account.bottom() <= details.origin.y);
+            assert!((title.origin.x.0 + title.right().0 - width).abs() <= 1.);
+            assert!(dialog.size.width <= px(360.));
+            assert!(cancel.origin.y > title.bottom());
+            assert!(
+                (dialog.origin.y.0 + dialog.bottom().0 - height).abs() <= 1.,
+                "{dialog:?}"
+            );
+            assert!(cancel.bottom() <= px(height) && cancel.origin.y >= px(0.));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scanner_paste_can_retry_and_switch_accounts_on_a_narrow_phone() -> Result<(), String> {
+        let dir = crate::fixture_root();
+        let mut ui = start::<Authorization>(&dir)?;
+        ui.wait_for("text:请先复制登录二维码或链接")?;
+        ui.press("id:authorize-account")?;
+        ui.wait_for("text:切换账号")?;
+        ui.press("text:另一个账号")?;
+        ui.wait_for_gone("text:切换账号", Duration::from_secs(2))?;
+        assert!(ui.shows("另一个账号"));
+        assert!(!ui.shows("请先复制登录二维码或链接"));
+        ui.press("id:authorize-paste")?;
+        ui.wait_for("text:请先复制登录二维码或链接")?;
+        assert!(ui.screen().id("id:authorize-confirm").is_err());
+        Ok(())
     }
 }

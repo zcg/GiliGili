@@ -25,6 +25,7 @@ use crate::{
 };
 use platform::desktop::Quit;
 use ui_core::actions::Command;
+use ui_account::{AccountMenuAction, QrSource};
 
 use super::{
     Desktop,
@@ -49,6 +50,14 @@ impl gpui_kit::Global for MenuState {}
 
 pub(crate) fn init(cx: &mut App) {
     cx.set_global(MenuState::WaitingForWindow);
+    cx.on_action(|action: &AccountMenuAction, cx| {
+        let action = *action;
+        cx.defer(move |cx| {
+            Desktop::present(cx, move |view, window, cx| {
+                action.run(&view.account_view, window, cx);
+            })
+        });
+    });
     cx.on_action(|command: &Command, cx| {
         let command = *command;
         cx.defer(move |cx| run_command(command, cx));
@@ -135,23 +144,36 @@ pub(crate) fn refresh(cx: &mut App) {
 
 fn menus(state: &Snapshot) -> [Menu; 8] {
     let sep = MenuItem::separator;
-    let account = MenuItem::submenu(
-        Menu::new("账号与会话").items([
-            MenuItem::action(
-                state
-                    .account
-                    .main
-                    .as_ref()
-                    .map_or_else(|| "无法读取主账号".into(), |name| format!("主账号 · {name}")),
-                NoAction,
-            )
-            .disabled(true),
-            MenuItem::action(shell::GUEST_RECOMMENDATIONS, ShellAction::RecommendAnonymous)
-                .checked(state.account.guest == Some(true))
-                .disabled(state.account.guest.is_none()),
-            MenuItem::action("管理账号", OpenSettings::Section(Section::Accounts)),
-        ]),
-    );
+    let mut account = Vec::new();
+    let choices = &state.account.choices;
+    let has_accounts = choices
+        .iter()
+        .any(|(id, _, _)| matches!(id, app_core::accounts::Identity::Saved(_)));
+    if has_accounts {
+        account.push(MenuItem::submenu(Menu::new("切换账号").items(choices.iter().map(
+            |(identity, label, selected)| {
+                MenuItem::action(label.clone(), AccountMenuAction::Switch(*identity)).checked(*selected)
+            },
+        ))));
+    }
+    account.push(MenuItem::action("添加账号", AccountMenuAction::Add));
+    if has_accounts {
+        account.push(sep());
+        account.push(MenuItem::submenu(
+            Menu::new(ui_core::device_login::TITLE).items(
+                QrSource::ALL
+                    .map(|source| MenuItem::action(source.label(), AccountMenuAction::Scan(source))),
+            ),
+        ));
+    }
+    account.extend([
+        sep(),
+        MenuItem::action(shell::GUEST_RECOMMENDATIONS, ShellAction::RecommendAnonymous)
+            .checked(state.account.guest == Some(true))
+            .disabled(state.account.guest.is_none()),
+        MenuItem::action("打开账号设置…", OpenSettings::Section(Section::Accounts)),
+    ]);
+    let account = MenuItem::submenu(Menu::new("账号管理").items(account));
     let appearance = MenuItem::submenu(Menu::new("外观").items(AppearanceMode::ALL.into_iter().map(
         |(mode, title)| {
             MenuItem::action(title, Command::Appearance(mode)).checked(state.appearance == mode)

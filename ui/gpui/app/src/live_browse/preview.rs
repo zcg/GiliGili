@@ -127,6 +127,7 @@ impl MainView {
                     )
                     .map_err(|error| eprintln!("无法启动直播间 {room} 的悬停预览：{error}"))
                     .ok()?;
+                    SuspendedPlayback::release_for_window(window.window_handle().window_id(), cx);
                     view.live_preview.as_mut()?.player = Some(player);
                     Some(updates)
                 });
@@ -186,7 +187,6 @@ impl MainView {
             && window.is_window_hovered()
             && !self.browse_resize.pressed()
             && self.background_playback().is_none()
-            && !SuspendedPlayback::has_entry(cx)
     }
 
     pub(super) fn live_preview_is(&self, id: EntityId) -> bool {
@@ -278,7 +278,7 @@ fn preview_source(
         .ok()?;
     let stream = api
         .streams()
-        .live_room(room, Some(LiveQuality::Fluent.code()), false, account.cookie.as_ref())
+        .live_room_play(room, Some(LiveQuality::Fluent.code()), false, account.cookie.as_ref())
         .map_err(|_| eprintln!("无法解析直播间 {room} 的悬停预览流"))
         .ok()?
         .stream?;

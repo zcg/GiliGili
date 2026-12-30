@@ -47,9 +47,7 @@ pub fn merge(
     revision: WatchedRevision,
     intervals: &WatchedIntervals,
 ) -> Result<WatchedSave, RequestError> {
-    app.history()
-        .map_err(storage_error)?
-        .merge_watched_coverage(key, revision, intervals)
+    app.with_history(|history| history.merge_watched_coverage(key, revision, intervals))
         .map_err(storage_error)
 }
 
@@ -347,6 +345,22 @@ mod tests {
                 .unwrap()
                 .map(|(_, p)| p),
             Some(point)
+        );
+
+        tracker.observe(Phase::Playing, 25., 100., 1., 0, true, false);
+        tracker.observe(Phase::Paused, 25.5, 100., 1., 0, true, false);
+        assert!(tracker.bind(key.clone(), store.watched_coverage(&key).unwrap(), now));
+        let resumed = tracker.take_pending(true, now).unwrap();
+        assert_ne!(resumed.revision, write.revision);
+        assert_eq!(
+            store
+                .merge_watched_coverage(&resumed.key, resumed.revision, &resumed.intervals)
+                .unwrap(),
+            WatchedSave::Saved
+        );
+        assert_eq!(
+            store.watched_coverage(&key).unwrap().intervals.as_slice(),
+            &[range(25., 25.5)]
         );
     }
 }

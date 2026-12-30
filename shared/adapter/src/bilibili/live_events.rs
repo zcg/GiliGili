@@ -1,8 +1,9 @@
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     io::Read,
     num::NonZeroU64,
     str::FromStr,
+    sync::Mutex,
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -13,7 +14,7 @@ use app_core::live_events::{
 use app_core::network::{Priority, ReadScope};
 use async_channel::{Receiver, Sender};
 use flate2::read::ZlibDecoder;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
 use http::{HeaderValue, header};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
@@ -43,9 +44,12 @@ const HEADER_BYTES: usize = 16;
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_INFLATED_BYTES: usize = 4 * 1024 * 1024;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(8);
+const CONNECT_STAGGER: Duration = Duration::from_millis(600);
+const MAX_CONCURRENT_CONNECTS: usize = 4;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const MIN_RETRY_DELAY: Duration = Duration::from_secs(2);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+const SEEN_DANMAKU_IDS: usize = 256;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 impl LiveEvents for Api {
@@ -56,6 +60,14 @@ impl LiveEvents for Api {
         cookie: Option<HeaderValue>,
     ) -> Receiver<Events> {
         let (sender, receiver) = async_channel::bounded(128);
+        #[cfg(feature = "memory-soak")]
+        if matches!(self.transport.replay, Some(super::soak::Replay::Offline)) {
+            static OPEN: Mutex<Vec<async_channel::Sender<Events>>> = Mutex::new(Vec::new());
+            let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+            open.retain(|tx| !tx.is_closed());
+            open.push(sender);
+            return receiver;
+        }
         #[cfg(feature = "memory-soak")]
         if matches!(self.transport.replay, Some(super::soak::Replay::Screenshots)) {
             for (index, text) in
@@ -80,6 +92,7 @@ impl LiveEvents for Api {
             cookie,
             sender: sender.clone(),
             reads: ReadScope::default(),
+            seen_ids: Mutex::new(VecDeque::with_capacity(SEEN_DANMAKU_IDS)),
         };
         let started = thread::Builder::new()
             .name("bilibili-live-events".into())
@@ -91,7 +104,13 @@ impl LiveEvents for Api {
                 runtime.block_on(async {
                     tokio::select! {
                         _ = stream.sender.closed() => {}
-                        _ = async { tokio::join!(stream.load_super_chats(), stream.reconnect()) } => {}
+                        _ = async {
+                            tokio::join!(
+                                stream.load_history(),
+                                stream.load_super_chats(),
+                                stream.reconnect()
+                            )
+                        } => {}
                     }
                 });
                 runtime.shutdown_background();
@@ -110,9 +129,63 @@ struct EventStream {
     cookie: Option<HeaderValue>,
     sender: Sender<Events>,
     reads: ReadScope,
+    seen_ids: Mutex<VecDeque<String>>,
 }
 
 impl EventStream {
+    fn accept_danmaku(&self, id: Option<&str>) -> bool {
+        let Some(id) = id.filter(|id| !id.is_empty()) else {
+            return true;
+        };
+        let Ok(mut seen) = self.seen_ids.lock() else {
+            return true;
+        };
+        if seen.iter().any(|existing| existing == id) {
+            return false;
+        }
+        if seen.len() == SEEN_DANMAKU_IDS {
+            seen.pop_front();
+        }
+        seen.push_back(id.to_owned());
+        true
+    }
+
+    async fn load_history(&self) {
+        let api = self.api.clone();
+        let room = self.room.to_string();
+        let cookie = self.cookie.clone();
+        let context = self.reads.context(Priority::Interactive);
+        let history = tokio::task::spawn_blocking(move || {
+            context.run(|| {
+                api.authenticated_get::<HistoryResponse>(
+                    LIVE_API,
+                    "/xlive/web-room/v1/dM/gethistory",
+                    &format!("{LIVE_SITE}/{room}"),
+                    &[("roomid", &room), ("room_type", "0")],
+                    cookie.as_ref(),
+                )
+            })
+        })
+        .await;
+        let Ok(Ok(history)) = history else { return };
+        for raw in history.room.into_iter().flatten() {
+            let Some(message) = history_danmaku(&raw) else {
+                continue;
+            };
+            if !self.accept_danmaku(message.id.as_deref()) {
+                continue;
+            }
+            if self
+                .sender
+                .send(Ok(LiveEvent::HistoryDanmaku(Box::new(message))))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+
     async fn load_super_chats(&self) {
         let api = self.api.clone();
         let room = self.room.to_string();
@@ -170,12 +243,15 @@ impl EventStream {
         let cookie = self.cookie.clone();
         let context = self.reads.context(Priority::Interactive);
         let info = tokio::task::spawn_blocking(move || {
-            let signed = api.sign_wbi_query(
-                [("id", room.to_string()), ("web_location", "444.8".into())],
-                cookie.as_ref(),
-            )?;
-            let query: Vec<_> = signed.iter().map(|(key, value)| (*key, value.as_str())).collect();
             context.run(|| {
+                if context.cancelled() {
+                    return Err(RequestError::Unavailable("请求已取消。".into()));
+                }
+                let signed = api.sign_wbi_query(
+                    [("id", room.to_string()), ("web_location", "444.8".into())],
+                    cookie.as_ref(),
+                )?;
+                let query: Vec<_> = signed.iter().map(|(key, value)| (*key, value.as_str())).collect();
                 api.authenticated_get::<EventInfo>(
                     LIVE_API,
                     "/xlive/web-room/v1/index/getDanmuInfo",
@@ -198,48 +274,18 @@ impl EventStream {
         .map_err(|_| RequestError::Unavailable("无法构造直播弹幕认证数据。".into()))?;
 
         let mut seen = HashSet::new();
-        for address in info.host_list.into_iter().filter_map(EventHost::address) {
-            if !seen.insert(address.clone()) {
-                continue;
-            }
-            if let Ok(Some(socket)) = timeout(SOCKET_TIMEOUT, self.authenticate(&address, &auth)).await {
-                return Ok(socket);
-            }
-        }
-        Err(RequestError::Retryable("暂时无法连接直播弹幕。".into()))
-    }
-
-    async fn authenticate(&self, address: &str, auth: &[u8]) -> Option<Socket> {
-        let mut request = address.into_client_request().ok()?;
-        request
-            .headers_mut()
-            .insert(header::ORIGIN, HeaderValue::from_static(LIVE_SITE));
-        request
-            .headers_mut()
-            .insert(header::USER_AGENT, HeaderValue::from_static(USER_AGENT));
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(MAX_FRAME_BYTES))
-            .max_frame_size(Some(MAX_FRAME_BYTES));
-        let (mut socket, _) = connect_async_with_config(request, Some(config), false).await.ok()?;
-        socket.send(packet(AUTH, auth)).await.ok()?;
-        while let Some(Ok(message)) = socket.next().await {
-            match message {
-                Message::Binary(payload) => {
-                    let reply = Packets(&payload).find(|packet| {
-                        matches!((packet.version, packet.operation), (0 | 1, AUTH_REPLY))
-                    });
-                    let Some(reply) = reply else { continue };
-                    if serde_json::from_slice::<AuthReply>(reply.body).ok()?.code != 0 {
-                        return None;
-                    }
-                    self.receive(&payload).await;
-                    return Some(socket);
-                }
-                Message::Close(_) => return None,
-                _ => {}
-            }
-        }
-        None
+        let addresses: Vec<_> = info
+            .host_list
+            .into_iter()
+            .filter_map(EventHost::address)
+            .filter(|address| seen.insert(address.clone()))
+            .collect();
+        let (socket, payload) = connect_any(addresses, &auth, CONNECT_STAGGER, SOCKET_TIMEOUT)
+            .await
+            .ok_or_else(|| RequestError::Retryable("暂时无法连接直播弹幕。".into()))?;
+        let _ = self.sender.try_send(Ok(LiveEvent::Connected));
+        self.receive(&payload).await;
+        Ok(socket)
     }
 
     async fn listen(&self, socket: &mut Socket) -> RequestError {
@@ -272,9 +318,16 @@ impl EventStream {
         let mut heartbeat = false;
         for signal in signals(bytes) {
             match signal {
-                Signal::Heartbeat => heartbeat = true,
-                Signal::Notification(event @ LiveEvent::Danmaku(_)) => {
-                    let _ = self.sender.try_send(Ok(event));
+                Signal::Heartbeat | Signal::Notification(LiveEvent::Connected) => heartbeat = true,
+                Signal::Notification(LiveEvent::Danmaku(message)) => {
+                    if self.accept_danmaku(message.id.as_deref()) {
+                        let _ = self.sender.try_send(Ok(LiveEvent::Danmaku(message)));
+                    }
+                }
+                Signal::Notification(LiveEvent::HistoryDanmaku(message)) => {
+                    if self.accept_danmaku(message.id.as_deref()) {
+                        let _ = self.sender.try_send(Ok(LiveEvent::HistoryDanmaku(message)));
+                    }
                 }
                 Signal::Notification(event @ LiveEvent::SuperChat(_)) => {
                     if self.sender.send(Ok(event)).await.is_err() {
@@ -289,6 +342,83 @@ impl EventStream {
 
 fn unavailable_worker() -> RequestError {
     RequestError::Unavailable("无法启动直播弹幕连接。".into())
+}
+
+async fn connect_any(
+    addresses: Vec<String>,
+    auth: &[u8],
+    stagger_delay: Duration,
+    attempt_timeout: Duration,
+) -> Option<(Socket, tokio_tungstenite::tungstenite::Bytes)> {
+    let mut pending = addresses.into_iter().peekable();
+    let first = pending.next()?;
+    let mut in_flight = FuturesUnordered::new();
+    in_flight.push(timeout(attempt_timeout, authenticate_socket(first, auth)));
+    let mut stagger = std::pin::pin!(sleep(stagger_delay));
+
+    loop {
+        if in_flight.is_empty() {
+            let next = pending.next()?;
+            in_flight.push(timeout(attempt_timeout, authenticate_socket(next, auth)));
+            stagger.as_mut().reset(Instant::now() + stagger_delay);
+        }
+        let can_stagger = pending.peek().is_some() && in_flight.len() < MAX_CONCURRENT_CONNECTS;
+        tokio::select! {
+            biased;
+            Some(outcome) = in_flight.next() => {
+                if let Ok(Some(connected)) = outcome {
+                    drop(in_flight);
+                    return Some(connected);
+                }
+                if in_flight.len() < MAX_CONCURRENT_CONNECTS
+                    && let Some(next) = pending.next()
+                {
+                    in_flight.push(timeout(attempt_timeout, authenticate_socket(next, auth)));
+                    stagger.as_mut().reset(Instant::now() + stagger_delay);
+                }
+            }
+            _ = &mut stagger, if can_stagger => {
+                if let Some(next) = pending.next() {
+                    in_flight.push(timeout(attempt_timeout, authenticate_socket(next, auth)));
+                    stagger.as_mut().reset(Instant::now() + stagger_delay);
+                }
+            }
+        }
+    }
+}
+
+async fn authenticate_socket(
+    address: String,
+    auth: &[u8],
+) -> Option<(Socket, tokio_tungstenite::tungstenite::Bytes)> {
+    let mut request = address.into_client_request().ok()?;
+    request
+        .headers_mut()
+        .insert(header::ORIGIN, HeaderValue::from_static(LIVE_SITE));
+    request
+        .headers_mut()
+        .insert(header::USER_AGENT, HeaderValue::from_static(USER_AGENT));
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_FRAME_BYTES))
+        .max_frame_size(Some(MAX_FRAME_BYTES));
+    let (mut socket, _) = connect_async_with_config(request, Some(config), false).await.ok()?;
+    socket.send(packet(AUTH, auth)).await.ok()?;
+    while let Some(Ok(message)) = socket.next().await {
+        match message {
+            Message::Binary(payload) => {
+                let reply = Packets(&payload)
+                    .find(|packet| matches!((packet.version, packet.operation), (0 | 1, AUTH_REPLY)));
+                let Some(reply) = reply else { continue };
+                if serde_json::from_slice::<AuthReply>(reply.body).ok()?.code != 0 {
+                    return None;
+                }
+                return Some((socket, payload));
+            }
+            Message::Close(_) => return None,
+            _ => {}
+        }
+    }
+    None
 }
 
 #[derive(Deserialize)]
@@ -337,6 +467,74 @@ struct AuthReply {
 #[derive(Deserialize)]
 struct SuperChatList {
     list: Option<Vec<Box<RawValue>>>,
+}
+
+#[derive(Deserialize)]
+struct HistoryResponse {
+    room: Option<Vec<Value>>,
+}
+
+fn history_danmaku(item: &Value) -> Option<LiveDanmaku> {
+    let text = item.get("text")?.as_str()?.to_owned();
+    let uid = positive(&item["uid"]);
+    let sender = uid.map(|uid| DanmakuSender {
+        uid,
+        name: nonempty(&item["nickname"]).unwrap_or_default().into(),
+    });
+    let medal = match &item["medal"] {
+        Value::Array(parts) => Some(DanmakuMedal {
+            name: nonempty(parts.get(1)?)?.into(),
+            level: number(parts.first()?)?,
+            lit: parts
+                .get(11)
+                .is_some_and(|v| number(v) == Some(1) || v.as_bool() == Some(true)),
+        }),
+        Value::Object(_) => Some(DanmakuMedal {
+            name: nonempty(&item["medal"]["name"])?.into(),
+            level: number(&item["medal"]["level"])?,
+            lit: number(&item["medal"]["is_light"]) == Some(1)
+                || item["medal"]["is_light"].as_bool() == Some(true),
+        }),
+        _ => None,
+    };
+    let id = nonempty(&item["id_str"]).map(str::to_owned);
+    let check = &item["check_info"];
+    let report = (|| {
+        sender.as_ref()?;
+        Some(DanmakuReport {
+            id: id.clone()?,
+            signature: nonempty(&check["ct"])?.into(),
+            timestamp: positive(&check["ts"])?.get(),
+            kind: number(&item["dm_type"]).unwrap_or(0),
+        })
+    })();
+    let reply_to = positive(&item["reply_mid"]).map(|uid| DanmakuSender {
+        uid,
+        name: nonempty(&item["reply_uname"]).unwrap_or_default().into(),
+    });
+    let image = super::comments::emote_sources(&item["emoticon"]).find_map(picture_url);
+    let emotes = item["emots"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(label, value)| {
+            (!label.is_empty()).then_some(())?;
+            Some((label.clone(), super::comments::emote_sources(value).find_map(picture_url)?))
+        })
+        .collect::<Vec<_>>();
+    if text.trim().is_empty() && image.is_none() {
+        return None;
+    }
+    Some(LiveDanmaku {
+        text,
+        sender,
+        medal,
+        image,
+        emotes,
+        id,
+        reply_to,
+        report,
+    })
 }
 
 #[derive(Deserialize)]
@@ -461,14 +659,14 @@ fn danmaku(info: &[&RawValue]) -> Option<LiveDanmaku> {
         uid,
         name: nonempty(&extra["reply_uname"]).unwrap_or_default().into(),
     });
-    let image = nonempty(&header[13]["url"]).and_then(picture_url);
+    let image = super::comments::emote_sources(&header[13]).find_map(picture_url);
     let emotes = extra["emots"]
         .as_object()
         .into_iter()
         .flatten()
         .filter_map(|(label, value)| {
             (!label.is_empty()).then_some(())?;
-            Some((label.clone(), picture_url(nonempty(&value["url"])?)?))
+            Some((label.clone(), super::comments::emote_sources(value).find_map(picture_url)?))
         })
         .collect::<Vec<_>>();
     if text.trim().is_empty() && image.is_none() {
@@ -630,6 +828,34 @@ mod tests {
     }
 
     #[test]
+    fn decodes_history_danmaku_entries_with_medal_and_emotes() {
+        let entry = serde_json::json!({
+            "text": "刚刚[赞]",
+            "uid": 99,
+            "nickname": "观众",
+            "medal": [12, "星光", "主播", 0, 0, "", 0, 0, 0, 0, 0, 1],
+            "id_str": "hist-1",
+            "dm_type": 0,
+            "check_info": {"ts": 1700000001, "ct": "sig"},
+            "emots": {"[赞]": {"url": "//i0.hdslb.com/zan.png","gif_url":"//i0.hdslb.com/zan.gif"}}
+        });
+        let msg = history_danmaku(&entry).unwrap();
+        assert_eq!(msg.text, "刚刚[赞]");
+        assert_eq!(
+            msg.sender,
+            Some(DanmakuSender {
+                uid: NonZeroU64::new(99).unwrap(),
+                name: "观众".into(),
+            })
+        );
+        assert_eq!(msg.medal, Some(DanmakuMedal { name: "星光".into(), level: 12, lit: true }));
+        assert_eq!(msg.id.as_deref(), Some("hist-1"));
+        assert_eq!(msg.emotes.len(), 1);
+        assert_eq!(msg.emotes[0].0, "[赞]");
+        assert_eq!(msg.emotes[0].1.as_str(), "https://i0.hdslb.com/zan.gif");
+    }
+
+    #[test]
     fn skips_a_truncated_packet_after_valid_events() {
         let mut bytes = packet(HEARTBEAT_REPLY, &[]).into_data().to_vec();
         bytes.extend(
@@ -660,5 +886,186 @@ mod tests {
             assert_eq!(address(host, 2245), None);
         }
         assert_eq!(address("broadcastlv.chat.bilibili.com", 0), None);
+    }
+
+    #[tokio::test]
+    async fn staggered_connect_fails_over_without_leaking_sockets() {
+        use tokio::{io::AsyncReadExt, net::TcpListener};
+
+        const LIMIT: Duration = Duration::from_secs(5);
+        const ATTEMPT: Duration = Duration::from_secs(20);
+        const STAGGER: Duration = Duration::from_millis(10);
+        const AUTH: &[u8] = br#"{"roomid":1,"uid":0,"protover":2,"platform":"web","type":2,"key":"k"}"#;
+
+        async fn endpoint() -> (TcpListener, String) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}/sub", listener.local_addr().unwrap());
+            (listener, url)
+        }
+
+        async fn healthy(listener: &TcpListener) {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            assert!(matches!(ws.next().await, Some(Ok(Message::Binary(_)))));
+            ws.send(packet(AUTH_REPLY, br#"{"code":0}"#)).await.unwrap();
+        }
+
+        async fn stalled(listener: &TcpListener) -> TcpStream {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.read_u8().await.unwrap();
+            stream
+        }
+
+        async fn closed(mut stream: TcpStream) {
+            stream.read_to_end(&mut Vec::new()).await.unwrap();
+        }
+
+        let (server, ok) = endpoint().await;
+        let (slow, pending) = endpoint().await;
+        let (failed, rejected) = endpoint().await;
+        timeout(LIMIT, async {
+            let (result, _) = tokio::join!(
+                connect_any(vec![ok.clone(), pending.clone()], AUTH, ATTEMPT, ATTEMPT),
+                healthy(&server),
+            );
+            assert!(result.is_some());
+
+            let (result, _, first, second) = tokio::join!(
+                connect_any(vec![pending.clone(), pending.clone(), ok.clone()], AUTH, STAGGER, ATTEMPT),
+                healthy(&server),
+                stalled(&slow),
+                stalled(&slow),
+            );
+            assert!(result.is_some());
+            tokio::join!(closed(first), closed(second));
+
+            let (result, _, _) = tokio::join!(
+                connect_any(vec![rejected, ok], AUTH, ATTEMPT, ATTEMPT),
+                async { drop(failed.accept().await.unwrap()) },
+                healthy(&server),
+            );
+            assert!(result.is_some());
+
+            let (first, second) = tokio::select! {
+                _ = connect_any(vec![pending.clone(), pending], AUTH, STAGGER, ATTEMPT) => unreachable!(),
+                pair = async { tokio::join!(stalled(&slow), stalled(&slow)) } => pair,
+            };
+            tokio::join!(closed(first), closed(second));
+        }).await.unwrap();
+    }
+
+    #[test]
+    fn zlib_bomb_stops_at_inflated_budget() {
+        let payload = vec![0u8; MAX_INFLATED_BYTES + 64 * 1024];
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&payload).unwrap();
+        let mut frame = packet(NOTIFICATION, &encoder.finish().unwrap()).into_data().to_vec();
+        frame[7] = 2;
+        frame.extend(packet(HEARTBEAT_REPLY, &[]).into_data());
+        assert!(signals(&frame).is_empty());
+    }
+
+    mod property_tests {
+        use super::*;
+        use proptest::prelude::*;
+        use url::Url;
+
+        fn frame_strategy() -> impl Strategy<Value = Vec<u8>> {
+            let crafted = (
+                0u32..=256u32,
+                0u16..=40u16,
+                prop_oneof![Just(0u16), Just(1u16), Just(2u16), Just(3u16)],
+                prop_oneof![
+                    Just(HEARTBEAT),
+                    Just(HEARTBEAT_REPLY),
+                    Just(NOTIFICATION),
+                    Just(AUTH_REPLY),
+                    Just(99u32)
+                ],
+                prop::collection::vec(any::<u8>(), 0..=128),
+                any::<bool>(),
+            )
+                .prop_map(
+                    |(total, header_len, version, operation, body, use_actual_len)| {
+                        let total = if use_actual_len {
+                            (usize::from(header_len) + body.len()) as u32
+                        } else {
+                            total
+                        };
+                        let mut out = Vec::with_capacity(16 + body.len());
+                        out.extend(total.to_be_bytes());
+                        out.extend(header_len.to_be_bytes());
+                        out.extend(version.to_be_bytes());
+                        out.extend(operation.to_be_bytes());
+                        out.extend(1u32.to_be_bytes());
+                        out.extend(body);
+                        out
+                    },
+                );
+            prop_oneof![
+                prop::collection::vec(any::<u8>(), 0..=512),
+                prop::collection::vec(crafted, 1..=4).prop_map(|parts| parts.concat()),
+            ]
+        }
+
+        fn event_host_strategy() -> impl Strategy<Value = (Option<String>, Option<u16>)> {
+            let host = prop::option::of(prop_oneof![
+                Just("broadcastlv.chat.bilibili.com".to_owned()),
+                Just("tx-bj-live-comet-01.chat.bilibili.com".to_owned()),
+                Just("a.b.chat.bilibili.com".to_owned()),
+                Just("chat.bilibili.com".to_owned()),
+                Just(".chat.bilibili.com".to_owned()),
+                Just("a..b.chat.bilibili.com".to_owned()),
+                Just("127.0.0.1".to_owned()),
+                Just("[::1]".to_owned()),
+                Just("broadcastlv.chat.bilibili.com.evil.example".to_owned()),
+                Just("user@broadcastlv.chat.bilibili.com".to_owned()),
+                "[a-z0-9.-]{0,16}\\.chat\\.bilibili\\.com",
+                ".*",
+            ]);
+            let port = prop::option::of(prop_oneof![Just(0u16), 1u16..=u16::MAX]);
+            (host, port)
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 128,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn signals_never_panics_on_arbitrary_or_malformed_frames(bytes in frame_strategy()) {
+                let _ = signals(&bytes);
+            }
+
+            #[test]
+            fn event_host_address_enforces_strict_bilibili_wss_boundary(
+                (host, wss_port) in event_host_strategy(),
+            ) {
+                let original_port = wss_port;
+                let address = EventHost { host, wss_port }.address();
+                if original_port == Some(0) || original_port.is_none() {
+                    prop_assert_eq!(address, None);
+                    return Ok(());
+                }
+                if let Some(addr) = address {
+                    prop_assert!(addr.starts_with("wss://"));
+                    prop_assert!(addr.ends_with("/sub"));
+                    let parsed = Url::parse(&addr).unwrap();
+                    prop_assert_eq!(parsed.scheme(), "wss");
+                    prop_assert!(parsed.username().is_empty());
+                    prop_assert!(parsed.password().is_none());
+                    prop_assert!(parsed.port().is_some_and(|p| p != 0));
+                    match parsed.host() {
+                        Some(Host::Domain(domain)) => {
+                            let sub = domain.strip_suffix(".chat.bilibili.com");
+                            prop_assert!(sub.is_some_and(|s| !s.is_empty() && !s.split('.').any(str::is_empty)));
+                        }
+                        _ => prop_assert!(false, "expected domain host"),
+                    }
+                }
+            }
+        }
     }
 }

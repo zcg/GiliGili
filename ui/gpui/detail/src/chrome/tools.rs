@@ -348,7 +348,7 @@ impl DetailView {
                     ))
                     .children(
                         self.audio_mode_button(cx)
-                            .map(|button| row(button, "sound-high", Some(Shortcut::AudioOnly))),
+                            .map(|button| row(button, "headset", Some(Shortcut::AudioOnly))),
                     )
                     .child(divider())
             })
@@ -377,7 +377,7 @@ impl DetailView {
             })
             .child(self.tool_submenu(
                 button("sleep-timer", "定时关闭"),
-                "clock",
+                "timer",
                 None,
                 ControlPanel::Timer,
                 Some(timer),
@@ -388,7 +388,7 @@ impl DetailView {
                 panel
                     .child(self.tool_submenu(
                         button("picture-options", "画面调整"),
-                        "frame",
+                        "aspect",
                         None,
                         ControlPanel::Picture,
                         Some(self.picture.summary()),
@@ -485,7 +485,7 @@ impl DetailView {
                     submenu(
                         "overflow-quality",
                         label,
-                        "image",
+                        "hd-display",
                         Some(Shortcut::Quality),
                         ControlPanel::Quality,
                     )
@@ -493,7 +493,7 @@ impl DetailView {
                 .child(submenu(
                     "overflow-speed",
                     "播放倍速",
-                    "flash",
+                    "speed",
                     None,
                     ControlPanel::Speed,
                 ))
@@ -512,7 +512,11 @@ impl DetailView {
                     self.menu_row(
                         ui::button("overflow-danmaku-toggle", self.danmaku_toggle_label(), false)
                             .on_click(cx.listener(|view, _, _, cx| view.toggle_danmaku(cx))),
-                        "chat-lines",
+                        if self.danmaku_enabled() {
+                            "danmaku-on"
+                        } else {
+                            "danmaku-off"
+                        },
                         Some(Shortcut::Danmaku),
                         cx,
                     ),
@@ -520,7 +524,7 @@ impl DetailView {
                 .child(submenu(
                     "overflow-danmaku-settings",
                     "弹幕设置",
-                    "sliders-horizontal",
+                    "danmaku-settings",
                     None,
                     ControlPanel::DanmakuOptions,
                 ))
@@ -549,7 +553,7 @@ impl DetailView {
                                 cx.notify();
                             }),
                         ),
-                        "window-restore",
+                        "picture-in-picture",
                         Some(Shortcut::Pip),
                         cx,
                     ),
@@ -624,7 +628,6 @@ impl DetailView {
         let button = |id, label| ui_kit::ui::button(id, label, false);
         let group = || div().flex().flex_col().gap(px(1.));
         let has_video = !self.media.audio_only;
-        let can_list = has_video && self.playback_kind().supports_online_danmaku();
         div()
             .flex()
             .flex_col()
@@ -647,8 +650,9 @@ impl DetailView {
                         )
                     }))
                     .when(
-                        can_list && (fullscreen || (theater_available && self.layout.is_theater())),
-                        |group| group.child(row(self.danmaku_list_button(cx), "chat-lines", None)),
+                        (fullscreen || (theater_available && self.layout.is_theater()))
+                            && self.online_danmaku_list_available(),
+                        |group| group.child(row(self.danmaku_list_button(cx), "danmaku-on", None)),
                     )
                     .children(
                         self.translation_button(cx)
@@ -667,7 +671,7 @@ impl DetailView {
                             button("lock-controls", "锁定控件").on_click(
                                 cx.listener(|view, _, window, cx| view.toggle_control_lock(window, cx)),
                             ),
-                            "shield",
+                            "lock",
                             Some(Shortcut::Lock),
                         ))
                     })
@@ -686,14 +690,30 @@ impl DetailView {
             .when(fullscreen && has_video && self.options.show_interactions, |menu| {
                 let dislike = self.fullscreen_dislike_button(cx);
                 let subscription = self.collection_subscription(cx);
+                let disliked = self.is_disliked();
+                let subscribed = self
+                    .collection_subscription_option()
+                    .is_some_and(|(_, active, _)| active);
                 menu.children((dislike.is_some() || subscription.is_some()).then(|| {
                     group()
                         .mt_1()
                         .pt_1()
                         .border_t_1()
                         .border_color(rgb(self.palette.player().border))
-                        .children(dislike.map(|button| row(button, "thumbs-down", None)))
-                        .children(subscription.map(|button| row(button, "bookmark", None)))
+                        .children(dislike.map(|button| {
+                            row(
+                                button,
+                                if disliked {
+                                    "thumbs-down-solid"
+                                } else {
+                                    "thumbs-down"
+                                },
+                                None,
+                            )
+                        }))
+                        .children(subscription.map(|button| {
+                            row(button, if subscribed { "bookmark-solid" } else { "bookmark" }, None)
+                        }))
                 }))
             })
             .when(has_video && self.playback_kind().supports_cast(), |menu| {
@@ -703,7 +723,7 @@ impl DetailView {
                         .pt_1()
                         .border_t_1()
                         .border_color(rgb(self.palette.player().border))
-                        .children(self.cast_buttons(cx).map(|button| row(button, "media-video", None))),
+                        .children(self.cast_buttons(cx).map(|button| row(button, "airplay", None))),
                 )
             })
     }

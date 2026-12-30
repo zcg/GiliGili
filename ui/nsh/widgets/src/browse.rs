@@ -235,25 +235,25 @@ pub fn grid<K: std::hash::Hash>(
         .key_at(key)
 }
 
-pub fn popular(
+pub fn quick_entries<const N: usize>(
     ctx: Memo<impl ControlContext>,
-    titles: [&'static str; 3],
+    container_id: &str,
+    items: [(&'static str, &'static str, &'static str); N],
     focused: impl Fn(usize) -> bool + Copy + 'static,
     press: impl Fn(usize) + Copy + 'static,
 ) -> View {
     use crate::{controls::selection, focus::shows_focus};
     view()
-        .test_id("popular-entries")
+        .test_id(container_id)
         .w_full()
         .flex_row()
         .gap(px(6.))
         .pb(px(6.))
         .children(
-            titles
+            items
                 .into_iter()
-                .zip([icons::TROPHY, icons::CALENDAR, icons::FLAME])
                 .enumerate()
-                .map(move |(i, (title, glyph))| {
+                .map(move |(i, (id, title, glyph))| {
                     let focused = move || focused(i);
 
                     let surface = view()
@@ -278,7 +278,7 @@ pub fn popular(
                                 }),
                         );
                     view()
-                        .test_id(&format!("popular-entry-{i}"))
+                        .test_id(id)
                         .flex_1()
                         .min_w_0()
                         .h(px(44.))
@@ -316,6 +316,25 @@ pub fn popular(
                         )
                 }),
         )
+}
+
+pub fn popular(
+    ctx: Memo<impl ControlContext>,
+    titles: [&'static str; 3],
+    focused: impl Fn(usize) -> bool + Copy + 'static,
+    press: impl Fn(usize) + Copy + 'static,
+) -> View {
+    quick_entries(
+        ctx,
+        "popular-entries",
+        [
+            ("popular-entry-0", titles[0], icons::TROPHY),
+            ("popular-entry-1", titles[1], icons::CALENDAR),
+            ("popular-entry-2", titles[2], icons::FLAME),
+        ],
+        focused,
+        press,
+    )
 }
 
 pub fn subareas<'a, K: Copy + 'a>(

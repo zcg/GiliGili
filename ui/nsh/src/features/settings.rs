@@ -7,18 +7,20 @@ mod details;
 mod diagnostics;
 pub(crate) mod feed;
 mod fields;
-mod keyboard;
 mod large_screen;
 mod messages;
 mod navigation;
 mod network;
+mod numeric;
 mod personal;
 
 mod preview;
+mod rates;
 mod rules;
 mod search;
 mod sponsor;
 mod switches;
+mod updates;
 
 use backup::Confirm;
 use details::{Detail, TextEdit};
@@ -34,7 +36,7 @@ use app_core::streams::{
 use mobile_client::comments::Control;
 use mobile_client::preferences::{
     CAPTION_SCALES, CaptionPosition, CardDensity, CardList, HOLD_RATES, HistoryMode, Preferences,
-    SKIP_SECONDS, format_rate, mobile_rates,
+    SKIP_SECONDS, format_rate,
 };
 
 use super::feed::{Browser, PageRail};
@@ -48,9 +50,10 @@ use crate::{
         sheet::Popover,
     },
     policy::{Experience, InputMode, UiFamily},
-    tokens::{self, TypeScale},
+    tokens::{self, ControlScale, TypeScale},
 };
 use media_core::playback::{HoldRate, SubtitlePolicy};
+use nsh_core::element::ClipboardWrite;
 use ui_model::playlist::END_BEHAVIORS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,9 +62,7 @@ enum Category {
     Appearance,
     Danmaku,
     Subtitles,
-    Privacy,
-    Keys,
-    Data,
+    System,
     Content,
     Accounts,
     Detail(Detail),
@@ -79,24 +80,59 @@ fn settings_card(content: impl IntoElement + 'static) -> View {
 
 type Group = (&'static str, &'static [Setting]);
 
+const FILTERS: Group = (
+    "过滤与屏蔽",
+    &[
+        Setting::Comment(Control::Weight),
+        Setting::Comment(Control::Merge),
+        Setting::Comment(Control::Subjects),
+        Setting::Rules,
+        Setting::More(Detail::Cloud),
+    ],
+);
+const TYPES: Group = (
+    "弹幕类型",
+    &[
+        Setting::Comment(Control::Scroll),
+        Setting::Comment(Control::Top),
+        Setting::Comment(Control::Bottom),
+        Setting::Comment(Control::Colored),
+        Setting::Comment(Control::Advanced),
+    ],
+);
+const CAPTION_STYLE: Group = (
+    "样式与预览",
+    &[
+        Setting::CaptionScale,
+        Setting::FullscreenScale,
+        Setting::CaptionOpacity,
+        Setting::Typography,
+        Setting::CaptionWeight,
+        Setting::CaptionOutline,
+        Setting::CaptionSide,
+        Setting::CaptionInset,
+    ],
+);
+
 impl Category {
     #[cfg(test)]
-    const PHONE: [Self; 5] = [
+    const PHONE: [Self; 7] = [
         Self::Playback,
         Self::Appearance,
-        Self::Danmaku,
-        Self::Subtitles,
-        Self::Privacy,
+        Self::Detail(Detail::Danmaku),
+        Self::Detail(Detail::Captions),
+        Self::Detail(Detail::Player),
+        Self::Detail(Detail::Skipping),
+        Self::System,
     ];
 
     fn title(self) -> &'static str {
         match self {
-            Self::Playback => "播放与画质",
+            Self::Playback => "播放",
             Self::Appearance => "外观与导航",
             Self::Danmaku => "弹幕与屏蔽",
             Self::Subtitles => "字幕设置",
-            Self::Privacy => "记录与隐私",
-            Self::Keys | Self::Data => self.page().label(),
+            Self::System => self.page().category().label(),
             Self::Content => "内容",
             Self::Accounts => "账号",
             Self::Detail(page) => page.info().1,
@@ -107,167 +143,138 @@ impl Category {
         use Setting::*;
         match self {
             Self::Detail(page) => page.groups(),
-            Self::Playback if experience == Experience::Tv => &[
-                ("播放与画质", &[Autoplay, Muted, Quality, CellularQuality]),
-                ("播放与交互", &[Rate, Hold, Skip, Rates]),
+            Self::Playback if experience == Experience::Phone => &[
+                ("播放", &[Autoplay, Muted, EndBehavior, Rate, Hold, Skip]),
+                ("画质与音质", &[SuperResolution, AudioQualityChoice]),
                 (
-                    "音画偏好",
+                    "弹幕与字幕",
                     &[
-                        AudioQualityChoice,
-                        LiveQualityChoice,
-                        PreferredCodec,
-                        VolumeBalance,
-                        AudioDelay,
+                        Comment(Control::Enabled),
+                        More(Detail::Danmaku),
+                        SubtitlePolicy,
+                        More(Detail::Captions),
                     ],
                 ),
-                ("解码设置", &[HardwareDecode, SuperResolution]),
-                (
-                    "连播与跳过",
+                ("其他", &[More(Detail::Skipping), More(Detail::Player)]),
+            ],
+            Self::Playback => {
+                const QUALITY: Group = (
+                    "画质与音质",
                     &[
+                        Quality,
+                        CellularQuality,
+                        LiveQualityChoice,
+                        AudioQualityChoice,
+                        More(Detail::Engine),
+                        More(Detail::Decoding),
+                    ],
+                );
+                const PLAYBACK: Group = (
+                    "播放与交互",
+                    &[
+                        Autoplay,
+                        Muted,
                         EndBehavior,
                         WatchLaterAutoRemove,
-                        Credits(PgcKind::Opening),
-                        Credits(PgcKind::Ending),
-                        SponsorEnabled,
+                        Rate,
+                        Hold,
+                        Rates,
+                        Skip,
+                        More(Detail::Interaction),
                     ],
-                ),
-                (
-                    "全屏与控件",
-                    &[EnterFullscreen, ExitFullscreen, ProgressStyle],
-                ),
-                (
-                    "系统媒体控制",
+                );
+                const AUDIO: Group = ("音量与同步", &[VolumeBalance, AudioDelay]);
+                const SYSTEM: Group = (
+                    "系统音频与媒体控制",
                     &[PauseDisconnect, SystemControls, PrivateTitle, TrackButtons],
-                ),
-                (
-                    "播放缓冲",
-                    &[VodSize, VodDuration, LiveSize, LiveDuration, ResetBuffers],
-                ),
-            ],
-            Self::Playback => &[
-                ("播放与画质", &[Autoplay, Muted, Quality, CellularQuality]),
-                ("播放与交互", &[Rate, Hold, Skip, Rates]),
-                (
-                    "音画偏好",
+                );
+                if experience == Experience::Tv {
                     &[
-                        AudioQualityChoice,
-                        LiveQualityChoice,
-                        PreferredCodec,
-                        VolumeBalance,
-                        AudioDelay,
-                    ],
-                ),
-                ("解码设置", &[HardwareDecode, SuperResolution]),
-                (
-                    "连播与跳过",
+                        QUALITY,
+                        PLAYBACK,
+                        AUDIO,
+                        (
+                            "自动跳过",
+                            &[
+                                Credits(PgcKind::Opening),
+                                Credits(PgcKind::Ending),
+                                SponsorEnabled,
+                            ],
+                        ),
+                        SYSTEM,
+                    ]
+                } else {
                     &[
-                        EndBehavior,
-                        WatchLaterAutoRemove,
-                        Credits(PgcKind::Opening),
-                        Credits(PgcKind::Ending),
-                        More(Detail::Sponsor),
-                    ],
-                ),
-                (
-                    "全屏与控件",
-                    &[EnterFullscreen, ExitFullscreen, ProgressStyle],
-                ),
-                (
-                    "系统媒体控制",
-                    &[PauseDisconnect, SystemControls, PrivateTitle, TrackButtons],
-                ),
-                (
-                    "播放缓冲",
-                    &[VodSize, VodDuration, LiveSize, LiveDuration, ResetBuffers],
-                ),
-            ],
+                        QUALITY,
+                        ("画面增强", &[SuperResolution]),
+                        PLAYBACK,
+                        (
+                            "自动跳过",
+                            &[
+                                Credits(PgcKind::Opening),
+                                Credits(PgcKind::Ending),
+                                More(Detail::Sponsor),
+                            ],
+                        ),
+                        SYSTEM,
+                    ]
+                }
+            }
             Self::Appearance if experience == Experience::Tv => {
                 &[("外观与启动", &[FontSize, Navigation])]
             }
             Self::Appearance => personal::GROUPS,
             Self::Danmaku => &[
                 (
-                    "弹幕与屏蔽",
-                    &[Comment(Control::Enabled), Rules, More(Detail::Cloud)],
+                    "弹幕设置",
+                    &[
+                        Comment(Control::Enabled),
+                        Comment(Control::Opacity),
+                        Comment(Control::Area),
+                    ],
                 ),
                 (
                     "显示效果",
                     &[
                         Comment(Control::Style),
                         More(Detail::Typeface),
-                        Comment(Control::Opacity),
-                        Comment(Control::Area),
-                        Comment(Control::Subjects),
+                        More(Detail::Motion),
                     ],
                 ),
-                (
-                    "速度与时长",
-                    &[
-                        Comment(Control::Duration),
-                        Comment(Control::FixedDuration),
-                        Comment(Control::FixedSpeed),
-                    ],
-                ),
-                (
-                    "过滤与处理",
-                    &[
-                        Comment(Control::Merge),
-                        Comment(Control::Convert),
-                        Comment(Control::Massive),
-                        Comment(Control::Weight),
-                    ],
-                ),
-                (
-                    "弹幕类型",
-                    &[
-                        Comment(Control::Scroll),
-                        Comment(Control::Top),
-                        Comment(Control::Bottom),
-                        Comment(Control::Colored),
-                        Comment(Control::Advanced),
-                    ],
-                ),
+                FILTERS,
+                TYPES,
             ],
             Self::Subtitles => &[
+                ("字幕策略", &[SubtitlePolicy, CaptionPosition, DragCaptions]),
+                CAPTION_STYLE,
+            ],
+            Self::System => &[
+                ("网络与下载", &[Proxy, WifiOnlyDownload]),
                 (
-                    "字幕设置",
+                    "存储与数据",
                     &[
-                        SubtitlePolicy,
-                        CaptionPosition,
-                        CaptionScale,
-                        FullscreenScale,
-                        DragCaptions,
+                        More(Detail::Cache),
+                        OfflineMedia,
+                        ClearOfflineFiles,
+                        More(Detail::Records),
+                        Remember,
+                        ClipboardLinks,
                     ],
                 ),
+                ("备份与恢复", &[More(Detail::Backup), More(Detail::WebDav)]),
                 (
-                    "字幕样式",
+                    "关于与更新",
                     &[
-                        CaptionWeight,
-                        CaptionOutline,
-                        CaptionOpacity,
-                        CaptionSide,
-                        CaptionInset,
+                        AppUpdate,
+                        UpdateChannel,
+                        AutoCheckUpdates,
+                        SupportLinks,
+                        Shortcuts,
+                        More(Detail::Diagnostics),
                     ],
                 ),
+                ("重置", &[Reset, ClearAllData]),
             ],
-
-            Self::Privacy => &[
-                ("记录与隐私", &[Remember]),
-                (
-                    "关于 GiliGili",
-                    &[More(Detail::Diagnostics), Feedback, Repository],
-                ),
-            ],
-            Self::Keys => keyboard::GROUPS,
-            Self::Data => &[(
-                "网络与数据",
-                &[
-                    More(Detail::Network),
-                    More(Detail::Cdn),
-                    More(Detail::Cache),
-                    More(Detail::Backup),
-                ],
-            )],
             Self::Content => &[
                 ("首页推荐", &[Source, Keep]),
                 (
@@ -293,7 +300,6 @@ impl Category {
                 (
                     "屏蔽与过滤",
                     &[
-                        Feed,
                         More(Detail::Video),
                         More(Detail::Comments),
                         More(Detail::Posts),
@@ -404,17 +410,23 @@ fn route_surface(overlay: Option<Overlay>, busy: bool) -> SurfaceAction {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CopyStatus {
+    Copied,
+    Failed,
+}
+
 #[derive(Clone, Copy)]
 struct Editor {
     rail: PageRail,
     shell: Shell,
+    defaults: Stored<Preferences>,
     overlay: Signal<Option<Overlay>>,
     rules: rules::Rules,
     feed: feed::Panel,
     navigation: navigation::Panel,
     category: Signal<Category>,
     viewing: Stored<ui_model::settings::SettingsSection>,
-    system: Stored<ui_model::settings::SettingsSection>,
     anchors: Stored<std::collections::BTreeMap<&'static str, ElementRef>>,
     picker_refresh: Signal<()>,
     accounts: accounts::Panel,
@@ -423,6 +435,7 @@ struct Editor {
     cdn: cdn::Panel,
     messages: messages::Panel,
     effects: Signal<bool>,
+    typography: Signal<bool>,
     visuals: Memo<mobile_client::preferences::appearance::Local>,
     colors: Memo<mobile_client::preferences::appearance::Source>,
     system_controls: Memo<bool>,
@@ -432,14 +445,17 @@ struct Editor {
     yes: Signal<bool>,
     search: search::Search,
     offset: Stored<Points>,
-    origin: Stored<Option<(Category, Points)>>,
+    origins: Stored<Vec<(Category, Points)>>,
     restore: Task,
     text: TextEdit,
+    rates: Signal<Vec<u16>>,
     highlight: Signal<Option<Setting>>,
     focus: Signal<FocusArea>,
     choice: Signal<usize>,
     busy: Signal<bool>,
     message: Signal<String>,
+    copied: Signal<Option<(Setting, CopyStatus)>>,
+    copy_task: Task,
     list: ElementRef,
     choices: ElementRef,
     save: Task,
@@ -451,13 +467,13 @@ fn editor(shell: Shell, browser: Option<Browser>) -> Editor {
     Editor {
         rail: PageRail::new(browser, Primary::Settings, move || busy.get()),
         shell,
+        defaults: stored(Preferences::default()),
         overlay,
         rules: rules::Rules::new(shell, overlay),
         feed: feed::Panel::new(shell),
         navigation: navigation::Panel::new(shell),
         category: signal(Category::Playback),
         viewing: stored(ui_model::settings::SettingsSection::Playback),
-        system: stored(ui_model::settings::SettingsSection::General),
         anchors: stored(Default::default()),
         picker_refresh: signal_with((), SignalEquals::Never),
         accounts: accounts::Panel::new(shell),
@@ -466,6 +482,7 @@ fn editor(shell: Shell, browser: Option<Browser>) -> Editor {
         cdn: cdn::Panel::new(shell),
         messages: messages::Panel::new(shell),
         effects: signal(true),
+        typography: signal(false),
         visuals: computed(move || shell.preferences.with(|p| p.visuals)),
         colors: computed(move || shell.preferences.with(|p| p.appearance.source)),
         system_controls: computed(move || shell.preferences.with(|p| p.system_media.enabled)),
@@ -475,14 +492,17 @@ fn editor(shell: Shell, browser: Option<Browser>) -> Editor {
         yes: signal(false),
         search: search::Search::new(),
         offset: stored(px(0.)),
-        origin: stored(None),
+        origins: stored(Vec::new()),
         restore: Task::new(),
         text: TextEdit::new(),
+        rates: signal(Vec::new()),
         highlight: signal(None),
-        focus: signal(FocusArea::Item(Setting::Autoplay)),
+        focus: signal(FocusArea::Item(Setting::Quality)),
         choice: signal(0),
         busy,
         message: signal(String::new()),
+        copied: signal(None),
+        copy_task: Task::new(),
         list: element_ref(),
         choices: element_ref(),
         save: Task::new(),
@@ -603,8 +623,15 @@ pub(super) fn page_for(
     close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let editor = editor(shell, browser);
+    let viewing_page = |category| match category {
+        Category::Danmaku if shell.family == UiFamily::Phone => Category::Detail(Detail::Danmaku),
+        Category::Subtitles if shell.family == UiFamily::Phone => {
+            Category::Detail(Detail::Captions)
+        }
+        _ => category,
+    };
     if browser.is_none() {
-        editor.select(Category::Danmaku);
+        editor.select(viewing_page(Category::Danmaku));
     } else if shell.policy_untracked().is_tablet() && shell.secure_storage {
         editor.select(Category::Accounts);
     }
@@ -620,16 +647,19 @@ pub(super) fn page_for(
             "settings-account" if shell.secure_storage => Some(Category::Accounts),
             "settings-appearance" => Some(Category::Appearance),
             "settings-playback" => Some(Category::Playback),
-            "settings-danmaku" => Some(Category::Danmaku),
-            "settings-subtitles" => Some(Category::Subtitles),
+            "settings-danmaku" => Some(viewing_page(Category::Danmaku)),
+            "settings-subtitles" => Some(viewing_page(Category::Subtitles)),
             "settings-content" => Some(Category::Content),
-            "settings-privacy" => Some(Category::Privacy),
-            "settings-keys" if shell.supports_keyboard_navigation() => Some(Category::Keys),
-            "settings-data" => Some(Category::Data),
+            "settings-system" => Some(Category::System),
+            "settings-keys" if shell.supports_shortcuts() => Some(Category::System),
+            "settings-cache" => Some(Category::Detail(Detail::Cache)),
             _ => None,
         };
         if let Some(category) = category {
             editor.select(category);
+            if route == "settings-keys" {
+                editor.activate(Setting::Shortcuts);
+            }
         }
         let valid = category == Some(editor.category.get_untracked());
         super::feed::screenshots::report(root, move || if valid { "ready" } else { "error" })
@@ -662,11 +692,10 @@ pub(super) fn page_for(
                 .flex_col()
                 .map(crate::kit::transition::reveal(
                     ctx,
-                    move || {
-                        matches!(
-                            editor.overlay.get(),
-                            Some(Overlay::Rules | Overlay::Account(_))
-                        )
+                    move || match editor.overlay.get() {
+                        Some(Overlay::Account(entry)) => entry != account::Entry::Authorize,
+                        Some(Overlay::Rules) => true,
+                        _ => false,
                     },
                     move || editor.overlay.get().is_some(),
                 ))
@@ -685,47 +714,28 @@ pub(super) fn page_for(
                         },
                     )
                     .test_id("settings-back"),
-                    match shell.family {
-                        UiFamily::LargeScreen => view()
-                            .flex_1()
-                            .flex_row()
-                            .min_w_0()
-                            .child(editor.categories(false))
-                            .into_element(),
-                        UiFamily::Phone => text("设置")
-                            .text_size(move || {
-                                px(TypeScale::for_distance(ctx.get().distance).page_title)
-                            })
-                            .text_color(tokens::INK)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .number_of_lines(1)
-                            .into_element(),
-                    },
+                    view()
+                        .flex_1()
+                        .flex_row()
+                        .min_w_0()
+                        .child(editor.categories(false)),
                     crate::kit::navigation::actions()
-                        .child(
-                            text(move || {
-                                if editor.busy.get() {
-                                    "正在处理…".to_owned()
-                                } else {
-                                    editor.message.get()
-                                }
-                            })
-                            .max_w(move || {
-                                px(ctx.get().safe_width()
-                                    * if ctx.get().is_phone() { 0.45 } else { 0.35 })
-                            })
-                            .text_size(move || px(TypeScale::for_distance(ctx.get().distance).meta))
-                            .text_color(tokens::MUTED)
-                            .number_of_lines(1),
-                        )
+                        .child((shell.family == UiFamily::LargeScreen).then(|| {
+                            text(move || editor.status())
+                                .max_w(move || px(ctx.get().safe_width() * 0.35))
+                                .text_size(move || {
+                                    px(TypeScale::for_distance(ctx.get().distance).meta)
+                                })
+                                .text_color(tokens::MUTED)
+                                .number_of_lines(1)
+                        }))
                         .child(editor.search_button()),
                 ))
                 .child(match shell.family {
-                    UiFamily::Phone => {
-                        settings::phone(editor.categories(false), editor.settings_body())
-                            .pl(move || px(ctx.get().safe_area.left))
-                            .pr(move || px(ctx.get().safe_area.right))
-                    }
+                    UiFamily::Phone => editor
+                        .settings_body()
+                        .pl(move || px(ctx.get().safe_area.left))
+                        .pr(move || px(ctx.get().safe_area.right)),
                     UiFamily::LargeScreen => editor.rail.body(
                         ctx,
                         settings::shell(None, editor.settings_body()),
@@ -733,6 +743,7 @@ pub(super) fn page_for(
                     ),
                 }),
         )
+        .child((shell.family == UiFamily::Phone).then(|| editor.phone_status()))
         .child(dynamic(move || {
             editor.overlay.get().map(|overlay| {
                 if matches!(overlay, Overlay::Picker(_)) {
@@ -767,6 +778,47 @@ fn should_stack_setting(
 }
 
 impl Editor {
+    fn status(self) -> String {
+        if self.busy.get() {
+            "正在处理…".to_owned()
+        } else {
+            self.message.get()
+        }
+    }
+
+    fn phone_status(self) -> impl IntoElement {
+        let ctx = self.shell.ui_ctx;
+        dynamic(move || {
+            let message = self.status();
+            if message.is_empty() {
+                return None;
+            }
+            let visible = signal(true);
+            if !self.busy.get_untracked() {
+                spawn(async move {
+                    timer(std::time::Duration::from_secs(3)).await;
+                    visible.set(false);
+                });
+            }
+            Some(
+                view()
+                    .absolute()
+                    .inset_0()
+                    .items_center()
+                    .justify_end()
+                    .pb(move || {
+                        px(ctx.get().overscan_padding().bottom.max(keyboard_height().0)
+                            + tokens::space::LG)
+                    })
+                    .pointer_events(PointerEvents::None)
+                    .child(when(
+                        move || visible.get() && self.overlay.get().is_none(),
+                        move || ui_nsh_widgets::status::toast(ctx, message.clone()),
+                    )),
+            )
+        })
+    }
+
     fn overlay_delegates_events(self) -> bool {
         self.overlay
             .get_untracked()
@@ -824,8 +876,10 @@ impl Editor {
                 super::shortcuts::help(self.shell, move || self.close_overlay()).into_element()
             }
             Overlay::Account(entry) => {
-                account::entry_page(self.shell, browser, entry, move || self.close_overlay())
-                    .into_element()
+                account::entry_page(self.shell, browser, entry, self.message, move || {
+                    self.close_overlay()
+                })
+                .into_element()
             }
             Overlay::AccountAction => self.account_action_view().into_element(),
             Overlay::AccountPurpose => self.account_purpose_view().into_element(),
@@ -838,33 +892,30 @@ impl Editor {
         }
     }
     fn visible(self, setting: Setting) -> bool {
-        self.available(setting)
+        self.available(self.category.get_untracked(), setting)
+            && (!setting.precise_caption() || self.typography.get())
             && (!matches!(setting, Setting::Visual(item) if item.effect()) || self.effects.get())
     }
 
-    fn available(self, setting: Setting) -> bool {
+    fn available(self, page: Category, setting: Setting) -> bool {
         match setting {
-            Setting::Feed => self.shell.family == UiFamily::Phone,
-            Setting::More(Detail::Video) => !self.shell.tv && self.shell.family != UiFamily::Phone,
             Setting::More(
                 Detail::Badges
                 | Detail::Inbox
                 | Detail::Keywords
-                | Detail::Cdn
-                | Detail::Network
+                | Detail::Video
                 | Detail::Comments
                 | Detail::Posts
                 | Detail::Blacklist
                 | Detail::Sponsor
+                | Detail::Interaction
+                | Detail::Backup
                 | Detail::Navigation,
             ) => !self.shell.tv,
             Setting::Badge(_)
             | Setting::CdnVideo
             | Setting::CdnStart
             | Setting::Proxy
-            | Setting::Http2
-            | Setting::RetryCount
-            | Setting::RetryDelay
             | Setting::Rules
             | Setting::Exempt
             | Setting::Related
@@ -913,7 +964,8 @@ impl Editor {
             | Setting::More(Detail::Cloud)
             | Setting::ManageAccounts => self.shell.secure_storage,
             Setting::WatchLaterAutoRemove => self.shell.tv && self.shell.secure_storage,
-            Setting::Feedback | Setting::Repository => !self.shell.tv,
+            Setting::Remember => page == Category::Accounts || !self.shell.secure_storage,
+            Setting::SupportLinks => !self.shell.tv,
             Setting::CopyInfo => self.shell.clipboard,
             Setting::SponsorCopyUserId => !self.shell.tv && self.shell.clipboard,
             Setting::CardWidth(_)
@@ -923,6 +975,8 @@ impl Editor {
             | Setting::ProgressStyle => self.shell.policy_untracked().is_tablet(),
             Setting::DragCaptions => self.shell.caption_drag && !self.shell.tv,
             Setting::CellularQuality => !self.shell.tv,
+            Setting::More(Detail::Engine) => self.shell.can_tune_buffers(),
+            Setting::More(Detail::Decoding) => !self.shell.can_tune_buffers(),
             Setting::SuperResolution => !self.shell.tv,
             Setting::VolumeBalance => self.shell.can_balance_volume(),
             Setting::AudioDelay => true,
@@ -932,10 +986,12 @@ impl Editor {
             Setting::ResetBuffers => self.shell.can_tune_buffers() && self.custom_buffers.get(),
             Setting::PauseDisconnect => self.shell.audio_disconnect,
             Setting::SystemControls => self.shell.system_media,
+            Setting::ClipboardLinks => self.shell.supports_clipboard_links(),
             Setting::PrivateTitle | Setting::TrackButtons => {
                 self.shell.system_media && self.system_controls.get()
             }
-            Setting::OfflineMedia | Setting::WifiOnlyDownload => self.shell.offline,
+            Setting::OfflineMedia => self.shell.offline,
+            Setting::WifiOnlyDownload => self.shell.offline && !self.shell.tv,
             Setting::ClearOfflineFiles => {
                 !self.shell.offline && self.network.has_residual_offline()
             }
@@ -1016,11 +1072,28 @@ impl Editor {
         )
     }
 
+    fn paired_folds(self) -> bool {
+        self.shell.ui_ctx.get().is_tablet()
+            && self.row_usable_width() >= 320. * font_scale().max(1.)
+    }
+
     fn settings_group(self, cat: Category) -> View {
         let ctx = self.shell.ui_ctx;
         let input = ctx.get().input;
         let mut content = view().w_full().items_center();
         let group = |title: &'static str, items: &[Setting]| {
+            if matches!(items, [Setting::FoldLines, Setting::FoldDepth]) && self.paired_folds() {
+                let pair = view()
+                    .w_full()
+                    .flex_row()
+                    .children(items.iter().map(|&item| {
+                        view()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.setting_row(item, input, false))
+                    }));
+                return settings::section(ctx, Some("评论折叠"), [pair], None, raised);
+            }
             let switches = self.switches(title, items);
             let separate = items.len() - switches.map_or(0, |(_, fields)| fields.len());
             let rows = items[..separate]
@@ -1028,9 +1101,10 @@ impl Editor {
                 .copied()
                 .enumerate()
                 .map(|(i, setting)| self.setting_row(setting, input, i + 1 < items.len()));
-            settings::section(
+            settings::section_with_aside(
                 ctx,
                 (separate > 0).then_some(title),
+                self.group_reset(items),
                 rows.chain(switches.map(|(name, fields)| self.switch_buttons(name, fields, input))),
                 None,
                 raised,
@@ -1040,10 +1114,14 @@ impl Editor {
             return self.tablet_accounts_view();
         }
         match cat {
-            Category::Detail(Detail::Typeface) => content = content.child(self.preview(false)),
-            Category::Subtitles => content = content.child(self.preview(true)),
+            Category::Detail(Detail::Typeface | Detail::Danmaku) => {
+                content = content.child(self.preview(false))
+            }
+            Category::Subtitles | Category::Detail(Detail::Captions) => {
+                content = content.child(self.preview(true))
+            }
             Category::Detail(Detail::Diagnostics) => content = content.child(self.diagnostics()),
-            Category::Detail(Detail::Backup) if self.shell.tv => {
+            Category::Detail(Detail::WebDav) if self.shell.tv => {
                 content = content.child(self.tv_synced_summary())
             }
             _ => {}
@@ -1060,7 +1138,7 @@ impl Editor {
                 content = content.child(group(title, &visible));
             }
         }
-        if cat == Category::Detail(Detail::Cdn) {
+        if cat == Category::Detail(Detail::Diagnostics) && !self.shell.tv {
             content = content.child(self.cdn_report());
         }
         content
@@ -1071,18 +1149,37 @@ impl Editor {
         let focused = move || self.focused(FocusArea::Item(setting));
         let anchor = element_ref();
         self.anchors.with(|refs| refs.insert(setting.id(), anchor));
-        let title = setting.title();
+        let title = match setting {
+            Setting::Hold if self.shell.family == UiFamily::Phone => "长按倍速",
+            Setting::Skip if self.shell.family == UiFamily::Phone => "快进快退",
+            Setting::FoldLines if self.paired_folds() => "长评论",
+            Setting::FoldDepth if self.paired_folds() => "树形回复",
+            _ => setting.title(),
+        };
         let (unavailable, note) = self.setting_help(setting, input);
         let press = move || {
             self.shell.note_touch_input();
             self.focus_item(setting);
             self.activate(setting);
         };
-        let field = self
-            .shell
-            .preferences
-            .with_untracked(|p| setting.field_for(p, self.shell.tv));
-        let row = if matches!(field, Field::Switch(..)) {
+        let row_field = move |p: &Preferences| {
+            let mut field = setting.field_for(p, self.shell.tv);
+            if setting == Setting::Source
+                && self.shell.family == UiFamily::Phone
+                && let Field::Menu { labels, .. } = &mut field
+            {
+                for label in labels {
+                    label.truncate(label.trim_end_matches('端').trim_end().len());
+                }
+            }
+            field
+        };
+        let field = self.shell.preferences.with_untracked(row_field);
+        let row = if setting == Setting::AppUpdate {
+            self.app_update_row(focused)
+        } else if setting == Setting::SupportLinks {
+            self.support_links_row(focused)
+        } else if matches!(field, Field::Switch(..)) {
             switch_row(
                 ctx,
                 None,
@@ -1126,8 +1223,26 @@ impl Editor {
                     }
                     Setting::CdnVideo => self.cdn.title(self.shell),
                     Setting::CdnStart => self.cdn.label().into(),
-                    Setting::More(Detail::Backup) if self.shell.tv => "WebDAV 只读同步".into(),
-                    Setting::CacheUsage => self.network.summary(),
+                    Setting::SponsorRegenerateUserId => if prefs.sponsor.has_valid_user_id() {
+                        "重新生成"
+                    } else {
+                        "立即生成"
+                    }
+                    .into(),
+                    Setting::More(Detail::WebDav) if self.shell.tv => "只读同步".into(),
+                    Setting::More(Detail::Interaction)
+                        if self.shell.policy_untracked().is_tablet() =>
+                    {
+                        "全屏、控件与音量".into()
+                    }
+                    Setting::Typography => if self.typography.get() {
+                        "收起"
+                    } else {
+                        "展开"
+                    }
+                    .into(),
+                    Setting::More(Detail::Cache) => self.network.summary(false),
+                    Setting::CacheUsage => self.network.summary(true),
                     Setting::ErrorLog => self.diagnostics.size_summary(),
                     Setting::OfflineMedia => self.network.media_summary(),
                     Setting::ClearOfflineFiles => self.network.residual_offline_summary(),
@@ -1139,20 +1254,28 @@ impl Editor {
                     }
                     Setting::FavoriteFolder => self.accounts.folder(prefs),
                     Setting::Order(group) => group.summary(prefs, self.shell),
+                    Setting::SponsorCopyUserId if !prefs.sponsor.has_valid_user_id() => {
+                        "未生成".into()
+                    }
+                    Setting::CopyInfo | Setting::SponsorCopyUserId => match self.copied.get() {
+                        Some((item, CopyStatus::Copied)) if item == setting => "已复制".into(),
+                        Some((item, CopyStatus::Failed)) if item == setting => "复制失败".into(),
+                        _ => String::new(),
+                    },
                     _ => setting.value_for(prefs, self.shell.tv),
                 })
             };
             let selector = matches!(field, Field::Menu { .. });
             let slider = !self.shell.tv && setting.slider() && field.count() > 1;
-            let stepper = !self.shell.tv && setting == Setting::FontSize;
+            let stepper = !self.shell.tv && setting.stepper() && field.count() > 1;
             let inline = selector && self.inline_choices(setting) && field.count() <= 4;
             let compact_slider = self.detail_width() < 560.;
             let has_help = matches!(note, kit::controls::RowNote::Help(..));
             let stacked = if slider {
-                let control_w = if compact_slider { 184. } else { 322. };
+                let control_w = setting.slider_style(compact_slider).width();
                 self.row_stacked(setting, title, has_help, control_w)
             } else if stepper {
-                let control_w = 162. * font_scale().max(1.);
+                let control_w = 190. * font_scale().max(1.);
                 self.row_stacked(setting, title, has_help, control_w)
             } else if inline {
                 let labels_now = match &field {
@@ -1166,18 +1289,94 @@ impl Editor {
             } else {
                 false
             };
-            let mut trailing = if slider {
+            let mut trailing = if matches!(field, Field::Copy) {
+                self.copy_indicator(setting)
+            } else if setting == Setting::CacheUsage {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(tokens::space::XS))
+                    .child(
+                        text(value)
+                            .text_size(
+                                move || px(TypeScale::for_distance(ctx.get().distance).label),
+                            )
+                            .text_color(tokens::MUTED)
+                            .number_of_lines(1),
+                    )
+                    .child(dynamic(move || {
+                        let size = ControlScale::for_distance(ctx.get().distance).icon * 0.78;
+                        crate::style::icon(tokens::icons::REFRESH, size, || tokens::META.rgba())
+                    }))
+            } else if let Field::Action(caption, variant) = field {
+                let button_view = if matches!(
+                    setting,
+                    Setting::CdnStart | Setting::SponsorRegenerateUserId
+                ) {
+                    kit::controls::button(
+                        ctx,
+                        None,
+                        value,
+                        variant,
+                        || false,
+                        || false,
+                        move || !self.busy.get(),
+                        press,
+                    )
+                } else {
+                    kit::controls::button(
+                        ctx,
+                        None,
+                        caption,
+                        variant,
+                        || false,
+                        || false,
+                        move || !self.busy.get(),
+                        press,
+                    )
+                }
+                .label(title)
+                .test_id(&format!("{}-action", setting.id()));
+                if setting == Setting::ClearOfflineFiles {
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(tokens::space::SM))
+                        .child(dynamic(move || {
+                            self.network.residual_offline_bytes().map(|bytes| {
+                                text(ui_model::format::format_bytes(bytes))
+                                    .text_size(move || {
+                                        px(TypeScale::for_distance(ctx.get().distance).label)
+                                    })
+                                    .text_color(tokens::MUTED)
+                                    .number_of_lines(1)
+                            })
+                        }))
+                        .child(button_view)
+                } else {
+                    button_view
+                }
+            } else if setting == Setting::Typography {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(tokens::space::XS))
+                    .child(text(value).text_size(px(13.)).text_color(tokens::ACCENT))
+                    .child(tokens::icons::rotating_chevron(
+                        move || self.typography.get(),
+                        16.,
+                        || tokens::ACCENT.rgba(),
+                    ))
+            } else if slider {
                 self.range(setting, field, stacked, compact_slider)
             } else if stepper {
-                self.font_stepper(field.count())
+                self.stepper(setting)
             } else if inline {
                 let labels = computed(move || {
-                    self.shell
-                        .preferences
-                        .with(|p| match setting.field_for(p, self.shell.tv) {
-                            Field::Menu { labels, .. } => labels,
-                            _ => Vec::new(),
-                        })
+                    self.shell.preferences.with(|p| match row_field(p) {
+                        Field::Menu { labels, .. } => labels,
+                        _ => Vec::new(),
+                    })
                 });
                 let selected = computed(move || {
                     self.shell
@@ -1273,12 +1472,24 @@ impl Editor {
                     )
                     .child(trailing);
             }
+            let disabled = move || {
+                self.busy.get()
+                    || (setting == Setting::UpdateChannel && self.shell.updates.channel_locked())
+            };
             kit::controls::control_row(ctx, None, title, note, trailing, focused, stacked)
                 .role(AccessibilityRole::Button)
                 .accessibility_state(move || crate::style::selection(focused()))
                 .on_press(press)
-                .label(move || format!("{}，{}", title, value()))
-                .disabled(move || self.busy.get())
+                .label(move || {
+                    let current = value();
+                    if current.is_empty() {
+                        title.into()
+                    } else {
+                        format!("{title}，{current}")
+                    }
+                })
+                .disabled(disabled)
+                .opacity(move || if disabled() { 0.5_f32 } else { 1. })
         };
         settings::row(
             ctx,
@@ -1364,6 +1575,7 @@ impl Editor {
                     | Setting::Density
                     | Setting::Visual(Visual::Colors)
                     | Setting::Source
+                    | Setting::Comment(Control::Style | Control::Area)
                     | Setting::CaptionPosition
                     | Setting::Hold
                     | Setting::Skip
@@ -1404,10 +1616,15 @@ impl Editor {
                 if self.rail.key("back", false) {
                     return;
                 }
-                if let Category::Detail(detail) = self.category.get_untracked() {
-                    self.leave_detail(detail);
-                } else {
-                    close();
+                match self.category.get_untracked() {
+                    Category::Detail(Detail::Danmaku)
+                        if !self.rail.has_browser()
+                            && self.origins.with(|stack| stack.is_empty()) =>
+                    {
+                        close()
+                    }
+                    Category::Detail(detail) => self.leave_detail(detail),
+                    _ => close(),
                 }
             }
         }
@@ -1432,13 +1649,7 @@ impl Editor {
             self.busy,
             self.message,
             prefs,
-            move || {
-                if self.category.get_untracked() == Category::Detail(Detail::Cache) {
-                    self.network
-                        .enter(self.shell, self.category.get_untracked());
-                }
-                saved();
-            },
+            saved,
             move || match self.overlay.get_untracked() {
                 Some(Overlay::Picker(_)) => self.close_overlay(),
                 Some(Overlay::Text(_)) => self.text.error.set("保存失败，请重试".into()),
@@ -1468,6 +1679,10 @@ impl Editor {
             return;
         }
         match setting {
+            Setting::Typography => {
+                self.typography.set(!self.typography.get_untracked());
+                return;
+            }
             Setting::CdnVideo => return self.edit_text(setting),
             Setting::CdnStart => return self.test_cdn(),
             Setting::CacheUsage => {
@@ -1483,7 +1698,11 @@ impl Editor {
             Setting::CopyInfo => return self.copy_info(),
             Setting::ErrorLog => return self.open_error_log(),
             Setting::ClearErrorLog => return self.clear_error_log(),
-            Setting::Repository | Setting::Feedback => return self.open_project(setting),
+            Setting::AppUpdate => return self.shell.run_update_primary_action(),
+            Setting::UpdateChannel if self.shell.updates.channel_locked() => return,
+            Setting::SupportLinks => {
+                return self.open_external(app_core::REPOSITORY_URL.to_owned());
+            }
             Setting::SponsorCheck => return self.check_sponsor(),
             Setting::SponsorCopyUserId => return self.copy_sponsor_user_id(),
             Setting::SponsorRegenerateUserId => return self.regenerate_sponsor_user_id(),
@@ -1528,7 +1747,7 @@ impl Editor {
             }
             Setting::FavoriteFolder => return self.open_folders(),
             Setting::More(Detail::Badges) if self.shell.policy_untracked().is_tablet() => return,
-            Setting::More(detail) => return self.select(Category::Detail(detail)),
+            Setting::More(detail) => return self.open_detail(detail),
             Setting::Order(group) => return self.open_order(group),
             Setting::Width(side) => return self.open_width(side),
             Setting::CardWidth(_)
@@ -1575,12 +1794,6 @@ impl Editor {
             self.open_navigation();
             return;
         }
-        if setting == Setting::Feed {
-            self.close_overlay();
-            self.feed.show(0);
-            self.open_overlay(Overlay::Feed);
-            return;
-        }
         if setting == Setting::Rules {
             self.close_overlay();
             self.rules.show();
@@ -1595,14 +1808,110 @@ impl Editor {
                 self.choice.set(selected);
                 self.open_overlay(Overlay::Picker(setting));
             }
-            Field::Link(_) => {}
+            Field::Link(_) | Field::Action(..) | Field::Copy => {}
         }
     }
 
+    pub(super) fn copy_setting(
+        self,
+        setting: Setting,
+        data: String,
+        written: &'static str,
+        requested: &'static str,
+        failed: &'static str,
+    ) {
+        if !self.shell.clipboard {
+            return;
+        }
+        let answer = set_clipboard_text(data);
+        self.copy_task.start(async move {
+            let (status, message) = match answer.await {
+                ClipboardWrite::Written => (CopyStatus::Copied, written),
+                ClipboardWrite::Requested => (CopyStatus::Copied, requested),
+                ClipboardWrite::Failed => (CopyStatus::Failed, failed),
+            };
+            self.copied.set(Some((setting, status)));
+            self.message.set(message.into());
+            timer(std::time::Duration::from_secs(2)).await;
+            if self.copied.get_untracked() == Some((setting, status)) {
+                self.copied.set(None);
+            }
+        });
+    }
+
+    fn copy_indicator(self, setting: Setting) -> View {
+        let ctx = self.shell.ui_ctx;
+        let state = move || {
+            self.copied
+                .get()
+                .and_then(|(item, status)| (item == setting).then_some(status))
+        };
+        let icon_id = format!("{}-icon", setting.id());
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(tokens::space::XS))
+            .child(dynamic(move || {
+                let text_size = move || px(TypeScale::for_distance(ctx.get().distance).label);
+                if setting == Setting::SponsorCopyUserId
+                    && !self
+                        .shell
+                        .preferences
+                        .with(|p| p.sponsor.has_valid_user_id())
+                {
+                    return text("未生成")
+                        .text_size(text_size)
+                        .text_color(tokens::MUTED)
+                        .number_of_lines(1)
+                        .into_element();
+                }
+                let size = ControlScale::for_distance(ctx.get().distance).icon * 0.85;
+                match state() {
+                    Some(CopyStatus::Copied) => view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(tokens::space::XS))
+                        .child(
+                            text("已复制")
+                                .text_size(text_size)
+                                .text_color(tokens::ACCENT)
+                                .number_of_lines(1),
+                        )
+                        .child(crate::style::icon(tokens::icons::DONE, size, || {
+                            tokens::ACCENT.rgba()
+                        }))
+                        .into_element(),
+                    Some(CopyStatus::Failed) => view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(tokens::space::XS))
+                        .child(
+                            text("复制失败")
+                                .text_size(text_size)
+                                .text_color(tokens::status::DANGER)
+                                .number_of_lines(1),
+                        )
+                        .child(crate::style::icon(tokens::icons::COPY, size, || {
+                            tokens::status::DANGER.rgba()
+                        }))
+                        .into_element(),
+                    None => view()
+                        .test_id(&icon_id)
+                        .child(crate::style::icon(tokens::icons::COPY, size, || {
+                            tokens::MUTED.rgba()
+                        }))
+                        .into_element(),
+                }
+            }))
+    }
+
     fn adjust(self, setting: Setting) {
+        if setting == Setting::UpdateChannel && self.shell.updates.channel_locked() {
+            return;
+        }
         let prefs = self.shell.preferences.get_untracked();
         let field = setting.field_for(&prefs, self.shell.tv);
-        if matches!(field, Field::Link(_) | Field::Switch(..)) {
+        if !matches!(field, Field::Menu { .. }) {
             self.activate(setting);
             return;
         }
@@ -1620,6 +1929,7 @@ impl Editor {
             SurfaceAction::Overlay(overlay) => match overlay {
                 Overlay::Messages(_) => self.message_key(key),
                 Overlay::Cloud => self.cloud_key(key),
+                Overlay::Confirm(Confirm::Reset) if !self.shell.tv => self.reset_key(key),
                 Overlay::Confirm(_) => {
                     crate::kit::sheet::confirmation_key(key, self.yes, move |yes| {
                         self.confirm_action(yes)
@@ -1644,10 +1954,15 @@ impl Editor {
                         .shell
                         .preferences
                         .with_untracked(|p| setting.field_for(p, self.shell.tv).count());
+                    let customize =
+                        self.shell.family == UiFamily::Phone && setting == Setting::Rate;
                     let selected = self.choice.get_untracked();
                     match key {
+                        "ok" if customize && selected == count => self.activate(Setting::Rates),
                         "up" | "left" => self.choice.set(selected.saturating_sub(1)),
-                        "down" | "right" => self.choice.set((selected + 1).min(count - 1)),
+                        "down" | "right" => self
+                            .choice
+                            .set((selected + 1).min(count - 1 + usize::from(customize))),
                         "ok" => self.choose_option(setting, selected),
                         _ => {}
                     }
@@ -1744,7 +2059,24 @@ impl Editor {
                     dismiss,
                 );
             }
-            let header = choice_header(ctx, setting.title(), dismiss);
+            let header = choice_header(ctx, setting.title(), dismiss).when(
+                self.shell.family == UiFamily::Phone,
+                |header| {
+                    header.child(
+                        kit::controls::button(
+                            ctx,
+                            None,
+                            Setting::Rates.title(),
+                            kit::controls::ButtonVariant::Ghost,
+                            move || self.shell.keys.get() && self.choice.get() == count,
+                            || false,
+                            move || !self.busy.get(),
+                            move || self.activate(Setting::Rates),
+                        )
+                        .test_id(Setting::Rates.id()),
+                    )
+                },
+            );
             return choice_panel(
                 ctx,
                 "settings-picker",
@@ -1835,12 +2167,12 @@ mod tests {
                 .contains("按上键")
         );
         assert!(
-            !Setting::Feed
+            !Setting::More(Detail::Video)
                 .description(InputMode::SiriRemote, true, true)
                 .contains("菜单键")
         );
         assert!(
-            !Setting::Feed
+            !Setting::More(Detail::Video)
                 .description(InputMode::SiriRemote, true, true)
                 .contains("长按")
         );
@@ -1887,6 +2219,31 @@ mod tests {
     }
 
     #[test]
+    fn imported_playback_and_comment_options_keep_the_saved_selection() {
+        let mut prefs = Preferences::default();
+        for (rate, label) in [
+            (HoldRate::Fixed(250), "2.5×"),
+            (HoldRate::Fixed(400), "4×"),
+            (HoldRate::Double, "当前×2"),
+        ] {
+            prefs.hold_rate = rate;
+            let field = Setting::Hold.field(&prefs);
+            let selected = field.selected();
+            assert_eq!(field.value(), label);
+            assert_eq!(Setting::Hold.apply(&prefs, selected).hold_rate, rate);
+        }
+        prefs.comments.fold_lines = 7;
+        prefs.comments.fold_depth = 30;
+        for (setting, value) in [(Setting::FoldLines, "7 行"), (Setting::FoldDepth, "30 层")] {
+            let field = setting.field(&prefs);
+            assert_eq!(field.count(), 5);
+            assert_eq!(field.value(), value);
+            let updated = setting.apply(&prefs, 0);
+            assert_eq!(setting.field(&updated).count(), 4);
+        }
+    }
+
+    #[test]
     fn edits_change_only_the_selected_setting_and_keep_discrete_choices_valid() {
         let original = Preferences::default();
         assert!(Setting::Muted.apply(&original, 1).muted);
@@ -1910,7 +2267,11 @@ mod tests {
         else {
             panic!("hold field should be a menu");
         };
-        assert_eq!(hold_labels, ["1.5×", "2×", "2.5×", "3×"]);
+        assert_eq!(hold_labels, ["1.5×", "2×", "3×"]);
+        let Field::Menu { labels, .. } = Setting::Skip.field(&original) else {
+            panic!("skip field should be a menu");
+        };
+        assert_eq!(labels, ["5 秒", "10 秒", "15 秒"]);
         assert_eq!(
             Setting::Quality
                 .apply(
@@ -1950,7 +2311,11 @@ mod tests {
         {
             for choice in 0..setting.field(&original).count() {
                 let edited = setting.apply(&original, choice);
-                assert_eq!(setting.field(&edited).selected(), choice);
+                if setting == Setting::Proxy && choice == 2 {
+                    assert_eq!(edited, original);
+                    continue;
+                }
+                assert_eq!(setting.field(&edited).selected(), choice, "{setting:?}");
                 if setting == Setting::Visual(Visual::Colors) && choice != 0 {
                     assert_eq!(
                         edited.normalized().appearance.source,

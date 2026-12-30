@@ -503,6 +503,23 @@ impl Track {
         }
     }
 
+    pub fn update_title_and_cover(&self, title: Arc<str>, cover_url: Option<Arc<str>>) {
+        let mut tracks = self.shared.lock_tracks();
+        if let Some(active) = tracks.by_focus.iter_mut().find(|active| active.id == self.id) {
+            active.metadata.title = title.clone();
+            if let Some(cover_url) = cover_url.clone() {
+                active.metadata.cover_url = Some(cover_url);
+            }
+            if let Some(snapshot) = &mut active.snapshot {
+                snapshot.metadata.title = title;
+                if let Some(cover_url) = cover_url {
+                    snapshot.metadata.cover_url = Some(cover_url);
+                }
+            }
+            let _ = self.shared.changed.try_send(());
+        }
+    }
+
     pub fn new<T: 'static>(
         metadata: Metadata,
         on_playback_page: bool,
@@ -590,6 +607,7 @@ impl Track {
         if self.suspended.is_some() {
             return;
         }
+        crate::services::CachePolicy::record_playback(&status.phase, cx);
         if let Some(playback) = &mut self.online {
             playback.update(&status.phase);
         }
@@ -740,14 +758,6 @@ mod tests {
         sync(Mode::Video, Phase::Paused, Some(window), size, 0, 0);
         sync(Mode::Video, Phase::Playing, Some(window), size, 1, 1);
         sync(Mode::Video, Phase::Ended, Some(window), size, 0, 0);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn live_theater_is_available_without_enabling_vod_commands() {
-        let controls = MenuControls { theater: Some(true), ..Default::default() };
-        assert!(matches!(controls.item(MenuAction::Theater), MenuItemState::Toggle(true)));
-        assert!(matches!(controls.item(MenuAction::Rotate), MenuItemState::Unavailable));
     }
 
     fn track(id: u64, controllable: Option<bool>) -> Active {

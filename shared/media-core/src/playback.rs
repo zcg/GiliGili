@@ -19,7 +19,9 @@ use serde::{Deserialize, Serialize};
 
 pub use enhancement::{
     fit_video, AnimeRestore, Enhancement, EnhancementPipeline, EnhancementPreset, EnhancementState,
-    EnhancementTier, FrameBackend, HdrOutput, PerformanceMonitor, SuperResolution, VideoCapabilities,
+    EnhancementTier, FrameBackend, HdrOutput, MobileDecodePath, MobileEnhancementProfile,
+    MobilePerformanceGuard, MobilePlatform, MobileVideoContext, OverloadSeverity, PerformanceMonitor,
+    SuperResolution, VideoCapabilities,
 };
 pub use interpolation::Interpolation;
 pub use picture::{ASPECT_RATIO, FITS, Picture, PictureFit};
@@ -82,6 +84,12 @@ pub struct SubtitleDelay(i16);
 impl SubtitleDelay {
     pub const STEP: Self = Self(100);
     const LIMIT_MS: i16 = 10_000;
+
+    pub fn from_seconds(seconds: f64) -> Self {
+        let ticks = (seconds * 1000. / f64::from(Self::STEP.0)).round() as i16;
+        let limit = Self::LIMIT_MS / Self::STEP.0;
+        Self(ticks.clamp(-limit, limit) * Self::STEP.0)
+    }
 
     pub fn step(self, direction: Direction) -> Self {
         let next = match direction {
@@ -350,7 +358,7 @@ pub struct Buffer {
 }
 
 impl Buffer {
-    pub const VOD: Self = Self { mib: 32, seconds: 16 };
+    pub const VOD: Self = Self { mib: 64, seconds: 16 };
     pub const LIVE: Self = Self { mib: 32, seconds: 5 };
     pub const MIB_RANGE: (u16, u16, u16) = (8, 512, 8);
     pub const SECONDS_RANGE: (u16, u16, u16) = (1, 300, 1);
@@ -418,24 +426,30 @@ impl VolumeChange {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy)]
+pub struct OutputOptions {
+    pub hardware: HardwareDecode,
+    pub hardware_frames: Option<HardwareFrames>,
+    pub render_precision: RenderPrecision,
+    pub super_resolution: SuperResolution,
+    pub hdr: HdrOutput,
+    pub interpolation: Interpolation,
+    pub buffer: Buffer,
+    pub volume: Volume,
+    pub audio_delay_ms: i32,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(from = "u16", into = "u16")]
 pub struct HardwareFrames(u16);
 
 impl HardwareFrames {
-    pub const DEFAULT: u16 = 2;
-    pub const RANGE: (u16, u16, u16) = (0, 16, 1);
-}
-
-impl Default for HardwareFrames {
-    fn default() -> Self {
-        Self(Self::DEFAULT)
-    }
+    pub const MAX: u16 = 16;
 }
 
 impl From<u16> for HardwareFrames {
     fn from(frames: u16) -> Self {
-        Self(frames.clamp(Self::RANGE.0, Self::RANGE.1))
+        Self(frames.min(Self::MAX))
     }
 }
 
@@ -448,35 +462,10 @@ impl From<HardwareFrames> for u16 {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RenderPrecision {
-    Auto,
     #[default]
+    Auto,
     TenBit,
     EightBit,
-}
-
-impl RenderPrecision {
-    pub const ALL: [Self; 3] = [Self::Auto, Self::TenBit, Self::EightBit];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "自动",
-            Self::TenBit => "10 位",
-            Self::EightBit => "8 位",
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct OutputOptions {
-    pub hardware: HardwareDecode,
-    pub hardware_frames: HardwareFrames,
-    pub render_precision: RenderPrecision,
-    pub super_resolution: SuperResolution,
-    pub hdr: HdrOutput,
-    pub interpolation: Interpolation,
-    pub buffer: Buffer,
-    pub volume: Volume,
-    pub audio_delay_ms: i32,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -591,6 +580,17 @@ pub fn normalize_rates(rates: &mut Vec<u16>) {
     rates.dedup();
 }
 
+pub fn parse_rate(value: &str) -> Result<u16, &'static str> {
+    value
+        .trim()
+        .trim_end_matches(['x', 'X', '×'])
+        .parse::<f64>()
+        .ok()
+        .filter(|v| (0.25..=4.).contains(v))
+        .map(|v| (v * 100.).round() as u16)
+        .ok_or("请输入 0.25 到 4 之间的倍速")
+}
+
 pub fn parse_rates(value: &str) -> Result<Vec<u16>, &'static str> {
     if value.trim().is_empty() {
         return Ok(DEFAULT_RATES.to_vec());
@@ -600,15 +600,7 @@ pub fn parse_rates(value: &str) -> Result<Vec<u16>, &'static str> {
         .split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | '、'))
         .filter(|v| !v.is_empty())
     {
-        let Some(rate) = token
-            .trim_end_matches(['x', 'X', '×'])
-            .parse::<f64>()
-            .ok()
-            .filter(|v| (0.25..=4.).contains(v))
-        else {
-            return Err("请输入 0.25 到 4 之间的倍速");
-        };
-        rates.push((rate * 100.).round() as u16);
+        rates.push(parse_rate(token)?);
     }
     normalize_rates(&mut rates);
     if rates.len() < 2 {

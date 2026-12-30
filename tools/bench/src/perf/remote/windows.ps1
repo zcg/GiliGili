@@ -87,7 +87,7 @@ try {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        & cargo xtask perf @perfArgs 2>&1 | ForEach-Object { "$_" } | Out-File -FilePath $LogFile -Encoding utf8
+        & cargo run --quiet --locked --manifest-path tools/bench/Cargo.toml -- perf @perfArgs 2>&1 | ForEach-Object { "$_" } | Out-File -FilePath $LogFile -Encoding utf8
         if ($null -ne $LASTEXITCODE) {
             $exitCode = [int]$LASTEXITCODE
         } else {

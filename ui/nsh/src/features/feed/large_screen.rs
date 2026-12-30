@@ -1,6 +1,16 @@
 use super::*;
 use crate::kit::navigation as chrome;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LargeContentKind {
+    SpaceAccount(std::num::NonZeroU64, mobile_client::creator::Section),
+    Grid {
+        directory: bool,
+        posts: bool,
+        header: GridHeader,
+    },
+}
+
 impl Browser {
     pub(super) fn large_workspace(self) -> View {
         let ctx = self.shell.ui_ctx;
@@ -9,8 +19,17 @@ impl Browser {
             if ctx.get().is_tv() && route.get() == Browse::Home(Home::Recommended) {
                 return GridHeader::ContinueWatching;
             }
-            if ctx.get().is_tablet() && route.get() == Browse::Home(Home::Anime) {
+            if route.get() == Browse::Home(Home::Anime) {
                 return GridHeader::Anime;
+            }
+            if route.get() == Browse::Home(Home::Film) {
+                return GridHeader::Film;
+            }
+            if matches!(
+                route.get(),
+                Browse::Live(mobile_client::live::Browse::Hot, _)
+            ) {
+                return GridHeader::Live;
             }
             self.revision.get();
             if self.count.get() > 0 && self.rows.with(|rows| rows.related.is_some()) {
@@ -19,18 +38,39 @@ impl Browser {
                 GridHeader::None
             }
         });
+        let content_kind = computed(move || {
+            if let Some((uid, section)) = route.with(mine::space::account) {
+                LargeContentKind::SpaceAccount(uid, section)
+            } else {
+                LargeContentKind::Grid {
+                    directory: route.with(social::directory)
+                        || (ctx.get().is_tablet() && route.with(filters::users)),
+                    posts: route.with(social::posts),
+                    header: header.get(),
+                }
+            }
+        });
         let favorites = move || route.with(|r| library::favorites::active(ctx.get(), r));
         let wide = move || library::favorites::width(ctx.get()) > 0.;
         let content =
             view()
-                .map(crate::kit::transition::changes(
+                .map(crate::kit::transition::changes_when(
                     ctx,
                     move || route.get(),
-                    |old, new| match (old, new) {
-                        (Browse::Search(a), Browse::Search(b)) => filters::slide(a, b),
-                        (_, Browse::Creator(_)) => 12.,
-                        (Browse::Creator(_), _) => -10.,
-                        _ => 0.,
+                    |old, new| {
+                        if let Some(delta) = subpage_slide(old, new) {
+                            return Some(delta);
+                        }
+                        match (old, new) {
+                            (Browse::Creator(a), Browse::Creator(b))
+                                if a.mine == b.mine && a.at.uid == b.at.uid =>
+                            {
+                                None
+                            }
+                            (_, Browse::Creator(_)) => Some(12.),
+                            (Browse::Creator(_), _) => Some(-10.),
+                            _ => None,
+                        }
                     },
                 ))
                 .flex_1()
@@ -48,13 +88,11 @@ impl Browser {
                 .child(when(
                     move || matches!(route.get(), Browse::Creator(_)),
                     move || {
-                        dynamic(move || {
-                            if self.route.with(mine::space::own) {
-                                self.space.header(self)
-                            } else {
-                                self.creator.view(self)
-                            }
-                        })
+                        when(
+                            move || self.route.with(mine::space::own),
+                            move || self.space.header(self),
+                        )
+                        .otherwise(move || self.creator.view(self))
                     },
                 ))
                 .child(when(
@@ -81,21 +119,19 @@ impl Browser {
                                                 move || self.large_social_body(),
                                             )
                                             .otherwise(move || {
-                                                dynamic(move || {
-                                                    if let Some((uid, section)) =
-                                                        route.with(mine::space::account)
-                                                    {
-                                                        return untracked(|| {
-                                                            self.space.account(self, uid, section)
-                                                        });
-                                                    }
-                                                    self.grid_with_header(
-                                                        route.with(social::directory)
-                                                            || (ctx.get().is_tablet()
-                                                                && route.with(filters::users)),
-                                                        route.with(social::posts),
-                                                        header.get(),
-                                                    )
+                                                dynamic(move || match content_kind.get() {
+                                                    LargeContentKind::SpaceAccount(
+                                                        uid,
+                                                        section,
+                                                    ) => untracked(|| {
+                                                        self.space.account(self, uid, section)
+                                                    }),
+                                                    LargeContentKind::Grid {
+                                                        directory,
+                                                        posts,
+                                                        header,
+                                                    } => self
+                                                        .grid_with_header(directory, posts, header),
                                                 })
                                             }),
                                         )
@@ -150,6 +186,8 @@ impl Browser {
             let page = route.get();
             let library = self.mine_primary(&page).is_some() && !self.history.editing.get();
             untracked(|| match page {
+                Browse::Live(mobile_client::live::Browse::Following, _)
+                | Browse::Channel(Channel::Following(_)) => self.page_title().into_element(),
                 Browse::Live(..) => channels::large_toolbar(self).into_element(),
                 _ if page.tab().and_then(Primary::channel).is_some() => {
                     channels::large_toolbar(self).into_element()

@@ -174,7 +174,8 @@ fn rule_chip(
     index: usize,
     palette: Palette,
     view: &WeakEntity<SettingsView>,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> impl IntoElement + use<> {
     let (kind, text) = source.parts(index);
     let text = text.into_owned();
@@ -185,6 +186,8 @@ fn rule_chip(
         format!("点击复制 {text}")
     };
     let label = text.clone();
+    let feedback = ui::feedback::Feedback::for_control(("cloud-rule", index), window, cx);
+    let copied = feedback.read(cx).active();
     let copy = Button::new(("cloud-rule", index))
         .ghost()
         .small()
@@ -194,27 +197,37 @@ fn rule_chip(
         .max_w_full()
         .when(kind != RuleKind::Regex, |chip| chip.rounded_full())
         .when(kind == RuleKind::Regex, |chip| chip.flex_1().justify_start())
-        .when(kind == RuleKind::User, |chip| {
+        .when(kind == RuleKind::User && !copied, |chip| {
             chip.child(
                 Icon::new(IconName::User)
                     .size(rems(12. / 14.))
                     .text_color(cx.theme().muted_foreground),
             )
         })
-        .when(unsupported, |chip| chip.text_color(gpui_kit::rgb(palette.danger.ink)))
+        .when(copied, |chip| chip.text_color(gpui_kit::rgb(palette.accent)))
+        .when(!copied && unsupported, |chip| {
+            chip.text_color(gpui_kit::rgb(palette.danger.ink))
+        })
         .child(
             div()
                 .min_w_0()
                 .truncate()
                 .text_size(LABEL_SIZE)
-                .when(kind != RuleKind::Keyword, |cell| {
+                .when(!copied && kind != RuleKind::Keyword, |cell| {
                     cell.font_family(cx.theme().mono_font_family.clone())
                 })
-                .child(text.clone()),
+                .child(if copied {
+                    ui::feedback::COPIED_LABEL.to_owned()
+                } else {
+                    text.clone()
+                }),
         )
         .tooltip(tooltip)
         .accessibility_label(format!("复制规则 {text}"))
-        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())));
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            feedback.update(cx, |state, cx| state.show(cx));
+        });
     let chip = div()
         .flex()
         .items_center()
@@ -253,10 +266,7 @@ fn rule_chip(
     let source = source.clone();
     chip.id(("rule-menu", index)).context_menu(move |menu, _, cx| {
         let text = label.clone();
-        let mut menu =
-            menu.item(PopupMenuItem::new("复制内容").on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
-            }));
+        let mut menu = menu.item(ui::feedback::copy_text_item("复制内容", text));
         let sync = cx.global::<RuleSync>();
         match &source {
             Source::Local(rules) => {
@@ -633,7 +643,7 @@ impl RuleList {
         } else {
             "cloud-rule-rows"
         };
-        let rows = uniform_list(list_id, count, move |range, _, cx| {
+        let rows = uniform_list(list_id, count, move |range, window, cx| {
             packed[range]
                 .iter()
                 .map(|row| {
@@ -644,7 +654,10 @@ impl RuleList {
                         .flex()
                         .items_center()
                         .gap(rems(6. / 14.))
-                        .children(row.iter().map(|&index| rule_chip(&source, index, palette, &view, cx)))
+                        .children(
+                            row.iter()
+                                .map(|&index| rule_chip(&source, index, palette, &view, window, cx)),
+                        )
                 })
                 .collect()
         })
@@ -893,19 +906,14 @@ mod tests {
             settings.danmaku.rules = vec![Rule::Keyword("1".into()), Rule::Keyword("只在本地".into())];
             let local = sample(settings.danmaku.rules.clone());
             cx.set_global(CurrentSettings(settings));
-            let cloud = Arc::new(CloudRules {
-                data: BlockRules {
-                    owner: NonZeroU64::MIN,
-                    rules: vec![AccountRule {
-                        id: Some(NonZeroU64::MIN),
-                        value: BlockRule::Keyword("1".into()),
-                    }],
-                    synced_at: SystemTime::now(),
-                    valid_for: Duration::from_hours(1),
-                },
-                matcher: ui_core::danmaku::Matcher::local(&[Rule::Keyword("1".into())], None),
-                unsupported: Default::default(),
-                counts: [1, 0, 0],
+            let cloud = CloudRules::compile(BlockRules {
+                owner: NonZeroU64::MIN,
+                rules: vec![AccountRule {
+                    id: Some(NonZeroU64::MIN),
+                    value: BlockRule::Keyword("1".into()),
+                }],
+                synced_at: SystemTime::now(),
+                valid_for: Duration::from_hours(1),
             });
             assert!(
                 Source::Cloud(cloud)
@@ -961,21 +969,16 @@ mod interaction_tests {
         use std::time::{Duration, SystemTime};
 
         let source = |count: usize| {
-            Source::Cloud(Arc::new(CloudRules {
-                data: BlockRules {
-                    owner: NonZeroU64::MIN,
-                    rules: (0..count)
-                        .map(|i| AccountRule {
-                            id: NonZeroU64::new(i as u64 + 1),
-                            value: BlockRule::Keyword(format!("词{i}")),
-                        })
-                        .collect(),
-                    synced_at: SystemTime::now(),
-                    valid_for: Duration::ZERO,
-                },
-                matcher: Default::default(),
-                unsupported: Default::default(),
-                counts: [count, 0, 0],
+            Source::Cloud(CloudRules::compile(BlockRules {
+                owner: NonZeroU64::MIN,
+                rules: (0..count)
+                    .map(|i| AccountRule {
+                        id: NonZeroU64::new(i as u64 + 1),
+                        value: BlockRule::Keyword(format!("词{i}")),
+                    })
+                    .collect(),
+                synced_at: SystemTime::now(),
+                valid_for: Duration::ZERO,
             }))
         };
         let mut app = TestAppContext::build(TestDispatcher::new(0), None);

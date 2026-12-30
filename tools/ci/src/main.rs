@@ -84,10 +84,12 @@ fn main() -> Result<()> {
         ["release-notes", rest @ ..] => release::run_release_notes(rest),
         ["stale-previews", rest @ ..] => release::run_stale_previews(rest),
         ["pre-push"] => checks::pre_push(),
-        [group @ ("desktop" | "mobile"), mode @ ("fmt" | "clippy")] => checks::check(group, mode, None),
+        [group @ ("desktop" | "mobile" | "bench"), mode @ ("fmt" | "clippy")] => {
+            checks::check(group, mode, None)
+        }
         ["mobile", args @ ..] => mobile::run(args),
         _ => bail!(
-            "Usage: scripts/ci scope | version [check [--strict] | sync [VERSION]] | preview-version VERSION | build-number PLATFORM ... | preview-plan ... | manifest ... | release-notes ... | stale-previews ... | {{desktop|mobile}} {{fmt|clippy}} | pre-push"
+            "Usage: scripts/ci scope | version [check [--strict] | sync [VERSION]] | preview-version VERSION | build-number PLATFORM ... | preview-plan ... | manifest ... | release-notes ... | stale-previews ... | {{desktop|mobile|bench}} {{fmt|clippy}} | pre-push"
         ),
     }
 }

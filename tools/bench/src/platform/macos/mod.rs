@@ -1,10 +1,13 @@
 mod app;
-pub mod native;
-pub mod observation;
-pub mod commands;
 pub mod capture;
+pub mod chrome;
+pub mod commands;
 mod environment;
 mod footprint;
+pub mod geometry;
+pub mod native;
+pub mod observation;
+pub mod presets;
 mod processes;
 mod windows;
 

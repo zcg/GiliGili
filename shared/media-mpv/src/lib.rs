@@ -385,8 +385,7 @@ impl<'a> Session<'a> {
         self.gain = gain;
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_hidden_disable_delay(&mut self, delay: Duration) {
+    pub fn set_hidden_disable_delay(&mut self, delay: Duration) {
         self.hidden_disable_delay = delay;
     }
 
@@ -402,10 +401,8 @@ impl<'a> Session<'a> {
         } else {
             OutputMode::Video(VideoVisibility::Visible { restoring_until: None })
         };
-        if !matches!(mode, Mode::Live { .. }) {
-            mpv.set_property("vid", if audio_only { "no" } else { "auto" })
-                .map_err(|e| e.to_string())?;
-        }
+        mpv.set_property("vid", if audio_only { "no" } else { "auto" })
+            .map_err(|e| e.to_string())?;
 
         Ok(())
     }
@@ -504,8 +501,12 @@ fn play<T, V: VideoOutput>(
         mpv.set_property("mute", false)?;
         mpv.set_property("sid", "no")?;
         let _ = mpv.set_property("secondary-sid", "no");
+        let _ = mpv.set_property("sub-delay", 0_f64);
+        let _ = mpv.set_property("secondary-sub-delay", 0_f64);
         if let Some(referer) = &referer {
             mpv.set_property("options/referrer", referer.as_str())?;
+        } else {
+            let _ = mpv.set_property("options/referrer", "");
         }
         Ok(())
     };
@@ -798,9 +799,7 @@ impl<V: VideoOutput> Playback<'_, V> {
                 command = Some(next);
             }
         }
-        if self.relay.is_some() {
-            command = self.seeks.update(command, Instant::now());
-        }
+        command = self.seeks.update(command, Instant::now());
         Ok(command)
     }
 
@@ -1154,7 +1153,8 @@ fn play_url<V: VideoOutput>(
                         wake.request_events();
                         let visible = !stream.ready() || playback.gate.video_visible();
                         if visible {
-                            mpv.set_property("vid", "auto").map_err(stream_error)?;
+                            set_video_track(mpv, true, &playback.pause, &status, stream)
+                                .map_err(stream_error)?;
                             *playback.output = OutputMode::Video(VideoVisibility::Visible {
                                 restoring_until: (!playback.pause.is_suspended())
                                     .then(|| Instant::now() + VIDEO_RESTORE_TIMEOUT),
@@ -1164,7 +1164,8 @@ fn play_url<V: VideoOutput>(
                             let _ = wake.take_render();
                             *playback.output = OutputMode::Video(VideoVisibility::HiddenDisabled);
                         } else {
-                            mpv.set_property("vid", "auto").map_err(stream_error)?;
+                            set_video_track(mpv, true, &playback.pause, &status, stream)
+                                .map_err(stream_error)?;
                             playback.video.visible(false);
                             *playback.output = OutputMode::Video(VideoVisibility::HiddenSkipped);
                         }
@@ -1699,12 +1700,15 @@ fn set_video_track(
     status: &Status,
     stream: &StreamState,
 ) -> libmpv2::Result<()> {
-    let paused_position =
-        if pause.is_paused() && status.phase == Phase::Paused && !stream.awaiting_seek() {
-            playback_position(mpv)
+    let paused_position = if pause.is_paused() && stream.ready() && !stream.awaiting_seek() {
+        if status.phase == Phase::Paused {
+            playback_position(mpv).or(status.confirmed_position)
         } else {
-            None
-        };
+            status.confirmed_position
+        }
+    } else {
+        None
+    };
     mpv.set_property("vid", if enabled { "auto" } else { "no" })?;
     if let Some(position) = paused_position {
         mpv.command("seek", &[&position.as_secs_f64().to_string(), "absolute+exact"])?;

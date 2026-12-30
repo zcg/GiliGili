@@ -20,6 +20,7 @@ pub enum ContentKind {
     Favorites,
     FavoriteSubscriptions,
     Bangumi,
+    Cinema,
     Courses,
     AllUploads,
 }
@@ -40,7 +41,8 @@ impl ContentKind {
             Self::RecentLikes => "最近点赞的视频",
             Self::Favorites => "收藏夹",
             Self::FavoriteSubscriptions => "收藏与订阅",
-            Self::Bangumi => "番剧",
+            Self::Bangumi => "追番",
+            Self::Cinema => "追剧",
             Self::Courses => "课堂",
         }
     }

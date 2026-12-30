@@ -1,5 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(test)]
+mod subtitles;
+
 use app_core::Application;
 use storage::{backup::WebDav, cache::Cache, offline::LocalFiles};
 
@@ -12,6 +15,12 @@ fn main() {
         std::process::exit(status);
     }
 
+    #[cfg(target_os = "macos")]
+    if let Err(error) = platform::desktop::launchers::open_from_terminal() {
+        eprintln!("无法打开 GiliGili：{error}");
+        std::process::exit(1);
+    }
+
     app_ui::run(
         storage::backup::LocalFiles,
         |app| {
@@ -22,7 +31,12 @@ fn main() {
         |prefs| {
             let cache = Cache::open_or_memory(prefs.cache_max_bytes);
             Ok(Application::new(
-                adapter::connect(prefs, cache, adapter::MediaBudget::Standard),
+                adapter::connect(
+                    prefs,
+                    cache,
+                    adapter::MediaBudget::Standard,
+                    env!("CARGO_PKG_VERSION"),
+                ),
                 storage::Repositories,
                 WebDav,
                 LocalFiles,

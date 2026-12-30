@@ -157,6 +157,18 @@ impl Navigation {
         Home::Classics,
     ];
     pub fn normalize(&mut self) {
+        if self.live_start == Some(LiveTab::Following) {
+            self.live_start = Some(LiveTab::Hot);
+        }
+        if matches!(
+            self.anime_start,
+            Some(PgcMode::Schedule | PgcMode::Cards(ui_model::navigation::PgcCardList::Follows))
+        ) {
+            self.anime_start = Some(PgcMode::default());
+        }
+        if self.film_start == Some(FilmTab::Following) {
+            self.film_start = Some(FilmTab::Featured);
+        }
         if matches!(self.film_start, Some(FilmTab::Category(_))) {
             self.film_start = Some(FilmTab::Category(FilmTab::DEFAULT_CATEGORY));
         }

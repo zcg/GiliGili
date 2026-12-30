@@ -255,7 +255,8 @@ impl Login {
                                     },
                                 ))
                             })
-                        }),
+                        })
+                        .autohide(true),
                     cx,
                 );
             }
@@ -669,7 +670,7 @@ impl Login {
                     .child(refresh(
                         Button::new("retry-login-code")
                             .small()
-                            .icon(IconName::RefreshCw)
+                            .map(|button| ui::icons::motion::button(button, IconName::RefreshCw))
                             .label("重新获取"),
                     ))
             }
@@ -704,9 +705,9 @@ impl Login {
                                 .line_height(ui::rem(20.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(if *scanned {
-                                    "等待手机确认登录"
+                                    "等待确认登录"
                                 } else {
-                                    "请使用哔哩哔哩 App 扫码登录"
+                                    "请用哔哩哔哩或 GiliGili 扫码"
                                 }),
                         )
                         .child(countdown),
@@ -718,8 +719,7 @@ impl Login {
                 card.child(
                     overlay()
                         .child(Icon::new(IconName::Check).size(px(40.)).text_color(rgb(qr::BLUE)))
-                        .child("扫码成功")
-                        .child(div().text_size(ui::rem(12.)).child("请在手机端点击确认")),
+                        .child("已扫码"),
                 )
             }
             QrState::Expired(qr) | QrState::Ready { content: qr, .. } => {
@@ -734,7 +734,7 @@ impl Login {
                                     .hover(rgb(0x79c4ff).into())
                                     .active(rgb(0x389cef).into()),
                             )
-                            .icon(IconName::RefreshCw)
+                            .map(|button| ui::icons::motion::button(button, IconName::RefreshCw))
                             .bg(rgb(qr::BLUE))
                             .label("点击刷新"),
                     )),

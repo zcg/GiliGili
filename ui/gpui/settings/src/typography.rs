@@ -2,10 +2,9 @@ use ui_core::services::DataWork;
 
 use gpui_kit::{
     Anchor, Context, Div, IntoElement,
-    assets::IconName,
     component::{
-        Disableable, Sizable,
-        button::{Button, ButtonVariants},
+        Disableable,
+        button::ButtonVariants,
         menu::{DropdownMenu, PopupMenuItem},
     },
     div,
@@ -15,42 +14,34 @@ use gpui_kit::{
 
 use crate::{InterfaceFonts, SettingsView, preferences::Settings};
 
-use super::controls::{LAYOUT_CONTROL_WIDTH, choice, secondary_button};
+use super::controls::{Adjustment, Unit, LAYOUT_CONTROL_WIDTH, choice, secondary_button};
+use super::appearance::FIELD_WIDTH;
 
 type FontAction = fn(&mut SettingsView, &mut gpui_kit::Window, &mut Context<SettingsView>);
 
 impl SettingsView {
     pub(super) fn scale_controls(&self, cx: &Context<Self>) -> Div {
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .children((self.settings.scale != Settings::DEFAULT_SCALE).then(|| {
-                Button::new("reset-interface-scale")
-                    .ghost()
-                    .small()
-                    .icon(IconName::RotateCcw)
-                    .tooltip("恢复 100%")
-                    .accessibility_label("恢复默认缩放")
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.edit_settings(window, cx, |settings| {
-                            settings.scale = Settings::DEFAULT_SCALE
-                        });
-                    }))
-            }))
-            .child(Self::stepper(
-                "interface-scale",
-                "界面缩放",
-                |settings| &mut settings.scale,
-                self.settings.scale,
-                (
-                    *Settings::SCALE_RANGE.start(),
-                    *Settings::SCALE_RANGE.end(),
-                    Settings::SCALE_STEP,
-                ),
-                "%",
-                cx,
-            ))
+        Adjustment {
+            id: "reset-interface-scale",
+            label: "界面缩放",
+            value: self.settings.scale,
+            range: (
+                *Settings::SCALE_RANGE.start(),
+                *Settings::SCALE_RANGE.end(),
+                Settings::SCALE_STEP,
+            ),
+            unit: Unit::Suffix("%"),
+        }
+        .resettable(
+            Settings::DEFAULT_SCALE,
+            FIELD_WIDTH,
+            |view, next, window, cx| {
+                if view.settings.scale != next {
+                    view.edit_settings(window, cx, |s| s.scale = next);
+                }
+            },
+            cx,
+        )
     }
 
     pub(super) fn interface_font_controls(&self, cx: &Context<Self>) -> Div {
@@ -105,7 +96,7 @@ impl SettingsView {
                 .into_any_element()
         };
         div()
-            .w(LAYOUT_CONTROL_WIDTH)
+            .w(FIELD_WIDTH)
             .max_w_full()
             .flex()
             .flex_wrap()

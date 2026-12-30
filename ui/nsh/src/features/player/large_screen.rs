@@ -6,18 +6,15 @@ impl Player {
             return self.chrome_tv(height);
         }
         self.chrome_touch(height, move || {
+            let bar = self.layout();
             [
-                self.touch_top_bar(Some(
-                    self.drawer_buttons(move |tool| self.hud_press(tool))
-                        .into_element(),
-                )),
-                self.large_controls(),
+                self.touch_top_bar(bar, self.drawer_buttons(move |tool| self.hud_press(tool))),
+                self.large_controls(bar),
             ]
         })
     }
 
-    pub(super) fn large_controls(self) -> View {
-        let bar = self.layout();
+    pub(super) fn large_controls(self, bar: Memo<Toolbar>) -> View {
         let row = self
             .transport_row(bar)
             .child(when(

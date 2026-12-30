@@ -68,7 +68,15 @@ fn select_episode(
             .into_iter()
             .chain(history)
             .find_map(|id| main.iter().find(|ep| ep.id == id).filter(playable))
-            .or_else(|| main.get(position?.episode.get() as usize - 1).filter(playable))
+            .or_else(|| {
+                let pos = position?;
+                let index = match pos.episode {
+                    Some(episode) => episode.get() as usize - 1,
+                    None if pos.elapsed.is_some() => 0,
+                    None => return None,
+                };
+                main.get(index).filter(playable)
+            })
         {
             return Some(current);
         }

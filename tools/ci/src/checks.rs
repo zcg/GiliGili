@@ -45,6 +45,24 @@ pub fn check(group: &str, mode: &str, snapshot: Option<&Snapshot<'_>>) -> Result
         }
         run(command.arg(mode).args(args))
     };
+    if group == "bench" {
+        if mode == "fmt" {
+            cargo(&["--manifest-path", "tools/bench/Cargo.toml", "--check"])?;
+        } else {
+            cargo(&[
+                "--profile",
+                "ci",
+                "--manifest-path",
+                "tools/bench/Cargo.toml",
+                "--locked",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ])?;
+        }
+        return Ok(());
+    }
     if group == "desktop" {
         if mode == "fmt" {
             cargo(&["--all", "--check"])?;
@@ -230,6 +248,9 @@ pub fn pre_push() -> Result<()> {
         }
         if jobs.contains("mobile") {
             groups.push("mobile");
+        }
+        if scope::BENCH.iter().any(|name| jobs.contains(name)) {
+            groups.push("bench");
         }
         if groups.is_empty() {
             continue;

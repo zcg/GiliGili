@@ -150,7 +150,6 @@ impl WatchLaterBatch {
             .gap(px(tokens::space::XS))
             .px(px(tokens::space::SM))
             .py(px(6.))
-            .bg(tokens::CHROME)
             .border_b_1()
             .border_color(tokens::hairline)
             .child(
@@ -225,7 +224,6 @@ impl WatchLaterBatch {
             batch: self,
             picker: Picker::for_shell(b.shell),
             aids: stored(aids),
-            folders: stored(Vec::new()),
             actions: stored(Vec::new()),
             stage: stored(Stage::Actions),
             task: Task::new(),
@@ -398,7 +396,6 @@ enum Stage {
 enum MenuAction {
     DeleteConfirm,
     LoadFolders(WatchLaterTransfer),
-    ConfirmTransfer(NonZeroU64, WatchLaterTransfer),
     Cancel,
     ApplyDelete,
     ApplyTransfer(NonZeroU64, WatchLaterTransfer),
@@ -410,7 +407,6 @@ struct BatchMenu {
     batch: WatchLaterBatch,
     picker: Picker,
     aids: Stored<Vec<NonZeroU64>>,
-    folders: Stored<Vec<app_core::favorites::Folder>>,
     actions: Stored<Vec<MenuAction>>,
     stage: Stored<Stage>,
     task: Task,
@@ -479,30 +475,6 @@ impl BatchMenu {
                 );
             }
             MenuAction::LoadFolders(transfer) => self.load_folders(transfer),
-            MenuAction::ConfirmTransfer(destination, transfer) => {
-                let count = self.aids.with(|v| v.len());
-                let name = self.folders.with(|list| {
-                    list.iter()
-                        .find(|f| f.id == destination)
-                        .map(|f| f.title.clone())
-                        .unwrap_or_else(|| "目标收藏夹".into())
-                });
-                let verb = match transfer {
-                    WatchLaterTransfer::Copy => "复制",
-                    WatchLaterTransfer::Move => "移动",
-                };
-                self.show(
-                    Stage::Confirm,
-                    format!("将 {count} 项{verb}到「{name}」？"),
-                    vec![
-                        (Choice::new("取消", "", false), MenuAction::Cancel),
-                        (
-                            Choice::new(verb, "", false),
-                            MenuAction::ApplyTransfer(destination, transfer),
-                        ),
-                    ],
-                );
-            }
             MenuAction::ApplyDelete => self.apply_delete(),
             MenuAction::ApplyTransfer(destination, transfer) => {
                 self.apply_transfer(destination, transfer)
@@ -531,11 +503,10 @@ impl BatchMenu {
                                         format!("{} 个视频", f.media_count),
                                         false,
                                     ),
-                                    MenuAction::ConfirmTransfer(f.id, transfer),
+                                    MenuAction::ApplyTransfer(f.id, transfer),
                                 )
                             })
                             .collect();
-                        self.folders.replace(folders);
                         if rows.is_empty() {
                             self.b.notify("暂无可用收藏夹");
                             self.show_actions();
@@ -567,7 +538,7 @@ impl BatchMenu {
         let removed_set: HashSet<NonZeroU64> = aids.iter().copied().collect();
         let epoch = b.shell.identity_epoch.get_untracked();
         let client = b.shell.client.get();
-        let owner = Owner::current();
+        let owner = self.task.owner;
         self.busy.replace(true);
         self.picker.set("正在移除所选视频…", Vec::new(), None);
         Owner::detached().run(|| {
@@ -625,7 +596,7 @@ impl BatchMenu {
         let moved_set: HashSet<NonZeroU64> = aids.iter().copied().collect();
         let epoch = b.shell.identity_epoch.get_untracked();
         let client = b.shell.client.get();
-        let owner = Owner::current();
+        let owner = self.task.owner;
         self.busy.replace(true);
         self.picker.set("正在整理稍后再看…", Vec::new(), None);
         Owner::detached().run(|| {

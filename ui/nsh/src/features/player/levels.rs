@@ -1,62 +1,59 @@
 //! Vertical gestures, volume controls and caption policy of a video.
 use super::*;
-use crate::features::output::{self, Channel, Levels};
+use crate::features::output::{self, Channel, LevelDrag, Levels, level_zone};
 
 #[derive(Clone, Copy)]
-pub(super) struct Drag {
-    channel: Channel,
-    initial: u16,
-    previous_light: Option<u8>,
-    height: f32,
-}
+pub(super) struct Drag(LevelDrag);
 
 impl Drag {
-    fn percent(self, dy: f32) -> u16 {
-        // Subtract gesture slop so locking a direction doesn't move the level.
-        let travel = (dy.abs() - 14.).max(0.) * dy.signum();
-        let span = (self.height * 0.8).max(160.);
-        let floor = if self.channel == Channel::Brightness {
-            5.
-        } else {
-            0.
-        };
-        (f32::from(self.initial) - 100. * travel / span)
-            .round()
-            .clamp(floor, 100.) as u16
+    fn new(channel: Channel, initial: u16, previous_light: Option<u8>, height: f32) -> Self {
+        Self(LevelDrag::new(channel, initial, previous_light, height))
+    }
+
+    fn step(&mut self, dy: f32) -> (u16, bool) {
+        self.0.step(dy)
+    }
+
+    pub(super) fn finish(self, player: Player) {
+        if player.levels.finish_drag(self.0, player.video) {
+            player.mute_changed();
+        }
     }
 
     pub fn cancel(self, player: Player) {
-        match self.channel {
-            Channel::Volume => player.set_level(self.initial),
-            Channel::Brightness => player.levels.light.set(self.previous_light),
+        match self.0.channel() {
+            Channel::Volume => player.preview_level(self.0.initial()),
+            Channel::Brightness => player.levels.light.set(self.0.previous_light()),
         }
         player.levels.clear();
     }
 
-    pub fn update(self, player: Player, dy: f32) {
+    pub fn update(&mut self, player: Player, dy: f32) {
         let levels = player.levels;
-        let next = self.percent(dy);
-        if !levels.dragging(self.channel) {
+        let (next, hit_edge) = self.step(dy);
+        if !levels.dragging(self.0.channel()) {
             player.shell.keys.set(false);
             player.tool.set(None);
             player.clear_hint.cancel();
             player.hint.set(None);
         }
-        match self.channel {
-            Channel::Volume => player.set_level(next),
+        if hit_edge {
+            crate::kit::trigger_haptic(player.shell.policy_untracked(), Haptic::Selection);
+        }
+        match self.0.channel() {
+            Channel::Volume => player.preview_level(next),
             Channel::Brightness => {
-                levels.light.set(if next == self.initial {
-                    self.previous_light
+                levels.light.set(if next == self.0.initial() {
+                    self.0.previous_light()
                 } else {
                     Some(next as u8)
                 });
             }
         }
-        // When dragging back to the system level the override is removed.
-        if self.channel == Channel::Brightness && levels.light.get_untracked().is_none() {
+        if self.0.channel() == Channel::Brightness && levels.light.get_untracked().is_none() {
             levels.clear();
         } else {
-            levels.preview(self.channel);
+            levels.preview(self.0.channel());
         }
     }
 }
@@ -70,21 +67,16 @@ impl Player {
             return None;
         }
         let previous_light = self.levels.light.get_untracked();
-        let (channel, initial) = if fraction >= 0.55 {
-            (Channel::Volume, self.levels.volume.get_untracked().level)
-        } else if fraction <= 0.45 && !self.audio_only() {
-            let value = previous_light
-                .or_else(|| self.with_native_untracked(|s| s.and_then(|s| s.system_light)))?;
-            (Channel::Brightness, u16::from(value.clamp(5, 100)))
-        } else {
-            return None;
+        let (channel, initial) = match level_zone(fraction)? {
+            Channel::Volume => (Channel::Volume, self.levels.volume.get_untracked().level),
+            Channel::Brightness if !self.audio_only() => {
+                let value = previous_light
+                    .or_else(|| self.with_native_untracked(|s| s.and_then(|s| s.system_light)))?;
+                (Channel::Brightness, u16::from(value.clamp(5, 100)))
+            }
+            Channel::Brightness => return None,
         };
-        Some(Drag {
-            channel,
-            initial,
-            previous_light,
-            height,
-        })
+        Some(Drag::new(channel, initial, previous_light, height))
     }
 
     pub(super) fn silent(self) -> bool {
@@ -115,7 +107,7 @@ impl Player {
                 self.clear_hint.cancel();
                 self.hint.set(None);
                 self.end_sample();
-                if self.levels.adjust(delta) {
+                if self.levels.adjust(delta, self.video) {
                     self.mute_changed();
                 }
             }
@@ -130,8 +122,14 @@ impl Player {
         }
     }
 
+    pub(super) fn preview_level(self, level: u16) {
+        if self.levels.preview_level(level) {
+            self.mute_changed();
+        }
+    }
+
     pub(super) fn set_level(self, level: u16) {
-        if self.levels.set_level(level) {
+        if self.levels.set_level(level, self.video) {
             self.mute_changed();
         }
     }
@@ -175,6 +173,7 @@ impl Player {
             Some(SoundStep::ToggleMute) => self.toggle_mute(),
             Some(SoundStep::Level(level)) => {
                 self.set_level(level);
+                self.levels.flush_volume();
                 let suffix = if self.levels.muted.get_untracked() {
                     " · 已静音"
                 } else {
@@ -242,22 +241,34 @@ mod tests {
 
     #[test]
     fn level_is_relative_to_initial_position_not_event_frequency() {
-        let drag = Drag {
-            channel: Channel::Volume,
-            initial: 70,
-            previous_light: None,
-            height: 500.,
-        };
-        assert_eq!(drag.percent(-12.), 70);
-        assert_eq!(drag.percent(-54.), 80);
-        assert_eq!(drag.percent(54.), 60);
-        assert_eq!(drag.percent(-550.), 100);
-        assert_eq!(drag.percent(560.), 0);
-        assert_eq!(drag.percent(0.), 70);
-        let light = Drag {
-            channel: Channel::Brightness,
-            ..drag
-        };
-        assert_eq!(light.percent(560.), 5);
+        let sample = |channel, dy| Drag::new(channel, 70, None, 300.).step(dy).0;
+        assert_eq!(sample(Channel::Volume, -12.), 70);
+        assert_eq!(sample(Channel::Volume, -34.4), 80);
+        assert_eq!(sample(Channel::Volume, 34.4), 60);
+        assert_eq!(sample(Channel::Volume, -300.), 100);
+        assert_eq!(sample(Channel::Volume, 300.), 0);
+        assert_eq!(sample(Channel::Volume, 0.), 70);
+        assert_eq!(sample(Channel::Brightness, 300.), 5);
+    }
+
+    #[test]
+    fn level_reversal_reanchors_immediately_and_fires_boundary_once() {
+        let mut drag = Drag::new(Channel::Volume, 80, None, 250.);
+        assert_eq!(drag.step(-31.), (90, false));
+        assert_eq!(drag.step(-48.), (100, true));
+        assert_eq!(drag.step(-150.), (100, false));
+        assert_eq!(drag.step(-133.), (90, false));
+        assert_eq!(drag.step(50.), (0, true));
+        assert_eq!(drag.step(140.), (0, false));
+        assert_eq!(drag.step(123.), (10, false));
+    }
+
+    #[test]
+    fn level_zone_keeps_middle_third_as_deadzone() {
+        assert_eq!(level_zone(0.25), Some(Channel::Brightness));
+        assert_eq!(level_zone(0.35), None);
+        assert_eq!(level_zone(0.5), None);
+        assert_eq!(level_zone(0.65), None);
+        assert_eq!(level_zone(0.75), Some(Channel::Volume));
     }
 }

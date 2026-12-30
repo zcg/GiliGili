@@ -2,8 +2,8 @@ mod feedback;
 mod pull;
 
 use gpui_kit::{
-    Context, Pixels, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, Window,
-    component::WindowExt as _, px,
+    App, Context, DispatchPhase, HitboxId, Pixels, Point, ScrollDelta, ScrollEvent, ScrollSource,
+    TouchPhase, Window, component::WindowExt as _, px,
 };
 
 use super::Route;
@@ -12,6 +12,18 @@ use crate::MainView;
 const AXIS_BIAS: f32 = 1.25;
 const ARM_DISTANCE: Pixels = px(50.);
 const DISARM_DISTANCE: Pixels = px(42.);
+
+pub(crate) fn on_page_scroll(
+    window: &mut Window,
+    hitbox: HitboxId,
+    mut capture: impl FnMut(Option<&ScrollEvent>, &mut Window, &mut App) + 'static,
+) {
+    window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+        if phase == DispatchPhase::Capture {
+            capture(hitbox.should_handle_scroll(window).then_some(event), window, cx);
+        }
+    });
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Direction {

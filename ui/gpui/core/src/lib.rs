@@ -4,8 +4,8 @@ pub mod browser;
 pub mod card_follow;
 pub use ui_model::messages as message_settings;
 pub use ui_model::{
-    content_links, design, detail, export, format, gallery, notes, playlist, qr, space, statistics,
-    weekly,
+    content_links, design, detail, device_login, dynamics, export, format, gallery, motion, notes,
+    playlist, qr, settings, space, statistics, weekly,
 };
 pub mod danmaku;
 pub mod diagnostics;

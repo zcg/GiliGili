@@ -2,7 +2,7 @@
 //! bounded paragraphs on the worker. No HTML or arbitrary URL reaches a webview.
 pub mod export;
 mod post;
-pub use post::PostCache;
+pub use post::{PostCache, document as document_for_post};
 pub(crate) use post::{social_card, video_card};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use app_core::{
     accounts::{Identity, Purpose},
     article::{ArticleBlock, ArticleSource, ArticleSpan, TextKind},
     dynamics::{AlbumId, DetailTarget, DynamicId, Person},
-    links::{CommentAnchor, LinkTarget},
+    links::{CommentAnchor, LinkTarget, PageLink},
 };
 
 use crate::{
@@ -193,8 +193,20 @@ pub struct Body {
     pub headings: Vec<(usize, String)>,
 }
 
+#[derive(Clone, Debug)]
+pub struct RepostMeta {
+    pub source: Source,
+    pub author: Option<Person>,
+    pub published: Option<String>,
+    pub title: String,
+    pub topic: Option<app_core::dynamics::Topic>,
+}
+
 pub enum Block {
-    Repost(Vec<Block>),
+    Repost {
+        meta: RepostMeta,
+        blocks: Vec<Block>,
+    },
     Tag(String),
     Paragraph(TextKind, Vec<Run>),
     Image(usize),
@@ -202,6 +214,8 @@ pub enum Block {
     Media {
         reference: usize,
         cover: Option<String>,
+        badge: Option<String>,
+        meta: Option<String>,
     },
     Rule,
 }
@@ -213,9 +227,16 @@ pub struct Run {
 
 pub use crate::rich::Picture as Image;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Link {
+    Target(Target),
+    Search(String),
+    Web(String),
+}
+
 pub struct Reference {
     pub label: String,
-    pub target: Target,
+    pub target: Link,
 }
 
 impl Document {
@@ -305,12 +326,25 @@ fn unavailable() -> RequestError {
     RequestError::InvalidResponse("无法显示这篇图文。".into())
 }
 
-fn target(span: &mut ArticleSpan) -> Option<Target> {
+fn link(span: &mut ArticleSpan) -> Option<Link> {
     let url = span.link.take()?;
     if url.as_str().len() > 4096 {
         return None;
     }
-    Target::from_link(LinkTarget::parse(url.as_str())?)
+    if let Some(target) = LinkTarget::parse(url.as_str()).and_then(Target::from_link) {
+        return Some(Link::Target(target));
+    }
+    if let Some(PageLink::Search(term)) = PageLink::from_url(&url) {
+        return Some(Link::Search(term));
+    }
+    if matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+    {
+        return Some(Link::Web(url.into()));
+    }
+    None
 }
 
 impl Body {
@@ -380,7 +414,7 @@ impl Body {
                 .emoji
                 .as_deref()
                 .filter(|_| span.text.len() <= 256)
-                .and_then(image_source);
+                .and_then(crate::rich::emote_source);
             if span.emoji.is_some() {
                 span.link = None;
                 if count + span.text.chars().count() > CHARS_PER_BLOCK {
@@ -389,7 +423,7 @@ impl Body {
                     count = 0;
                 }
             }
-            let reference = target(&mut span).and_then(|target| {
+            let reference = link(&mut span).and_then(|target| {
                 if let Some(at) = self.references.iter().position(|r| r.target == target) {
                     return Some(at);
                 }
@@ -464,7 +498,10 @@ mod tests {
         assert_eq!(body.blocks.len(), 4);
         assert_eq!(body.headings.len(), 1);
         assert_eq!(body.references.len(), 1);
-        assert_eq!(body.references[0].target.key(), "cv1234");
+        assert!(matches!(
+            &body.references[0].target,
+            Link::Target(target) if target.key() == "cv1234"
+        ));
         let mut rebuilt = String::new();
         for block in body.blocks {
             let Block::Paragraph(_, runs) = block else {
@@ -480,13 +517,35 @@ mod tests {
     }
 
     #[test]
-    fn external_links_are_plain_text_and_images_obey_the_hdslb_boundary() {
+    fn external_links_keep_safe_web_urls_and_images_obey_the_hdslb_boundary() {
         let mut span = ArticleSpan {
-            text: "test".into(),
+            text: "网页链接".into(),
             link: Some("https://example.org/p".parse().unwrap()),
             ..ArticleSpan::default()
         };
-        assert!(target(&mut span).is_none() && span.link.is_none());
+        assert_eq!(
+            link(&mut span),
+            Some(Link::Web("https://example.org/p".into()))
+        );
+        assert!(span.link.is_none());
+        let mut unsafe_span = ArticleSpan {
+            text: "bad".into(),
+            link: Some("https://user@example.org/p".parse().unwrap()),
+            ..ArticleSpan::default()
+        };
+        assert!(link(&mut unsafe_span).is_none());
+        let mut file_span = ArticleSpan {
+            text: "file".into(),
+            link: Some("file:///private".parse().unwrap()),
+            ..ArticleSpan::default()
+        };
+        assert!(link(&mut file_span).is_none());
+        let mut search = ArticleSpan {
+            text: "#鸣潮#".into(),
+            link: Some(PageLink::search_url("鸣潮")),
+            ..ArticleSpan::default()
+        };
+        assert_eq!(link(&mut search), Some(Link::Search("鸣潮".into())));
         assert!(image_source("https://i0.hdslb.com/a.jpg").is_some());
         for value in [
             "file:///private",

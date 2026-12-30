@@ -34,6 +34,7 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
+import java.security.MessageDigest;
 import java.security.PublicKey;
 import java.security.cert.X509Certificate;
 import java.security.interfaces.ECPublicKey;
@@ -64,6 +65,7 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
             COMMAND_SET_SPEED_AND_PITCH, COMMAND_GET_CURRENT_MEDIA_ITEM,
             COMMAND_GET_TIMELINE, COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM).build();
     private static final Map<Surface, CompletableFuture<Void>> retiring = new WeakHashMap<>();
+    private static volatile Boolean nativeAvailable;
     private static CompletableFuture<String> certificates;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable refresh = this::update;
@@ -220,11 +222,34 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
     private JSONObject snapshot = new JSONObject();
 
     static boolean available() {
-        try {
-            System.loadLibrary("gili_mpv");
-            return true;
-        } catch (UnsatisfiedLinkError missing) {
-            return false;
+        Boolean cached = nativeAvailable;
+        if (cached != null) return cached;
+        synchronized (MpvPlayer.class) {
+            if (nativeAvailable != null) return nativeAvailable;
+            try {
+                System.loadLibrary("gili_mpv");
+                nativeAvailable = true;
+            } catch (UnsatisfiedLinkError missing) {
+                nativeAvailable = false;
+            }
+            return nativeAvailable;
+        }
+    }
+
+    static void warmUp(Context app) {
+        Context application = app.getApplicationContext();
+        CompletableFuture.runAsync(() -> {
+            if (!available()) return;
+            ensureCertificates(application);
+        });
+    }
+
+    private static CompletableFuture<String> ensureCertificates(Context app) {
+        synchronized (MpvPlayer.class) {
+            if (certificates == null || certificates.isCompletedExceptionally()) {
+                certificates = CompletableFuture.supplyAsync(() -> installCertificates(app));
+            }
+            return certificates;
         }
     }
 
@@ -251,10 +276,7 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
                 .setOnAudioFocusChangeListener(this::focusChanged, main).build();
         wake = app.getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "GiliGili:mpv");
         if (!source.local()) {
-            if (certificates == null || certificates.isCompletedExceptionally()) {
-                certificates = CompletableFuture.supplyAsync(() -> installCertificates(app));
-            }
-            certificates.whenCompleteAsync((path, failure) -> {
+            ensureCertificates(app).whenCompleteAsync((path, failure) -> {
                 if (engine.kind() == EngineState.Kind.RELEASED || engine.kind() == EngineState.Kind.FAILED) return;
                 if (failure != null) fail();
                 else { ca = path; start(); }
@@ -311,6 +333,7 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
     static String installCertificates(Context app) {
         var dir = app.getCacheDir().toPath();
         var target = dir.resolve("mpv-ca.pem");
+        var stamp = dir.resolve("mpv-ca.sha256");
         try {
             TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
             tmf.init((KeyStore) null);
@@ -322,17 +345,27 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
                 }
             }
             if (manager == null) throw new IllegalStateException("No X509TrustManager");
-            Base64.Encoder pem = Base64.getMimeEncoder(64, new byte[]{'\n'});
-            StringBuilder out = new StringBuilder(163840);
-            int count = 0;
+            MessageDigest sha = MessageDigest.getInstance("SHA-256");
+            List<byte[]> encoded = new java.util.ArrayList<>();
             for (X509Certificate cert : manager.getAcceptedIssuers()) {
                 if (!mbedTlsCompatible(cert)) continue;
-                out.append("-----BEGIN CERTIFICATE-----\n");
-                out.append(pem.encodeToString(cert.getEncoded()));
-                out.append("\n-----END CERTIFICATE-----\n");
-                count++;
+                byte[] der = cert.getEncoded();
+                sha.update(der);
+                encoded.add(der);
             }
-            if (count == 0) throw new IllegalStateException("No compatible system CA certificates");
+            if (encoded.isEmpty()) throw new IllegalStateException("No compatible system CA certificates");
+            String digest = Base64.getEncoder().encodeToString(sha.digest());
+            if (Files.isRegularFile(target) && Files.size(target) > 0 && Files.isRegularFile(stamp)
+                    && digest.equals(new String(Files.readAllBytes(stamp), StandardCharsets.US_ASCII))) {
+                return target.toString();
+            }
+            Base64.Encoder pem = Base64.getMimeEncoder(64, new byte[]{'\n'});
+            StringBuilder out = new StringBuilder(163840);
+            for (byte[] der : encoded) {
+                out.append("-----BEGIN CERTIFICATE-----\n");
+                out.append(pem.encodeToString(der));
+                out.append("\n-----END CERTIFICATE-----\n");
+            }
             Files.createDirectories(dir);
             var temp = Files.createTempFile(dir, ".mpv-ca.", ".pem");
             try {
@@ -344,6 +377,17 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
                 }
             } finally {
                 Files.deleteIfExists(temp);
+            }
+            var tempStamp = Files.createTempFile(dir, ".mpv-ca.", ".sha256");
+            try {
+                Files.write(tempStamp, digest.getBytes(StandardCharsets.US_ASCII));
+                try {
+                    Files.move(tempStamp, stamp, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException fallback) {
+                    Files.move(tempStamp, stamp, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                Files.deleteIfExists(tempStamp);
             }
             return target.toString();
         } catch (GeneralSecurityException | IOException failure) {
@@ -475,8 +519,15 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
                     .put("hardware", source.output().hardwareDecode())
                     .put("superResolution", source.output().superResolution())
                     .put("hdr", source.output().hdr())
+                    .put("hdrContent", source.output().hdrContent())
                     .put("shaderDir", new File(context.getCacheDir(), "mpv-shaders").getPath())
                     .put("rate", Math.round(speed.speed * 100)).put("volume", Math.round(volume * 100));
+            if (source.output().sourceHeight() > 0) {
+                request.put("sourceHeight", source.output().sourceHeight());
+            }
+            if (source.output().sourceFps() > 0) {
+                request.put("sourceFps", source.output().sourceFps());
+            }
             if (!source.audioOnly() && surfaceWidth > 0 && surfaceHeight > 0) {
                 request.put("surfaceSize", new JSONArray().put(surfaceWidth).put(surfaceHeight));
             }
@@ -574,11 +625,6 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
     String audioDecoder() { return snapshot.isNull("audioCodec") ? "" : snapshot.optString("audioCodec"); }
     long dropped() { return dropped; }
     double sourceFps() { return snapshot.isNull("sourceFps") ? 0 : snapshot.optDouble("sourceFps", 0); }
-    String dynamicRange() { return snapshot.isNull("range") ? "" : snapshot.optString("range"); }
-    boolean isHdr() {
-        String range = snapshot.isNull("range") ? "" : snapshot.optString("range");
-        return "pq".equals(range) || "hlg".equals(range) || "dv".equals(range);
-    }
 
     static long packSize(int width, int height) {
         return (((long) Math.max(0, width)) << 32) | (Math.max(0, height) & 0xffffffffL);
@@ -597,7 +643,7 @@ final class MpvPlayer extends SimpleBasePlayer implements SurfaceHolder.Callback
         if (videoBitrate >= 0) out.put("videoBitrate", videoBitrate);
         if (audioBitrate >= 0) out.put("audioBitrate", audioBitrate);
         for (String field : List.of("videoCodec", "audioCodec", "sourceFps", "primaries", "range",
-                "channels", "sampleRate", "bitDepth", "decoderKind")) {
+                "channels", "sampleRate", "bitDepth", "decoderKind", "enhancement")) {
             if (!snapshot.isNull(field)) out.put(field, snapshot.opt(field));
         }
     }

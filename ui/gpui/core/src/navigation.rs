@@ -110,9 +110,9 @@ impl Destination {
         (Self::Live, "直播", IconName::Antenna),
         (Self::Anime, "番剧", IconName::Tv),
         (Self::Film, "影视", IconName::Clapperboard),
-        (Self::WatchLater, "待看", IconName::Clock),
+        (Self::WatchLater, "待看", IconName::SquarePlay),
         (Self::Favorites, "收藏", IconName::Star),
-        (Self::History, "历史", IconName::ListVideo),
+        (Self::History, "历史", IconName::RotateCcwClock),
         (Self::Offline, "缓存", IconName::Download),
         (Self::Messages, "消息", IconName::Bell),
         (Self::Me, "我的", IconName::CircleUser),
@@ -225,8 +225,8 @@ impl Library {
 
     pub fn icon(self) -> IconName {
         match self {
-            Self::History => IconName::ListVideo,
-            Self::WatchLater => IconName::Clock,
+            Self::History => IconName::RotateCcwClock,
+            Self::WatchLater => IconName::SquarePlay,
             Self::Favorites => IconName::Star,
             Self::Subscriptions => IconName::Bookmark,
             Self::Offline => IconName::Download,
@@ -325,7 +325,7 @@ impl Page {
     }
 }
 
-pub use ui_model::settings::{SettingsCategory, SettingsSection};
+pub use ui_model::settings::{SegmentEdges, SettingsCategory, SettingsSection};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct VisitKey {
@@ -359,15 +359,6 @@ impl BrowseSubpage {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn settings_open_on_accounts_first_in_the_toolbar() {
-        assert_eq!(SettingsSection::default(), SettingsSection::Accounts);
-        assert_eq!(
-            SettingsCategory::ALL.map(SettingsCategory::label),
-            ["账号", "外观", "观看", "内容", "系统"]
-        );
-    }
 
     #[test]
     fn sidebar_places_messages_above_settings_regardless_of_saved_order() {

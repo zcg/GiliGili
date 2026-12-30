@@ -11,7 +11,7 @@ use gpui_kit::{
     prelude::*,
     px, rgb, rgba, white,
 };
-use media_core::playback::{Phase, ProgressStyle};
+use media_core::playback::Phase;
 
 use ui_core::preferences::media::PlayerSidebarWidth;
 use ui_kit::ui::{self, theme::player as color};
@@ -142,15 +142,6 @@ impl PlayerLayout {
         match self {
             Self::Expanded(layout) => layout.overlay_inset(),
             Self::Inline(_) => 0.,
-        }
-    }
-
-    pub(super) fn overlay_right_inset(self) -> f32 {
-        match self {
-            Self::Expanded(layout) if !layout.sidebar.is_some_and(|sidebar| sidebar.pushes_stage()) => {
-                layout.overlay_inset()
-            }
-            _ => 0.,
         }
     }
 
@@ -452,11 +443,8 @@ impl DetailView {
         }
         let active = self.playback.active().map(|active| &active.status);
         if presence.should_render() {
-            self.sync_timeline_preview_for_render(
-                active.map(AsRef::as_ref),
-                layout.fullscreen().is_some(),
-                cx,
-            );
+            let markers =
+                self.timeline_overlay(active.map(AsRef::as_ref), layout.fullscreen().is_some(), cx);
             let controls = div()
                 .id(("vod-controls", usize::from(layout.fullscreen().is_some())))
                 .relative()
@@ -468,6 +456,7 @@ impl DetailView {
                     view.refresh_controls(window, cx);
                 }))
                 .child(ui_kit::ui::page::scaled_content(scale, self.control_strip(height)))
+                .children(markers)
                 .child(ui_kit::ui::page::scaled_content(scale, self.timeline_preview.clone()));
             if let Some(layout) = layout.fullscreen() {
                 let dock = controls
@@ -526,63 +515,48 @@ impl DetailView {
                     ),
                 ))
             })
-            .children(
-                (self.options.progress_style != ProgressStyle::Hidden
-                    && active.is_some_and(|status| status.duration > 0.))
-                .then(|| self.progress_meter.clone()),
+            .when_some(
+                ui_core::playlist::progress_height(self.options.progress_style),
+                |footer, height| {
+                    let Some(status) = active.filter(|status| status.duration > 0.) else {
+                        return footer;
+                    };
+                    footer
+                        .child(self.progress_meter.clone())
+                        .when(layout.fullscreen().is_some(), |footer| {
+                            footer.children(self.meter_markers(status.duration, height))
+                        })
+                },
             )
     }
 
-    pub(super) fn online_viewers_badge(&self, layout: PlayerLayout, window: &Window) -> Option<Div> {
-        use ui_core::preferences::media::OnlineViewersPosition;
-
-        let position = self.media_prefs.online_viewers;
-        if position == OnlineViewersPosition::Off
-            || self.media.audio_only
-            || !self.playback_kind().is_online()
-            || !self.playback.is_active()
-        {
-            return None;
-        }
-        let total = self.tools.online_viewers.as_ref()?.total.as_ref()?;
-        let fullscreen = layout.fullscreen().is_some();
-        let sidebar_inset = layout.overlay_right_inset();
-        let scale = player::control_scale(ui_kit::ui::scale(window), layout.stage()[0], 336.);
-        let dock_offset = if fullscreen {
-            player::vod_strip_height(scale) + DOCK_BOTTOM + 12.
+    pub(super) fn viewer_overlay(&self, fullscreen: bool) -> Option<Div> {
+        let total = self.overlay_viewer_count()?;
+        let label = gpui_kit::SharedString::from(format!("{total} 人正在看"));
+        let header = if fullscreen {
+            player::FULLSCREEN_HEADER_HEIGHT
         } else {
-            player::vod_strip_height(scale) * 0.5 + 20.
+            0.
         };
-        let top_inset = if fullscreen {
-            player::FULLSCREEN_HEADER_HEIGHT + 10.
-        } else {
-            12.
-        };
-        let badge = div()
-            .absolute()
-            .rounded_full()
-            .bg(gpui_kit::black().opacity(0.45))
-            .px_2p5()
-            .py_1()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .text_size(ui_kit::ui::rem(12.))
-            .text_color(white().opacity(0.92))
-            .font_features(ui_kit::ui::tabular_numbers())
-            .child(div().size(px(6.)).flex_none().rounded_full().bg(rgb(0x7ee787)))
-            .child(format!("{total} 人在看"));
-        Some(match position {
-            OnlineViewersPosition::TopLeft => badge.top(px(top_inset)).left_3(),
-            OnlineViewersPosition::TopRight => {
-                badge.top(px(top_inset.max(48.))).right(px(12. + sidebar_inset))
-            }
-            OnlineViewersPosition::BottomLeft => badge.bottom(px(dock_offset)).left_3(),
-            OnlineViewersPosition::BottomRight => {
-                badge.bottom(px(dock_offset)).right(px(12. + sidebar_inset))
-            }
-            OnlineViewersPosition::Off => return None,
-        })
+        Some(
+            div()
+                .absolute()
+                .top(ui::rem(header + 16.))
+                .left(ui::rem(16.))
+                .text_size(ui::rem(12.))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .font_features(ui::tabular_numbers())
+                .text_color(white().opacity(0.75))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(1.))
+                        .left_0()
+                        .text_color(gpui_kit::black().opacity(0.45))
+                        .child(label.clone()),
+                )
+                .child(label),
+        )
     }
 
     fn fullscreen_action_panel(&self, window: &Window, cx: &Context<Self>) -> Option<impl IntoElement> {
@@ -684,7 +658,7 @@ mod tests {
     }
 
     #[test]
-    fn theater_reserves_side_space_only_in_wide_viewports() {
+    fn theater_reserves_side_space_only_in_wide_viewports_even_while_dragging() {
         let wide = gpui_kit::size(px(1440.), px(800.));
         let narrow = gpui_kit::size(px(1000.), px(800.));
         let closed = ExpandedLayout::new(ExpandedPlayerMode::Theater, wide, None, 1.);
@@ -702,6 +676,23 @@ mod tests {
         assert_eq!(narrow_open.stage, [1000., 800.]);
         assert_eq!(narrow_open.overlay_inset(), 420.);
         assert_eq!(narrow_open.sidebar.unwrap().bottom_inset(), player::vod_strip_height(1.));
+
+        for width in [320, 520] {
+            let wide = ExpandedLayout::new(
+                ExpandedPlayerMode::Theater,
+                gpui_kit::size(px(1240.), px(800.)),
+                Some((width.into(), 1.)),
+                1.,
+            );
+            let narrow = ExpandedLayout::new(
+                ExpandedPlayerMode::Theater,
+                gpui_kit::size(px(1239.), px(800.)),
+                Some((width.into(), 1.)),
+                1.,
+            );
+            assert_eq!(wide.stage[0], 1240. - f32::from(width));
+            assert_eq!(narrow.stage[0], 1239.);
+        }
     }
 
     #[test]
@@ -729,27 +720,7 @@ mod tests {
     }
 
     #[test]
-    fn theater_placement_does_not_switch_while_dragging_the_sidebar() {
-        for width in [320, 520] {
-            let wide = ExpandedLayout::new(
-                ExpandedPlayerMode::Theater,
-                gpui_kit::size(px(1240.), px(800.)),
-                Some((width.into(), 1.)),
-                1.,
-            );
-            let narrow = ExpandedLayout::new(
-                ExpandedPlayerMode::Theater,
-                gpui_kit::size(px(1239.), px(800.)),
-                Some((width.into(), 1.)),
-                1.,
-            );
-            assert_eq!(wide.stage[0], 1240. - f32::from(width));
-            assert_eq!(narrow.stage[0], 1239.);
-        }
-    }
-
-    #[test]
-    fn fullscreen_sidebar_does_not_change_the_video_stage() {
+    fn fullscreen_sidebar_tracks_clock_without_resizing_stage_or_dock() {
         let viewport = gpui_kit::size(px(1280.), px(800.));
         let closed = fullscreen(viewport, None);
         assert_eq!(closed.stage, [1280., 800.]);
@@ -758,12 +729,6 @@ mod tests {
             assert_eq!(open.stage, closed.stage);
             assert_eq!(open.dock_width(), closed.dock_width());
         }
-    }
-
-    #[test]
-    fn fullscreen_clock_tracks_the_sidebar_without_resizing_the_dock() {
-        let viewport = gpui_kit::size(px(1280.), px(800.));
-        let closed = fullscreen(viewport, None);
         let sliding = fullscreen(viewport, Some((420.into(), 0.5)));
         assert_eq!(sliding.sidebar.unwrap().right(), px(-210.));
         assert_eq!(sliding.overlay_inset(), 210.);

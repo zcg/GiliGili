@@ -12,6 +12,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
 const WORKFLOW: &str = "release.yml";
+const ANDROID_INSTALLERS: &str = include_str!("../../../.github/android-installers");
 pub const MSIX_NAME: &str = "giligili-windows-x64.msix";
 
 pub(crate) const ARCH_BINARY: &str = "giligili-arch-x64.pkg.tar.zst";
@@ -276,12 +277,16 @@ fn json<T: DeserializeOwned>(command: Command, operation: &str) -> Result<T> {
 
 fn has_platform_installers(platform: StagePlatform, artifacts: &[Artifact]) -> bool {
     match platform {
-        StagePlatform::Desktop => include_str!("../../../.github/desktop-installers")
-            .lines()
-            .all(|name| artifacts.iter().any(|artifact| artifact.name == name)),
-        StagePlatform::Android => artifacts.iter().any(|artifact| {
-            artifact.name.starts_with("giligili-android-") && artifact.name.ends_with(".apk")
-        }),
+        StagePlatform::Desktop | StagePlatform::Android => {
+            let installers = if platform == StagePlatform::Desktop {
+                include_str!("../../../.github/desktop-installers")
+            } else {
+                ANDROID_INSTALLERS
+            };
+            installers
+                .lines()
+                .all(|name| artifacts.iter().any(|artifact| artifact.name == name))
+        }
         StagePlatform::Ios => artifacts.iter().any(|artifact| {
             artifact.name == "giligili-ios-arm64.app.zip" || artifact.name == "giligili-ios-arm64.ipa"
         }),
@@ -317,7 +322,7 @@ fn artifact_directory(platform: StagePlatform, name: &str) -> Option<&'static st
             _ => None,
         },
         StagePlatform::Android => {
-            (extension == "apk" && package.starts_with("android-")).then_some("release")
+            ANDROID_INSTALLERS.lines().any(|file| file == name).then_some("release")
         }
         StagePlatform::Ios => {
             (matches!(extension, "app.zip" | "ipa") && package.starts_with("ios-")).then_some("release")
@@ -503,6 +508,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn android_release_requires_both_arm64_installers_in_one_build() -> Result<()> {
+        let apks: Vec<Artifact> = serde_json::from_value(serde_json::json!([
+            {"name": "giligili-android.apk"},
+            {"name": "giligili-android-tv.apk"},
+            {"name": "giligili-android-universal.apk"}
+        ]))?;
+        assert!(has_platform_installers(StagePlatform::Android, &apks[..2]));
+        assert!(!has_platform_installers(StagePlatform::Android, &apks[..1]));
+        assert!(!has_platform_installers(StagePlatform::Android, &apks[1..]));
+        Ok(())
+    }
+
+    #[test]
     fn platform_artifact_routing_isolates_desktop_and_mobile_packages() {
         assert_eq!(
             artifact_directory(StagePlatform::Desktop, "giligili-macos-arm64.dmg"),
@@ -516,6 +534,10 @@ mod tests {
         );
         assert_eq!(
             artifact_directory(StagePlatform::Android, "giligili-android-universal.apk"),
+            None
+        );
+        assert_eq!(
+            artifact_directory(StagePlatform::Android, "giligili-android-tv.apk"),
             Some("release")
         );
         assert_eq!(

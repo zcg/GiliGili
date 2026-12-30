@@ -415,6 +415,7 @@ impl SeasonEpisode {
             published_at: None,
             stats: None,
             staff: Vec::new(),
+            supporter: Default::default(),
             warning: self.preview.clone(),
             description: season.description.clone(),
             cover: self.cover.clone().or_else(|| season.cover.clone()),
@@ -454,7 +455,7 @@ impl FollowStatus {
             Self::Unfollowed => "未关注",
             Self::Plan => "想看",
             Self::Watching => "在看",
-            Self::Finished => "已看",
+            Self::Finished => "看过",
         }
     }
 }

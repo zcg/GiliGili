@@ -3,7 +3,6 @@ use gpui_kit::{
     component::{
         Disableable, Sizable,
         button::{Button, ButtonVariants},
-        switch::Switch,
         menu::{DropdownMenu, PopupMenuItem},
     },
     div,
@@ -168,11 +167,8 @@ impl DetailView {
             )
             .child(
                 self.option_row("水平镜像").justify_between().child(
-                    Switch::new("mirror-picture")
-                        .small()
-                        .checked(video.mirrored)
+                    ui::switch("mirror-picture", "水平镜像", video.mirrored)
                         .color(rgb(self.palette.player().accent))
-                        .accessibility_label("水平镜像")
                         .on_change(cx.listener(|view, &mirrored, _, cx| {
                             view.edit_picture(cx, |picture| picture.set_mirrored(mirrored));
                         })),

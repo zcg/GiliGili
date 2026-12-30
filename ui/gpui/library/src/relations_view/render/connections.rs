@@ -26,7 +26,7 @@ use ui_kit::ui::{
     self,
     page::{
         BatchBar, PageHeader, PageLayout, RowActions, batch_action, batch_button, batch_remove,
-        more_button, search_input, segmented_filter, soft_accent_colors, underline_tab, underline_tabs,
+        more_button, search_input, segmented_filter, underline_tab, underline_tabs,
     },
 };
 
@@ -379,7 +379,6 @@ impl RelationsView {
             return self.connection_badge("已拉黑", false).into_any_element();
         }
         if staged.is_some() || !relation.follows() {
-            let label = if panel == Panel::Fans { "回关" } else { "关注" };
             return column()
                 .items_end()
                 .gap_0()
@@ -387,9 +386,12 @@ impl RelationsView {
                     Button::new(("follow-connection", uid.get()))
                         .small()
                         .compact()
-                        .custom(soft_accent_colors(self.palette, cx))
-                        .icon(IconName::Plus)
-                        .label(label)
+                        .secondary()
+                        .label(if panel == Panel::Fans {
+                            "+ 回关"
+                        } else {
+                            ui_core::space::FOLLOW_LABEL
+                        })
                         .disabled(staged == Some(true) || (staged.is_none() && busy))
                         .when(staged == Some(false), |button| button.tooltip("撤销取消关注"))
                         .on_click(cx.listener(move |view, _, _, cx| {

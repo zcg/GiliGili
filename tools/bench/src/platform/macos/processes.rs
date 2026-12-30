@@ -1,6 +1,9 @@
+use super::chrome;
 use crate::{
-    adapters::{AppTarget, TargetKind, TargetName, chrome},
-    metrics::{ProcessIdentity, ProcessSample},
+    core::{
+        AppTarget, TargetKind, TargetName,
+        metrics::{ProcessIdentity, ProcessSample},
+    },
     platform::{ProcessTree, ProcessTreeSampler, descendants},
 };
 use anyhow::{Result, ensure};

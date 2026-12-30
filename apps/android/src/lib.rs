@@ -10,8 +10,7 @@ pub use native_overlay::{
 
 use nsh::jni::{
     JNIEnv,
-    objects::{JByteArray, JClass, JString},
-    sys::{jint, jstring},
+    objects::{JClass, JString},
 };
 use std::path::PathBuf;
 
@@ -63,55 +62,6 @@ pub extern "system" fn Java_com_longbridge_nsh_MainActivity_prepareStorage(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_giligili_QrScannerActivity_decodeLuma(
-    env: JNIEnv<'_>,
-    _: JClass<'_>,
-    width: jint,
-    height: jint,
-    data: JByteArray<'_>,
-) -> jstring {
-    let _scope = mobile_client::maintenance::enter_diagnostic_scope("android_jni::decode_luma");
-    let decoded = (|| {
-        let width = usize::try_from(width).ok()?;
-        let height = usize::try_from(height).ok()?;
-        let bytes = env.convert_byte_array(data).ok()?;
-        mobile_client::account::decode_qr_luma(width, height, &bytes)
-    })();
-    match decoded.and_then(|text| env.new_string(text).ok()) {
-        Some(value) => value.into_raw(),
-        None => {
-            if env.exception_check().unwrap_or(false) {
-                let _ = env.exception_clear();
-            }
-            std::ptr::null_mut()
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_giligili_QrScannerActivity_decodeImageBytes(
-    env: JNIEnv<'_>,
-    _: JClass<'_>,
-    data: JByteArray<'_>,
-) -> jstring {
-    let _scope =
-        mobile_client::maintenance::enter_diagnostic_scope("android_jni::decode_image_bytes");
-    let decoded = env
-        .convert_byte_array(data)
-        .ok()
-        .and_then(|bytes| mobile_client::account::decode_qr_image_bytes(&bytes));
-    match decoded.and_then(|text| env.new_string(text).ok()) {
-        Some(value) => value.into_raw(),
-        None => {
-            if env.exception_check().unwrap_or(false) {
-                let _ = env.exception_clear();
-            }
-            std::ptr::null_mut()
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_longbridge_nsh_MainActivity_suspendBackgroundDownloads(
     _env: JNIEnv<'_>,
     _: JClass<'_>,
@@ -123,11 +73,11 @@ pub extern "system" fn Java_com_longbridge_nsh_MainActivity_suspendBackgroundDow
 
 fn root() -> nsh_core::element::Root {
     let mut capabilities = serde_json::json!({
-        "host": ["giligili.environment", "giligili.getEnvironment", "giligili.homeVisible", "giligili.codecs", "giligili.key", "giligili.keyUp", "giligili.shortcut", "giligili.fullscreen", "giligili.rotate", "giligili.canRotate", "giligili.secure", "giligili.exportSettings", "giligili.clearAppData", "giligili.saveMedia", "giligili.finish", "giligili.pip", "giligili.pipMode", "giligili.scanQr", "giligili.voiceSearch", "giligili.backgroundDownload", "giligili.backgroundDownloadControl"],
+        "host": ["giligili.environment", "giligili.getEnvironment", "giligili.homeVisible", "giligili.clipboardSuggestion", "giligili.clipboardLinks", "giligili.codecs", "giligili.key", "giligili.keyUp", "giligili.shortcut", "giligili.fullscreen", "giligili.rotate", "giligili.canRotate", "giligili.secure", "giligili.exportSettings", "giligili.installUpdate", "giligili.clearAppData", "giligili.saveMedia", "giligili.webSession", "giligili.finish", "giligili.pip", "giligili.pipMode", "giligili.multiWindow", "giligili.scanQr", "giligili.voiceSearch", "giligili.backgroundDownload", "giligili.backgroundDownloadControl"],
         "picker": true,
         "clipboard": true,
         "notifications": true,
-        "webview": {"hosts": []},
+        "webview": {"hosts": ui_nsh::webview_hosts()},
         "openUrl": {"schemes": ["https"]},
         "network": {"hosts": ["hdslb.com", "*.hdslb.com"]}
     });

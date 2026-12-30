@@ -23,8 +23,18 @@ pub struct VideoCard {
     pub views: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SupporterAccess {
+    #[default]
+    Unspecified,
+    Exclusive,
+    Preview,
+    Unlocked,
+}
+
 #[derive(Clone)]
 pub struct VideoDetail {
+    pub supporter: SupporterAccess,
     pub bvid: Bvid,
     pub aid: Option<NonZeroU64>,
     pub title: String,

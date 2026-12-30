@@ -361,17 +361,17 @@ mod tests {
 
     #[test]
     fn one_trackpad_contact_scrolls_the_viewport_then_pulls_at_the_edge() {
-        use gpui_kit::{DispatchPhase, ScrollHandle, TestAppContext, TestDispatcher, canvas};
+        use gpui_kit::{HitboxBehavior, ScrollHandle, TestAppContext, TestDispatcher, canvas};
         use std::{
             cell::{Cell, RefCell},
             rc::Rc,
         };
 
-        struct Page(ScrollHandle, Rc<RefCell<Pull>>, Rc<Cell<usize>>);
+        struct Page(ScrollHandle, Rc<RefCell<Pull>>, Rc<Cell<usize>>, ScrollHandle);
 
         impl Render for Page {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let Self(scroll, pull, count) = self;
+                let Self(scroll, pull, count, popup) = self;
                 let (scroll, pull, count) = (scroll.clone(), pull.clone(), count.clone());
                 div()
                     .relative()
@@ -386,10 +386,16 @@ mod tests {
                     )
                     .child(
                         canvas(
-                            |_, _, _| (),
-                            move |_, _, window, _| {
-                                window.on_mouse_event(move |event: &ScrollEvent, phase, _, cx| {
-                                    if phase == DispatchPhase::Capture {
+                            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                            move |_, hitbox, window, _| {
+                                crate::navigation::swipe::on_page_scroll(
+                                    window,
+                                    hitbox.id,
+                                    move |event, _, cx| {
+                                        let Some(event) = event else {
+                                            pull.borrow_mut().cancel(Instant::now());
+                                            return;
+                                        };
                                         let outcome = pull.borrow_mut().input_at(
                                             event,
                                             &scroll,
@@ -402,12 +408,24 @@ mod tests {
                                         if outcome != Outcome::Pass {
                                             cx.stop_propagation();
                                         }
-                                    }
-                                });
+                                    },
+                                );
                             },
                         )
                         .absolute()
                         .inset_0(),
+                    )
+                    .child(
+                        div()
+                            .id("popup")
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .size(px(120.))
+                            .occlude()
+                            .overflow_y_scroll()
+                            .track_scroll(popup)
+                            .child(div().h(px(600.))),
                     )
             }
         }
@@ -416,23 +434,32 @@ mod tests {
         app.update(gpui_kit::init);
         let viewport = ScrollHandle::new();
         let count = Rc::new(Cell::new(0));
-        let (_, cx) =
-            app.add_window_view(|_, _| Page(viewport.clone(), Default::default(), count.clone()));
+        let popup = ScrollHandle::new();
+        let (_, cx) = app.add_window_view(|_, _| {
+            Page(viewport.clone(), Default::default(), count.clone(), popup.clone())
+        });
         cx.run_until_parked();
-        let mut send = |phase, delta| {
+        let mut send = |x, phase, delta| {
             let mut event = scroll(ScrollSource::Trackpad, phase, delta);
-            event.position = point(px(60.), px(60.));
+            event.position = point(px(x), px(60.));
             cx.simulate_event(event);
             cx.run_until_parked();
         };
-        send(Started, -90.);
-        send(Ended, 0.);
-        assert_eq!(viewport.offset().y, px(-90.));
-        send(Started, 90.);
-        assert_eq!(viewport.offset().y, Pixels::ZERO);
-        send(Moved, 85.);
+        send(240., Started, -90.);
+        send(240., Ended, 0.);
+        assert_eq!(popup.offset().y, px(-90.));
+        send(240., Started, 90.);
+        send(240., Ended, 0.);
+        assert_eq!(popup.offset().y, Pixels::ZERO);
         assert_eq!(count.get(), 0);
-        send(Ended, 0.);
+        send(60., Started, -90.);
+        send(60., Ended, 0.);
+        assert_eq!(viewport.offset().y, px(-90.));
+        send(60., Started, 90.);
+        assert_eq!(viewport.offset().y, Pixels::ZERO);
+        send(60., Moved, 85.);
+        assert_eq!(count.get(), 0);
+        send(60., Ended, 0.);
         assert_eq!(count.get(), 1);
     }
 

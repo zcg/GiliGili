@@ -98,16 +98,27 @@ pub extern "system" fn Java_io_github_giligili_VideoOverlay_nextMotion(
 }
 
 const HEADER: usize = 8;
+const LIVE_HEADER: usize = 9;
+const LIVE_ACTIVE_STRIDE: usize = 6;
 const STRIDE: usize = 4;
 const MAX_COUNT: usize = HEADER + 800 * STRIDE;
+const MAX_LIVE_COUNT: usize =
+    LIVE_HEADER + danmaku_core::motion::MAX_VISIBLE * LIVE_ACTIVE_STRIDE + 800 * STRIDE;
 
 #[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
 fn valid_size(n: usize) -> bool {
-    placement_size(n) || subjects::valid_size(n) || advanced::valid_size(n)
+    placement_size(n)
+        || live_placement_size(n)
+        || subjects::valid_size(n)
+        || advanced::valid_size(n)
 }
 
 fn placement_size(n: usize) -> bool {
     (HEADER..=MAX_COUNT).contains(&n) && (n - HEADER).is_multiple_of(STRIDE)
+}
+
+fn live_placement_size(n: usize) -> bool {
+    (LIVE_HEADER..=MAX_LIVE_COUNT).contains(&n) && (n - LIVE_HEADER).is_multiple_of(2)
 }
 
 /// V1 header = [version, width, usableHeight, laneHeight, scrollMs,
@@ -115,6 +126,9 @@ fn placement_size(n: usize) -> bool {
 /// becomes [left, y, speed, durationMs]. A negative y means no lane.
 /// Coordinates are relative to the fitted picture, in native units.
 pub fn plan(values: &mut [f64]) -> bool {
+    if matches!(values.first(), Some(2.)) {
+        return plan_live(values);
+    }
     if matches!(values.first(), Some(3. | 4.)) {
         return subjects::plan(values);
     }
@@ -151,6 +165,76 @@ pub fn plan(values: &mut [f64]) -> bool {
     }) else {
         return false;
     };
+    place_rows(&mut planner, rows)
+}
+
+fn plan_live(values: &mut [f64]) -> bool {
+    if !live_placement_size(values.len()) {
+        return false;
+    }
+    let Some((header, body)) = values.split_first_chunk_mut::<LIVE_HEADER>() else {
+        return false;
+    };
+    let [
+        version,
+        width,
+        height,
+        step,
+        scroll_ms,
+        fixed_ms,
+        fixed_speed,
+        massive,
+        active_raw,
+    ] = *header;
+    if version != 2.
+        || !active_raw.is_finite()
+        || active_raw < 0.
+        || active_raw.fract() != 0.
+        || active_raw > danmaku_core::motion::MAX_VISIBLE as f64
+    {
+        return false;
+    }
+    let active_count = active_raw as usize;
+    let active_len = active_count * LIVE_ACTIVE_STRIDE;
+    if body.len() < active_len || !(body.len() - active_len).is_multiple_of(STRIDE) {
+        return false;
+    }
+    let Some(mut planner) = Planner::new(Viewport {
+        width,
+        height,
+        step,
+        scroll_ms,
+        fixed_ms,
+        fixed_speed: fixed_speed == 1.,
+        massive: massive == 1.,
+    }) else {
+        return false;
+    };
+    let (active_rows, new_rows) = body.split_at_mut(active_len);
+    for row in active_rows.as_chunks::<LIVE_ACTIVE_STRIDE>().0 {
+        let [lane_raw, start_ms, end_ms, row_width, left, velocity] = *row;
+        if !lane_raw.is_finite()
+            || lane_raw < 0.
+            || lane_raw.fract() != 0.
+            || lane_raw >= danmaku_core::motion::MAX_VISIBLE as f64
+            || !(0. ..=9_000_000_000_000.).contains(&start_ms)
+            || !(0. ..=9_000_000_000_000.).contains(&end_ms)
+        {
+            return false;
+        }
+        let _ = planner.seed(
+            lane_raw as usize,
+            start_ms as u64,
+            end_ms as u64,
+            row_width,
+            left,
+            velocity,
+        );
+    }
+    place_rows(&mut planner, new_rows)
+}
+
+fn place_rows(planner: &mut Planner, rows: &mut [f64]) -> bool {
     for row in rows.as_chunks_mut::<STRIDE>().0 {
         let [time_ms, row_width, mode_raw, own_raw] = *row;
         let mode = match mode_raw {
@@ -337,5 +421,28 @@ mod tests {
         assert!(!plan(&mut [
             1., 700., 80., 40., 7000., 4000., 0., 0., -4., 500., 0., 0.
         ]));
+        assert!(!plan(&mut [2., 1000., 80., 40., 7000., 4000., 0., 0., 1.]));
+    }
+
+    #[test]
+    fn live_v2_batch_avoids_seeded_active_lanes_without_disturbing_them() {
+        let mut first = [
+            2., 1000., 80., 40., 7000., 4000., 0., 0., 0., 1000., 120., 0., 0.,
+        ];
+        assert!(plan(&mut first));
+        assert_eq!(first[9], 1000.);
+        assert_eq!(first[10], 0.);
+        assert!(first[11] < 0.);
+        assert_eq!(first[12], 7000.);
+
+        let mut second = [
+            2., 1000., 80., 40., 7000., 4000., 0., 0., 1., 0., 1000., 8000., 120., first[9],
+            first[11], 1200., 120., 0., 0.,
+        ];
+        assert!(plan(&mut second));
+        assert_eq!(second[15], 1000.);
+        assert_eq!(second[16], 40.);
+        assert!(second[17] < 0.);
+        assert_eq!(second[18], 7000.);
     }
 }

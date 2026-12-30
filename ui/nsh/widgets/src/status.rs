@@ -1,9 +1,27 @@
 use crate::{
-    controls::{ButtonVariant, button},
-    icons::{CLOCK, LIST, LOCK, PROFILE, REFRESH, icon},
+    controls::{ButtonVariant, button, loading_spinner},
+    icons::{LIST, LOCK, PROFILE, REFRESH, icon},
     tokens::{self, ControlContext},
 };
 use nsh_core::prelude::*;
+
+pub fn toast(ctx: Memo<impl ControlContext>, message: impl IntoReactive<SharedString>) -> View {
+    view()
+        .pointer_events(PointerEvents::None)
+        .max_w(relative(0.9))
+        .px(px(tokens::space::MD))
+        .py(px(tokens::space::SM))
+        .rounded(px(tokens::radius::MD))
+        .bg(tokens::RAISED)
+        .border(tokens::hairline_width)
+        .border_color(tokens::hairline)
+        .child(
+            text(message)
+                .text_size(move || px(ctx.get().controls().typography.label))
+                .text_color(tokens::INK)
+                .number_of_lines(2),
+        )
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Notice {
@@ -15,6 +33,17 @@ pub enum Notice {
 }
 
 impl Notice {
+    pub fn spinner(label: impl IntoReactive<SharedString>) -> View {
+        view()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .justify_center()
+            .p(px(16.))
+            .label(label)
+            .child(loading_spinner(22., || tokens::MUTED.rgba()))
+    }
+
     pub fn inline(
         self,
         ctx: Memo<impl ControlContext>,
@@ -25,6 +54,19 @@ impl Notice {
         } else {
             tokens::MUTED
         };
+        if self == Self::Loading {
+            return view()
+                .p(px(12.))
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(loading_spinner(13., move || color.rgba()))
+                .child(
+                    text(title)
+                        .text_color(color)
+                        .text_size(move || px(ctx.get().controls().typography.label)),
+                );
+        }
         view().p(px(12.)).child(
             text(title)
                 .text_color(color)
@@ -38,8 +80,20 @@ impl Notice {
         title: impl IntoReactive<SharedString>,
         detail: Option<String>,
     ) -> View {
+        if self == Self::Loading {
+            return notice_panel_inner(
+                true,
+                move || loading_spinner(22., || tokens::MUTED.rgba()),
+                title,
+                detail,
+                move || {
+                    let scale = ctx.get().controls().typography;
+                    [scale.body, scale.label]
+                },
+            );
+        }
         let (glyph, color) = match self {
-            Self::Loading => (CLOCK, tokens::MUTED),
+            Self::Loading => unreachable!(),
             Self::Empty => (LIST, tokens::MUTED),
             Self::Restricted => (LOCK, tokens::MUTED),
             Self::Error => (REFRESH, tokens::status::DANGER),
@@ -67,7 +121,7 @@ impl Notice {
         self,
         ctx: Memo<impl ControlContext>,
         title: impl IntoReactive<SharedString>,
-        caption: &'static str,
+        caption: impl IntoReactive<SharedString>,
         focused: impl Fn() -> bool + Copy + 'static,
         press: impl Fn() + 'static,
     ) -> View {
@@ -90,13 +144,23 @@ pub(crate) fn notice_panel<I: IntoElement>(
     detail: Option<String>,
     sizes: impl Fn() -> [f32; 2] + Copy + 'static,
 ) -> View {
-    let roomy = signal(false);
+    notice_panel_inner(false, icon, title, detail, sizes)
+}
+
+fn notice_panel_inner<I: IntoElement>(
+    always_show_icon: bool,
+    icon: impl Fn() -> I + 'static,
+    title: impl IntoReactive<SharedString>,
+    detail: Option<String>,
+    sizes: impl Fn() -> [f32; 2] + Copy + 'static,
+) -> View {
+    let roomy = signal(always_show_icon);
     view()
         .min_w_0()
         .items_center()
         .justify_center()
         .gap(px(8.))
-        .child(when(move || roomy.get(), icon))
+        .child(when(move || always_show_icon || roomy.get(), icon))
         .child(
             text(title)
                 .text_center()
@@ -116,14 +180,24 @@ pub(crate) fn notice_panel<I: IntoElement>(
                 .text_color(tokens::MUTED)
         }))
         .flex_1()
-        .on_layout(move |bounds: &Bounds<Points>| roomy.set(bounds.size.height.0 >= 128.))
+        .on_layout(move |bounds: &Bounds<Points>| {
+            if !always_show_icon {
+                roomy.set(bounds.size.height.0 >= 128.);
+            }
+        })
         .px(px(16.))
 }
 
-pub const PULL_REFRESH_HEIGHT: f32 = 44.;
+pub fn pull_refresh_height() -> f32 {
+    if try_os() == Some(nsh_core::platform::Os::Android) {
+        30.
+    } else {
+        44.
+    }
+}
 
 const PULL_REFRESH_WIDTH: f32 = 144.;
-const PULL_REFRESH_CURVE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 144 44" fill="none"><path d="M3 0C21 0 24 43 48 43H96C120 43 123 0 141 0" stroke="currentColor" stroke-width="1" stroke-linecap="round"/></svg>"#;
+const PULL_REFRESH_CURVE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 144 44" preserveAspectRatio="none" fill="none"><path d="M3 0C21 0 24 43 48 43H96C120 43 123 0 141 0" stroke="currentColor" stroke-width="1" stroke-linecap="round"/></svg>"#;
 
 pub fn pull_refresh_indicator(pull: AnimatedValue, refreshing: impl IntoReactive<bool>) -> View {
     let refreshing = refreshing.into_reactive();
@@ -141,7 +215,7 @@ pub fn pull_refresh_indicator(pull: AnimatedValue, refreshing: impl IntoReactive
     });
     cleanup(move || spin.stop());
 
-    let h = PULL_REFRESH_HEIGHT;
+    let h = pull_refresh_height();
     let fade = pull.interpolate(&[0.0, h * 0.25, h * 0.5, h], &[0.0, 0.5, 0.71, 1.0]);
     let curve_scale = pull.interpolate(&[0.0, h], &[0.0, 1.0]);
     let icon_y = pull.interpolate(&[0.0, h], &[-h * 0.5, 0.0]);

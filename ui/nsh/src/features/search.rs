@@ -8,10 +8,10 @@ use super::*;
 use crate::{
     kit::{
         controls::icon_button,
-        search::{search_field, search_surface},
+        search::{field_action, search_field, search_surface},
         sheet::{confirmation_dialog, confirmation_key},
     },
-    tokens::{self, ControlScale, TypeScale},
+    tokens::{self, ControlContext, ControlScale, TypeScale},
 };
 use mobile_client::{
     catalog,
@@ -19,6 +19,12 @@ use mobile_client::{
 };
 use navigation::{Item, Tab, step};
 use words::Words;
+
+#[derive(Default)]
+pub(crate) struct Cache {
+    default: Option<Recent<Option<app_core::search::SearchDefault>>>,
+    directory: [Option<Recent<Vec<String>>>; 2],
+}
 
 #[derive(Clone, Copy)]
 struct Search {
@@ -56,6 +62,7 @@ pub(super) enum Area {
 }
 
 pub(super) enum Selection {
+    Link(mobile_client::incoming::Incoming),
     Content(Destination),
     Topics(String),
 }
@@ -165,25 +172,36 @@ fn page(
     };
     if panel.is_global() && options.is_some_and(|o| o.default_word) {
         let owner = shell.identity_epoch.get_untracked();
-        shell.load(
-            panel.default_request,
-            Priority::Background,
-            mobile_client::search::hints::default_word,
-            move |result| {
-                if shell.identity_epoch.get_untracked() == owner
-                    && lifecycle() != Lifecycle::Background
-                    && let Ok(Some(item)) = result
-                {
-                    panel.default_word.set(Some(item));
-                }
-            },
-        );
+        let epoch = mobile_client::snapshots::epoch();
+        let cached = shell
+            .search_cache
+            .with(|cache| cache.default.as_ref()?.get(owner).cloned());
+        if let Some(item) = cached {
+            panel.default_word.set(item);
+        } else {
+            shell.load(
+                panel.default_request,
+                Priority::Background,
+                mobile_client::search::hints::default_word,
+                move |result| {
+                    if shell.identity_epoch.get_untracked() == owner
+                        && lifecycle() != Lifecycle::Background
+                        && let Ok(item) = result
+                    {
+                        shell.search_cache.with(|cache| {
+                            cache.default = Some(Recent::new(owner, epoch, item.clone()))
+                        });
+                        panel.default_word.set(item);
+                    }
+                },
+            );
+        }
     }
     if panel.is_global() && shell.preferences.with_untracked(|p| p.remember()) {
         panel.read_history();
     }
     if panel.is_global() {
-        panel.refresh_directory();
+        panel.refresh_directory(false);
         if !shell.tv
             && panel.visible(Tab::Suggestions)
             && mobile_client::search::hints::suggestible(&panel.term.get_untracked())
@@ -358,9 +376,8 @@ impl Search {
     }
 
     fn read_history(self) {
-        self.shell.load(
+        self.shell.load_local(
             self.read,
-            Priority::Interactive,
             catalog::search_history,
             move |result| match result {
                 Ok(terms) => {
@@ -554,7 +571,7 @@ impl Search {
                     && self.default_word.get_untracked().is_none()
                     && self.term.with_untracked(|v| v.trim().is_empty()) =>
             {
-                self.refresh_directory()
+                self.refresh_directory(true)
             }
             Item::Complete(i) => {
                 if !self.pending.get_untracked()
@@ -570,7 +587,7 @@ impl Search {
             }
             Item::Query | Item::Submit => self.submit(&self.term.get_untracked()),
             Item::Paste => self.paste_query(),
-            Item::Refresh => self.refresh_directory(),
+            Item::Refresh => self.refresh_directory(true),
             Item::Recording => {
                 self.input.blur();
                 dismiss_keyboard();
@@ -682,7 +699,7 @@ impl Search {
         let (limit, placeholder) = match self.scope {
             Scope::Within(Area::Live, _) => (2048, "直播间号或直播链接"),
             Scope::Within(Area::Topics, _) => (64u32, "搜索话题"),
-            Scope::Within(Area::Creator, _) => (80, "搜索当前栏目"),
+            Scope::Within(Area::Creator, _) => (80, "搜索空间内容"),
             Scope::Within(Area::Library, _) => (128, "搜索此列表"),
             Scope::Global(..) => (2048, "搜索关键词、BV 号或链接"),
         };
@@ -692,7 +709,7 @@ impl Search {
         };
         let global = self.is_global();
         let field = if global {
-            crate::kit::search::search_input(ctx, placeholder, limit).px(px(7.))
+            crate::kit::search::search_input(ctx, placeholder, limit)
         } else {
             search_field(ctx, placeholder, limit, move || self.active(Item::Field))
         }
@@ -711,7 +728,7 @@ impl Search {
                     .flex_row()
                     .flex_none()
                     .items_center()
-                    .gap(px(tokens::space::SM))
+                    .gap(px(tokens::space::XS))
                     .h(move || px(row_height()))
                     .child(
                         icon_button(
@@ -733,27 +750,38 @@ impl Search {
                             .items_center()
                             .flex_1()
                             .min_w_0()
-                            .h_full()
-                            .rounded(px(tokens::radius::SM))
-                            .bg(tokens::CHROME)
-                            .border(move || px(1. / pixel_ratio().max(1.)))
+                            .h(move || {
+                                px(ui_nsh_widgets::search::field_height(ctx.get().controls()))
+                            })
+                            .pl(px(10.))
+                            .pr(px(3.))
+                            .gap(px(6.))
+                            .rounded(px(tokens::radius::MD))
+                            .bg(tokens::SEGMENT_TROUGH)
+                            .border(move || {
+                                px(if self.active(Item::Field) {
+                                    crate::kit::focus::focus_border_width(ctx.get())
+                                } else {
+                                    1. / pixel_ratio().max(1.)
+                                })
+                            })
                             .border_color(move || {
                                 if self.active(Item::Field) {
                                     tokens::FOCUS_RING.rgba()
                                 } else {
-                                    tokens::BORDER.rgba()
+                                    tokens::hairline()
                                 }
                             })
+                            .child(icon(SEARCH, 16., || tokens::MUTED.rgba()))
                             .child(field)
                             .child(
                                 when(
                                     move || self.term.with(|s| !s.is_empty()),
                                     move || {
-                                        icon_button(
+                                        field_action(
                                             ctx,
                                             CLOSE,
                                             "清除输入",
-                                            || false,
                                             || false,
                                             move || {
                                                 if !self.pending.get_untracked() {
@@ -767,12 +795,11 @@ impl Search {
                                 )
                                 .otherwise(move || {
                                     self.shell.clipboard.then(|| {
-                                        icon_button(
+                                        field_action(
                                             ctx,
                                             COPY,
                                             "粘贴剪贴板文字",
                                             move || self.active(Item::Paste),
-                                            || false,
                                             move || {
                                                 self.shell.note_touch_input();
                                                 self.activate(Item::Paste);
@@ -814,7 +841,14 @@ impl Search {
                                 self.shell.note_touch_input();
                                 self.activate(Item::Submit);
                             })
-                            .child(label("搜索", 15., tokens::ACCENT));
+                            .child(
+                                text("搜索")
+                                    .text_size(move || {
+                                        px(TypeScale::for_distance(ctx.get().distance).body)
+                                    })
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tokens::ACCENT),
+                            );
                         crate::kit::focus::focus_chrome(
                             action,
                             ctx,

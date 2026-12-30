@@ -2,7 +2,7 @@ use super::{
     commands::{bounded, status_detail},
     processes::identity,
 };
-use crate::metrics::{FootprintReading, ProcessIdentity};
+use crate::core::metrics::{FootprintReading, ProcessIdentity};
 use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeMap, process::Command, time::Duration};
 

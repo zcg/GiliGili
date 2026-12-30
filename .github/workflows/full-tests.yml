@@ -1,0 +1,367 @@
+name: Full tests
+
+on:
+  schedule:
+    - cron: '17 18 * * *'
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: Full test suites to run
+        type: choice
+        options: [all, desktop, mobile]
+        default: all
+      runner:
+        description: Runner preference on main
+        type: choice
+        options: [auto, local, hosted]
+        default: auto
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: full-tests-${{ github.ref }}-${{ github.event_name }}-${{ inputs.scope || 'all' }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      desktop: ${{ steps.select.outputs.desktop }}
+      mobile: ${{ steps.select.outputs.mobile }}
+      macos_runner: ${{ steps.route.outputs.macos || 'macos-26' }}
+      linux_runner: ${{ steps.route.outputs.linux }}
+      allow_cloud: ${{ steps.route.outcome == 'success' && (inputs.runner || 'auto') == 'auto' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: select
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SCOPE: ${{ inputs.scope || 'all' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$EVENT_NAME" == schedule ]]; then
+            passed=$(gh run list --workflow full-tests.yml --branch main --commit "$GITHUB_SHA" --limit 5 \
+              --json conclusion --jq 'any(.[]; .conclusion == "success")')
+            if [[ "$passed" == true ]]; then
+              echo "Full tests already passed for $GITHUB_SHA."
+              exit 0
+            fi
+          fi
+          case "$SCOPE" in
+            desktop) desktop=true; mobile=false ;;
+            mobile) desktop=false; mobile=true ;;
+            *) desktop=true; mobile=true ;;
+          esac
+          {
+            echo "desktop=$desktop"
+            echo "mobile=$mobile"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Select local runners
+        id: route
+        shell: bash
+        if: >-
+          github.repository == 'mengdehong/GiliGili' && github.ref == 'refs/heads/main' &&
+          (github.event_name == 'schedule' || (github.actor == github.repository_owner && github.triggering_actor == github.repository_owner)) &&
+          inputs.runner != 'hosted' &&
+          (steps.select.outputs.desktop == 'true' || steps.select.outputs.mobile == 'true')
+        env:
+          MODE: ${{ inputs.runner || 'auto' }}
+          GH_TOKEN: ${{ secrets.CI_RUNNERS_READ_TOKEN }}
+        run: bash .github/select-runners
+
+  local_desktop:
+    needs: plan
+    if: needs.plan.outputs.desktop == 'true' && needs.plan.outputs.linux_runner != ''
+    runs-on: ${{ needs.plan.outputs.linux_runner }}
+    timeout-minutes: 2
+    env:
+      RUNNER_LABEL: ${{ needs.plan.outputs.linux_runner }}
+    outputs: &desktop-capabilities
+      libmpv: ${{ steps.check.outputs.libmpv }}
+      playback: ${{ steps.check.outputs.playback }}
+    steps: &check-desktop
+      - id: check
+        run: |
+          if timeout 15 docker info >/dev/null; then
+            echo "libmpv=$RUNNER_LABEL" >> "$GITHUB_OUTPUT"
+          fi
+          for tool in xvfb-run xauth pulseaudio pactl ffmpeg import convert weston wayland-info; do
+            if ! type -P "$tool" >/dev/null; then
+              echo "::notice::$tool is missing on $RUNNER_LABEL. Trying the next playback runner."
+              exit 0
+            fi
+          done
+          echo "playback=$RUNNER_LABEL" >> "$GITHUB_OUTPUT"
+
+  linux_cloud:
+    needs: [plan, local_desktop]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.allow_cloud == 'true' &&
+      (needs.plan.outputs.linux_runner == '' ||
+       (needs.plan.outputs.desktop == 'true' &&
+        (needs.local_desktop.outputs.libmpv == '' || needs.local_desktop.outputs.playback == '')))
+    permissions:
+      id-token: write
+    uses: ./.github/workflows/mobile-runner.yml
+    secrets:
+      CI_RUNNERS_READ_TOKEN: ${{ secrets.CI_RUNNERS_READ_TOKEN }}
+
+  mobile-full:
+    needs: [plan, linux_cloud]
+    if: "!cancelled() && needs.plan.result == 'success' && needs.plan.outputs.mobile == 'true'"
+    runs-on: ${{ needs.plan.outputs.linux_runner || needs.linux_cloud.outputs.runner || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_STRIP: symbols
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install Linux mobile dependencies
+        if: runner.environment == 'github-hosted'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libglib2.0-dev libssl-dev pkg-config libmpv2 mold
+
+      - &linux-linker
+        name: Configure mold linker for CI tests
+        shell: bash
+        run: |
+          if [[ "$RUNNER_ENVIRONMENT" == "github-hosted" ]] || command -v mold >/dev/null; then
+            echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          fi
+
+      - name: Configure mobile cache paths
+        shell: bash
+        run: |
+          if [[ "$RUNNER_ENVIRONMENT" == "github-hosted" ]]; then
+            echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
+            echo "GILIGILI_CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" >> "$GITHUB_ENV"
+            echo "GILIGILI_MOBILE_TARGET_DIR=$PWD/outputs/mobile/build/target" >> "$GITHUB_ENV"
+            echo "GILIGILI_NSH_SOURCE=$RUNNER_TEMP/nsh" >> "$GITHUB_ENV"
+          else
+            cache_root="$(dirname "$RUNNER_TEMP")/giligili-ci-cache/mobile"
+            mkdir -p "$cache_root"
+            echo "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-6}" >> "$GITHUB_ENV"
+            echo "GILIGILI_TOOLCHAINS_DIR=${GILIGILI_TOOLCHAINS_DIR:-$cache_root/toolchains}" >> "$GITHUB_ENV"
+            echo "GILIGILI_CARGO_HOME=${GILIGILI_CARGO_HOME:-$cache_root/cargo}" >> "$GITHUB_ENV"
+            echo "GILIGILI_NSH_SOURCE=${GILIGILI_NSH_SOURCE:-$cache_root/nsh}" >> "$GITHUB_ENV"
+            echo "GILIGILI_MOBILE_TARGET_DIR=${GILIGILI_MOBILE_TARGET_DIR:-$cache_root/target}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Cache cargo-nextest
+        if: runner.environment == 'github-hosted'
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: ${{ runner.temp }}/nextest
+          key: cargo-nextest-0.9.154-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install cargo-nextest
+        if: runner.environment == 'github-hosted'
+        shell: bash
+        env:
+          NEXTEST_URL: https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-unknown-linux-gnu.tar.gz
+          NEXTEST_SHA256: 4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31
+        run: |
+          bin="$RUNNER_TEMP/nextest"
+          mkdir -p "$bin"
+          if [[ ! -x "$bin/cargo-nextest" ]]; then
+            archive="$RUNNER_TEMP/cargo-nextest.tar.gz"
+            curl -fsSL --retry 3 "$NEXTEST_URL" -o "$archive"
+            printf '%s  %s\n' "$NEXTEST_SHA256" "$archive" | sha256sum --check
+            tar -xzf "$archive" -C "$bin" cargo-nextest
+            rm -f "$archive"
+          fi
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: Cache mobile Rust toolchain
+        if: runner.environment == 'github-hosted'
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: outputs/mobile/toolchains/rustup
+          key: mobile-rustup-${{ hashFiles('rust-toolchain.toml') }}
+
+      - name: Cache NSH source
+        if: runner.environment == 'github-hosted'
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: ${{ env.GILIGILI_NSH_SOURCE }}
+          key: mobile-nsh-${{ hashFiles('scripts/mobile/nsh.rev') }}
+
+      - name: Prepare mobile Rust toolchain and NSH
+        env:
+          GILIGILI_SKIP_FETCH: '1'
+        run: |
+          scripts/mobile/dev host-setup
+          if [[ "$RUNNER_ENVIRONMENT" == "github-hosted" ]]; then
+            echo "NSH_RUNTIME=$(readlink outputs/mobile/build/sources/nsh-runtime)" >> "$GITHUB_ENV"
+            toolchain_bin=$(find "$PWD/outputs/mobile/toolchains/rustup/toolchains" -maxdepth 2 -type d -name bin | head -n 1)
+            if [[ -n "$toolchain_bin" ]]; then
+              echo "$toolchain_bin" >> "$GITHUB_PATH"
+            fi
+          fi
+
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: mobile-ci-${{ env.NSH_RUNTIME }}
+          cache-bin: 'false'
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          workspaces: |
+            apps/mobile -> ../../outputs/mobile/build/target
+            apps/mobile/mpv
+
+      - name: Run full mobile tests
+        run: scripts/mobile/dev host-ci-full
+
+  cloud_desktop:
+    needs: [plan, linux_cloud]
+    if: "!cancelled() && needs.plan.outputs.desktop == 'true' && needs.linux_cloud.outputs.runner != ''"
+    runs-on: ${{ needs.linux_cloud.outputs.runner }}
+    timeout-minutes: 2
+    env:
+      RUNNER_LABEL: ${{ needs.linux_cloud.outputs.runner }}
+    outputs: *desktop-capabilities
+    steps: *check-desktop
+
+  libmpv:
+    needs: [plan, local_desktop, cloud_desktop]
+    if: "!cancelled() && needs.plan.result == 'success' && needs.plan.outputs.desktop == 'true'"
+    uses: ./.github/workflows/linux-libmpv.yml
+    with:
+      runner: ${{ needs.local_desktop.outputs.libmpv || needs.cloud_desktop.outputs.libmpv || 'ubuntu-24.04' }}
+
+  linux-playback:
+    needs: [local_desktop, cloud_desktop, libmpv]
+    if: "!cancelled() && needs.libmpv.result == 'success'"
+    runs-on: ${{ needs.local_desktop.outputs.playback || needs.cloud_desktop.outputs.playback || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - name: Start installing Linux playback dependencies
+        if: runner.environment == 'github-hosted'
+        shell: bash
+        run: |
+          (
+            set +e
+            update() {
+              sudo apt-get update -qq \
+                -o Acquire::Languages=none \
+                -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
+                -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
+            }
+            { update || { sleep 5 && update; }; } &&
+              sudo apt-get install -y --no-install-recommends \
+                libgbm-dev libssl-dev pkg-config libfontconfig-dev libglib2.0-dev \
+                libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev libxpresent-dev \
+                libxrandr-dev libxss-dev libmpv2 mold \
+                libegl1 libgl1-mesa-dri mesa-vulkan-drivers fonts-dejavu-core fonts-noto-cjk \
+                ffmpeg imagemagick pulseaudio pulseaudio-utils xauth xvfb weston wayland-utils \
+                libasound2t64 libpulse0 libva-drm2 libva-x11-2 libvdpau1 libzimg2 liblcms2-2 \
+                libxpresent1 libxss1 libxrandr2 libgl1 libvulkan1 libfontconfig1 libharfbuzz0b libfribidi0
+            echo "$?" > "$RUNNER_TEMP/apt-status"
+          ) > "$RUNNER_TEMP/apt.log" 2>&1 < /dev/null &
+          echo "$!" > "$RUNNER_TEMP/apt-pid"
+      - *linux-linker
+      - &install-rust
+        name: Install Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install --profile minimal --no-self-update
+          echo "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-${NUMBER_OF_PROCESSORS:-$(getconf _NPROCESSORS_ONLN)}}" >> "$GITHUB_ENV"
+      - &cache-rust
+        if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: desktop-ci
+          cache-bin: 'false'
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+      - name: Wait for Linux playback dependencies
+        if: runner.environment == 'github-hosted'
+        shell: bash
+        run: |
+          pid=$(cat "$RUNNER_TEMP/apt-pid")
+          while [[ ! -f "$RUNNER_TEMP/apt-status" ]]; do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              [[ -f "$RUNNER_TEMP/apt-status" ]] && break
+              cat "$RUNNER_TEMP/apt.log" >&2 || true
+              exit 1
+            fi
+            sleep 0.5
+          done
+          status=$(cat "$RUNNER_TEMP/apt-status")
+          if [[ "$status" != 0 ]]; then
+            cat "$RUNNER_TEMP/apt.log" >&2 || true
+            exit "$status"
+          fi
+
+      - uses: ./.github/actions/use-linux-libmpv
+        id: runtime
+
+      - name: Build desktop client and playback tests
+        id: playback
+        if: "!cancelled() && steps.runtime.outcome == 'success'"
+        run: &build-playback cargo test --profile ci --locked -p giligili --features playback-test --test playback --no-run
+
+      - name: Check X11 playback
+        if: "!cancelled() && steps.playback.outcome == 'success'"
+        timeout-minutes: 4
+        run: xvfb-run -a bash scripts/desktop/linux/test-playback x11
+
+      - name: Check Wayland playback
+        if: "!cancelled() && steps.playback.outcome == 'success'"
+        timeout-minutes: 4
+        run: xvfb-run -a bash scripts/desktop/linux/test-playback wayland
+
+      - &upload-results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: failure()
+        with:
+          name: playback-${{ github.job }}
+          overwrite: true
+          path: playback-results/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  macos-playback:
+    needs: plan
+    if: needs.plan.outputs.desktop == 'true'
+    runs-on: ${{ needs.plan.outputs.macos_runner }}
+    timeout-minutes: 90
+    steps:
+      - *checkout
+      - *install-rust
+      - *cache-rust
+
+      - name: Install macOS playback dependencies
+        if: runner.environment == 'github-hosted'
+        run: |
+          test "$(uname -m)" = arm64
+          brew install ffmpeg
+
+      - uses: ./.github/actions/build-libmpv
+        env:
+          BUILD_SYSTEM: macos-26
+          RUST_TARGET: aarch64-apple-darwin
+
+      - name: Build desktop client and playback tests
+        run: *build-playback
+
+      - name: Check playback network and TLS
+        run: cargo test --profile ci --locked -p media-mpv-desktop --lib playback::tests::network
+
+      - name: Check playback controls, video and audio
+        timeout-minutes: 4
+        run: bash scripts/desktop/check-playback --macos
+
+      - *upload-results

@@ -397,7 +397,9 @@ impl Manager {
             .px(px(10.))
             .gap(px(6.))
             .h(px(46.))
-            .bg(tokens::CHROME)
+            .when(!b.shell.policy_untracked().is_phone(), |v| {
+                v.bg(tokens::CHROME)
+            })
             .child(presets(b, "history", self.selected))
             .child(
                 text(move || match self.selected.with(BTreeSet::len) {

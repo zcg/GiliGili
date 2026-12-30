@@ -1,6 +1,5 @@
 use super::*;
 use app_core::segments::Category as Kind;
-use nsh_core::element::ClipboardWrite;
 
 pub(super) const GROUPS: &[Group] = &[
     ("社区片段", &[Setting::SponsorEnabled]),
@@ -106,15 +105,13 @@ impl Editor {
             self.message.set("尚未生成私人用户 ID".into());
             return;
         }
-        let answer = set_clipboard_text(user_id);
-        spawn(async move {
-            let message = match answer.await {
-                ClipboardWrite::Written => "私人用户 ID 已复制",
-                ClipboardWrite::Requested => "已请求复制私人用户 ID",
-                ClipboardWrite::Failed => "无法复制私人用户 ID",
-            };
-            self.message.set(message.into());
-        });
+        self.copy_setting(
+            Setting::SponsorCopyUserId,
+            user_id,
+            "私人用户 ID 已复制",
+            "已请求复制私人用户 ID",
+            "无法复制私人用户 ID",
+        );
     }
 
     pub(super) fn regenerate_sponsor_user_id(self) {

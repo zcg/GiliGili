@@ -1,13 +1,6 @@
 //! Read the public topic directory or the selected main account's timeline.
 //! No mark-read, like, subscription or other write is implied by browsing.
-use std::{
-    collections::HashSet,
-    fmt,
-    io::Write,
-    num::{NonZeroU32, NonZeroU64},
-    sync::Arc,
-    time::Duration,
-};
+use std::{fmt, io::Write, num::NonZeroU64, sync::Arc, time::Duration};
 
 use app_core::{
     Application, RequestError,
@@ -19,13 +12,14 @@ use app_core::{
         Segment, Source, Stats, Topic, TopicAction, TopicSort, Vote,
     },
     links::PageLink,
+    snapshots::{self, SnapshotLoad},
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::{
     article::{self, social_card, video_card},
-    catalog::{Card, Cursor, Loaded, Page, Target, image_source},
+    catalog::{Card, Cursor, Loaded, Page, Target},
 };
 
 #[derive(Clone)]
@@ -72,61 +66,107 @@ pub struct FollowedAuthor {
     pub room: Option<NonZeroU64>,
 }
 
-fn strip_authors(
-    authors: Vec<dynamics::FollowedAuthor>,
-    rooms: &[crate::live::LiveRoomCard],
-) -> Vec<FollowedAuthor> {
-    let mut seen = HashSet::new();
-    authors
-        .into_iter()
-        .take(200)
-        .filter(|author| seen.insert(author.person.id))
-        .take(32)
-        .map(|author| {
-            let Person { id, name, avatar } = author.person;
-            FollowedAuthor {
-                id,
-                name: name.trim().chars().take(128).collect(),
-                avatar: avatar.as_deref().and_then(image_source),
-                has_update: author.has_update,
-                room: rooms
-                    .iter()
-                    .find(|room| room.live && room.streamer_id == Some(id))
-                    .map(|room| room.room),
-            }
-        })
-        .collect()
-}
-
 pub struct FollowingStrip {
     pub authors: Vec<FollowedAuthor>,
     pub has_more: bool,
 }
 
-pub fn following_strip(app: &Application) -> Result<FollowingStrip, RequestError> {
-    let account = app.playback_account_for(Purpose::Main)?;
-    let (Some(uid), Some(cookie)) = (account.uid, account.cookie.as_ref()) else {
-        return Err(RequestError::SignIn("登录主账号后可查看关注动态。".into()));
-    };
-    let page = app.dynamic_feed().dynamic_followed(None, Some(cookie))?;
-    let has_more = page.next.is_some();
-    let authors = page.items;
-    let rooms = if authors.is_empty() {
-        Vec::new()
-    } else {
-        match app.live_directory().live_following(NonZeroU32::MIN, cookie) {
-            Ok(page) => page.rooms,
-            Err(error) => {
-                log::warn!("followed live status unavailable ({})", error.diagnostic());
-                Vec::new()
+fn strip_authors(
+    mut page: dynamics::Page<dynamics::FollowedAuthor>,
+    rooms: &[crate::live::LiveRoomCard],
+) -> FollowingStrip {
+    const LIMIT: usize = 32;
+    ui_model::dynamics::merge_followed(&mut page.items, rooms);
+    let has_more = page.next.is_some() || page.items.len() > LIMIT;
+    let authors = page
+        .items
+        .into_iter()
+        .take(LIMIT)
+        .map(|author| {
+            let Person { id, name, avatar } = author.person;
+            FollowedAuthor {
+                id,
+                name: name.trim().chars().take(128).collect(),
+                avatar: avatar
+                    .as_deref()
+                    .and_then(|url| crate::rich::thumbnail(url, 128)),
+                has_update: author.has_update,
+                room: author.room,
             }
+        })
+        .collect();
+    FollowingStrip { authors, has_more }
+}
+
+pub(crate) fn invalidate_following(app: &Application, uid: NonZeroU64) {
+    snapshots::mine_following(uid).remove(app.snapshots());
+    snapshots::followed_authors(uid).remove(app.snapshots());
+    snapshots::live_following(uid).remove(app.snapshots());
+}
+
+pub struct Authors {
+    uid: NonZeroU64,
+    page: dynamics::Page<dynamics::FollowedAuthor>,
+}
+
+impl Authors {
+    pub fn cached(app: &Application) -> Result<(Option<Self>, bool), RequestError> {
+        let uid = app
+            .playback_account_for(Purpose::Main)?
+            .uid
+            .ok_or_else(sign_in)?;
+        let (cached, refresh) =
+            SnapshotLoad::Open.plan(|| snapshots::followed_authors(uid).read(app.snapshots()));
+        Ok((cached.map(|page| Self { uid, page }), refresh))
+    }
+
+    pub fn fetch(app: &Application) -> Result<Self, RequestError> {
+        let account = app.playback_account_for(Purpose::Main)?;
+        let uid = account.uid.ok_or_else(sign_in)?;
+        let cookie = account.cookie.as_ref().ok_or_else(sign_in)?;
+        let revision = app.snapshots().revision();
+        let page = app.dynamic_feed().dynamic_followed(None, Some(cookie))?;
+        app.verify_reader(Purpose::Main, Identity::Saved(uid))?;
+        snapshots::followed_authors(uid).write_at(app.snapshots(), revision, &page);
+        Ok(Self { uid, page })
+    }
+
+    pub fn preview(&self) -> FollowingStrip {
+        strip_authors(self.page.clone(), &[])
+    }
+
+    pub fn with_live(
+        self,
+        app: &Application,
+        refresh: bool,
+    ) -> Result<FollowingStrip, RequestError> {
+        let account = app.playback_account_for(Purpose::Main)?;
+        if account.uid != Some(self.uid) {
+            return Err(sign_in());
         }
-    };
-    app.verify_reader(Purpose::Main, Identity::Saved(uid))?;
-    Ok(FollowingStrip {
-        authors: strip_authors(authors, &rooms),
-        has_more,
-    })
+        let mode = if refresh {
+            SnapshotLoad::Refresh
+        } else {
+            SnapshotLoad::Open
+        };
+        let context = app_core::network::ReadContext::current();
+        let rooms = app_core::live_browse::followed_rooms(|number| {
+            if context.cancelled() {
+                return None;
+            }
+            crate::live::followed_page(app, &account, number, mode)
+                .inspect_err(|error| {
+                    log::warn!("followed live status unavailable ({})", error.diagnostic())
+                })
+                .ok()
+        });
+        app.verify_reader(Purpose::Main, Identity::Saved(self.uid))?;
+        Ok(strip_authors(self.page, &rooms))
+    }
+}
+
+fn sign_in() -> RequestError {
+    RequestError::SignIn("登录主账号后可查看关注动态。".into())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -457,7 +497,11 @@ fn sanitize_reactions(
             person: Person {
                 id: row.person.id,
                 name: row.person.name.trim().chars().take(128).collect(),
-                avatar: row.person.avatar.as_deref().and_then(image_source),
+                avatar: row
+                    .person
+                    .avatar
+                    .as_deref()
+                    .and_then(|url| crate::rich::thumbnail(url, 128)),
             },
             action: row.action.trim().chars().take(64).collect(),
             post: row.post,
@@ -524,7 +568,10 @@ pub fn vote(app: &Application, id: NonZeroU64) -> Result<Vote, RequestError> {
     vote.title = vote.title.trim().chars().take(128).collect();
     for option in &mut vote.options {
         option.text = option.text.trim().chars().take(128).collect();
-        option.image = option.image.as_deref().and_then(image_source);
+        option.image = option
+            .image
+            .as_deref()
+            .and_then(|url| crate::rich::thumbnail(url, 144));
     }
     Ok(vote)
 }
@@ -791,6 +838,16 @@ pub fn load(
     position: Option<&Position>,
     filters: &dynamics::Filters,
 ) -> Result<Loaded, RequestError> {
+    load_with_mode(app, query, position, filters, SnapshotLoad::Open)
+}
+
+pub fn load_with_mode(
+    app: &Application,
+    query: &Query,
+    position: Option<&Position>,
+    filters: &dynamics::Filters,
+    mode: SnapshotLoad,
+) -> Result<Loaded, RequestError> {
     let account = app.playback_account_for(Purpose::Main)?;
     let reader = account.uid;
     let stream = &query.stream;
@@ -810,7 +867,8 @@ pub fn load(
     };
     let mut offset = position.map(|p| p.offset.clone());
     let mut items = vec![];
-    for _ in 0..3 {
+    let mut stale = false;
+    for attempt in 0..3 {
         let next =
             match stream {
                 Stream::Topics(keyword) => {
@@ -825,7 +883,24 @@ pub fn load(
                     None
                 }
                 Stream::Authors => {
-                    let page = api.dynamic_followed(offset.as_deref(), cookie)?;
+                    let revision = app.snapshots().revision();
+                    let snapshot = reader
+                        .filter(|_| attempt == 0 && offset.is_none())
+                        .map(snapshots::followed_authors);
+                    let page = if let Some(snapshot) = snapshot {
+                        let (cached, refresh) = mode.plan(|| snapshot.read(app.snapshots()));
+                        if let Some(page) = cached {
+                            stale |= refresh;
+                            page
+                        } else {
+                            let page = api.dynamic_followed(None, cookie)?;
+                            app.verify_reader(Purpose::Main, identity)?;
+                            snapshot.write_at(app.snapshots(), revision, &page);
+                            page
+                        }
+                    } else {
+                        api.dynamic_followed(offset.as_deref(), cookie)?
+                    };
                     items.extend(page.items.into_iter().take(200).map(|author| {
                         let person = author.person;
                         directory_card(
@@ -836,34 +911,45 @@ pub fn load(
                             } else {
                                 "查看动态"
                             },
-                            person.avatar.as_deref().and_then(image_source),
+                            person
+                                .avatar
+                                .as_deref()
+                                .and_then(|url| crate::rich::thumbnail(url, 128)),
                         )
                     }));
                     page.next
                 }
                 _ => {
                     let source = stream.feed(order.selected).ok_or_else(invalid)?;
-                    let page = api.dynamic_feed(source, offset.as_deref(), cookie)?;
+                    let revision = app.snapshots().revision();
+                    let snapshot = reader
+                        .filter(|_| attempt == 0 && offset.is_none())
+                        .and_then(|uid| snapshots::dynamic_feed(uid, source));
+                    let page = if let Some(snapshot) = snapshot {
+                        let (cached, refresh) = mode.plan(|| snapshot.read(app.snapshots()));
+                        if let Some(page) = cached {
+                            stale |= refresh;
+                            page
+                        } else {
+                            let page = api.dynamic_feed(source, None, cookie)?;
+                            app.verify_reader(Purpose::Main, identity)?;
+                            snapshot.write_at(app.snapshots(), revision, &page);
+                            page
+                        }
+                    } else {
+                        api.dynamic_feed(source, offset.as_deref(), cookie)?
+                    };
                     if let Stream::Topic { sort, .. } = stream {
                         order.receive(&page, *sort);
                     }
-                    for entry in page.items.into_iter().take(100) {
-                        match entry {
-                            FeedItem::Post(mut post) => {
-                                if filters.allows(&post, &|id| blocked.contains_key(&id)) {
-                                    apply_cards(filters, &mut post);
-                                    if query.video_only {
-                                        if let Some(card) = video_card(*post) {
-                                            items.push(card);
-                                        }
-                                    } else {
-                                        items.push(social_card(*post, identity));
-                                    }
-                                }
-                            }
-                            FeedItem::Folded(_) => order.folded = true,
-                        }
-                    }
+                    items = post_cards(
+                        page.items,
+                        query.video_only,
+                        identity,
+                        filters,
+                        &blocked,
+                        &mut order,
+                    );
                     page.next
                 }
             };
@@ -880,6 +966,59 @@ pub fn load(
             break;
         }
     }
+    Ok(loaded(
+        identity,
+        stream,
+        items,
+        order,
+        page_number,
+        offset,
+        stale,
+    ))
+}
+
+fn post_cards(
+    entries: Vec<FeedItem>,
+    video_only: bool,
+    identity: Identity,
+    filters: &dynamics::Filters,
+    blocked: &app_core::history::BlockedCreators,
+    order: &mut Order,
+) -> Vec<Card> {
+    let mut items = Vec::new();
+    for entry in entries.into_iter().take(100) {
+        match entry {
+            FeedItem::Post(mut post) => {
+                if filters.allows(&post, &|id| blocked.contains_key(&id)) {
+                    apply_cards(filters, &mut post);
+                    if video_only {
+                        if let Some(card) = video_card(*post) {
+                            items.push(card);
+                        }
+                    } else {
+                        items.push(social_card(*post, identity));
+                    }
+                }
+            }
+            FeedItem::Folded(_) => order.folded = true,
+        }
+    }
+    items
+}
+
+fn loaded(
+    identity: Identity,
+    stream: &Stream,
+    items: Vec<Card>,
+    order: Order,
+    page_number: u16,
+    offset: Option<String>,
+    stale: bool,
+) -> Loaded {
+    let reader = match identity {
+        Identity::Saved(uid) => Some(uid),
+        Identity::Guest => None,
+    };
     let next = offset.map(|offset| {
         Cursor::Social(Box::new(Position {
             reader,
@@ -889,17 +1028,55 @@ pub fn load(
             offset,
         }))
     });
-    Ok(Loaded {
-        history: None,
-        bios: Default::default(),
-        favorite_ids: Default::default(),
-        watch_later_aids: Default::default(),
-        issue: None,
-        weekly_issues: Vec::new(),
-        page: Page { items, next },
+    Loaded {
         identity: Some(identity),
         order: matches!(stream, Stream::Topic { .. }).then_some(order),
-    })
+        stale,
+        ..Page { items, next }.into()
+    }
+}
+
+pub(crate) fn cached_timeline(
+    app: &Application,
+    query: &Query,
+    filters: &dynamics::Filters,
+) -> Result<Option<Loaded>, RequestError> {
+    let Stream::Timeline(filter) = &query.stream else {
+        return Ok(None);
+    };
+    let uid = app
+        .playback_account_for(Purpose::Main)?
+        .uid
+        .ok_or_else(sign_in)?;
+    let Some(snapshot) = snapshots::dynamic_feed(uid, filter.source()) else {
+        return Ok(None);
+    };
+    let (cached, stale) = SnapshotLoad::Open.plan(|| snapshot.read(app.snapshots()));
+    let Some(page) = cached else { return Ok(None) };
+    let identity = Identity::Saved(uid);
+    let mut order = Order::default();
+    let items = post_cards(
+        page.items,
+        query.video_only,
+        identity,
+        filters,
+        &crate::creator::blocked(app)?,
+        &mut order,
+    );
+    let offset = page.next.filter(|s| !s.is_empty() && s.len() <= 8192);
+    if items.is_empty() && offset.is_some() {
+        return Ok(None);
+    }
+    app.verify_reader(Purpose::Main, identity)?;
+    Ok(Some(loaded(
+        identity,
+        &query.stream,
+        items,
+        order,
+        1,
+        offset,
+        stale,
+    )))
 }
 
 #[cfg(test)]
@@ -914,7 +1091,8 @@ mod tests {
                 name: "同名".into(),
                 avatar: Some("https://example.invalid/avatar.jpg".into()),
             },
-            has_update: uid == 2,
+            has_update: uid == 2 || uid == 99,
+            room: None,
         };
         let room = |uid, live| crate::live::LiveRoomCard {
             room: NonZeroU64::new(uid + 10).unwrap(),
@@ -927,19 +1105,38 @@ mod tests {
             live,
             online: None,
         };
-        let authors = strip_authors(
-            vec![author(1), author(2), author(1), author(3)],
+        let page = |items| dynamics::Page { items, next: None };
+        let strip = strip_authors(
+            page(vec![author(1), author(2), author(1), author(3)]),
             &[room(0, true), room(1, false), room(3, true)],
         );
+        assert!(!strip.has_more);
+        let authors = strip.authors;
         assert_eq!(authors.len(), 3);
         assert!(authors.iter().all(|author| author.avatar.is_none()));
-        assert!(authors[0].room.is_none());
+        assert_eq!(authors[0].room, NonZeroU64::new(13));
         assert!(authors[1].has_update && authors[1].room.is_none());
-        assert_eq!(authors[2].room, NonZeroU64::new(13));
-        assert_eq!(
-            strip_authors((1..=100).map(author).collect(), &[]).len(),
-            32
-        );
+        assert_eq!(authors[2].id, NonZeroU64::MIN);
+
+        let rooms = app_core::live_browse::followed_rooms(|number| {
+            let rooms = match number.get() {
+                1 => vec![room(101, true), room(3, false)],
+                2 => vec![room(101, true), room(100, true)],
+                _ => return None,
+            };
+            Some(app_core::live_browse::LiveRoomPage {
+                rooms,
+                has_next: true,
+            })
+        });
+        let strip = strip_authors(page((1..=100).map(author).collect()), &rooms);
+        assert!(strip.has_more);
+        assert_eq!(strip.authors.len(), 32);
+        assert_eq!(strip.authors[0].room, NonZeroU64::new(110));
+        assert_eq!(strip.authors[1].room, NonZeroU64::new(111));
+        assert_eq!(strip.authors[2].id.get(), 2);
+        assert_eq!(strip.authors[3].id.get(), 99);
+        assert_eq!(strip.authors[4].id.get(), 1);
     }
 
     #[test]

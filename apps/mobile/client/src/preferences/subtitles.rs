@@ -14,9 +14,9 @@ pub struct CaptionStyle {
 impl Default for CaptionStyle {
     fn default() -> Self {
         Self {
-            weight: 400,
+            weight: 600,
             outline: 1,
-            opacity: 78,
+            opacity: 35,
             side_margin: 5,
             bottom_margin: 0,
         }
@@ -92,6 +92,7 @@ impl crate::Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn fullscreen_follows_the_window_until_it_is_customized() {
         let mut scales = Scales {

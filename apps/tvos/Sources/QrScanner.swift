@@ -92,7 +92,7 @@ final class QrScannerViewController: UIViewController,
         view.addSubview(reticle)
 
         hintLabel.translatesAutoresizingMaskIntoConstraints = false
-        hintLabel.text = "对准桌面端、TV 或网页端的登录二维码"
+        hintLabel.text = "对准登录二维码"
         hintLabel.textColor = UIColor(white: 0.96, alpha: 0.92)
         hintLabel.font = .systemFont(ofSize: 14, weight: .regular)
         hintLabel.textAlignment = .center
@@ -107,14 +107,14 @@ final class QrScannerViewController: UIViewController,
         topBar.backgroundColor = UIColor(white: 0.05, alpha: 0.6)
         view.addSubview(topBar)
 
-        let closeButton = makePillButton(title: "返回", accent: false)
+        let closeButton = makePillButton(title: "返回")
         closeButton.accessibilityIdentifier = "qr-scan-close"
         closeButton.addTarget(self, action: #selector(handleCancel), for: .touchUpInside)
         topBar.addSubview(closeButton)
 
         let titleLabel = UILabel()
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.text = "扫码授权登录"
+        titleLabel.text = "扫码授权"
         titleLabel.textColor = .white
         titleLabel.font = .systemFont(ofSize: 17, weight: .semibold)
         topBar.addSubview(titleLabel)
@@ -124,16 +124,20 @@ final class QrScannerViewController: UIViewController,
         bottomBar.backgroundColor = UIColor(white: 0.05, alpha: 0.65)
         view.addSubview(bottomBar)
 
-        let albumButton = makePillButton(title: "从相册选择", accent: true)
+        let albumButton = makePillButton(title: "相册")
         albumButton.accessibilityIdentifier = "qr-scan-album"
         albumButton.addTarget(self, action: #selector(handlePickAlbum), for: .touchUpInside)
 
-        stylePillButton(torchButton, title: "手电筒", accent: false)
+        stylePillButton(torchButton, title: "手电筒")
         torchButton.accessibilityIdentifier = "qr-scan-torch"
         torchButton.isHidden = true
         torchButton.addTarget(self, action: #selector(handleToggleTorch), for: .touchUpInside)
 
-        let actions = UIStackView(arrangedSubviews: [albumButton, torchButton])
+        let pasteButton = makePillButton(title: "粘贴")
+        pasteButton.accessibilityIdentifier = "qr-scan-paste"
+        pasteButton.addTarget(self, action: #selector(handlePaste), for: .touchUpInside)
+
+        let actions = UIStackView(arrangedSubviews: [albumButton, pasteButton, torchButton])
         actions.translatesAutoresizingMaskIntoConstraints = false
         actions.axis = .horizontal
         actions.spacing = 14
@@ -180,28 +184,26 @@ final class QrScannerViewController: UIViewController,
         ])
     }
 
-    private func makePillButton(title: String, accent: Bool) -> UIButton {
+    private func makePillButton(title: String) -> UIButton {
         let button = UIButton(type: .system)
-        stylePillButton(button, title: title, accent: accent)
+        stylePillButton(button, title: title)
         return button
     }
 
-    private func stylePillButton(_ button: UIButton, title: String, accent: Bool) {
+    private func stylePillButton(_ button: UIButton, title: String) {
         button.translatesAutoresizingMaskIntoConstraints = false
         var config = UIButton.Configuration.filled()
         config.title = title
         config.cornerStyle = .capsule
         config.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 18, bottom: 10, trailing: 18)
         config.baseForegroundColor = .white
-        config.baseBackgroundColor = accent
-            ? UIColor(red: 0.984, green: 0.447, blue: 0.6, alpha: 1.0)
-            : UIColor(white: 0.18, alpha: 0.85)
+        config.baseBackgroundColor = UIColor(white: 0.18, alpha: 0.85)
         button.configuration = config
     }
 
     private func prepareCamera() {
         guard AVCaptureDevice.default(for: .video) != nil else {
-            hintLabel.text = "当前设备无可用相机，可点击下方「从相册选择」识别二维码"
+            hintLabel.text = "相机不可用，可从相册选择"
             return
         }
         switch AVCaptureDevice.authorizationStatus(for: .video) {
@@ -214,12 +216,12 @@ final class QrScannerViewController: UIViewController,
                     if granted {
                         self.configureCaptureSession()
                     } else {
-                        self.hintLabel.text = "未授予相机权限，可点击下方「从相册选择」识别二维码"
+                        self.hintLabel.text = "未开启相机权限，可从相册选择"
                     }
                 }
             }
         default:
-            hintLabel.text = "未授予相机权限，可点击下方「从相册选择」识别二维码"
+            hintLabel.text = "未开启相机权限，可从相册选择"
         }
     }
 
@@ -231,7 +233,7 @@ final class QrScannerViewController: UIViewController,
                 let input = try? AVCaptureDeviceInput(device: device)
             else {
                 DispatchQueue.main.async {
-                    self.hintLabel.text = "无法启动相机，可点击下方「从相册选择」识别二维码"
+                    self.hintLabel.text = "相机不可用，可从相册选择"
                 }
                 return
             }
@@ -295,6 +297,10 @@ final class QrScannerViewController: UIViewController,
         }
     }
 
+    @objc private func handlePaste() {
+        finish(status: 2, text: nil)
+    }
+
     @objc private func handleCancel() {
         finish(status: 0, text: nil)
     }
@@ -332,7 +338,7 @@ final class QrScannerViewController: UIViewController,
     func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
         picker.dismiss(animated: true)
         guard let provider = results.first?.itemProvider else { return }
-        hintLabel.text = "正在识别图片中的二维码…"
+        hintLabel.text = "正在识别…"
         if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
             provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { [weak self] data, _ in
                 let decoded = data.flatMap { Self.decodeQr(from: $0) }
@@ -341,7 +347,7 @@ final class QrScannerViewController: UIViewController,
                     if let decoded, !decoded.isEmpty {
                         self.finish(status: 1, text: decoded)
                     } else {
-                        self.hintLabel.text = "未在所选图片中识别到二维码"
+                        self.hintLabel.text = "未识别到二维码，请换一张图片"
                     }
                 }
             }
@@ -353,7 +359,7 @@ final class QrScannerViewController: UIViewController,
                     if let decoded, !decoded.isEmpty {
                         self.finish(status: 1, text: decoded)
                     } else {
-                        self.hintLabel.text = "未在所选图片中识别到二维码"
+                        self.hintLabel.text = "未识别到二维码，请换一张图片"
                     }
                 }
             }
@@ -387,9 +393,9 @@ final class QrScannerViewController: UIViewController,
     }
 
     private func finish(status: Int32, text: String?) {
-        guard !completed else { return }
-        dismiss(animated: true) { [weak self] in
-            self?.deliverResult(status: status, text: text)
+        guard !completed, !isBeingDismissed else { return }
+        dismiss(animated: true) {
+            self.deliverResult(status: status, text: text)
         }
     }
 

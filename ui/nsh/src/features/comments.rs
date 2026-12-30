@@ -32,9 +32,6 @@ use super::*;
 
 fn badges(row: &Comment) -> String {
     let mut parts = Vec::new();
-    if let Some(level) = row.author.level {
-        parts.push(format!("Lv{level}"))
-    }
     if row.author.vip {
         parts.push("大会员".to_owned())
     }
@@ -60,14 +57,25 @@ impl Links {
         emotes: &std::collections::BTreeMap<String, app_core::comments::Emote>,
         font: f32,
     ) -> Text {
-        let (prefix, message) = message
+        self.reply_preview_row(author, false, message, emotes, font)
+    }
+
+    fn reply_preview_row(
+        self,
+        author: &str,
+        owner: bool,
+        message: &str,
+        emotes: &std::collections::BTreeMap<String, app_core::comments::Emote>,
+        font: f32,
+    ) -> Text {
+        let (target, message) = message
             .strip_prefix("回复 @")
             .or_else(|| message.strip_prefix("回复@"))
             .and_then(|rest| rest.split_once(['：', ':']))
             .filter(|(name, _)| !name.is_empty() && name.chars().count() <= 32)
             .map_or_else(
-                || (format!("{author}："), message),
-                |(name, body)| (format!("{author} 回复 @{name}："), body.trim_start()),
+                || (None, message),
+                |(name, body)| (Some(name), body.trim_start()),
             );
         let mut body = prose::Prose::preview(message, emotes);
         for run in &mut body.runs {
@@ -75,27 +83,51 @@ impl Links {
                 *large = false;
             }
         }
-        text("")
-            .text_size(px(font))
-            .child(
-                text(prefix)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0x90b8d5)),
-            )
-            .child(
-                self.prose(&body, font)
-                    .line_height(px(font * 1.42))
-                    .text_color(rgb(0xd2d6dc)),
-            )
+        let mut line = text("").text_size(px(font)).child(
+            text(author.to_owned())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(tokens::MUTED),
+        );
+        if owner {
+            line = line.child(
+                text(" UP ")
+                    .text_size(px((font - 1.5).max(10.)))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ACCENT),
+            );
+        }
+        let colon = match target {
+            Some(name) => format!(" 回复 @{name}："),
+            None => "：".to_owned(),
+        };
+        line.child(text(colon).text_color(tokens::MUTED)).child(
+            self.prose(&body, font)
+                .line_height(px(font * 1.42))
+                .text_color(tokens::INK),
+        )
     }
 }
 
 use ui_nsh_widgets::comments::{Action as CardAction, Card, Status, status as comment_status};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadMode {
+    Reset,
+    Refresh,
+    Append,
+}
+
 #[derive(Clone)]
 enum DiscussionLoad {
     Idle,
     LoadingInitial,
+    Refreshing {
+        previous: Option<TailState<Cursor>>,
+    },
+    RefreshFailed {
+        message: String,
+        previous: Option<TailState<Cursor>>,
+    },
     FailedInitial(String),
     Ready(TailState<Cursor>),
 }
@@ -103,29 +135,56 @@ enum DiscussionLoad {
 impl DiscussionLoad {
     fn is_loading(&self) -> bool {
         match self {
-            Self::LoadingInitial => true,
+            Self::LoadingInitial | Self::Refreshing { .. } => true,
             Self::Ready(tail) => tail.is_loading(),
-            Self::Idle | Self::FailedInitial(_) => false,
+            Self::Idle | Self::FailedInitial(_) | Self::RefreshFailed { .. } => false,
         }
+    }
+
+    fn is_refreshing(&self) -> bool {
+        matches!(self, Self::Refreshing { .. })
     }
 
     fn is_paused(&self) -> bool {
         match self {
             Self::Ready(tail) => tail.is_paused(),
-            Self::Idle | Self::LoadingInitial | Self::FailedInitial(_) => false,
+            Self::Idle
+            | Self::LoadingInitial
+            | Self::Refreshing { .. }
+            | Self::RefreshFailed { .. }
+            | Self::FailedInitial(_) => false,
         }
     }
 
     fn error(&self) -> Option<&str> {
         match self {
-            Self::FailedInitial(message) => Some(message.as_str()),
+            Self::FailedInitial(message) | Self::RefreshFailed { message, .. } => {
+                Some(message.as_str())
+            }
             Self::Ready(tail) => tail.error(),
-            Self::Idle | Self::LoadingInitial => None,
+            Self::Idle | Self::LoadingInitial | Self::Refreshing { .. } => None,
         }
     }
 
     fn is_failed(&self) -> bool {
         self.error().is_some()
+    }
+
+    fn previous_tail(&self) -> Option<TailState<Cursor>> {
+        let normalize = |tail: &TailState<Cursor>| match tail {
+            TailState::Exhausted => TailState::Exhausted,
+            TailState::Paused(cursor) => TailState::Paused(cursor.clone()),
+            TailState::Ready(cursor)
+            | TailState::LoadingMore(cursor)
+            | TailState::LoadMoreFailed { cursor, .. } => TailState::Ready(cursor.clone()),
+        };
+        match self {
+            Self::Ready(tail) => Some(normalize(tail)),
+            Self::Refreshing { previous } | Self::RefreshFailed { previous, .. } => {
+                previous.as_ref().map(normalize)
+            }
+            Self::Idle | Self::LoadingInitial | Self::FailedInitial(_) => None,
+        }
     }
 }
 
@@ -161,6 +220,7 @@ pub(super) struct Discussion {
     unavailable: Signal<bool>,
     request: Task,
     replying: Signal<Option<Arc<Comment>>>,
+    expanded: Signal<HashSet<NonZeroU64>>,
     thread: Signal<Option<replies::Panel>>,
     epoch: EpochGate,
     bound: Signal<Option<Topic>>,
@@ -191,6 +251,7 @@ impl Discussion {
             unavailable: signal(false),
             request: Task::new(),
             replying: signal(None),
+            expanded: signal_with(HashSet::new(), SignalEquals::Never),
             thread: signal_with(None, SignalEquals::Never),
             epoch: EpochGate::new(shell.identity_epoch.get_untracked()),
             bound: signal_with(None, SignalEquals::Never),
@@ -207,12 +268,13 @@ impl Discussion {
                         || this.bound.get_untracked().is_some();
                     this.close_replies();
                     this.phone.clear();
+                    this.expanded.set(HashSet::new());
                     this.bound.set(None);
                     this.sent.set(SentComments::default());
                     this.mine.set(false);
                     this.total.set(None);
                     if active {
-                        this.load(false);
+                        this.load(LoadMode::Reset);
                     }
                 }
             });
@@ -455,50 +517,80 @@ impl Discussion {
             .avatar
             .as_deref()
             .and_then(|url| prose::thumbnail(url, 96));
-        let desktop = self.shell.policy_untracked().is_tablet();
-        card.author_liked = desktop && row.author_liked;
+        let owner = self.topic.and_then(Topic::owner);
+        card.author_liked = row.author_liked;
+        card.level = row.author.level.and_then(crate::kit::user_level);
+        if !self.shell.tv {
+            card.medal = row
+                .author
+                .medal
+                .as_ref()
+                .map(|medal| (medal.name.clone(), medal.level));
+        }
         card.badges = [
-            (row.author.id.is_some() && row.author.id == self.topic.and_then(Topic::owner))
-                .then_some("UP"),
+            (row.author.id.is_some() && row.author.id == owner).then_some("UP"),
             pinned.then_some(if child {
                 "指定回复"
             } else {
                 "指定评论"
             }),
             row.pin.is_some().then_some("置顶"),
-            (!desktop && row.author_liked).then_some("UP 主觉得很赞"),
             row.commercial.then_some("推广"),
         ]
         .into_iter()
         .flatten()
         .map(str::to_owned)
         .collect();
-        if let Some(level) = row.author.level {
-            card.badges.push(if desktop {
-                format!("LV{level}")
-            } else {
-                format!("Lv{level}")
-            });
-        }
         if row.author.vip {
             card.badges.push("大会员".to_owned());
         }
         if !self.shell.tv && !row.folded && !row.pictures.is_empty() {
-            card.media = Some(self.links.gallery_grid(&prose::pictures(row), 76.));
+            card.media = Some(self.links.gallery_grid(&prose::pictures(row), 84.));
+        }
+        if !child && !self.shell.tv && !row.folded {
+            let count = if row.reply_count > 0 {
+                number(row.reply_count)
+            } else {
+                String::new()
+            };
+            let author_replied = ui_model::comments::has_owner_reply(row, owner);
+            if row.reply_count > 0 || author_replied {
+                card.thread_label = Some(ui_model::comments::reply_thread_label(
+                    &count,
+                    author_replied,
+                    false,
+                ));
+            }
+            if !row.previews.is_empty() {
+                let preview_font = if self.shell.policy_untracked().is_tablet() {
+                    12.5
+                } else {
+                    13.
+                };
+                card.previews = Some(view().w_full().gap(px(4.)).children(
+                    row.previews.iter().take(2).map(|preview| {
+                        let is_owner = owner.is_some() && preview.author_id == owner;
+                        self.links
+                            .reply_preview_row(
+                                &preview.author,
+                                is_owner,
+                                &preview.message,
+                                &preview.emotes,
+                                preview_font,
+                            )
+                            .number_of_lines(2)
+                    }),
+                ));
+            }
         }
         card
     }
 
     fn has_thread(self, row: &Comment) -> bool {
-        row.reply_count > 0
-            || self.my_reply(row.id).is_some()
-            || self
-                .anchor
-                .get()
-                .is_some_and(|a| a.root == Some(row.id) && a.id != row.id)
+        row.reply_count > 0 || self.reply_target(row.id).is_some()
     }
 
-    fn actions(card: Card, row: &Comment, top_level: bool, desktop: bool) -> Card {
+    fn actions(self, card: Card, row: &Comment, top_level: bool) -> Card {
         let count = |value| {
             if value > 0 {
                 number(value)
@@ -506,44 +598,51 @@ impl Discussion {
                 String::new()
             }
         };
-        let card = card.action(CardAction::Like, count(row.likes), row.vote == Vote::Like);
-        if desktop {
-            let mut card = card
-                .action(CardAction::Dislike, "", row.vote == Vote::Dislike)
-                .action(CardAction::Reply, "", false);
-            if top_level && row.reply_count > 0 {
-                card = card.action(CardAction::Thread, count(row.reply_count), false);
-            }
-            return card.action(CardAction::More, "", false);
+        let mut card = card
+            .action(CardAction::Like, count(row.likes), row.vote == Vote::Like)
+            .action(CardAction::Dislike, "", row.vote == Vote::Dislike)
+            .action(CardAction::Reply, "", false);
+        if top_level && self.has_thread(row) {
+            card = card.action(CardAction::Thread, count(row.reply_count), false);
         }
-        let card = if top_level && row.reply_count > 0 {
-            card.action(CardAction::Thread, count(row.reply_count), false)
-        } else {
-            card.action(CardAction::Reply, "", false)
-        };
-        card.action(CardAction::Dislike, "", row.vote == Vote::Dislike)
-            .action(CardAction::More, "", false)
+        card.action(CardAction::More, "", false)
     }
 
-    fn comment_body(self, row: &Comment, font: f32) -> Text {
-        if row.folded {
-            return label(comment_label(row).to_owned(), font, MUTED);
+    fn comment_body(self, row: &Comment, font: f32, show_folded: bool) -> (Text, bool) {
+        if row.folded && !show_folded {
+            return (label(comment_label(row).to_owned(), font, MUTED), false);
         }
-        self.links.prose(
-            &prose::Prose::comment(
-                row,
-                self.topic.is_some_and(Topic::supports_timestamps),
-                self.links.follow,
-            ),
-            font,
-        )
+        let body = prose::Prose::comment(
+            row,
+            self.topic.is_some_and(Topic::supports_timestamps),
+            self.links.follow,
+        );
+        let has_large_emote = body.has_large_emote();
+        (self.links.prose(&body, font), has_large_emote)
+    }
+
+    pub(super) fn is_expanded(self, id: NonZeroU64) -> bool {
+        self.expanded.with_untracked(|set| set.contains(&id))
+    }
+
+    pub(super) fn toggle_expanded(self, id: NonZeroU64) -> bool {
+        let mut next = false;
+        self.expanded.update(|set| {
+            if !set.remove(&id) {
+                set.insert(id);
+                next = true;
+            }
+        });
+        next
     }
     fn list_status(self, focused: impl Fn(usize) -> bool + Copy + 'static) -> impl IntoElement {
         dynamic(move || {
             let state = self.load.with(|load| match load {
                 DiscussionLoad::LoadingInitial
                 | DiscussionLoad::Ready(TailState::LoadingMore(_)) => Some(Status::Loading),
+                DiscussionLoad::Refreshing { .. } => None,
                 DiscussionLoad::FailedInitial(message)
+                | DiscussionLoad::RefreshFailed { message, .. }
                 | DiscussionLoad::Ready(TailState::LoadMoreFailed { message, .. }) => {
                     Some(Status::Error(if message.is_empty() {
                         "评论暂时不可用".to_owned()
@@ -580,7 +679,7 @@ impl Discussion {
 
     fn more(self) {
         if !self.load.with_untracked(DiscussionLoad::is_paused) {
-            self.load(true)
+            self.load(LoadMode::Append);
         }
     }
 
@@ -593,10 +692,90 @@ impl Discussion {
                     "本页没有符合条件的评论",
                     "继续加载",
                     move || focused(self.rows.with_untracked(Vec::len)),
-                    move || self.load(true),
+                    move || {
+                        self.load(LoadMode::Append);
+                    },
                 )
             },
         )
+    }
+
+    pub(super) fn is_refreshing(self) -> bool {
+        self.load.with(DiscussionLoad::is_refreshing)
+    }
+
+    pub(super) fn is_refreshing_untracked(self) -> bool {
+        self.load.with_untracked(DiscussionLoad::is_refreshing)
+    }
+
+    pub(super) fn pull_refresh(self) -> bool {
+        if self.phone.busy.get_untracked() {
+            return false;
+        }
+        if self.is_refreshing_untracked() {
+            return true;
+        }
+        self.load(LoadMode::Refresh)
+    }
+
+    pub(super) fn wrap_pull_refresh(self, list: List) -> View {
+        self.wrap_pull(list, || None, || {})
+    }
+
+    pub(super) fn wrap_pull(
+        self,
+        list: List,
+        pull_hint: impl Fn() -> Option<&'static str> + Copy + 'static,
+        on_pull: impl Fn() + 'static,
+    ) -> View {
+        let can_pull = !self.shell.tv && self.topic.is_some();
+        let pull = animated_value(0.0);
+        let dismiss = signal(false);
+        let dismiss_task = Task::new();
+        let refreshing = move || self.is_refreshing() || dismiss.get();
+        view()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(list.when(can_pull, |list| {
+                list.refreshing(refreshing)
+                    .pull_value(&pull)
+                    .refresh_indicator(Some(px(ui_nsh_widgets::status::pull_refresh_height())))
+                    .on_refresh(move || {
+                        if untracked(pull_hint).is_some() {
+                            on_pull();
+                        }
+                        if self.pull_refresh() {
+                            return;
+                        }
+                        dismiss.set(true);
+                        dismiss_task.start(async move {
+                            next_frame().await;
+                            dismiss.set(false);
+                        });
+                    })
+            }))
+            .child(can_pull.then(|| {
+                when(
+                    move || pull_hint().is_some() && !self.is_refreshing(),
+                    move || {
+                        let h = ui_nsh_widgets::status::pull_refresh_height();
+                        view()
+                            .absolute()
+                            .top_0()
+                            .w_full()
+                            .h(px(h))
+                            .items_center()
+                            .justify_center()
+                            .pointer_events(PointerEvents::None)
+                            .accessibility_elements_hidden(true)
+                            .bind_translate_y(&pull.interpolate(&[0., h], &[-h, 0.]))
+                            .bind_opacity(&pull.interpolate(&[0., h], &[0., 1.]))
+                            .child(label(move || pull_hint().unwrap_or_default(), 13., MUTED))
+                    },
+                )
+                .otherwise(move || ui_nsh_widgets::status::pull_refresh_indicator(pull, refreshing))
+            }))
     }
 
     pub(super) fn row_anchor(self, index: usize) -> Option<CommentAnchor> {
@@ -626,24 +805,26 @@ impl Discussion {
                 .load
                 .with_untracked(|s| s.is_loading() || s.is_paused())
         {
-            self.load(false);
+            self.load(LoadMode::Reset);
         }
     }
 
     pub(super) fn retry(self) {
-        let append = self.load.with_untracked(|load| match load {
-            DiscussionLoad::Ready(TailState::LoadMoreFailed { .. }) => true,
+        let mode = self.load.with_untracked(|load| match load {
+            DiscussionLoad::Ready(TailState::LoadMoreFailed { .. }) => LoadMode::Append,
+            DiscussionLoad::RefreshFailed { .. } => LoadMode::Refresh,
             DiscussionLoad::Idle
             | DiscussionLoad::LoadingInitial
+            | DiscussionLoad::Refreshing { .. }
             | DiscussionLoad::FailedInitial(_)
             | DiscussionLoad::Ready(
                 TailState::Exhausted
                 | TailState::Ready(_)
                 | TailState::Paused(_)
                 | TailState::LoadingMore(_),
-            ) => false,
+            ) => LoadMode::Reset,
         });
-        if append {
+        if mode == LoadMode::Append {
             self.load.update(|load| {
                 if let DiscussionLoad::Ready(tail) = load
                     && let Some(cursor) = tail.cursor().cloned()
@@ -652,7 +833,7 @@ impl Discussion {
                 }
             });
         }
-        self.load(append);
+        self.load(mode);
     }
 
     pub(super) fn toggle_sort(self, panel: ElementRef) {
@@ -683,24 +864,31 @@ impl Discussion {
         }
     }
 
-    fn my_reply(self, id: NonZeroU64) -> Option<NonZeroU64> {
+    fn reply_target(self, id: NonZeroU64) -> Option<NonZeroU64> {
         if self.mine.get_untracked() {
             self.sent.with_untracked(|sent| sent.reply_in(id))
         } else {
-            None
+            self.anchor
+                .get()
+                .filter(|a| a.root == Some(id) && a.id != id)
+                .map(|a| a.id)
         }
     }
 
-    fn load(self, append: bool) {
-        let Some(topic) = self.topic else { return };
+    fn load(self, mode: LoadMode) -> bool {
+        let Some(topic) = self.topic else {
+            return false;
+        };
         if !self
             .epoch
             .matches(self.shell.identity_epoch.get_untracked())
         {
             self.rows.set(vec![]);
             self.load.set(DiscussionLoad::FailedInitial(String::new()));
-            return;
+            return false;
         }
+        let append = mode == LoadMode::Append;
+        let refresh = mode == LoadMode::Refresh;
         let cursor = if append {
             let mut next = None;
             self.load.update(|load| {
@@ -711,17 +899,23 @@ impl Discussion {
                 }
             });
             let Some(cursor) = next else {
-                return;
+                return false;
             };
             cursor
         } else {
             if self.in_replies() {
                 self.close_replies();
             }
-            self.located.set(None);
-            self.unavailable.set(false);
-            self.rows.set(vec![]);
-            self.load.set(DiscussionLoad::LoadingInitial);
+            if refresh {
+                let previous = self.load.with_untracked(DiscussionLoad::previous_tail);
+                self.load.set(DiscussionLoad::Refreshing { previous });
+            } else {
+                self.located.set(None);
+                self.unavailable.set(false);
+                self.expanded.set(HashSet::new());
+                self.rows.set(vec![]);
+                self.load.set(DiscussionLoad::LoadingInitial);
+            }
             if self.mine.get_untracked() {
                 Cursor::Mine {
                     roots: self.sent.with_untracked(|sent| sent.roots().into()),
@@ -748,62 +942,103 @@ impl Discussion {
                     .map(|page| (bound, page))
             },
             move |result| {
-                if epoch != self.shell.identity_epoch.get_untracked() {
-                    self.rows.set(vec![]);
-                    self.load.set(DiscussionLoad::FailedInitial(String::new()));
-                    return;
-                }
-                match result {
-                    Ok((bound, page)) => {
-                        self.bound.set(Some(bound));
-                        Self::observe(self.sent, bound, page.sent, page.items.iter());
-                        if page.unavailable {
-                            self.unavailable.set(true);
-                        }
-                        if !append && page.total.is_some() {
-                            self.total.set(page.total);
-                        }
-                        if page.located.is_some() {
-                            self.located.set(page.located);
-                        }
-                        let before = self.rows.with_untracked(Vec::len);
-                        self.rows.update(|rows| {
-                            let mut seen: HashSet<_> = rows.iter().map(|row| row.id).collect();
-                            rows.extend(
-                                page.items
-                                    .into_iter()
-                                    .filter(|row| seen.insert(row.id))
-                                    .take(1000 - rows.len())
-                                    .map(Arc::new),
-                            );
-                        });
-                        let count = self.rows.with_untracked(Vec::len);
-                        let next = page.next.filter(|_| count < 1000);
-                        let paused = count == before && next.is_some();
-                        let mut tail = TailState::Exhausted;
-                        tail.finish_append(next, paused);
-                        self.load.set(DiscussionLoad::Ready(tail));
-                        log::info!("comments loaded items={count}");
-                    }
-                    Err(error) => {
-                        log::warn!("comments: {}", error.diagnostic());
-                        let message = describe(&error);
-                        if append {
-                            self.load.update(|load| match load {
-                                DiscussionLoad::Ready(tail) => tail.fail_append(message),
-                                DiscussionLoad::Idle
-                                | DiscussionLoad::LoadingInitial
-                                | DiscussionLoad::FailedInitial(_) => {
-                                    *load = DiscussionLoad::FailedInitial(message);
-                                }
-                            });
-                        } else {
-                            self.load.set(DiscussionLoad::FailedInitial(message));
-                        }
-                    }
-                }
+                self.finish_load(mode, epoch, result);
             },
         );
+        true
+    }
+
+    fn finish_load(
+        self,
+        mode: LoadMode,
+        epoch: u64,
+        result: Result<(Topic, mobile_client::replies::DiscussionPage), RequestError>,
+    ) {
+        if epoch != self.shell.identity_epoch.get_untracked() {
+            self.rows.set(vec![]);
+            self.load.set(DiscussionLoad::FailedInitial(String::new()));
+            return;
+        }
+        let append = mode == LoadMode::Append;
+        let refresh = mode == LoadMode::Refresh;
+        match result {
+            Ok((bound, page)) => {
+                self.bound.set(Some(bound));
+                Self::observe(self.sent, bound, page.sent, page.items.iter());
+                if refresh {
+                    self.unavailable.set(page.unavailable);
+                    self.located.set(page.located);
+                } else {
+                    if page.unavailable {
+                        self.unavailable.set(true);
+                    }
+                    if page.located.is_some() {
+                        self.located.set(page.located);
+                    }
+                }
+                if !append && page.total.is_some() {
+                    self.total.set(page.total);
+                }
+                let before = if refresh {
+                    0
+                } else {
+                    self.rows.with_untracked(Vec::len)
+                };
+                if refresh {
+                    let mut seen = HashSet::new();
+                    let fresh: Vec<Arc<Comment>> = page
+                        .items
+                        .into_iter()
+                        .filter(|row| seen.insert(row.id))
+                        .take(1000)
+                        .map(Arc::new)
+                        .collect();
+                    self.expanded
+                        .update(|set| set.retain(|id| seen.contains(id)));
+                    self.rows.set(fresh);
+                } else {
+                    self.rows.update(|rows| {
+                        let mut seen: HashSet<_> = rows.iter().map(|row| row.id).collect();
+                        rows.extend(
+                            page.items
+                                .into_iter()
+                                .filter(|row| seen.insert(row.id))
+                                .take(1000 - rows.len())
+                                .map(Arc::new),
+                        );
+                    });
+                }
+                let count = self.rows.with_untracked(Vec::len);
+                let next = page.next.filter(|_| count < 1000);
+                let paused = count == before && next.is_some();
+                let mut tail = TailState::Exhausted;
+                tail.finish_append(next, paused);
+                self.load.set(DiscussionLoad::Ready(tail));
+                log::info!("comments loaded items={count}");
+            }
+            Err(error) => {
+                log::warn!("comments: {}", error.diagnostic());
+                let message = describe(&error);
+                if append {
+                    self.load.update(|load| match load {
+                        DiscussionLoad::Ready(tail) => tail.fail_append(message),
+                        DiscussionLoad::Idle
+                        | DiscussionLoad::LoadingInitial
+                        | DiscussionLoad::Refreshing { .. }
+                        | DiscussionLoad::RefreshFailed { .. }
+                        | DiscussionLoad::FailedInitial(_) => {
+                            *load = DiscussionLoad::FailedInitial(message);
+                        }
+                    });
+                } else if refresh && !self.rows.with_untracked(Vec::is_empty) {
+                    let previous = self.load.with_untracked(DiscussionLoad::previous_tail);
+                    self.load
+                        .set(DiscussionLoad::RefreshFailed { message, previous });
+                } else {
+                    self.load.set(DiscussionLoad::FailedInitial(message));
+                }
+            }
+        }
     }
 
     fn status(self) -> impl IntoElement {
@@ -823,7 +1058,7 @@ impl Discussion {
         if index == self.rows.with_untracked(Vec::len)
             && self.load.with_untracked(DiscussionLoad::is_paused)
         {
-            self.load(true);
+            self.load(LoadMode::Append);
             return;
         }
         if self.shell.tv {
@@ -887,14 +1122,7 @@ impl Discussion {
             let topic = self.bound.get_untracked().or(self.topic)?;
             self.replying.get().map(|root| {
                 untracked(|| {
-                    let target = if self.mine.get_untracked() {
-                        self.sent.with_untracked(|sent| sent.reply_in(root.id))
-                    } else {
-                        self.anchor
-                            .get()
-                            .filter(|a| a.root == Some(root.id) && a.id != root.id)
-                            .map(|a| a.id)
-                    };
+                    let target = self.reply_target(root.id);
                     let panel = replies::Panel::new(
                         self,
                         topic,
@@ -937,14 +1165,7 @@ impl Discussion {
                         .items_center()
                         .justify_end()
                         .pb(move || px(self.shell.policy().sheet_row_height() + tokens::space::LG))
-                        .child(
-                            view()
-                                .rounded(px(tokens::radius::MD))
-                                .px(px(tokens::space::LG))
-                                .py(px(tokens::space::SM))
-                                .bg(rgb(tokens::player::SCRIM).opacity(0.84))
-                                .child(label(text, 16., tokens::player::INK)),
-                        ),
+                        .child(ui_nsh_widgets::status::toast(self.shell.ui_ctx, text)),
                 )
             }))
             .into_element()

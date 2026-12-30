@@ -121,7 +121,7 @@ fn install(target: &Path, package: NamedTempFile) -> Result<Handoff, String> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn installed_path() -> Option<PathBuf> {
-    let exe = env::current_exe().ok()?;
+    let exe = env::current_exe().ok()?.canonicalize().ok()?;
     let bundle = exe.parent()?.parent()?.parent()?;
     (bundle.extension().is_some_and(|extension| extension == "app")
         && bundle.join("Contents/MacOS/giligili") == exe)

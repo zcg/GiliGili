@@ -4,7 +4,10 @@ pub use selection::{Batch, Field, Item, MAX_BATCH, Selection};
 use std::{
     collections::BTreeSet,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard, atomic::Ordering},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -48,6 +51,7 @@ impl NetworkState {
 pub struct BackgroundProgress {
     pub active: bool,
     pub background_running: bool,
+    pub transferring: bool,
     pub waiting_for_wifi: bool,
     pub active_count: usize,
     pub current_title: Option<String>,
@@ -71,6 +75,9 @@ struct Owner {
     shared: Arc<Shared>,
     app: Application,
     root: PathBuf,
+    #[cfg(any(test, feature = "test-fixtures"))]
+    worker: Option<thread::JoinHandle<()>>,
+    legacy_progress_hydrated: AtomicBool,
 }
 
 struct Shared {
@@ -206,6 +213,7 @@ impl Queue {
         });
         BackgroundProgress {
             active,
+            transferring: current.is_some_and(|entry| entry.state == State::Downloading),
             background_running: active
                 && !self.lifecycle.is_foreground()
                 && self.background_download_active(),
@@ -296,6 +304,7 @@ pub struct Snapshot {
 
 pub struct OfflinePlayback {
     pub cover: Option<Poster>,
+    pub season_kind: Option<app_core::pgc::SeasonKind>,
     pub detail: VideoDetail,
     pub media: LocalMedia,
     pub metadata: Metadata,
@@ -374,6 +383,12 @@ impl Drop for Owner {
             None
         };
         self.shared.wake.notify_all();
+        #[cfg(any(test, feature = "test-fixtures"))]
+        if let Some(worker) = self.worker.take()
+            && worker.thread().id() != thread::current().id()
+        {
+            let _ = worker.join();
+        }
         emit_background(notification);
     }
 }
@@ -416,6 +431,20 @@ impl Downloads {
         {
             return Err(failure("离线索引引用了应用私有目录以外的位置。"));
         }
+        Self::from_store(app, root, store)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_in(app: Application, root: PathBuf) -> Result<Self, RequestError> {
+        let store = storage::offline::Queue::open(&root).map_err(queue_error)?;
+        Self::from_store(app, root, Box::new(store))
+    }
+
+    fn from_store(
+        app: Application,
+        root: PathBuf,
+        store: Box<dyn QueueStore>,
+    ) -> Result<Self, RequestError> {
         let mut queue = Queue {
             store,
             scheduler: Scheduler::default(),
@@ -435,15 +464,45 @@ impl Downloads {
         });
         let worker = shared.clone();
         let remote = app.clone();
-        thread::Builder::new()
+        let handle = thread::Builder::new()
             .name("giligili-download".into())
             .spawn(move || run(worker, remote))
             .map_err(|_| failure("无法启动离线工作线程。"))?;
-        Ok(Self(Arc::new(Owner { shared, app, root })))
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        let _ = handle;
+        Ok(Self(Arc::new(Owner {
+            shared,
+            app,
+            root,
+            #[cfg(any(test, feature = "test-fixtures"))]
+            worker: Some(handle),
+            legacy_progress_hydrated: AtomicBool::new(false),
+        })))
+    }
+
+    fn hydrate_legacy_progress(&self, queue: &mut Queue) {
+        if self.0.legacy_progress_hydrated.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let missing: Vec<Key> = queue
+            .store
+            .entries()
+            .iter()
+            .filter(|entry| {
+                entry.state == State::Complete
+                    && entry.progress.bytes == 0
+                    && entry.progress.total.is_none()
+            })
+            .map(Entry::key)
+            .collect();
+        for key in missing {
+            queue.store.refresh_progress(&key);
+        }
     }
 
     pub fn media_bytes(&self) -> Result<u64, RequestError> {
-        let queue = self.0.shared.lock()?;
+        let mut queue = self.0.shared.lock()?;
+        self.hydrate_legacy_progress(&mut queue);
         Ok(queue.store.entries().iter().fold(0u64, |bytes, entry| {
             bytes.saturating_add(entry.progress.bytes)
         }))
@@ -453,7 +512,8 @@ impl Downloads {
         let search = Query::new(search);
         let host = storage::offline::media_root().map_err(queue_error)?;
         let media = self.0.root.join("giligili-cache");
-        let queue = self.0.shared.lock()?;
+        let mut queue = self.0.shared.lock()?;
+        self.hydrate_legacy_progress(&mut queue);
         let mut rows = Vec::new();
         let mut hidden_complete = Vec::new();
         for entry in queue.store.entries() {
@@ -845,6 +905,11 @@ impl Downloads {
             .map_err(|_| failure("无法读取离线播放信息。"))?;
         Ok(OfflinePlayback {
             cover: Poster::for_entry(&entry, &self.0.root, &host),
+            season_kind: entry
+                .episode
+                .group
+                .as_ref()
+                .and_then(|group| group.season_kind),
             detail: entry.episode.local_detail(),
             media,
             metadata,
@@ -1014,6 +1079,70 @@ mod tests {
             duration_ms: 10000,
             group: None,
         }
+    }
+
+    #[test]
+    fn deferred_downloads_apply_pending_policies_and_recover_entries() -> Result<(), String> {
+        use app_core::offline::OfflineFiles;
+        use storage::offline::LocalFiles;
+
+        let dir = crate::IsolatedProcessGuard::new().unwrap();
+        crate::set_roots(dir.files(), dir.cache()).unwrap();
+        let root = LocalFiles
+            .prepare_directory(&LocalFiles.default_path()?)
+            .unwrap();
+        let mut queue = LocalFiles.open_queue()?;
+        let complete = episode();
+        let active = Episode {
+            cid: NonZeroU64::MIN,
+            ..episode()
+        };
+        queue.enqueue(
+            vec![complete.clone(), active],
+            Options::Video {
+                video: 80,
+                audio: Some(30280),
+                play_info: true,
+            },
+            Identity::Guest,
+            &root,
+        )?;
+        for mut entry in queue.entries().to_vec() {
+            std::fs::create_dir_all(entry.directory()).unwrap();
+            entry.state = if entry.episode.cid == complete.cid {
+                State::Complete
+            } else {
+                State::Downloading
+            };
+            queue.replace(entry)?;
+        }
+        drop(queue);
+
+        let client = futures_executor::block_on(crate::Client::open_with_replay(
+            dir.files(),
+            dir.cache(),
+            true,
+            true,
+        ))
+        .unwrap();
+        client.set_background_downloads(true);
+        let mut stream = client.background_download_stream();
+        client.set_network(NetworkState::new(NetworkKind::Wifi, false));
+        client.set_visible(true);
+        client.start_downloads();
+        let downloads = client.downloads().ok_or("downloads unavailable")?;
+        let rows = downloads.snapshot("").unwrap().rows;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|row| row.state == State::Complete));
+        assert!(rows.iter().any(|row| row.state == State::Paused));
+        assert_eq!(
+            futures_executor::block_on(stream.next_change()),
+            Some(downloads.background_progress().unwrap().into())
+        );
+        downloads.set_paused(false).unwrap();
+        client.suspend_background_downloads();
+        assert!(!downloads.background_progress().unwrap().active);
+        Ok(())
     }
 
     #[test]
@@ -1524,6 +1653,7 @@ mod tests {
         let progress = queue.background_progress();
         assert!(progress.active);
         assert!(progress.background_running);
+        assert!(progress.transferring);
         assert_eq!(progress.active_count, 2);
 
         queue.network = NetworkState::new(NetworkKind::Cellular, true);

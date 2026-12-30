@@ -3,7 +3,7 @@ use std::num::NonZeroU64;
 use app_core::{
     Application,
     accounts::{
-        Account, Identity, Purpose,
+        Identity,
         auth::{
             AuthError,
             authorize::{DeviceAuthError, DeviceLoginConfirmation, DeviceLoginScene, DeviceLoginTarget},
@@ -11,22 +11,63 @@ use app_core::{
     },
 };
 use gpui_kit::{
-    App, ClipboardEntry, Context, Div, Entity, FontWeight, PathPromptOptions, Task, Window,
+    App, ClipboardEntry, Context, Div, ExternalPaths, KeyDownEvent, PathPromptOptions, Task, Window,
+    assets::IconName,
+    base::input::Paste,
     component::{
-        ActiveTheme, Disableable, WindowExt,
-        alert::Alert,
+        Disableable, Icon, WindowExt,
+        searchable_list::SearchableListItem,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
-        input::{Input, InputEvent, InputState},
     },
     div,
     prelude::*,
     px, rgb,
 };
-use ui_core::{qr, services::application};
+use ui_core::{device_login, qr, services::application};
 use ui_kit::ui::{self, DialogSize, Palette};
 
-use super::{SavedAccounts, button, muted};
+use super::{AccountOption, SettingsChoice, button, muted};
+
+const ACCOUNT_HEIGHT: f32 = 52.;
+const INPUT_GAP: f32 = 14.;
+const TILE_HEIGHT: f32 = 112.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QrSource {
+    Clipboard,
+    Image,
+}
+
+impl QrSource {
+    pub const ALL: [Self; 2] = [Self::Clipboard, Self::Image];
+
+    pub(super) fn label_with_shortcut(self, cx: &App) -> String {
+        match self {
+            Self::Clipboard => {
+                let shortcut = if cx.platform_info().is_mac() {
+                    "⌘V"
+                } else {
+                    "Ctrl+V"
+                };
+                format!("{}  {shortcut}", self.label())
+            }
+            Self::Image => self.label().into(),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Clipboard => "粘贴二维码",
+            Self::Image => "选择图片…",
+        }
+    }
+}
+
+pub(super) fn paste_key(event: &KeyDownEvent, cx: &App) -> bool {
+    let key = &event.keystroke;
+    key.key == "v" && key.modifiers.secondary(cx) && key.modifiers.number_of_modifiers() == 1
+}
 
 enum Stage {
     Input,
@@ -48,23 +89,80 @@ impl Stage {
     }
 }
 
-pub(super) fn open(window: &mut Window, cx: &mut App) {
-    let dialog_view = cx.new(|cx| AuthorizeDevice::new(window, cx));
+pub(super) fn open(
+    accounts: Vec<AccountOption>,
+    main: Identity,
+    selected: NonZeroU64,
+    source: Option<QrSource>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let dialog_view = cx.new(|_| AuthorizeDevice {
+        stage: Stage::Input,
+        accounts,
+        main,
+        selected,
+        transient: false,
+        environment: None,
+        error: None,
+        work: None,
+    });
+    match source {
+        Some(QrSource::Image) => {
+            let prompt = choose_image(cx);
+            window
+                .spawn(cx, async move |cx| {
+                    if let Some(path) = prompt.await {
+                        let _ = cx.update(|window, cx| {
+                            dialog_view.update(cx, |this, cx| {
+                                this.decode_image(move || std::fs::read(path).ok(), cx)
+                            });
+                            show(dialog_view, window, cx);
+                        });
+                    }
+                })
+                .detach();
+            return;
+        }
+        Some(QrSource::Clipboard) => dialog_view.update(cx, |this, cx| this.read_clipboard(cx)),
+        None => {}
+    }
+    show(dialog_view, window, cx);
+}
+
+fn choose_image(cx: &mut App) -> impl Future<Output = Option<std::path::PathBuf>> + use<> {
+    let prompt = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some("选择登录二维码图片".into()),
+    });
+    async move {
+        let Ok(Ok(Some(paths))) = prompt.await else {
+            return None;
+        };
+        paths.into_iter().next()
+    }
+}
+
+fn show(dialog_view: gpui_kit::Entity<AuthorizeDevice>, window: &mut Window, cx: &mut App) {
     window.open_dialog(cx, move |dialog, window, cx| {
         let on_close = dialog_view.downgrade();
+        let stage = &dialog_view.read(cx).stage;
+        let submitting = matches!(stage, Stage::Submitting(_));
+        let title = stage.scene().map_or(device_login::TITLE, device_login::title);
         ui::dialog(dialog, window, DialogSize::Small)
-            .max_w(ui::rem(400.).to_pixels(window.rem_size()))
-            .when(cx.theme().is_dark(), |dialog| {
+            .p(px(16.))
+            .when(stage.scene().is_none(), |dialog| {
                 dialog
-                    .bg(rgb(0x18191c))
-                    .border_color(rgb(0x2a2c32))
-                    .text_color(rgb(0xf3f4f6))
+                    .max_w(ui::rem(320.).to_pixels(window.rem_size()))
+                    .p(ui::rem(18.))
+                    .rounded(ui::rem(10.))
             })
-            .px(px(16.))
-            .pt(px(14.))
-            .pb(px(14.))
-            .rounded(px(12.))
-            .title("授权其他设备登录")
+            .title(title)
+            .close_button(matches!(stage, Stage::Input | Stage::Inspecting))
+            .overlay_closable(!submitting)
+            .on_cancel(move |_, _, _| !submitting)
             .on_ok(|_, _, _| false)
             .child(dialog_view.clone())
             .on_close(move |_, _, cx| {
@@ -73,56 +171,65 @@ pub(super) fn open(window: &mut Window, cx: &mut App) {
     });
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct Authorizer {
+    account: AccountOption,
+    main: bool,
+}
+
+impl Authorizer {
+    fn content(&self) -> Div {
+        let palette = self.account.palette;
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .child(super::avatar(self.account.avatar_url.as_ref(), px(30.), palette))
+            .child(div().min_w_0().truncate().child(self.account.name.clone()))
+            .children(
+                self.main
+                    .then(|| ui::badge(palette, "主账号", Some(palette.author_badge), true)),
+            )
+    }
+}
+
+impl SearchableListItem for Authorizer {
+    type Value = Identity;
+
+    fn title(&self) -> gpui_kit::SharedString {
+        self.account.name.clone()
+    }
+
+    fn value(&self) -> &Identity {
+        &self.account.identity
+    }
+
+    fn display_title(&self) -> Option<gpui_kit::AnyElement> {
+        Some(self.content().into_any_element())
+    }
+
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        self.account.content()
+    }
+}
+
 struct AuthorizeDevice {
     stage: Stage,
-    accounts: Vec<Account>,
-    selected: Option<NonZeroU64>,
-    link_input: Entity<InputState>,
+    accounts: Vec<AccountOption>,
+    main: Identity,
+    selected: NonZeroU64,
     transient: bool,
-    env_key: Option<String>,
+    environment: Option<usize>,
     error: Option<String>,
     work: Option<Task<()>>,
-    _input_sub: gpui_kit::Subscription,
 }
 
 impl AuthorizeDevice {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (accounts, selected) = application(cx)
-            .accounts()
-            .and_then(|store| SavedAccounts::read(store.as_ref()))
-            .map(|saved| {
-                let default = match saved.selected(Purpose::Main) {
-                    Identity::Saved(uid) if saved.accounts.iter().any(|account| account.mid == uid) => {
-                        Some(uid)
-                    }
-                    _ => saved.accounts.first().map(|account| account.mid),
-                };
-                (saved.accounts, default)
-            })
-            .unwrap_or_default();
-        let link_input = cx.new(|cx| InputState::new(window, cx).placeholder("粘贴 B 站登录二维码链接"));
-        let _input_sub = cx.subscribe_in(&link_input, window, |this, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.parse_input_link(window, cx);
-            }
-        });
-        Self {
-            stage: Stage::Input,
-            accounts,
-            selected,
-            link_input,
-            transient: false,
-            env_key: None,
-            error: None,
-            work: None,
-            _input_sub,
-        }
-    }
-
     fn cancel_pending(&mut self, cx: &mut Context<Self>) {
         self.work = None;
         let cancel_job = self.stage.scene().and_then(|scene| {
-            let mid = self.selected?;
+            let mid = self.selected;
             scene.checked.then(|| (mid, scene.target.clone()))
         });
         self.stage = Stage::Input;
@@ -136,158 +243,93 @@ impl AuthorizeDevice {
         }
     }
 
-    fn parse_input_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.stage.is_busy() {
+    fn read_clipboard(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.stage, Stage::Input) {
             return;
         }
-        let raw = self.link_input.read(cx).value().to_string();
-        self.accept_text(&raw, window, cx);
+        if let Some(item) = cx.read_from_clipboard() {
+            if let Some(target) = item.text().as_deref().and_then(DeviceLoginTarget::parse) {
+                self.inspect(target, cx);
+                return;
+            }
+            for entry in item.entries() {
+                match entry {
+                    ClipboardEntry::Image(image) => {
+                        let bytes = image.bytes().to_vec();
+                        self.decode_image(move || Some(bytes), cx);
+                        return;
+                    }
+                    ClipboardEntry::ExternalPaths(paths) => {
+                        self.drop_image(paths, cx);
+                        return;
+                    }
+                    ClipboardEntry::String(_) => {}
+                }
+            }
+        }
+        self.error = Some("请先复制登录二维码或链接".into());
+        cx.notify();
     }
 
-    fn read_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.stage.is_busy() {
-            return;
-        }
-        let Some(item) = cx.read_from_clipboard() else {
-            self.error = Some("剪贴板为空。".into());
+    fn drop_image(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        if let [path] = paths.paths() {
+            let path = path.clone();
+            self.decode_image(move || std::fs::read(path).ok(), cx);
+        } else {
+            self.error = Some("请一次选择一张图片".into());
             cx.notify();
-            return;
-        };
-        if let Some(text) = item.text() {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() && DeviceLoginTarget::parse(trimmed).is_some() {
-                self.accept_text(trimmed, window, cx);
-                return;
-            }
         }
-        let image_bytes = item.entries().iter().find_map(|entry| match entry {
-            ClipboardEntry::Image(image) => Some(image.bytes().to_vec()),
-            _ => None,
-        });
-        if let Some(bytes) = image_bytes {
-            self.decode_image_bytes(bytes, window, cx);
-            return;
-        }
-        let first_path = item.entries().iter().find_map(|entry| match entry {
-            ClipboardEntry::ExternalPaths(paths) => paths.paths().first().cloned(),
-            _ => None,
-        });
-        if let Some(path) = first_path {
-            self.decode_image_path(path, window, cx);
-            return;
-        }
-        if let Some(text) = item.text() {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                self.accept_text(trimmed, window, cx);
-                return;
-            }
-        }
-        self.error = Some("剪贴板中未找到登录链接或二维码图片。".into());
-        cx.notify();
     }
 
     fn pick_image_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.stage.is_busy() {
             return;
         }
-        let prompt = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("选择登录二维码图片".into()),
-        });
+        let prompt = choose_image(cx);
         self.work = Some(cx.spawn_in(window, async move |view, cx| {
-            let Ok(Ok(Some(paths))) = prompt.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let _ = view.update_in(cx, |this, window, cx| {
-                this.decode_image_path(path, window, cx);
+            let Some(path) = prompt.await else { return };
+            let _ = view.update(cx, |this, cx| {
+                this.decode_image(move || std::fs::read(path).ok(), cx);
             });
         }));
     }
 
-    fn decode_image_path(
+    fn decode_image(
         &mut self,
-        path: std::path::PathBuf,
-        window: &mut Window,
+        read: impl FnOnce() -> Option<Vec<u8>> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.error = None;
         self.stage = Stage::Inspecting;
+        self.error = None;
         cx.notify();
-        self.work = Some(cx.spawn_in(window, async move |view, cx| {
-            let decoded = cx
+        self.work = Some(cx.spawn(async move |view, cx| {
+            let target = cx
                 .background_executor()
                 .spawn(async move {
-                    let bytes = std::fs::read(&path).ok()?;
-                    qr::decode_image_bytes(&bytes)
+                    let raw = qr::decode_image_bytes(&read()?)?;
+                    DeviceLoginTarget::parse(&raw)
                 })
                 .await;
-            let _ = view.update_in(cx, |this, window, cx| match decoded {
-                Some(raw) => this.accept_text(&raw, window, cx),
+            let _ = view.update(cx, |this, cx| match target {
+                Some(target) => this.inspect(target, cx),
                 None => {
                     this.stage = Stage::Input;
-                    this.error = Some("未在图片中识别到有效二维码。".into());
+                    this.error = Some(device_login::INVALID.into());
                     cx.notify();
                 }
             });
         }));
     }
 
-    fn decode_image_bytes(&mut self, bytes: Vec<u8>, window: &mut Window, cx: &mut Context<Self>) {
-        self.error = None;
-        self.stage = Stage::Inspecting;
-        cx.notify();
-        self.work = Some(cx.spawn_in(window, async move |view, cx| {
-            let decoded = cx
-                .background_executor()
-                .spawn(async move { qr::decode_image_bytes(&bytes) })
-                .await;
-            let _ = view.update_in(cx, |this, window, cx| match decoded {
-                Some(raw) => this.accept_text(&raw, window, cx),
-                None => {
-                    this.stage = Stage::Input;
-                    this.error = Some("未在剪贴板图片中识别到有效二维码。".into());
-                    cx.notify();
-                }
-            });
-        }));
-    }
-
-    fn accept_text(&mut self, raw: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(target) = DeviceLoginTarget::parse(raw) else {
-            self.stage = Stage::Input;
-            self.error = Some(DeviceAuthError::InvalidQr.to_string());
-            cx.notify();
-            return;
-        };
-        let Some(mid) = self.selected else {
-            self.stage = Stage::Input;
-            self.error = Some("请先登录至少一个本机账号。".into());
-            cx.notify();
-            return;
-        };
-        self.inspect(mid, target, window, cx);
-    }
-
-    fn inspect(
-        &mut self,
-        mid: NonZeroU64,
-        target: DeviceLoginTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn inspect(&mut self, target: DeviceLoginTarget, cx: &mut Context<Self>) {
+        let mid = self.selected;
         self.error = None;
         self.transient = false;
-        self.env_key = None;
+        self.environment = None;
         self.stage = Stage::Inspecting;
         cx.notify();
         let api = application(cx);
-        self.work = Some(cx.spawn_in(window, async move |view, cx| {
+        self.work = Some(cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { inspect_device_login(&api, mid, &target) })
@@ -298,7 +340,7 @@ impl AuthorizeDevice {
                     Ok(scene) => this.stage = Stage::Ready(scene),
                     Err(error) => {
                         this.stage = Stage::Input;
-                        this.error = Some(error.to_string());
+                        this.error = Some(device_login::error(error));
                     }
                 }
                 cx.notify();
@@ -306,25 +348,27 @@ impl AuthorizeDevice {
         }));
     }
 
-    fn select_account(&mut self, next: NonZeroU64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected == Some(next) || self.stage.is_busy() {
+    fn select_account(&mut self, identity: Identity, _: &mut Window, cx: &mut Context<Self>) {
+        let Identity::Saved(next) = identity else { return };
+        if self.selected == next || self.stage.is_busy() {
             return;
         }
         let previous = self.selected;
         let current_scene = self.stage.scene().map(|scene| (scene.checked, scene.target.clone()));
-        self.selected = Some(next);
+        self.selected = next;
+        self.error = None;
         if let Some((checked, target)) = current_scene {
-            if checked && let Some(prev) = previous {
+            if checked {
                 let api = application(cx);
                 let cancel_target = target.clone();
                 cx.background_executor()
                     .spawn(async move {
-                        let _ = cancel_device_login(&api, prev, &cancel_target);
+                        let _ = cancel_device_login(&api, previous, &cancel_target);
                     })
                     .detach();
             }
             if target.is_web() {
-                self.inspect(next, target, window, cx);
+                self.inspect(target, cx);
                 return;
             }
         }
@@ -335,25 +379,12 @@ impl AuthorizeDevice {
         let Stage::Ready(scene) = &self.stage else {
             return;
         };
-        let Some(mid) = self.selected else {
+        let mid = self.selected;
+        let Some(decision) = scene.confirmation(self.environment, self.transient) else {
             return;
         };
-        if scene.requires_phone_verification {
-            self.error = Some(DeviceAuthError::RequiresPhoneVerification.to_string());
-            cx.notify();
-            return;
-        }
-        if !scene.environments.is_empty() && self.env_key.is_none() {
-            self.error = Some("请先选择本次登录的网络环境。".into());
-            cx.notify();
-            return;
-        }
         let scene = scene.clone();
         let target = scene.target.clone();
-        let decision = DeviceLoginConfirmation {
-            transient: scene.supports_transient && self.transient,
-            env_key: self.env_key.clone(),
-        };
         self.error = None;
         self.stage = Stage::Submitting(scene.clone());
         cx.notify();
@@ -367,24 +398,17 @@ impl AuthorizeDevice {
                 this.work = None;
                 match result {
                     Ok(()) => {
-                        let name = this
-                            .accounts
-                            .iter()
-                            .find(|account| account.mid == mid)
-                            .map(|account| account.name.clone());
                         this.stage = Stage::Input;
                         window.close_dialog(cx);
-                        window.push_notification(
-                            match name {
-                                Some(name) => format!("已授权其他设备登录（{name}）"),
-                                None => "已授权其他设备登录".into(),
-                            },
-                            cx,
-                        );
+                        window.push_notification("已授权登录", cx);
                     }
                     Err(error) => {
-                        this.stage = Stage::Ready(scene);
-                        this.error = Some(error.to_string());
+                        this.stage = if error == DeviceAuthError::Expired {
+                            Stage::Input
+                        } else {
+                            Stage::Ready(scene)
+                        };
+                        this.error = Some(device_login::error(error));
                         cx.notify();
                     }
                 }
@@ -392,228 +416,254 @@ impl AuthorizeDevice {
         }));
     }
 
-    fn render_input(&self, palette: Palette, cx: &Context<Self>) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(muted(
-                palette,
-                "选择或粘贴桌面端、TV 端或网页端的哔哩哔哩登录二维码，即可使用本机账号完成授权。",
-            ))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("authorize-pick-image")
-                            .label("选择二维码图片")
-                            .primary()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.pick_image_file(window, cx);
-                            })),
-                    )
-                    .child(Button::new("authorize-read-clipboard").label("从剪贴板识别").on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.read_clipboard(window, cx);
-                        }),
-                    )),
+    fn account(&self, fixed: bool, cx: &Context<Self>) -> Div {
+        let selected = Identity::Saved(self.selected);
+        let root = div().w(ui::rem(146.)).max_w_full();
+        if self.accounts.len() == 1 || fixed {
+            return root.children(
+                self.accounts
+                    .iter()
+                    .find(|item| item.identity == selected)
+                    .map(AccountOption::content),
+            );
+        }
+        root.child(
+            SettingsChoice::new(
+                "authorize-account",
+                "切换账号",
+                self.accounts.clone(),
+                (selected, "选择账号"),
+                Self::select_account,
+                cx,
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.link_input)))
-                    .child(
-                        Button::new("authorize-parse-link")
-                            .label("识别链接")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.parse_input_link(window, cx);
-                            })),
-                    ),
-            )
-            .children(
-                self.error
-                    .as_ref()
-                    .map(|text| Alert::error("authorize-error", text.clone())),
-            )
-            .child(
-                div().flex().justify_end().child(
-                    Button::new("authorize-close")
-                        .label("关闭")
-                        .ghost()
-                        .on_click(|_, window, cx| window.close_dialog(cx)),
-                ),
-            )
+            .dropdown(gpui_kit::relative(1.))
+            .disabled(self.stage.is_busy()),
+        )
     }
 
-    fn render_confirm(
-        &self,
-        scene: &DeviceLoginScene,
-        submitting: bool,
-        palette: Palette,
-        cx: &Context<Self>,
-    ) -> Div {
-        let target_name = scene
-            .app_title
-            .clone()
-            .unwrap_or_else(|| scene.target.device_label().to_owned());
-        let blocked = scene.requires_phone_verification
-            || (!scene.environments.is_empty() && self.env_key.is_none());
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
+    fn input_account(&self, palette: Palette, cx: &Context<Self>) -> Div {
+        let selected = Identity::Saved(self.selected);
+        let row = div().debug_selector(|| "authorize-account-row".into()).w_full();
+        let mut accounts = self.accounts.iter().map(|item| Authorizer {
+            account: item.clone(),
+            main: item.identity == self.main,
+        });
+        if self.accounts.len() == 1 {
+            return row
+                .h(ui::rem(ACCOUNT_HEIGHT))
+                .flex()
+                .items_center()
+                .border_1()
+                .border_color(rgb(palette.border))
+                .rounded(ui::rem(6.))
+                .px(ui::rem(12.))
+                .children(accounts.next().map(|item| item.content()));
+        }
+        row.child(
+            SettingsChoice::new(
+                "authorize-input-account",
+                "切换账号",
+                accounts,
+                (selected, "选择账号"),
+                Self::select_account,
+                cx,
+            )
+            .dropdown(gpui_kit::relative(1.))
+            .dropdown_height(ui::rem(ACCOUNT_HEIGHT)),
+        )
+    }
+
+    fn source_button(source: QrSource, palette: Palette, cx: &Context<Self>) -> Button {
+        let (id, selector, label, icon, tip) = match source {
+            QrSource::Image => (
+                "authorize-pick-image",
+                "authorize-image-tile",
+                "选择图片",
+                IconName::Image,
+                "选择登录二维码图片，也可直接拖入".to_owned(),
+            ),
+            QrSource::Clipboard => (
+                "authorize-read-clipboard",
+                "authorize-paste-tile",
+                "粘贴识别",
+                IconName::Clipboard,
+                QrSource::Clipboard.label_with_shortcut(cx),
+            ),
+        };
+        Button::new(id)
+            .debug_selector(move || selector.into())
+            .accessibility_label(label)
+            .tooltip(tip)
+            .flex_1()
+            .min_w_0()
+            .h(ui::rem(TILE_HEIGHT))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(ui::rem(15.))
-                            .child(format!("即将登录 {target_name}")),
-                    )
-                    .child(muted(palette, "请确认正在登录的设备为您本人操作。"))
-                    .children(scene.location.as_ref().map(|loc| {
-                        div()
-                            .text_size(ui::rem(12.))
-                            .when(scene.location_diff, |row| {
-                                row.text_color(rgb(palette.danger.ink))
-                            })
-                            .when(!scene.location_diff, |row| row.text_color(rgb(palette.muted)))
-                            .child(format!("登录地点：{loc}"))
-                    })),
+                    .items_center()
+                    .gap(ui::rem(12.))
+                    .child(Icon::new(icon).size(ui::rem(30.)).text_color(rgb(palette.accent)))
+                    .child(div().text_size(ui::rem(14.)).child(label)),
             )
-            .when(scene.location_diff, |root| {
-                root.child(Alert::error(
-                    "authorize-diff-loc",
-                    "异地扫码风险提示：请确认目标设备就在您身边或是本人操作，未经核实授权可能导致账号被盗。",
-                ))
-            })
-            .when(scene.requires_phone_verification, |root| {
-                root.child(Alert::error(
-                    "authorize-phone-verify",
-                    DeviceAuthError::RequiresPhoneVerification.to_string(),
-                ))
-            })
-            .when(!self.accounts.is_empty(), |root| {
-                root.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .child(muted(palette, "授权账号"))
-                        .child(div().flex().flex_wrap().gap_1p5().children(
-                            self.accounts.iter().map(|account| {
-                                let mid = account.mid;
-                                let active = self.selected == Some(mid);
-                                button(
-                                    ("authorize-account", mid.get()),
-                                    &account.name,
-                                    active,
-                                    submitting,
-                                )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.select_account(mid, window, cx);
-                                }))
-                            }),
-                        )),
-                )
-            })
-            .when(!scene.environments.is_empty(), |root| {
-                root.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .child(muted(palette, "登录环境"))
-                        .child(div().flex().flex_wrap().gap_1p5().children(
-                            scene.environments.iter().enumerate().map(|(index, option)| {
-                                let key = option.key.clone();
-                                let active = self.env_key.as_deref() == Some(key.as_str());
-                                button(
-                                    ("authorize-env", index),
-                                    &option.description,
-                                    active,
-                                    submitting,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.env_key = Some(key.clone());
-                                    this.error = None;
-                                    cx.notify();
-                                }))
-                            }),
-                        )),
-                )
-            })
-            .when(scene.supports_transient, |root| {
-                root.child(
-                    Checkbox::new("authorize-transient")
-                        .label("短期登录（24 小时后自动失效）")
-                        .checked(self.transient)
-                        .disabled(submitting)
-                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                            this.transient = *checked;
-                            cx.notify();
-                        })),
-                )
-            })
-            .children(self.error.as_ref().map(|text| Alert::error("authorize-submit-error", text.clone())))
+            .on_click(cx.listener(move |this, _, window, cx| match source {
+                QrSource::Image => this.pick_image_file(window, cx),
+                QrSource::Clipboard => this.read_clipboard(cx),
+            }))
+    }
+
+    fn input(&self, palette: Palette, cx: &Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .id("authorize-input")
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(palette.selection_fill()))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                cx.stop_propagation();
+                this.drop_image(paths, cx);
+            }))
+            .capture_action(cx.listener(|this, _: &Paste, _, cx| {
+                cx.stop_propagation();
+                this.read_clipboard(cx);
+            }))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if paste_key(event, cx) {
+                    cx.stop_propagation();
+                    if !event.is_held {
+                        this.read_clipboard(cx);
+                    }
+                }
+            }))
+            .flex()
+            .flex_col()
+            .gap(ui::rem(INPUT_GAP))
+            .child(self.input_account(palette, cx))
             .child(
                 div()
                     .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("authorize-cancel")
-                            .label("取消")
-                            .disabled(submitting)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.cancel_pending(cx);
-                                window.close_dialog(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("authorize-confirm")
-                            .label(if submitting { "正在确认…" } else { "确认登录" })
-                            .primary()
-                            .disabled(submitting || blocked)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.confirm(window, cx);
-                            })),
-                    ),
+                    .gap(ui::rem(12.))
+                    .child(Self::source_button(QrSource::Image, palette, cx))
+                    .child(Self::source_button(QrSource::Clipboard, palette, cx)),
             )
+    }
+
+    fn row(&self, fixed: bool, actions: Div, cx: &Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(self.account(fixed, cx))
+            .child(actions.ml_auto())
+    }
+
+    fn confirm_view(&self, scene: &DeviceLoginScene, palette: Palette, cx: &Context<Self>) -> Div {
+        let busy = self.stage.is_busy();
+        let verify = scene.requires_phone_verification;
+        let mut root = div().flex().flex_col().gap_3();
+        if let Some(details) = device_login::details(scene) {
+            root = root.child(
+                div()
+                    .text_size(ui::rem(13.))
+                    .text_color(rgb(if scene.location_diff {
+                        palette.danger.ink
+                    } else {
+                        palette.muted
+                    }))
+                    .child(details),
+            );
+        }
+        if !verify && !scene.environments.is_empty() {
+            root = root.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(muted(palette, "登录环境"))
+                    .children(scene.environments.iter().enumerate().map(|(index, option)| {
+                        button(
+                            ("authorize-env", index),
+                            &option.description,
+                            self.environment == Some(index),
+                            busy,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.environment = Some(index);
+                            this.error = None;
+                            cx.notify();
+                        }))
+                    })),
+            );
+        }
+        if !verify && scene.supports_transient {
+            root = root.child(
+                Checkbox::new("authorize-transient")
+                    .label(device_login::SHORT_LOGIN)
+                    .checked(self.transient)
+                    .disabled(busy)
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        this.transient = *checked;
+                        cx.notify();
+                    })),
+            );
+        }
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .justify_end()
+            .gap_2()
+            .child(
+                Button::new("authorize-cancel")
+                    .label(if verify { "关闭" } else { "取消" })
+                    .when(scene.location_diff && !verify, Button::primary)
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.cancel_pending(cx);
+                        window.close_dialog(cx);
+                    })),
+            )
+            .when(!verify, |actions| {
+                actions.child(
+                    Button::new("authorize-confirm")
+                        .label(device_login::confirm_label(scene.location_diff, busy))
+                        .when(!scene.location_diff, Button::primary)
+                        .disabled(busy || scene.confirmation(self.environment, self.transient).is_none())
+                        .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx))),
+                )
+            });
+        root.child(self.row(verify, actions, cx))
     }
 }
 
 impl Render for AuthorizeDevice {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(window, cx);
-        match &self.stage {
-            Stage::Input => self.render_input(palette, cx),
+        let content = match &self.stage {
+            Stage::Input => self.input(palette, cx).into_any_element(),
             Stage::Inspecting => div()
-                .py_6()
                 .flex()
-                .flex_col()
+                .h(ui::rem(ACCOUNT_HEIGHT + INPUT_GAP + TILE_HEIGHT))
                 .items_center()
-                .gap_3()
-                .child(muted(palette, "正在识别并获取设备登录信息…"))
-                .child(
-                    Button::new("authorize-abort")
-                        .label("取消")
-                        .ghost()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.cancel_pending(cx);
-                            window.close_dialog(cx);
-                        })),
-                ),
-            Stage::Ready(scene) => self.render_confirm(scene, false, palette, cx),
-            Stage::Submitting(scene) => self.render_confirm(scene, true, palette, cx),
-        }
+                .justify_center()
+                .child(muted(palette, "正在识别…"))
+                .into_any_element(),
+            Stage::Ready(scene) | Stage::Submitting(scene) => {
+                self.confirm_view(scene, palette, cx).into_any_element()
+            }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when(self.stage.scene().is_none(), |view| view.pt(ui::rem(16.)))
+            .children(self.error.as_ref().map(|error| {
+                div()
+                    .debug_selector(|| "authorize-error".into())
+                    .text_size(ui::rem(13.))
+                    .text_color(rgb(palette.danger.ink))
+                    .child(error.clone())
+            }))
+            .child(content)
     }
 }
 
@@ -668,4 +718,91 @@ fn saved_session(
         .ok_or(AuthError::Expired)?;
     let buvid = store.buvid(Identity::Saved(mid)).map_err(|_| AuthError::Expired)?;
     Ok((session, buvid))
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::*;
+    use gpui_kit::{TestAppContext, TestDispatcher, component::Root};
+
+    #[test]
+    fn paste_and_account_switch_work_without_an_input_field() -> Result<(), &'static str> {
+        struct Host;
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full()
+            }
+        }
+        let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+        app.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(Palette::DARK);
+            cx.set_reduce_motion(true);
+        });
+        let (_, cx) = app.add_window_view(|window, cx| {
+            let host = cx.new(|_| Host);
+            Root::new(host, window, cx)
+        });
+        cx.update(|window, cx| {
+            let mid = NonZeroU64::MIN;
+            open(
+                vec![
+                    AccountOption {
+                        identity: Identity::Saved(mid),
+                        name: "长昵称".repeat(35).into(),
+                        avatar_url: None,
+                        palette: Palette::DARK,
+                    },
+                    AccountOption {
+                        identity: Identity::Saved(NonZeroU64::new(2).unwrap()),
+                        name: "小号".into(),
+                        avatar_url: None,
+                        palette: Palette::DARK,
+                    },
+                ],
+                Identity::Saved(mid),
+                mid,
+                None,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let image = cx.debug_bounds("authorize-image-tile").ok_or("image tile")?;
+        let paste = cx.debug_bounds("authorize-paste-tile").ok_or("paste tile")?;
+        let account_row = cx.debug_bounds("authorize-account-row").ok_or("account row")?;
+        assert_eq!(image.size, paste.size);
+        assert_eq!(image.top(), paste.top());
+        assert!(image.size.height >= px(100.));
+        assert!(account_row.bottom() < image.top());
+        assert_eq!(account_row.left(), image.left());
+        assert_eq!(account_row.right(), paste.right());
+        let shortcut = cx.update(|_, cx| {
+            if cx.platform_info().is_mac() {
+                "cmd-v"
+            } else {
+                "ctrl-v"
+            }
+        });
+        cx.simulate_keystrokes(shortcut);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("authorize-error").is_some());
+        let account = |window: &Window| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|row| row.label() == Some("切换账号"))
+        };
+        let picker = cx.update(|window, _| account(window)).ok_or("account")?;
+        cx.simulate_click(picker.bounds().center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        let selected = cx.update(|window, _| account(window)).ok_or("selected")?;
+        assert_eq!(selected.value(), Some("小号"));
+        assert!(cx.debug_bounds("authorize-error").is_none());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        Ok(())
+    }
 }

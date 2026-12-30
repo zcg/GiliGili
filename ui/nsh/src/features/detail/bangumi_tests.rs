@@ -106,6 +106,9 @@ fn render_fixture(shell: Shell, kind: SeasonKind) -> View {
 }
 
 fn render_detail_fixture(shell: Shell, detail: Arc<Detail>) -> View {
+    shell
+        .preferences
+        .update(|prefs| prefs.apply_layout(Default::default()));
     let nav = Navigation::new();
     let grid_link: GridLink = stored(Rc::new(|_, _| {}));
     let d = Details::new(
@@ -304,7 +307,7 @@ fn render_detail_fixture(shell: Shell, detail: Arc<Detail>) -> View {
         }
         Some("assert-one-tap-busy") => {
             assert!(
-                panel.test_busy() || panel.test_menu_open(),
+                panel.test_busy() || panel.test_login_open(),
                 "unfollowed subscribe should commit immediately"
             );
         }
@@ -360,8 +363,8 @@ fn build_fixture(
     smallest_width_dp: u16,
     width: f32,
     height: f32,
-) -> Result<(tempfile::TempDir, Headless), String> {
-    let private = tempfile::tempdir().map_err(|e| e.to_string())?;
+) -> Result<(mobile_client::IsolatedProcessGuard, Headless), String> {
+    let private = crate::fixture_root();
     let root = match kind {
         SeasonKind::Film => windowed_root::<FilmFixture>(),
         _ => windowed_root::<AnimeFixture>(),
@@ -376,8 +379,8 @@ fn build_fixture(
         width: px(width),
         height: px(height),
     };
-    cfg.support_dir = Some(private.path().join("runtime"));
-    cfg.data_dir = Some(private.path().join("state"));
+    cfg.support_dir = Some(private.runtime());
+    cfg.data_dir = Some(private.state());
     cfg.host
         .send(
             "giligili.environment",
@@ -387,8 +390,9 @@ fn build_fixture(
                 "secure_storage": true,
                 "offline": true,
                 "clipboard": true,
-                "files": crate::fixture_storage().join("files"),
-                "cache": crate::fixture_storage().join("cache")
+                "offline_replay": true,
+                "files": private.files(),
+                "cache": private.cache()
             }),
         )
         .map_err(|e| e.to_string())?;
@@ -450,13 +454,13 @@ fn phone_pgc_detail_guards_owner_supports_one_tap_subscribe_episode_reactions_an
 
     ui.send_host_event("test.cmd", json!("sub-guest"))?;
     ui.press("id:detail-subscribe")?;
-    ui.wait_for("id:detail-actions-menu")?;
-    assert!(ui.shows("登录主账号"));
+    ui.wait_for("id:account-back")?;
     ui.back()?;
+    ui.wait_for_gone("id:account-back", std::time::Duration::from_secs(2))?;
     ui.press("id:detail-like")?;
-    ui.wait_for("id:detail-actions-menu")?;
-    assert!(ui.shows("登录主账号"));
+    ui.wait_for("id:account-back")?;
     ui.back()?;
+    ui.wait_for_gone("id:account-back", std::time::Duration::from_secs(2))?;
 
     ui.send_host_event("test.cmd", json!("sub-unfollowed"))?;
     ui.press("id:detail-subscribe")?;
@@ -473,21 +477,24 @@ fn phone_pgc_detail_guards_owner_supports_one_tap_subscribe_episode_reactions_an
     ui.press("id:detail-subscribe")?;
     ui.wait_for("id:detail-actions-menu")?;
     assert!(ui.shows("追更状态"));
-    assert!(ui.shows("想看") && ui.shows("在看") && ui.shows("已看") && ui.shows("取消追番"));
+    assert!(ui.shows("想看") && ui.shows("在看") && ui.shows("看过") && ui.shows("取消追番"));
     ui.back()?;
 
     ui.send_host_event("test.cmd", json!("sub-plan"))?;
     ui.wait_for("text:已追番 · 想看")?;
     ui.send_host_event("test.cmd", json!("sub-finished"))?;
-    ui.wait_for("text:已追番 · 已看")?;
+    ui.wait_for("text:已追番 · 看过")?;
     ui.send_host_event("test.cmd", json!("sub-cancel"))?;
     ui.wait_for("text:追番")?;
 
     ui.send_host_event("test.cmd", json!("ep-ready"))?;
     ui.press("id:detail-coin")?;
-    ui.wait_for("text:投币后不可撤回")?;
-    assert!(ui.shows("确认投 1 枚硬币") && ui.shows("确认投 2 枚硬币"));
+    ui.wait_for("id:video-coin-popover")?;
+    assert!(ui.shows("投币支持 UP 主") && ui.shows("1 枚") && ui.shows("2 枚"));
+    assert!(ui.screen().id("id:coin-also-like").is_ok());
+    assert!(ui.screen().id("id:detail-actions-menu").is_err());
     ui.back()?;
+    ui.wait_for_gone("id:video-coin-popover", std::time::Duration::from_secs(2))?;
 
     ui.send_host_event("test.cmd", json!("ep-reacted"))?;
     for id in ["id:detail-like", "id:detail-coin", "id:detail-favorite"] {
@@ -599,19 +606,6 @@ fn phone_pgc_detail_guards_owner_supports_one_tap_subscribe_episode_reactions_an
 }
 
 #[test]
-fn film_season_uses_film_follow_copy() -> Result<(), String> {
-    let (_root, mut ui) = build_fixture(SeasonKind::Film, false, 360, 360., 740.)?;
-    ui.wait_for("id:detail-subscribe")?;
-    assert!(ui.shows("追剧"));
-    ui.send_host_event("test.cmd", json!("sub-watching"))?;
-    ui.wait_for("text:已追剧 · 在看")?;
-    ui.press("id:detail-subscribe")?;
-    ui.wait_for("id:detail-actions-menu")?;
-    ui.wait_for("text:取消追剧")?;
-    Ok(())
-}
-
-#[test]
 fn tv_pgc_exposes_inline_subscribe_dpad_focus_back_stack_and_hides_reviews() -> Result<(), String> {
     let (_root, mut ui) = build_fixture(SeasonKind::Anime, true, 540, 960., 540.)?;
     ui.wait_for("id:detail-action-bar")?;
@@ -667,19 +661,25 @@ fn tv_pgc_exposes_inline_subscribe_dpad_focus_back_stack_and_hides_reviews() -> 
 }
 
 #[test]
-fn tablet_pgc_unifies_one_tap_subscribe_status_label_and_adaptive_reviews_drawer()
--> Result<(), String> {
-    let (_root, mut ui) = build_fixture(SeasonKind::Anime, false, 800, 1280., 800.)?;
+fn tablet_film_opens_details_in_theater_from_fullscreen() -> Result<(), String> {
+    let (_root, mut ui) = build_fixture(SeasonKind::Film, false, 800, 1280., 800.)?;
+    ui.wait_for("id:detail-sidebar-toggle")?;
+    ui.press("id:detail-sidebar-toggle")?;
     ui.wait_for("id:detail-subscribe")?;
     ui.wait_for("id:detail-reviews")?;
-    assert!(ui.shows("追番") && ui.shows("9.6 评价"));
+    assert!(ui.shows("追剧") && ui.shows("9.6 评价"));
 
     ui.send_host_event("test.cmd", json!("sub-unfollowed"))?;
     ui.press("id:detail-subscribe")?;
     ui.send_host_event("test.cmd", json!("assert-one-tap-busy"))?;
     assert!(!ui.shows("追更状态"));
     ui.send_host_event("test.cmd", json!("sub-watching"))?;
-    ui.wait_for("text:已追番 · 在看")?;
+    ui.wait_for("text:已追剧 · 在看")?;
+
+    ui.press("id:detail-subscribe")?;
+    ui.wait_for("id:detail-actions-menu")?;
+    ui.wait_for("text:取消追剧")?;
+    ui.back()?;
 
     ui.press("id:detail-reviews")?;
     ui.wait_for("id:pgc-reviews")?;
@@ -688,13 +688,29 @@ fn tablet_pgc_unifies_one_tap_subscribe_status_label_and_adaptive_reviews_drawer
     ui.send_host_event("test.cmd", json!("reviews-page1"))?;
     ui.wait_for("id:review-item-0")?;
     assert!(ui.shows("深度长评标题"));
+    ui.back()?;
+
+    ui.send_host_event("test.cmd", json!("sub-cancel"))?;
+    ui.set_viewport(Size {
+        width: px(800.),
+        height: px(1280.),
+    })?;
+    ui.wait_for("id:detail-sidebar-toggle")?;
+    assert!(ui.screen().id("id:detail-theater").is_err());
+    ui.send_host_event("giligili.shortcut", json!("f"))?;
+    assert!(ui.screen().id("id:detail-sidebar-toggle").is_err());
+    ui.send_host_event("giligili.shortcut", json!("o"))?;
+    ui.wait_for("id:theater-tab-intro")?;
+    ui.wait_for("id:detail-subscribe")?;
+    assert!(ui.shows("追剧"));
+    assert!(ui.screen().id("id:detail-theater").is_err());
     Ok(())
 }
 
 #[test]
 fn phone_pgc_renders_full_width_parts_and_seasons_bars_and_locks_scroll_on_reviews()
 -> Result<(), String> {
-    let private = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let private = crate::fixture_root();
     let root = windowed_root::<MultiSeasonAnimeFixture>()
         .app_id("io.github.giligili.bangumi.seasons")
         .capabilities_json(
@@ -706,8 +722,8 @@ fn phone_pgc_renders_full_width_parts_and_seasons_bars_and_locks_scroll_on_revie
         width: px(360.),
         height: px(740.),
     };
-    cfg.support_dir = Some(private.path().join("runtime"));
-    cfg.data_dir = Some(private.path().join("state"));
+    cfg.support_dir = Some(private.runtime());
+    cfg.data_dir = Some(private.state());
     cfg.host
         .send(
             "giligili.environment",
@@ -717,8 +733,9 @@ fn phone_pgc_renders_full_width_parts_and_seasons_bars_and_locks_scroll_on_revie
                 "secure_storage": true,
                 "offline": true,
                 "clipboard": true,
-                "files": crate::fixture_storage().join("files"),
-                "cache": crate::fixture_storage().join("cache")
+                "offline_replay": true,
+                "files": private.files(),
+                "cache": private.cache()
             }),
         )
         .map_err(|e| e.to_string())?;

@@ -1,10 +1,13 @@
 use app_core::accounts::{Identity, Purpose};
 use gpui_kit::{
-    Anchor, Context, Div, ElementId, Entity, FontWeight, MouseButton, StyleRefinement, Window,
+    Anchor, App, Context, DismissEvent, Div, Entity, Focusable, KeyDownEvent, MouseButton,
+    StyleRefinement, Window,
+    base::input::Paste,
     assets::IconName,
     component::{
-        Icon, WindowExt,
-        button::{Button, ButtonVariants},
+        ActiveTheme, Icon, Sizable, WindowExt,
+        button::Button,
+        menu::{PopupMenu, PopupMenuItem},
         popover::{Popover, PopoverState},
     },
     div,
@@ -16,7 +19,34 @@ use ui_core::{
     services::application,
 };
 use ui_kit::ui::Palette;
-use super::AccountView;
+use super::{AccountView, QrSource};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, gpui_kit::Action)]
+#[action(no_json)]
+pub enum AccountMenuAction {
+    Switch(Identity),
+    Add,
+    Scan(QrSource),
+}
+
+impl AccountMenuAction {
+    pub fn run(self, accounts: &Entity<AccountView>, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Switch(identity) => {
+                let result = application(cx)
+                    .accounts()
+                    .and_then(|store| AccountChanges::switch(store.as_ref(), None, identity, cx));
+                if let Err(error) = result {
+                    window.push_notification(format!("无法切换账号：{error}"), cx);
+                }
+            }
+            Self::Add => super::open_add_account(window, cx),
+            Self::Scan(source) => {
+                accounts.update(cx, |view, cx| view.authorize_device(Some(source), window, cx))
+            }
+        }
+    }
+}
 
 #[derive(IntoElement)]
 pub struct Switcher {
@@ -82,11 +112,11 @@ pub fn switcher(
         .anchor(anchor)
         .offset(px(6. * scale))
         .mouse_button(mouse_button)
-        .bg(palette.popover_fill())
+        .appearance(false)
+        .overlay_closable(false)
         .trigger_style(StyleRefinement::default().w_full())
         .trigger(trigger)
-        .p_1()
-        .content(move |_, window, cx| account_menu(accounts.read(cx), scale, palette, window, cx));
+        .content(move |_, window, cx| account_menu(&accounts, scale, palette, window, cx));
     Switcher {
         menu,
         accounts: owner,
@@ -95,174 +125,280 @@ pub fn switcher(
 }
 
 fn account_menu(
-    accounts: &AccountView,
+    accounts: &Entity<AccountView>,
     scale: f32,
     palette: Palette,
-    window: &Window,
-    cx: &Context<PopoverState>,
+    window: &mut Window,
+    cx: &mut Context<PopoverState>,
 ) -> Div {
-    let viewport = window.viewport_size();
-    let title = |label: &'static str| {
-        div()
-            .px_2()
-            .py_1()
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(palette.muted))
-            .child(label)
-    };
-    let button = |id: ElementId| {
-        Button::new(id)
-            .ghost()
-            .flex_none()
-            .w_full()
-            .min_h(px(34. * scale))
-            .px_2()
-    };
-    let action = |id: &'static str, icon, label: &'static str| {
-        button(id.into()).accessibility_label(label).child(
-            div()
-                .flex()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .gap_2()
-                .child(Icon::new(icon).size(px(16. * scale)))
-                .child(div().truncate().child(label)),
-        )
-    };
-    let mut menu = div()
-        .max_w(px(288. * scale).min((viewport.width - px(40.)).max(px(1.))))
-        .flex()
-        .flex_col()
-        .child(title("切换当前账号（全部用途）"));
-    if let Ok(saved) = accounts.snapshot() {
-        let main = saved.selected(Purpose::Main);
-        let mut split = saved.assignments().filter(|&(_, identity)| identity != main).peekable();
-        let is_split = split.peek().is_some();
-        let choices = saved.accounts.iter().map(|account| {
-            (
-                Identity::Saved(account.mid),
-                ("switch-account", account.mid.get()).into(),
-                account.name.as_str(),
-            )
+    let state = window.use_keyed_state("account-popup", cx, |_, _| None::<Entity<PopupMenu>>);
+    let current = state.read(cx).clone();
+    let menu = current.unwrap_or_else(|| {
+        let menu = PopupMenu::build(window, cx, |menu, window, cx| {
+            build_menu(menu, accounts, scale, palette, window, cx)
         });
-        let rows = choices
-            .chain([(Identity::Guest, "switch-guest".into(), super::GUEST_MODE)])
-            .map(|(identity, id, name)| {
-                let selected = !is_split && identity == main;
-                let profile = accounts.summary(identity);
-                let avatar = profile.and_then(|profile| profile.avatar.as_ref());
-                let membership = super::membership_label(profile);
-                button(id)
-                    .accessibility_label(
-                        if selected {
-                            format!("{name}，当前全部用途")
-                        } else {
-                            name.to_owned()
-                        } + &membership
-                            .as_ref()
-                            .map_or_else(String::new, |label| format!("，{label}")),
-                    )
-                    .on_click(cx.listener(move |state, _, window, cx| {
-                        state.dismiss(window, cx);
-                        let result = application(cx).accounts().and_then(|store| {
-                            AccountChanges::switch(store.as_ref(), None, identity, cx)
-                        });
-                        if let Err(error) = result {
-                            window.push_notification(format!("无法切换账号：{error}"), cx);
-                        }
-                    }))
-                    .child(
+        let popover = cx.weak_entity();
+        let cache = state.downgrade();
+        window
+            .subscribe(&menu, cx, move |_, _: &DismissEvent, window, cx| {
+                let _ = cache.update(cx, |cache, _| *cache = None);
+                let _ = popover.update(cx, |state, cx| state.dismiss(window, cx));
+            })
+            .detach();
+        state.update(cx, |state, _| *state = Some(menu.clone()));
+        menu.focus_handle(cx).focus(window, cx);
+        menu
+    });
+    let can_scan = accounts
+        .read(cx)
+        .snapshot()
+        .is_ok_and(|saved| !saved.accounts.is_empty());
+    div()
+        .when(can_scan, |view| {
+            let accounts = accounts.clone();
+            let popup = menu.clone();
+            let paste = move |window: &mut Window, cx: &mut App| {
+                popup.update(cx, |menu, cx| menu.close(window, cx));
+                AccountMenuAction::Scan(QrSource::Clipboard).run(&accounts, window, cx);
+                cx.stop_propagation();
+            };
+            let action = paste.clone();
+            view.capture_action(move |_: &Paste, window, cx| action(window, cx))
+                .capture_key_down(move |event: &KeyDownEvent, window, cx| {
+                    if !event.is_held && super::authorize::paste_key(event, cx) {
+                        paste(window, cx);
+                    }
+                })
+        })
+        .child(menu)
+}
+
+fn build_menu(
+    mut menu: PopupMenu,
+    accounts: &Entity<AccountView>,
+    scale: f32,
+    palette: Palette,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let saved = accounts.read(cx).snapshot().ok();
+    let choices = saved.map(super::SavedAccounts::switch_choices).unwrap_or_default();
+    let has_accounts = saved.is_some_and(|saved| !saved.accounts.is_empty());
+    menu = menu.min_w(px(148. * scale));
+    if has_accounts {
+        let owner = accounts.clone();
+        menu = menu.submenu_with_icon(
+            Some(Icon::new(IconName::Users)),
+            "切换账号",
+            window,
+            cx,
+            move |mut menu, window, cx| {
+                menu = menu
+                    .min_w(px(188. * scale))
+                    .max_w(px(288. * scale))
+                    .max_h(window.viewport_size().height * 0.5)
+                    .scrollable(true);
+                for (identity, name, selected) in &choices {
+                    let identity = *identity;
+                    let accounts = owner.clone();
+                    let name = name.clone();
+                    let label = name.clone();
+                    let row = PopupMenuItem::element(move |_, cx| {
+                        let profile = accounts.read(cx).summary(identity);
+                        let avatar = profile.and_then(|profile| profile.avatar.as_ref());
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .w_full()
                             .min_w_0()
-                            .child(div().flex_none().w(px(14. * scale)).when(selected, |check| {
-                                check.child(
-                                    Icon::new(IconName::Check)
-                                        .size(px(14. * scale))
-                                        .text_color(rgb(palette.accent)),
-                                )
-                            }))
                             .child(super::avatar(avatar, px(24. * scale), palette))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .child(div().truncate().child(name.to_owned()))
-                                    .children(membership.map(|membership| {
-                                        div()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(rgb(palette.muted))
-                                            .child(membership)
-                                    })),
-                            ),
-                    )
-            });
-        menu = menu
-            .child(
-                div()
-                    .id("account-choices")
-                    .max_h(viewport.height * 0.4)
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .children(rows),
-            )
-            .when(is_split, |menu| {
-                menu.child(
-                    div()
-                        .mt_1()
-                        .pt_1()
-                        .pb_1()
-                        .border_t_1()
-                        .border_color(rgb(palette.border))
-                        .child(title("当前分流状态"))
-                        .children(split.map(|(purpose, identity)| {
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .px_2()
-                                .py_0p5()
-                                .text_xs()
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_color(rgb(palette.muted))
-                                        .child(purpose.label()),
-                                )
-                                .child(div().min_w_0().truncate().child(saved.label(identity)))
-                        })),
-                )
-            });
-    } else {
-        menu = menu.child(title("无法读取已保存账号"));
+                            .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                            .children(super::membership_label(profile).map(|label| {
+                                div().text_xs().text_color(rgb(palette.muted)).child(label)
+                            }))
+                    })
+                    .accessibility_label(label)
+                    .checked(*selected);
+                    let account = owner.clone();
+                    menu = menu.item(row.on_click(move |_, window, cx| {
+                        AccountMenuAction::Switch(identity).run(&account, window, cx)
+                    }));
+                }
+                if let Ok(saved) = owner.read(cx).snapshot() {
+                    let main = saved.selected(Purpose::Main);
+                    let mut split = saved.assignments().filter(|(_, id)| *id != main).peekable();
+                    if split.peek().is_some() {
+                        menu = menu.separator().label("当前分流状态");
+                        for (purpose, identity) in split {
+                            menu =
+                                menu.label(format!("{} · {}", purpose.label(), saved.label(identity)));
+                        }
+                    }
+                }
+                menu
+            },
+        );
+    } else if saved.is_none() {
+        menu = menu.label("无法读取已保存账号");
     }
-    menu.child(
-        div()
-            .mt_1()
-            .pt_1()
-            .border_t_1()
-            .border_color(rgb(palette.border))
-            .child(action("add-account", IconName::Plus, "添加新账号…").on_click(cx.listener(
-                |state, _, window, cx| {
-                    state.dismiss(window, cx);
-                    super::open_add_account(window, cx);
-                },
-            )))
-            .child(action("manage-accounts", IconName::Settings, "管理账号与用途").on_click(
-                cx.listener(|state, _, window, cx| {
-                    state.dismiss(window, cx);
-                    window.dispatch_action(Box::new(OpenSettings::Section(Section::Accounts)), cx);
-                }),
-            )),
+    let owner = accounts.clone();
+    menu = menu.item(
+        PopupMenuItem::new("添加账号")
+            .icon(IconName::Plus)
+            .on_click(move |_, window, cx| AccountMenuAction::Add.run(&owner, window, cx)),
+    );
+    if has_accounts {
+        let accounts = accounts.clone();
+        menu = menu.separator().submenu_with_icon(
+            Some(Icon::new(IconName::ScanLine)),
+            ui_core::device_login::TITLE,
+            window,
+            cx,
+            move |mut menu, _, cx| {
+                for source in QrSource::ALL {
+                    let owner = accounts.clone();
+                    let label = source.label_with_shortcut(cx);
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        AccountMenuAction::Scan(source).run(&owner, window, cx);
+                    }));
+                }
+                menu
+            },
+        );
+    }
+    let settings = "打开账号设置";
+    menu.separator().item(
+        PopupMenuItem::element(move |_, cx| {
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().min_w_0().truncate().child(settings))
+                .child(
+                    Icon::new(IconName::ChevronRight)
+                        .xsmall()
+                        .flex_shrink_0()
+                        .text_color(cx.theme().muted_foreground),
+                )
+        })
+        .accessibility_label(settings)
+        .icon(IconName::Settings)
+        .on_click(|_, window, cx| {
+            window.dispatch_action(Box::new(OpenSettings::Section(Section::Accounts)), cx)
+        }),
     )
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::*;
+    use crate::SavedAccounts;
+    use app_core::accounts::{Account, LoginMethod};
+    use gpui_kit::{TestAppContext, TestDispatcher, base::test_support::snapshots, component::Root};
+    use std::num::NonZeroU64;
+
+    #[test]
+    fn account_menu_can_choose_an_image_then_paste_without_changing_the_account()
+    -> Result<(), &'static str> {
+        struct Host(Entity<AccountView>);
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    switcher(
+                        self.0.clone(),
+                        Button::new("test-account").label("账号"),
+                        Anchor::TopLeft,
+                        MouseButton::Left,
+                        1.,
+                        Palette::DARK,
+                    )
+                    .menu,
+                )
+            }
+        }
+        let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+        app.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(Palette::DARK);
+            cx.set_reduce_motion(true);
+        });
+        let mut accounts = None;
+        let (_, cx) = app.add_window_view(|window, cx| {
+            let view = cx.new(|cx| AccountView::new(Err(String::new()), window, cx));
+            accounts = Some(view.clone());
+            let host = cx.new(|_| Host(view));
+            Root::new(host, window, cx)
+        });
+        for _ in 0..3 {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+        }
+        let mid = NonZeroU64::MIN;
+        let accounts = accounts.ok_or("view")?;
+        accounts.update(cx, |view, cx| {
+            view.saved = Ok(SavedAccounts {
+                accounts: vec![Account {
+                    mid,
+                    name: "测试账号".into(),
+                    method: LoginMethod::App,
+                }],
+                assignments: [Identity::Saved(mid); Purpose::ALL.len()],
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let at = |window: &Window, label: &str| {
+            snapshots(window)
+                .into_iter()
+                .find(|node| node.label() == Some(label))
+                .map(|node| node.bounds().center())
+        };
+        let trigger = cx.update(|window, _| at(window, "账号")).ok_or("trigger")?;
+        cx.simulate_click(trigger, Default::default());
+        cx.run_until_parked();
+        let scan = cx
+            .update(|window, _| at(window, ui_core::device_login::TITLE))
+            .ok_or("scan")?;
+        cx.simulate_mouse_move(scan, None, Default::default());
+        cx.run_until_parked();
+        let image = cx.update(|window, _| at(window, "选择图片…")).ok_or("choose image")?;
+        cx.simulate_click(image, Default::default());
+        cx.run_until_parked();
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|_| None);
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.simulate_click(trigger, Default::default());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down down down right");
+        cx.run_until_parked();
+        let paste = cx
+            .update(|window, cx| at(window, &QrSource::Clipboard.label_with_shortcut(cx)))
+            .ok_or("paste")?;
+        cx.simulate_click(paste, Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("authorize-error").is_some());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.simulate_click(trigger, Default::default());
+        cx.run_until_parked();
+        let shortcut = cx.update(|_, cx| {
+            if cx.platform_info().is_mac() {
+                "cmd-v"
+            } else {
+                "ctrl-v"
+            }
+        });
+        cx.simulate_keystrokes(shortcut);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("authorize-error").is_some());
+        assert_eq!(
+            accounts.read_with(cx, |view, _| view.snapshot().unwrap().selected(Purpose::Main)),
+            Identity::Saved(mid)
+        );
+        Ok(())
+    }
 }

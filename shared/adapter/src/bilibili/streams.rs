@@ -19,7 +19,7 @@ use super::{
         Playback, PlaybackFormat, PlaybackId, WireQuality, audio_label, playback_referer, video_label,
     },
     http_error, image_url,
-    links::Bvid,
+    links::{Bvid, VideoId},
     network::{HttpError, Request},
     pgc::PlaybackEpisode,
 };
@@ -54,25 +54,8 @@ impl StreamsPort for Api {
         if translation.is_some_and(|expected| *expected != current_translation) {
             return Err(RequestError::Unavailable("哔哩哔哩未返回所选的原声翻译。".into()));
         }
-        let mut catalog = StreamCatalog {
-            volume: None,
-            video: Vec::new(),
-            audio: Vec::new(),
-            translations: playback
-                .language
-                .take()
-                .map_or_else(Vec::new, WireTranslations::languages),
-            translation: current_translation,
-            access,
-            advertised_formats: Vec::new(),
-            account_uid: None,
-            resume_position: authenticated.then(|| playback.resume_position(cid)).flatten(),
-            pgc_segments: Vec::new(),
-            referer: playback_referer(bvid, episode),
-        };
-        let mut formats = BTreeMap::new();
-        merge_formats(&mut formats, &playback);
-        add_playback(&mut catalog, playback, max_quality, id);
+        let (mut catalog, mut formats) =
+            initial_catalog(id, playback, access, current_translation, authenticated, max_quality);
         let follow_up = if catalog.video.is_empty()
             || guest_ugc
                 && !matches!(catalog.access, PlaybackAccess::Preview { .. })
@@ -95,7 +78,7 @@ impl StreamsPort for Api {
                 self.request_online_playback(id, quality, format, cookie)
                     .and_then(|mut playback| {
                         let access = playback.online_access(episode)?;
-                        if AudioTranslation::from_code(playback.cur_language.take())
+                        if AudioTranslation::from_code(playback.cur_language.clone())
                             != catalog.translation
                         {
                             return Err(RequestError::Unavailable(
@@ -124,9 +107,48 @@ impl StreamsPort for Api {
                     merge_formats(&mut formats, &playback);
                     add_playback(&mut catalog, playback, max_quality, id);
                 }
+                Ok((candidate, PlaybackAccess::Full)) if episode.is_none() => {
+                    if let PlaybackAccess::Partial { total, .. } = catalog.access
+                        && let Some(full) = complete_source(
+                            id,
+                            candidate,
+                            total,
+                            &catalog.translation,
+                            authenticated,
+                            max_quality,
+                        )
+                    {
+                        (catalog, formats) = full;
+                    }
+                }
                 Ok(_) => {}
                 Err(error) if catalog.video.is_empty() => return Err(error),
                 Err(_) => {}
+            }
+        }
+        if let PlaybackAccess::Partial { reason, total, .. } = &mut catalog.access
+            && episode.is_none()
+            && let Ok(detail) = self.video_detail(&VideoId::Bv(bvid.clone()), cookie, authenticated)
+        {
+            *reason = detail.partial_reason();
+            if *reason == PartialReason::Unknown
+                && translation.is_none()
+                && let Ok(candidate) = self.request_online_playback(
+                    id,
+                    VideoQuality::HdrVivid.code(),
+                    PlaybackFormat::WebDash,
+                    cookie,
+                )
+                && let Some(full) = complete_source(
+                    id,
+                    candidate,
+                    *total,
+                    &catalog.translation,
+                    authenticated,
+                    max_quality,
+                )
+            {
+                (catalog, formats) = full;
             }
         }
         if catalog.video.is_empty() {
@@ -191,22 +213,66 @@ impl StreamsPort for Api {
         audio_only: bool,
         cookie: Option<&HeaderValue>,
     ) -> Result<LiveRoom, RequestError> {
+        let mut played = self.live_room_play(room, quality, audio_only, cookie)?;
+        if played.info.title.is_empty()
+            && let Ok(info) = self.live_room_info(played.info.id, cookie)
+        {
+            played.info = LiveRoomInfo {
+                id: played.info.id,
+                title: info.title,
+                anchor: info.anchor.or(played.info.anchor),
+                area: info.area.or(played.info.area),
+                area_name: info.area_name.or(played.info.area_name),
+                popularity: info.popularity.or(played.info.popularity),
+                cover: info.cover.or(played.info.cover),
+            };
+        } else if played.info.title.is_empty() {
+            played.info.title = format!("直播间 {}", played.info.id);
+        }
+        Ok(played)
+    }
+
+    fn live_room_play(
+        &self,
+        room: NonZeroU64,
+        quality: Option<u32>,
+        audio_only: bool,
+        cookie: Option<&HeaderValue>,
+    ) -> Result<LiveRoom, RequestError> {
         #[cfg(feature = "memory-soak")]
-        if matches!(self.transport.replay, Some(super::soak::Replay::Screenshots)) {
-            let path = std::env::var("GILIGILI_SCREENSHOT_VIDEO")
-                .map_err(|_| RequestError::InvalidResponse("缺少本地视频".into()))?;
+        if let Some(replay @ (super::soak::Replay::Screenshots | super::soak::Replay::Offline)) =
+            self.transport.replay
+        {
+            let url = if matches!(replay, super::soak::Replay::Screenshots) {
+                std::env::var("GILIGILI_SCREENSHOT_VIDEO")
+                    .map_err(|_| RequestError::InvalidResponse("缺少本地视频".into()))?
+            } else {
+                format!("https://media.invalid/live/{room}.m3u8")
+            };
             let media = Media {
                 audio_key: None,
                 volume: None,
-                candidates: vec![MediaCandidate { url: path, audio: None }],
-                referer: String::new(),
+                candidates: vec![MediaCandidate { url, audio: None }],
+                referer: if matches!(replay, super::soak::Replay::Offline) {
+                    format!("{LIVE_SITE}/{room}")
+                } else {
+                    String::new()
+                },
             };
             return Ok(LiveRoom {
                 info: LiveRoomInfo {
                     id: room,
                     title: "海岸观测站 · 镜头调试".into(),
-                    anchor: None,
-                    area: None,
+                    anchor: if matches!(replay, super::soak::Replay::Offline) {
+                        Some(room)
+                    } else {
+                        None
+                    },
+                    area: if matches!(replay, super::soak::Replay::Offline) {
+                        live_area(Some(1), Some(1))
+                    } else {
+                        None
+                    },
                     area_name: Some("自然".into()),
                     popularity: Some(1234),
                     cover: Some("https://i0.hdslb.com/bfs/archive/1.jpg".into()),
@@ -251,34 +317,71 @@ impl StreamsPort for Api {
         let anchor = data.uid.and_then(NonZeroU64::new);
         let area = live_area(data.parent_area_id, data.area_id);
         let stream = if data.live_status == 1 {
-            Some(data.stream(quality, referer.clone())?)
+            Some(data.stream(quality, referer)?)
         } else {
             None
         };
-        let info = self
-            .authenticated_get::<WireRoomInfo>(
-                LIVE_API,
-                "/room/v1/Room/get_info",
-                &referer,
-                &[("room_id", &room.to_string())],
-                cookie,
-            )
-            .unwrap_or_default();
+        Ok(LiveRoom {
+            info: LiveRoomInfo {
+                id: room,
+                title: String::new(),
+                anchor,
+                area,
+                area_name: None,
+                popularity: None,
+                cover: None,
+            },
+            stream,
+        })
+    }
+
+    fn live_room_info(
+        &self,
+        room: NonZeroU64,
+        cookie: Option<&HeaderValue>,
+    ) -> Result<LiveRoomInfo, RequestError> {
+        #[cfg(feature = "memory-soak")]
+        if let Some(replay @ (super::soak::Replay::Screenshots | super::soak::Replay::Offline)) =
+            self.transport.replay
+        {
+            return Ok(LiveRoomInfo {
+                id: room,
+                title: "海岸观测站 · 镜头调试".into(),
+                anchor: if matches!(replay, super::soak::Replay::Offline) {
+                    Some(room)
+                } else {
+                    None
+                },
+                area: if matches!(replay, super::soak::Replay::Offline) {
+                    live_area(Some(1), Some(1))
+                } else {
+                    None
+                },
+                area_name: Some("自然".into()),
+                popularity: Some(1234),
+                cover: Some("https://i0.hdslb.com/bfs/archive/1.jpg".into()),
+            });
+        }
+        let referer = format!("{LIVE_SITE}/{room}");
+        let info: WireRoomInfo = self.authenticated_get(
+            LIVE_API,
+            "/room/v1/Room/get_info",
+            &referer,
+            &[("room_id", &room.to_string())],
+            cookie,
+        )?;
         let title = info
             .title
             .filter(|title| !title.trim().is_empty())
             .unwrap_or_else(|| format!("直播间 {room}"));
-        Ok(LiveRoom {
-            info: LiveRoomInfo {
-                id: room,
-                title,
-                anchor: info.uid.and_then(NonZeroU64::new).or(anchor),
-                area: live_area(info.parent_area_id, info.area_id).or(area),
-                area_name: info.area_name.filter(|name| !name.trim().is_empty()),
-                popularity: info.online,
-                cover: info.user_cover.as_deref().and_then(image_url).map(Into::into),
-            },
-            stream,
+        Ok(LiveRoomInfo {
+            id: room,
+            title,
+            anchor: info.uid.and_then(NonZeroU64::new),
+            area: live_area(info.parent_area_id, info.area_id),
+            area_name: info.area_name.filter(|name| !name.trim().is_empty()),
+            popularity: info.online,
+            cover: info.user_cover.as_deref().and_then(image_url).map(Into::into),
         })
     }
 }
@@ -396,6 +499,57 @@ fn video_format(format: WireQuality, ugc: bool, authenticated: bool) -> VideoFor
             .unwrap_or_else(|| video_label(&BTreeMap::new(), quality)),
         availability,
     }
+}
+
+fn complete_source(
+    id: PlaybackId<'_>,
+    mut playback: Playback,
+    total: Duration,
+    translation: &AudioTranslation,
+    authenticated: bool,
+    max_quality: u32,
+) -> Option<(StreamCatalog, BTreeMap<u32, WireQuality>)> {
+    let access = playback.online_access(id.episode).ok()?;
+    let language = AudioTranslation::from_code(playback.cur_language.take());
+    if access != PlaybackAccess::Full || &language != translation || !playback.covers_duration(total) {
+        return None;
+    }
+    let (catalog, formats) = initial_catalog(id, playback, access, language, authenticated, max_quality);
+    let playable = catalog
+        .video
+        .iter()
+        .any(|track| !track.separate_audio || !catalog.audio.is_empty());
+    playable.then_some((catalog, formats))
+}
+
+fn initial_catalog(
+    id: PlaybackId<'_>,
+    mut playback: Playback,
+    access: PlaybackAccess,
+    current_translation: AudioTranslation,
+    authenticated: bool,
+    max_quality: u32,
+) -> (StreamCatalog, BTreeMap<u32, WireQuality>) {
+    let mut catalog = StreamCatalog {
+        volume: None,
+        video: Vec::new(),
+        audio: Vec::new(),
+        translations: playback
+            .language
+            .take()
+            .map_or_else(Vec::new, WireTranslations::languages),
+        translation: current_translation,
+        access,
+        advertised_formats: Vec::new(),
+        account_uid: None,
+        resume_position: authenticated.then(|| playback.resume_position(id.cid)).flatten(),
+        pgc_segments: Vec::new(),
+        referer: playback_referer(id.bvid, id.episode),
+    };
+    let mut formats = BTreeMap::new();
+    merge_formats(&mut formats, &playback);
+    add_playback(&mut catalog, playback, max_quality, id);
+    (catalog, formats)
 }
 
 fn add_playback(
@@ -893,6 +1047,42 @@ mod tests {
             pgc_segments: Vec::new(),
             referer: "https://www.bilibili.com/".to_owned(),
         }
+    }
+
+    #[test]
+    fn replacement_requires_complete_playable_media_in_the_same_language() {
+        let bvid = Bvid::from_aid(NonZeroU64::MIN).unwrap();
+        let id = PlaybackId {
+            bvid: &bvid,
+            cid: NonZeroU64::MIN,
+            episode: None,
+            translation: None,
+        };
+        let replace = |duration, preview, language, max| {
+            let playback = serde_json::from_value(serde_json::json!({
+                "timelength": 4137795, "is_preview": preview, "cur_language": language,
+                "dash": {"duration": duration,
+                    "video": [{"id":80, "baseUrl":"https://cdn.example/video"}],
+                    "audio": [{"id":30280, "baseUrl":"https://cdn.example/audio"}]}
+            }))
+            .unwrap();
+            complete_source(
+                id,
+                playback,
+                Duration::from_millis(4137795),
+                &AudioTranslation::Off,
+                true,
+                max,
+            )
+        };
+        assert!(replace(1000, false, "", 80).is_none());
+        assert!(replace(4138, true, "", 80).is_none());
+        assert!(replace(4138, false, "en", 80).is_none());
+        assert!(replace(4138, false, "", 64).is_none());
+        let (catalog, _) = replace(4138, false, "", 80).unwrap();
+        assert_eq!(catalog.access, PlaybackAccess::Full);
+        assert_eq!(catalog.video.len(), 1);
+        assert_eq!(catalog.audio.len(), 1);
     }
 
     #[test]

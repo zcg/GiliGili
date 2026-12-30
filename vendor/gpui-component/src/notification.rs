@@ -21,7 +21,7 @@ use gpui_base::{
 use crate::{
     ActiveTheme as _, Edges, Icon, IconName, Sizable as _, StyledExt, TITLE_BAR_HEIGHT,
     button::{Button, ButtonVariants as _},
-    styled::toast_shadow,
+    styled::{faded_shadow, toast_shadow},
     v_flex,
 };
 
@@ -35,6 +35,7 @@ fn toast_motion(cx: &App) -> ToastMotion {
 }
 
 const DEFAULT_NOTIFICATION_WIDTH: Pixels = px(382.);
+const DEFAULT_NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(5);
 const NOTIFICATION_ADVANCE_INTERVAL: Duration = Duration::from_millis(50);
 const TRANSITION_INTERVAL: Duration = Duration::from_millis(20);
 struct DismissRequest;
@@ -130,6 +131,8 @@ pub struct Notification {
     placement: Option<Anchor>,
     delivery: Option<NotificationDelivery>,
     autohide: bool,
+    timeout: Option<Duration>,
+    closable: bool,
     action_builder: Option<Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>) -> Button>>,
     content_builder: Option<Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>) -> AnyElement>>,
     on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
@@ -190,6 +193,8 @@ impl Notification {
             placement: None,
             delivery: None,
             autohide: true,
+            timeout: None,
+            closable: true,
             action_builder: None,
             content_builder: None,
             on_click: None,
@@ -265,6 +270,13 @@ impl Notification {
         self
     }
 
+    /// The icon set on the notification, or else the one of its type.
+    fn shown_icon(&self, cx: &App) -> Option<Icon> {
+        self.icon
+            .clone()
+            .or_else(|| self.type_.map(|type_| type_.icon(cx)))
+    }
+
     /// Set the type of the notification, default is NotificationType::Info.
     pub fn with_type(mut self, type_: NotificationType) -> Self {
         self.type_ = Some(type_);
@@ -322,9 +334,33 @@ impl Notification {
         self.delivery(NotificationDelivery::InAppAndSystem)
     }
 
-    /// Set the auto hide of the notification, default is true.
+    /// Enable or disable auto-hide without changing the duration. Enabled by default.
     pub fn autohide(mut self, autohide: bool) -> Self {
         self.autohide = autohide;
+        self
+    }
+
+    /// Set how long the in-app toast stays open (five seconds by default).
+    ///
+    /// `Some(duration)` enables auto-hide. `None` keeps the toast open until
+    /// dismissed and resets the duration to five seconds for a later
+    /// [`autohide(true)`](Self::autohide). The last call to `timeout`,
+    /// [`autohide`](Self::autohide) or [`action`](Self::action) wins.
+    /// System notifications follow the OS settings.
+    pub fn timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.autohide = timeout.is_some();
+        self.timeout = timeout;
+        self
+    }
+
+    /// Set whether the user can dismiss the in-app toast, default is true.
+    ///
+    /// When false, the close button is hidden and middle-click is ignored. An
+    /// [`Notification::on_click`] handler, autohide and programmatic close still
+    /// dismiss it. It has no effect on the system notification, which the OS
+    /// notification center lets the user clear.
+    pub fn closable(mut self, closable: bool) -> Self {
+        self.closable = closable;
         self
     }
 
@@ -348,7 +384,8 @@ impl Notification {
 
     /// Set the action button of the notification.
     ///
-    /// When an action is set, the notification will not autohide.
+    /// Adding an action turns off auto-hide. A later [`timeout`](Self::timeout)
+    /// with a duration or [`autohide(true)`](Self::autohide) turns it back on.
     pub fn action<F>(mut self, action: F) -> Self
     where
         F: Fn(&mut Self, &mut Window, &mut Context<Self>) -> Button + 'static,
@@ -424,10 +461,8 @@ impl Render for Notification {
 
         let transition_status = self.transition_status;
         let closing = transition_status == ToastTransitionStatus::Ending;
-        let icon = match self.type_ {
-            None => self.icon.clone(),
-            Some(type_) => Some(type_.icon(cx)),
-        };
+        let icon = self.shown_icon(cx);
+        let shadow = self.style.box_shadow.clone().unwrap_or_else(toast_shadow);
         let motion = toast_motion(cx);
         let duration = if closing {
             motion.exit_duration
@@ -451,13 +486,13 @@ impl Render for Notification {
             .border_color(cx.theme().border)
             .bg(cx.theme().tokens.popover)
             .rounded(cx.theme().radius_lg)
-            .opacity(opacity)
-            .when(closing && opacity == 0., |this| this.invisible())
-            .shadow(toast_shadow(opacity.powi(3)))
             .py_3p5()
             .px_4()
             .gap_3()
             .refine_style(&self.style)
+            .opacity(opacity)
+            .when(closing && opacity == 0., |this| this.invisible())
+            .shadow(faded_shadow(&shadow, opacity.powi(3)))
             .when_some(icon, |this, icon| {
                 this.child(
                     div()
@@ -493,25 +528,27 @@ impl Render for Notification {
                     .when_some(content, |this, content| this.child(content)),
             )
             .when_some(action, |this, action| this.child(action))
-            .child(
-                div()
-                    .absolute()
-                    .top_1()
-                    .inset_e(rems(0.25), cx)
-                    .invisible()
-                    .group_hover("", |this| this.visible())
-                    .child(
-                        Button::new("close")
-                            .icon(IconName::Close)
-                            .accessibility_label("Close")
-                            .ghost()
-                            .xsmall()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.dismiss(window, cx);
-                            })),
-                    ),
-            )
+            .when(self.closable, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top_1()
+                        .inset_e(rems(0.25), cx)
+                        .invisible()
+                        .group_hover("", |this| this.visible())
+                        .child(
+                            Button::new("close")
+                                .icon(IconName::Close)
+                                .accessibility_label("Close")
+                                .ghost()
+                                .xsmall()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.dismiss(window, cx);
+                                })),
+                        ),
+                )
+            })
             .when_some(self.on_click.clone(), |this, on_click| {
                 this.on_click(cx.listener(move |view, event, window, cx| {
                     view.dismiss(window, cx);
@@ -519,7 +556,7 @@ impl Render for Notification {
                 }))
             })
             .on_aux_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
-                if event.is_middle_click() {
+                if view.closable && event.is_middle_click() {
                     view.dismiss(window, cx);
                 }
             }))
@@ -561,7 +598,7 @@ impl Default for NotificationSettings {
             max_items: 10,
             width: DEFAULT_NOTIFICATION_WIDTH,
             delivery: NotificationDelivery::default(),
-            autohide_timeout: Duration::from_secs(5),
+            autohide_timeout: DEFAULT_NOTIFICATION_TIMEOUT,
         }
     }
 }
@@ -838,7 +875,11 @@ impl NotificationList {
         }
 
         let id = notification.id.clone();
-        let autohide = notification.autohide;
+        let timeout = notification.autohide.then(|| {
+            notification
+                .timeout
+                .unwrap_or(cx.theme().notification.autohide_timeout)
+        });
         let window_id = window.window_handle().window_id();
 
         let notification = cx.new(|_| notification);
@@ -863,7 +904,7 @@ impl NotificationList {
                 },
             ),
         );
-        if autohide {
+        if timeout.is_some() {
             self.autohide_ids.insert(id.clone());
         } else {
             self.autohide_ids.remove(&id);
@@ -872,9 +913,7 @@ impl NotificationList {
         self.notifications.push(
             id,
             notification,
-            ToastOptions {
-                timeout: autohide.then_some(cx.theme().notification.autohide_timeout),
-            },
+            ToastOptions { timeout },
             cx.background_executor().now(),
         );
         self.start_advancing(window, cx);
@@ -1078,7 +1117,29 @@ impl Render for NotificationList {
                 })
         });
 
-        div().size_full().children(stacks)
+        div()
+            .size_full()
+            .children(stacks)
+            .when(!self.stacks.is_empty(), |this| {
+                let reset_hover = cx.listener(|list, _: &gpui::MouseExitEvent, _, cx| {
+                    for (_, stack) in &mut list.stacks {
+                        if stack.state.is_expanded() {
+                            stack.state = ToastStackState::default();
+                            cx.notify();
+                        }
+                    }
+                });
+                this.child(gpui::canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        window.on_mouse_event(move |event, phase, window, cx| {
+                            if phase.capture() {
+                                reset_hover(event, window, cx);
+                            }
+                        });
+                    },
+                ))
+            })
     }
 }
 
@@ -1130,14 +1191,17 @@ mod tests {
             .with_type(NotificationType::Success)
             .placement(Anchor::BottomLeft)
             .delivery(NotificationDelivery::System)
-            .autohide(false);
+            .autohide(false)
+            .closable(false);
         assert_eq!(note.title, Some("title".into()));
         assert_eq!(note.message, Some("message".into()));
         assert!(matches!(note.type_, Some(NotificationType::Success)));
         assert_eq!(note.placement, Some(Anchor::BottomLeft));
         assert_eq!(note.delivery, Some(NotificationDelivery::System));
         assert!(!note.autohide);
+        assert!(!note.closable);
 
+        assert!(Notification::new().closable);
         assert_eq!(Notification::new().delivery, None);
         assert_eq!(
             Notification::new().system().delivery,
@@ -1147,6 +1211,37 @@ mod tests {
             Notification::new().in_app_and_system().delivery,
             Some(NotificationDelivery::InAppAndSystem)
         );
+    }
+
+    #[gpui::test]
+    fn an_icon_replaces_the_one_of_the_type(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::init(cx);
+            let shown = |note: Notification, cx: &App| {
+                note.shown_icon(cx).map(|icon| match icon.source_ref() {
+                    crate::icon::IconSource::Path(path) => path.clone(),
+                    crate::icon::IconSource::Data(_) => panic!("expected a path"),
+                })
+            };
+            let star = shown(Notification::new().icon(IconName::Star), cx);
+            assert!(star.is_some());
+            assert_eq!(
+                shown(Notification::success("Saved").icon(IconName::Star), cx),
+                star
+            );
+            assert_eq!(
+                shown(
+                    Notification::new()
+                        .icon(IconName::Star)
+                        .with_type(NotificationType::Error),
+                    cx
+                ),
+                star
+            );
+
+            assert_ne!(shown(Notification::success("Saved"), cx), star);
+            assert_eq!(shown(Notification::new(), cx), None);
+        });
     }
 
     #[test]
@@ -1308,6 +1403,89 @@ mod tests {
             .advance_clock(Duration::from_millis(1));
         cx.run_until_parked();
         assert!(ids(&list, cx).is_empty());
+    }
+
+    #[test]
+    fn the_last_timeout_autohide_or_action_call_decides_when_to_close() {
+        let delay = Duration::from_secs(2);
+        let timed = || Notification::new().timeout(Some(delay));
+        let action = |note: Notification| note.action(|_, _, _| Button::new("undo"));
+
+        for note in [
+            timed(),
+            action(Notification::new()).timeout(Some(delay)),
+            Notification::new().autohide(false).timeout(Some(delay)),
+            action(timed()).autohide(true),
+            timed().autohide(false).autohide(true),
+        ] {
+            assert!(note.autohide);
+            assert_eq!(note.timeout, Some(delay));
+        }
+        for note in [
+            Notification::new().timeout(None),
+            action(timed()),
+            timed().autohide(false),
+        ] {
+            assert!(!note.autohide);
+        }
+        for note in [
+            Notification::new(),
+            Notification::new().timeout(None).autohide(true),
+            timed().timeout(None).autohide(true),
+        ] {
+            assert!(note.autohide);
+            assert_eq!(note.timeout, None);
+        }
+    }
+
+    #[gpui::test]
+    fn a_short_toast_can_expire_next_to_a_persistent_one(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let mut theme = Theme::default();
+            theme.notification.autohide_timeout = Duration::from_secs(2);
+            cx.set_global(theme);
+        });
+        let (root, cx) = cx.add_window_view(|window, cx| TestRoot {
+            list: cx.new(|cx| NotificationList::new(window, cx)),
+            other_focus: cx.focus_handle(),
+        });
+        cx.update(|window, _| window.activate_window());
+        let list = root.read_with(cx, |root, _| root.list.clone());
+        let sticky = Notification::info("Keep").id::<BarKind>().timeout(None);
+        let keep = sticky.id.clone();
+        let warning = Notification::warning("Sync paused").timeout(Some(Duration::from_secs(8)));
+        let long = warning.id.clone();
+        list.update_in(cx, |list, window, cx| {
+            list.push(Notification::info("Default"), window, cx);
+            list.push(sticky, window, cx);
+            list.push(warning, window, cx);
+            list.push(
+                Notification::info("Saved")
+                    .id::<FooKind>()
+                    .autohide(false)
+                    .timeout(Some(Duration::from_secs(1))),
+                window,
+                cx,
+            );
+        });
+        cx.background_executor
+            .advance_clock(crate::theme::MotionTokens::default().duration_normal);
+        cx.run_until_parked();
+        assert_eq!(ids(&list, cx).len(), 4);
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        flush_dismiss(cx);
+        assert_eq!(ids(&list, cx).len(), 3);
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        flush_dismiss(cx);
+        let remaining = ids(&list, cx);
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.contains(&keep) && remaining.contains(&long));
+        cx.background_executor.advance_clock(Duration::from_secs(6));
+        cx.run_until_parked();
+        flush_dismiss(cx);
+        assert_eq!(ids(&list, cx), [keep]);
     }
 
     #[gpui::test]
@@ -1869,5 +2047,39 @@ mod tests {
                 "the notification pushed from on_close should be mounted: {remaining:?}"
             );
         });
+    }
+
+    /// A shadow the caller sets replaces the default one, through the animation
+    /// and at rest; an empty list removes it.
+    #[gpui::test]
+    fn a_toast_shadow_respects_the_callers_style(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (list, cx) = cx.add_window_view(|window, cx| NotificationList::new(window, cx));
+        let mut custom = toast_shadow().remove(0);
+        custom.blur_radius = px(7.);
+        for shadows in [None, Some(vec![]), Some(vec![custom])] {
+            let expected = shadows.clone().unwrap_or_else(toast_shadow);
+            let note = Notification::new().message("Saved").autohide(false);
+            let note = match shadows {
+                Some(shadows) => note.shadow(shadows),
+                None => note,
+            };
+            list.update_in(cx, |list, window, cx| {
+                list.clear(window, cx);
+                list.push(note, window, cx)
+            });
+            flush_dismiss(cx);
+            cx.update(|window, cx| {
+                crate::test_redraw(window, cx);
+                let painted = &window.rendered_scene().shadows;
+                assert_eq!(painted.len(), expected.len());
+                for (shadow, style) in painted.iter().zip(&expected) {
+                    assert_eq!(
+                        shadow.blur_radius,
+                        style.blur_radius.scale(window.scale_factor())
+                    );
+                }
+            });
+        }
     }
 }

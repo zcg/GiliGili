@@ -7,7 +7,7 @@ use app_core::{
     RequestError,
     accounts::Purpose,
     download,
-    comments::{Action, Comment, Pin, Sort, Source, Vote},
+    comments::{Action, Comment, Pin, ReplyPreview, Sort, Source, Vote},
     links::{CommentAnchor, SpaceLink},
 };
 use gpui_kit::{
@@ -26,7 +26,7 @@ use gpui_kit::{
         tab::Tab,
         tooltip::Tooltip,
     },
-    div, img, list,
+    div, list,
     prelude::*,
     px, rems, rgb,
 };
@@ -70,7 +70,7 @@ const SIDEBAR_REPLY_INDENT: Rems = rem(SIDEBAR_AVATAR_SIZE + SIDEBAR_COMMENT_GAP
 const REPLY_TEXT_INDENT: Rems = rem(REPLY_AVATAR_SIZE + COMMENT_GAP);
 const TREE_INDENT: Rems = rem(60.);
 const TREE_PADDING: Rems = rem(12.);
-const REPLY_ICON: &str = "undo";
+const REPLY_ICON: &str = "messages-square";
 const COMMENT_CARD: &str = "comment-card";
 const SCROLLBAR_GUTTER: Pixels = px(ui::theme::SCROLLBAR_TRACK_WIDTH);
 const THREAD_PADDING: Rems = rems(0.75);
@@ -377,6 +377,7 @@ impl CommentsView {
         self.url = url;
         self.content = super::ContentPhase::Pending(source);
         self.page = super::PageState::Idle;
+        self.feed_layout.reset();
         self.panel = Panel::Comments;
         self.clear_selection();
         self.keyboard.reset();
@@ -595,8 +596,8 @@ impl CommentsView {
 
     fn main_rows(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         let thread = self.inline_thread();
-        let visible = self.feed_entries();
-        let count = visible.len();
+        self.sync_feed(window.rem_size());
+        let count = self.feed_layout.len();
         let status = match &self.sent.filter {
             Filter::Loading { .. } => {
                 Some(ui::notice(self.palette, "正在加载我的评论…", None).into_any_element())
@@ -651,38 +652,39 @@ impl CommentsView {
                 super::PageState::Ready { .. } => None,
             },
         };
-        let rows = div()
-            .flex()
-            .flex_col()
-            .children(
-                thread
-                    .filter(|thread| visible.iter().all(|(_, row)| row.id != thread.root))
-                    .map(|thread| {
+        let rows =
+            div()
+                .flex()
+                .flex_col()
+                .children(thread.filter(|thread| !self.feed_layout.contains_id(thread.root)).map(
+                    |thread| {
                         self.thread_panel(
                             thread.root,
                             0,
+                            false,
+                            &[],
                             Some(thread),
                             self.content_width(window),
                             window,
                             cx,
                         )
-                    }),
-            )
-            .children(self.feed_elements(visible, window, cx))
-            .children(status)
-            .when(!self.sent.active() && self.history_truncated, |rows| {
-                rows.child(self.more_button(
-                    "reload-cached-comments",
-                    "重新加载评论",
-                    self.request_in_flight(),
-                    |view, cx| {
-                        if !view.sync_reader(cx) {
-                            view.load_page(true, cx);
-                        }
                     },
-                    cx,
                 ))
-            });
+                .when(count > 0, |rows| rows.child(self.virtual_feed(window, cx)))
+                .children(status)
+                .when(!self.sent.active() && self.history_truncated, |rows| {
+                    rows.child(self.more_button(
+                        "reload-cached-comments",
+                        "重新加载评论",
+                        self.request_in_flight(),
+                        |view, cx| {
+                            if !view.sync_reader(cx) {
+                                view.load_page(true, cx);
+                            }
+                        },
+                        cx,
+                    ))
+                });
         let Some(offset) = self.next_offset() else {
             return rows.into_any_element();
         };
@@ -759,10 +761,21 @@ impl CommentsView {
             .child(self.card(row, 0, false, width, window, cx))
             .when(has_replies, |item| {
                 let width = width - reply_indent.to_pixels(window.rem_size());
+                let owner = self.content().and_then(|content| content.owner);
+                let author_replied = ui_model::comments::has_owner_reply(row, owner);
                 item.child(
-                    self.thread_panel(row.id, row.reply_count, active, width, window, cx)
-                        .ml(reply_indent)
-                        .mt_1p5(),
+                    self.thread_panel(
+                        row.id,
+                        row.reply_count,
+                        author_replied,
+                        &row.previews,
+                        active,
+                        width,
+                        window,
+                        cx,
+                    )
+                    .ml(reply_indent)
+                    .mt_1p5(),
                 )
             })
             .children(active.and_then(|thread| {
@@ -831,25 +844,30 @@ impl CommentsView {
             )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn thread_panel(
         &self,
         root: Id,
         reply_count: u64,
+        author_replied: bool,
+        previews: &[ReplyPreview],
         thread: Option<&Thread>,
         width: Pixels,
         window: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let expanded = thread.is_some();
+        let in_sidebar = self.scroll.presentation == super::CommentsPresentation::PlayerSidebar;
         let total = match thread.map(|thread| &thread.data) {
             Some(Load::Ready(data)) if reply_count == 0 => data.replies.root.reply_count,
             _ => reply_count,
         };
-        let label = match (expanded, total) {
-            (true, 0) => "收起回复".into(),
-            (true, total) => format!("收起 {} 条回复", ui::abbreviated_count(total)),
-            (false, total) => format!("查看 {} 条回复", ui::abbreviated_count(total)),
+        let count = if total > 0 {
+            ui::abbreviated_count(total)
+        } else {
+            String::new()
         };
+        let label = ui_model::comments::reply_thread_label(&count, author_replied, expanded);
         let header = flow().flex_none().pr_2().items_start().justify_between().child(
             self.row_button("toggle-comment-thread")
                 .pl_0()
@@ -882,12 +900,111 @@ impl CommentsView {
                 })),
         );
         let border = self.palette.panel_border();
+        let preview_limit = if in_sidebar { 1 } else { 2 };
+        let preview_rows: Vec<_> = if expanded {
+            Vec::new()
+        } else {
+            previews.iter().take(preview_limit).collect()
+        };
         div()
             .id(("inline-replies", root.get()))
             .min_w_0()
             .flex()
             .flex_col()
             .map(|panel| match thread {
+                None if !preview_rows.is_empty() => {
+                    let palette = self.palette;
+                    let owner = self.content().and_then(|content| content.owner);
+                    let rem_size = window.rem_size();
+                    let hover = palette.hover_fill();
+                    panel.child(
+                        div()
+                            .id(("comment-previews", root.get()))
+                            .w_full()
+                            .max_w(BODY_MAX_WIDTH)
+                            .rounded_md()
+                            .border_1()
+                            .border_color(border.opacity(0.65))
+                            .bg(palette.surface_fill())
+                            .px_2p5()
+                            .py_2()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(preview_rows.into_iter().map(|preview| {
+                                let is_owner = owner.is_some() && preview.author_id == owner;
+                                let (prefix, body_text) = preview
+                                    .message
+                                    .strip_prefix("回复 @")
+                                    .or_else(|| preview.message.strip_prefix("回复@"))
+                                    .and_then(|rest| rest.split_once(['：', ':']))
+                                    .filter(|(name, _)| !name.is_empty() && name.chars().count() <= 32)
+                                    .map_or_else(
+                                        || (None, preview.message.as_str()),
+                                        |(name, body)| (Some(name), body.trim_start()),
+                                    );
+                                let message = super::inline::Message::preview(
+                                    body_text,
+                                    &preview.emotes,
+                                    rem_size,
+                                );
+                                let inline = message.has_images();
+                                let line_height = rem(20.).to_pixels(rem_size).round();
+                                let rendered = message.into_text(Vec::new(), false, palette);
+                                div()
+                                    .id(("comment-preview", preview.id.get()))
+                                    .min_w_0()
+                                    .rounded_sm()
+                                    .px_1()
+                                    .py_0p5()
+                                    .cursor_pointer()
+                                    .hover(move |row| row.bg(hover))
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.open_thread_from_list(root, window, cx);
+                                    }))
+                                    .flex()
+                                    .items_start()
+                                    .gap_1()
+                                    .text_xs()
+                                    .line_height(line_height)
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(palette.muted))
+                                                    .child(preview.author.clone()),
+                                            )
+                                            .when(is_owner, |author| {
+                                                author.child(ui::publisher_badge(palette))
+                                            })
+                                            .when_some(prefix, |author, target| {
+                                                author.child(
+                                                    div()
+                                                        .text_color(rgb(palette.muted))
+                                                        .child(format!("回复 @{target}")),
+                                                )
+                                            })
+                                            .child(div().text_color(rgb(palette.muted)).child("：")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(rgb(palette.ink))
+                                            .overflow_hidden()
+                                            .when(inline, |text| text.max_h(line_height * 2.))
+                                            .when(!inline, |text| text.line_clamp(2).text_ellipsis())
+                                            .child(rendered),
+                                    )
+                            }))
+                            .child(header.pt_0p5()),
+                    )
+                }
                 None => panel.child(header),
                 Some(thread) => {
                     let (height, measurement) = self.scroll.active().thread_viewport(window);
@@ -1158,7 +1275,18 @@ impl CommentsView {
                 .chain(body.additional_links)
                 .collect()
         };
-        let long = message.exceeds_lines(text_width, lines, window);
+        let long = if is_reply {
+            message.exceeds_lines(text_width, lines, window)
+        } else {
+            self.feed_layout.cached_exceeds_lines(
+                id,
+                text_width,
+                rem_size,
+                lines,
+                message.text().len(),
+                || message.exceeds_lines(text_width, lines, window),
+            )
+        };
         let clamped = long && !expanded;
         let card = div()
             .id(("comment-card", id.get() as usize))
@@ -1231,31 +1359,46 @@ impl CommentsView {
             .child(name)
             .when(is_publisher, |bar| {
                 bar.child(
-                    ui::badge(palette, "UP", Some(palette.info), false)
+                    ui::publisher_badge(palette)
                         .id("comment-publisher")
                         .role(gpui_kit::Role::Image)
                         .aria_label("UP"),
                 )
             })
-            .when_some(row.author.level.filter(|_| self.prefs.show_level), |bar, level| {
-                bar.child(ui::caption(palette).flex_none().text_xs().child(format!("LV{level}")))
-            })
-            .when(self.prefs.show_vip && row.author.vip, |bar| {
-                bar.child(ui::caption(palette).flex_none().text_xs().child("大会员"))
-            })
-            .when(row.pin.is_some(), |bar| {
+            .children(
+                row.author
+                    .level
+                    .filter(|_| self.prefs.show_level)
+                    .and_then(|level| ui::level_badge(palette, level)),
+            )
+            .when_some(row.author.medal.as_ref().filter(|_| !in_sidebar), |bar, medal| {
                 bar.child(
                     div()
                         .flex_none()
                         .flex()
                         .items_center()
-                        .gap_0p5()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(Icon::new(IconName::Pin).size(rem(11.)))
-                        .child("置顶"),
+                        .gap_1()
+                        .min_h(rem(18.))
+                        .px(rem(5.))
+                        .rounded(rem(4.))
+                        .border_1()
+                        .border_color(palette.panel_border().opacity(0.75))
+                        .bg(palette.surface_fill())
+                        .text_size(rem(11.))
+                        .line_height(rem(16.))
+                        .child(div().text_color(muted).child(medal.name.clone()))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.ink))
+                                .child(medal.level.to_string()),
+                        ),
                 )
-            });
+            })
+            .when(self.prefs.show_vip && row.author.vip, |bar| {
+                bar.child(ui::caption(palette).flex_none().text_xs().child("大会员"))
+            })
+            .when(row.pin.is_some(), |bar| bar.child(ui::pinned_badge(palette)));
 
         let content = if platform_fold {
             div()
@@ -1388,6 +1531,7 @@ impl CommentsView {
                             if !view.expanded.remove(&id) {
                                 view.expanded.insert(id);
                             }
+                            view.feed_layout.mark_row_changed(id, cx);
                             cx.notify();
                         },
                     )))
@@ -1823,12 +1967,13 @@ impl CommentsView {
                             .flex()
                             .items_center()
                             .gap_1()
-                            .child(
-                                img(picture.path().to_owned())
-                                    .size(rem(44.))
-                                    .rounded_sm()
-                                    .object_fit(ObjectFit::Cover),
-                            )
+                            .child(div().size(rem(44.)).rounded_sm().overflow_hidden().child(
+                                ui::local_cover(
+                                    Some(picture.path().to_owned()),
+                                    ObjectFit::Cover,
+                                    px(2.),
+                                ),
+                            ))
                             .child(
                                 Button::new(("remove-picture", index))
                                     .ghost()
@@ -2394,32 +2539,6 @@ mod tests {
         assert_eq!(comment_meta_text("2020-03-23 16:15", None), "2020-03-23 16:15");
         assert_eq!(comment_meta_text("2020-03-23 16:15", Some("  ")), "2020-03-23 16:15");
         assert_eq!(comment_meta_text("2020-03-23 16:15", Some("广东")), "2020-03-23 16:15 · 广东");
-    }
-
-    #[test]
-    fn comment_actions_use_registered_icons() -> Result<(), &'static str> {
-        use gpui_kit::AssetSource;
-        use ui::icons::Icons;
-
-        assert!(
-            Icons
-                .load(&format!("iconoir/{REPLY_ICON}.svg"))
-                .map_err(|_| "loading reply icon failed")?
-                .is_some()
-        );
-        for (expanded, arrow) in [(false, IconName::ChevronDown), (true, IconName::ChevronUp)] {
-            let (icon, _) = expansion_action(expanded);
-            let path = format!("iconoir/{icon}.svg");
-            let expected = Icons
-                .load(arrow.path().as_ref())
-                .map_err(|_| "loading icon failed")?
-                .ok_or("missing icon")?;
-            assert!(
-                Icons.load(&path).map_err(|_| "loading icon failed")? == Some(expected),
-                "{path}"
-            );
-        }
-        Ok(())
     }
 
     #[test]

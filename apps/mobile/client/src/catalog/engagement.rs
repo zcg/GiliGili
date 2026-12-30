@@ -40,6 +40,15 @@ pub fn relation(
     })
 }
 
+pub fn coin_balance(
+    app: &Application,
+    expected: NonZeroU64,
+) -> Result<Option<app_core::space::account::CoinBalance>, RequestError> {
+    let summary = app.own_space_client(expected)?.summary()?;
+    app.verify_reader(Purpose::Main, Identity::Saved(expected))?;
+    Ok(summary.coin_balance)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Subscription {
     pub actor: NonZeroU64,
@@ -67,6 +76,8 @@ pub fn subscribe(
     app.seasons()
         .set_season_follow(old.season, old.status, status, &user.account())?;
     app.verify_reader(Purpose::Main, Identity::Saved(old.actor))?;
+    app_core::pgc_browse::FollowChange::new(old.actor, old.season, status, None)
+        .write_through(app.snapshots(), app.snapshots().revision());
     Ok(Subscription { status, ..old })
 }
 
@@ -97,6 +108,9 @@ pub fn triple(
         } else {
             confirmed = false;
         }
+    }
+    if result.liked || result.coined {
+        app_core::snapshots::mine_profile(current.actor).remove(app.snapshots());
     }
     app.verify_reader(Purpose::Main, Identity::Saved(current.actor))?;
     Ok((current, confirmed))
@@ -224,6 +238,7 @@ pub fn toggle_follow(app: &Application, current: Follow) -> Result<Follow, Reque
         current.actor,
         RelationEdit::Relationship(current.owner, change),
     )?;
+    crate::social::invalidate_following(app, current.actor);
     app.verify_reader(Purpose::Main, Identity::Saved(current.actor))?;
     Ok(Follow {
         following: !current.following,
@@ -407,6 +422,11 @@ pub fn change(
             current.favorited = any_selected;
         }
     }
+    if matches!(edit, Edit::Like | Edit::Coin(_) | Edit::CoinLike(_)) {
+        app_core::snapshots::mine_profile(current.actor).remove(app.snapshots());
+    } else if matches!(edit, Edit::Folder { .. }) {
+        app_core::snapshots::favorite_folders(current.actor).remove(app.snapshots());
+    }
     app.verify_reader(Purpose::Main, Identity::Saved(current.actor))?;
     Ok(current)
 }
@@ -501,6 +521,7 @@ pub fn transfer_watch_later(
     app.library()
         .transfer_watch_later(account.cookie, csrf, aids, destination, transfer, uid)?;
     app.invalidate_folders(uid, &[destination]);
+    app_core::snapshots::favorite_folders(uid).remove(app.snapshots());
     if matches!(transfer, app_core::list::WatchLaterTransfer::Move) {
         app.invalidate_watch_later(uid);
     }
@@ -521,6 +542,7 @@ pub fn save_folder(
         .favorites()
         .save_favorite_folder(&user.account(), folder, draft)?;
     app.invalidate_folders(uid, &[saved.id]);
+    app_core::snapshots::favorite_folders(uid).remove(app.snapshots());
     app.verify_reader(Purpose::Main, Identity::Saved(uid))?;
     Ok(saved)
 }
@@ -543,6 +565,7 @@ pub fn delete_folder(
     }
     app.favorites().delete_favorite_folder(&account, folder)?;
     app.invalidate_folders(uid, &[folder]);
+    app_core::snapshots::favorite_folders(uid).remove(app.snapshots());
     app.verify_reader(Purpose::Main, Identity::Saved(uid))
 }
 
@@ -561,6 +584,7 @@ pub fn clean_folder(
     }
     app.favorites().clean_favorite_folder(&account, folder)?;
     app.invalidate_folders(uid, &[folder]);
+    app_core::snapshots::favorite_folders(uid).remove(app.snapshots());
     app.verify_reader(Purpose::Main, Identity::Saved(uid))
 }
 
@@ -642,11 +666,13 @@ pub fn change_favorites(
             app.favorites()
                 .transfer_favorite_resources(&account, transfer, folder, target, resources)?;
             app.invalidate_folders(uid, &[folder, target]);
+            app_core::snapshots::favorite_folders(uid).remove(app.snapshots());
         }
         Batch::Remove => {
             app.favorites()
                 .set_favorite_resources(&account, resources, &[], &[folder])?;
             app.invalidate_folders(uid, &[folder]);
+            app_core::snapshots::favorite_folders(uid).remove(app.snapshots());
         }
     }
     app.verify_reader(Purpose::Main, Identity::Saved(uid))
@@ -737,6 +763,7 @@ pub fn sort_folders(
     }
     app.favorites().sort_favorite_folders(&account, order)?;
     app.invalidate_folders(uid, order);
+    app_core::snapshots::favorite_folders(uid).remove(app.snapshots());
     app.verify_reader(Purpose::Main, Identity::Saved(uid))
 }
 
@@ -768,95 +795,67 @@ pub fn sort_folder_resources(
 }
 
 #[cfg(test)]
-pub(crate) fn test_client() -> crate::Client {
-    static ROOT: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-    let root = ROOT.get_or_init(|| tempfile::tempdir().unwrap());
-    futures_executor::block_on(crate::Client::open(
-        root.path().join("files"),
-        root.path().join("cache"),
-        false,
-    ))
-    .unwrap()
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use app_core::links::VideoId;
     use futures_executor::block_on;
 
     #[test]
-    fn watch_later_mutations_require_an_authenticated_account() {
-        let client = test_client();
+    fn favorite_management_and_watch_later_batch_validate_inputs_and_auth() {
+        let (_guard, client) = crate::tests::client();
         let id = VideoId::Av(NonZeroU64::MIN);
         let target = VideoTarget {
             bvid: Bvid::parse("BV17x411w7KC").unwrap(),
             aid: NonZeroU64::MIN,
         };
         let uid = NonZeroU64::MIN;
+        let folder = NonZeroU64::new(11).unwrap();
+        let f2 = NonZeroU64::new(22).unwrap();
+        let r1 = app_core::favorites::ResourceId::video(NonZeroU64::new(101).unwrap());
+        let r2 = app_core::favorites::ResourceId::video(NonZeroU64::new(102).unwrap());
+        let aid = NonZeroU64::new(42).unwrap();
+        let long_text = "a".repeat(501);
 
         let remove = block_on(client.write({
             let id = id.clone();
             move |app| remove_watch_later(app, &id, uid)
         }));
         assert!(matches!(remove, Err(RequestError::SignIn(_))));
-
         let add = block_on(client.write(move |app| add_watch_later(app, &id, uid)));
         assert!(matches!(add, Err(RequestError::SignIn(_))));
-
         let toggle = block_on(client.write(move |app| toggle_watch_later(app, &target, uid)));
         assert!(matches!(toggle, Err(RequestError::SignIn(_))));
-    }
-
-    #[test]
-    fn favorite_sort_validates_inputs_and_requires_authentication() {
-        let client = test_client();
-        let uid = NonZeroU64::MIN;
-        let f1 = NonZeroU64::new(11).unwrap();
-        let f2 = NonZeroU64::new(22).unwrap();
-        let r1 = app_core::favorites::ResourceId::video(NonZeroU64::new(101).unwrap());
-        let r2 = app_core::favorites::ResourceId::video(NonZeroU64::new(102).unwrap());
 
         assert!(matches!(
-            block_on(client.write(move |app| sort_folders(app, uid, &[f1]))),
+            block_on(client.write(move |app| sort_folders(app, uid, &[folder]))),
             Err(RequestError::Unavailable(_))
         ));
         assert!(matches!(
-            block_on(client.write(move |app| sort_folders(app, uid, &[f1, f1]))),
+            block_on(client.write(move |app| sort_folders(app, uid, &[folder, folder]))),
             Err(RequestError::Unavailable(_))
         ));
         assert!(matches!(
-            block_on(client.write(move |app| sort_folders(app, uid, &[f1, f2]))),
+            block_on(client.write(move |app| sort_folders(app, uid, &[folder, f2]))),
             Err(RequestError::SignIn(_))
         ));
-
         assert!(matches!(
-            block_on(client.write(move |app| sort_folder_resources(app, uid, f1, &[r1]))),
+            block_on(client.write(move |app| sort_folder_resources(app, uid, folder, &[r1]))),
             Err(RequestError::Unavailable(_))
         ));
         assert!(matches!(
-            block_on(client.write(move |app| sort_folder_resources(app, uid, f1, &[r1, r1]))),
+            block_on(client.write(move |app| sort_folder_resources(app, uid, folder, &[r1, r1]))),
             Err(RequestError::Unavailable(_))
         ));
         assert!(matches!(
-            block_on(client.write(move |app| sort_folder_resources(app, uid, f1, &[r1, r2]))),
+            block_on(client.write(move |app| sort_folder_resources(app, uid, folder, &[r1, r2]))),
             Err(RequestError::SignIn(_))
         ));
         assert!(matches!(
             block_on(client.read(crate::Priority::Interactive, move |app| {
-                folder_resources_for_sort(app, uid, f1)
+                folder_resources_for_sort(app, uid, folder)
             })),
             Err(RequestError::SignIn(_))
         ));
-    }
-
-    #[test]
-    fn favorite_management_and_watch_later_batch_validate_inputs_and_auth() {
-        let client = test_client();
-        let uid = NonZeroU64::MIN;
-        let folder = NonZeroU64::new(11).unwrap();
-        let aid = NonZeroU64::new(42).unwrap();
-        let long_text = "a".repeat(501);
 
         assert!(matches!(
             block_on(client.write(move |app| delete_watch_later_batch(app, uid, &[]))),

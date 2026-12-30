@@ -20,7 +20,7 @@ use crate::catalog::{Card, Target};
 
 mod history;
 pub use history::HistoryPage;
-pub(crate) use history::history_page;
+pub(crate) use history::{cached_history, history_page, history_page_with_mode};
 
 const MAX_PAGES: u16 = 256;
 
@@ -45,6 +45,20 @@ impl Collection {
             reverse: matches!(id, SubscriptionId::Season(_)),
             keyword: String::new(),
             search_all: None,
+        }
+    }
+
+    fn cached_folder(&self) -> Option<NonZeroU64> {
+        match self.id {
+            SubscriptionId::Folder(id)
+                if self.search_all.is_none()
+                    && self.keyword.is_empty()
+                    && self.order == Sort::Added
+                    && !self.reverse =>
+            {
+                Some(id)
+            }
+            _ => None,
         }
     }
 
@@ -312,6 +326,10 @@ pub struct Cursor {
 }
 
 impl Cursor {
+    pub fn load(&self, app: &Application) -> Result<Page, RequestError> {
+        page(app, &self.query, Some(self))
+    }
+
     pub fn favorite_page(&self) -> Option<NonZeroU32> {
         match self.position {
             Position::Favorite { page, .. } => Some(page),
@@ -354,9 +372,12 @@ pub type WatchLaterIds = std::collections::HashMap<String, NonZeroU64>;
 pub struct Page {
     pub resources: ResourceIds,
     pub watch_later_aids: WatchLaterIds,
+    pub follows: crate::series::FollowMap,
+    pub follow_total: Option<usize>,
     pub account: NonZeroU64,
     pub items: Vec<Card>,
     pub next: Option<Cursor>,
+    pub stale: bool,
 }
 
 struct Account {
@@ -453,13 +474,52 @@ fn cursor_valid(cursor: &Cursor, query: &Query, account: NonZeroU64) -> bool {
 pub fn directory(
     app: &Application,
 ) -> Result<(NonZeroU64, Vec<app_core::favorites::Folder>), RequestError> {
+    directory_with_mode(app, app_core::snapshots::SnapshotLoad::Open)
+        .map(|(uid, folders, _)| (uid, folders))
+}
+
+pub async fn open_directory(
+    client: &crate::Client,
+    mode: app_core::snapshots::SnapshotLoad,
+) -> Result<(NonZeroU64, Vec<app_core::favorites::Folder>, bool), RequestError> {
+    if mode == app_core::snapshots::SnapshotLoad::Open
+        && let Some(result) = client
+            .read_local(|app| {
+                let account = capture(app, Purpose::Main)?;
+                let (cached, stale) = app_core::snapshots::SnapshotLoad::Open.plan(|| {
+                    app_core::snapshots::favorite_folders(account.uid).read(app.snapshots())
+                });
+                Ok(cached.map(|folders| (account.uid, folders, stale)))
+            })
+            .await?
+    {
+        return Ok(result);
+    }
+    client
+        .read(app_core::network::Priority::Interactive, move |app| {
+            directory_with_mode(app, mode)
+        })
+        .await
+}
+
+pub fn directory_with_mode(
+    app: &Application,
+    mode: app_core::snapshots::SnapshotLoad,
+) -> Result<(NonZeroU64, Vec<app_core::favorites::Folder>, bool), RequestError> {
     let account = capture(app, Purpose::Main)?;
+    let snapshot = app_core::snapshots::favorite_folders(account.uid);
+    let revision = app.snapshots().revision();
+    let (cached, refresh) = mode.plan(|| snapshot.read(app.snapshots()));
+    if let Some(folders) = cached {
+        return Ok((account.uid, folders, refresh));
+    }
     let cookie = account.source.cookie.as_ref().ok_or_else(sign_in)?;
     let folders = app
         .favorites()
         .owned_favorite_folders(account.uid, cookie)?;
     check(app, Purpose::Main, &account)?;
-    Ok((account.uid, folders))
+    snapshot.write_at(app.snapshots(), revision, &folders);
+    Ok((account.uid, folders, false))
 }
 
 pub fn folders(app: &Application) -> Result<Vec<Folder>, RequestError> {
@@ -541,7 +601,7 @@ fn resources(
     fetch: impl Fn(u64) -> Result<FavoritePage, RequestError>,
 ) -> Result<(Vec<Card>, Option<Position>), RequestError> {
     let reverse = collection.reversed();
-    let (number, mut raw) = if before.is_none() && reverse {
+    let (number, raw) = if before.is_none() && reverse {
         FavoritePage::fetch_end(
             !collection.season() && !collection.keyword.is_empty(),
             fetch,
@@ -550,6 +610,16 @@ fn resources(
         let page = u64::from(before.unwrap_or(NonZeroU32::MIN).get());
         (page, fetch(page)?)
     };
+    resource_cards(collection, ids, number, raw)
+}
+
+fn resource_cards(
+    collection: &Collection,
+    ids: &mut ResourceIds,
+    number: u64,
+    mut raw: FavoritePage,
+) -> Result<(Vec<Card>, Option<Position>), RequestError> {
+    let reverse = collection.reversed();
     let (SubscriptionId::Folder(media_id) | SubscriptionId::Season(media_id)) = collection.source();
     let next = if raw.complete || raw.items.is_empty() {
         None
@@ -640,23 +710,125 @@ pub fn page(
     query: &Query,
     cursor: Option<&Cursor>,
 ) -> Result<Page, RequestError> {
+    page_with_refresh(app, query, cursor, false)
+}
+
+pub fn watch_later_index(
+    app: &Application,
+    refresh: bool,
+) -> Result<(NonZeroU64, std::collections::HashSet<app_core::links::Bvid>), RequestError> {
+    let account = capture(app, Purpose::Main)?;
+    let cookie = account.source.cookie.as_ref().ok_or_else(sign_in)?;
+    let ids = app.watch_later_index(account.uid, cookie, refresh)?;
+    check(app, Purpose::Main, &account)?;
+    Ok((
+        account.uid,
+        ids.into_iter()
+            .filter_map(app_core::links::Bvid::from_aid)
+            .collect(),
+    ))
+}
+
+pub(crate) fn cached_folder(
+    app: &Application,
+    collection: &Collection,
+) -> Result<Option<Page>, RequestError> {
+    let Some(id) = collection.cached_folder() else {
+        return Ok(None);
+    };
+    let account = capture(app, Purpose::Main)?;
+    let query = Query::Collection(collection.clone());
+    validate(&query, None, account.uid)?;
+    let (cached, stale) = app_core::snapshots::SnapshotLoad::Open
+        .plan(|| app_core::snapshots::favorite_page(account.uid, id).read(app.snapshots()));
+    let Some(raw) = cached else { return Ok(None) };
+    let mut resources = ResourceIds::new();
+    let (items, position) = resource_cards(collection, &mut resources, 1, raw)?;
+    check(app, Purpose::Main, &account)?;
+    Ok(Some(Page {
+        resources,
+        watch_later_aids: Default::default(),
+        follows: Default::default(),
+        follow_total: None,
+        account: account.uid,
+        items,
+        next: position.map(|position| Cursor {
+            account: account.uid,
+            query,
+            position,
+            pages: 1,
+        }),
+        stale,
+    }))
+}
+
+pub(crate) fn page_with_refresh(
+    app: &Application,
+    query: &Query,
+    cursor: Option<&Cursor>,
+    refresh: bool,
+) -> Result<Page, RequestError> {
     if matches!(query, Query::History { merged: true, .. }) {
         return Err(changed());
+    }
+    if let Query::Category(FavoriteCategory::Pgc(kind, status)) = query {
+        if cursor.is_some() {
+            return Err(changed());
+        }
+        let filter = match status {
+            app_core::pgc::FollowStatus::Plan => app_core::pgc_browse::FollowFilter::Plan,
+            app_core::pgc::FollowStatus::Watching => app_core::pgc_browse::FollowFilter::Watching,
+            app_core::pgc::FollowStatus::Finished => app_core::pgc_browse::FollowFilter::Finished,
+            app_core::pgc::FollowStatus::Unfollowed => app_core::pgc_browse::FollowFilter::All,
+        };
+        let listing = crate::series::following(
+            app,
+            *kind,
+            filter,
+            false,
+            app_core::pgc_browse::FollowSort::LastWatched,
+            refresh,
+        )?;
+        let Identity::Saved(uid) = listing.identity else {
+            return Err(sign_in());
+        };
+        return Ok(Page {
+            resources: ResourceIds::new(),
+            watch_later_aids: WatchLaterIds::new(),
+            follows: listing.follows,
+            follow_total: Some(listing.total),
+            account: uid,
+            items: listing.cards,
+            next: None,
+            stale: listing.stale,
+        });
     }
     let account = capture(app, query.purpose())?;
     validate(query, cursor, account.uid)?;
     let cookie = account.source.cookie.as_ref().ok_or_else(sign_in)?;
     let mut ids = ResourceIds::new();
     let mut watch_later_aids = WatchLaterIds::new();
+    let mut stale = false;
     let history_category = query.history_category();
     let (items, position) = if let Some(list) = query.list(&history_category) {
         let before = cursor.and_then(|cursor| match &cursor.position {
             Position::List(position) => Some(position),
             _ => None,
         });
-        let raw = app
-            .library()
-            .content_list(list, query.keyword(), before, cookie)?;
+        let raw = if before.is_none() {
+            let mode = if refresh {
+                app_core::snapshots::SnapshotLoad::Refresh
+            } else {
+                app_core::snapshots::SnapshotLoad::Open
+            };
+            let (page, is_stale) =
+                app.library_first_page(list, query.keyword(), cookie, account.uid, mode)?;
+            stale = is_stale;
+            page
+        } else {
+            app.library()
+                .content_list(list, query.keyword(), before, cookie)?
+        };
         let next = raw
             .next
             .filter(|next| Some(next) != before)
@@ -707,9 +879,12 @@ pub fn page(
                             return Ok(Page {
                                 resources: ids,
                                 watch_later_aids,
+                                follows: Default::default(),
+                                follow_total: None,
                                 account: account.uid,
                                 items: Vec::new(),
                                 next: None,
+                                stale: false,
                             });
                         };
                         default.id
@@ -719,7 +894,20 @@ pub fn page(
             }
             _ => return Err(changed()),
         };
-        resources(
+        let folder_head = before.is_none() && collection.cached_folder().is_some();
+        let folder_mode = if refresh {
+            app_core::snapshots::SnapshotLoad::Refresh
+        } else {
+            app_core::snapshots::SnapshotLoad::Open
+        };
+        let video_account = app_core::video::VideoAccount {
+            cookie,
+            mid: account.uid,
+            csrf: account.csrf.as_deref(),
+            access_key: None,
+        };
+        let folder_stale = std::cell::Cell::new(false);
+        let result = resources(
             &collection,
             before.map(|(page, _)| page),
             &mut ids,
@@ -727,6 +915,12 @@ pub fn page(
                 SubscriptionId::Season(id) => {
                     app.favorites()
                         .subscribed_season_page(id, page, Some(cookie))
+                }
+                SubscriptionId::Folder(id) if folder_head && page == 1 => {
+                    let (fetched, is_stale) =
+                        app.favorite_folder_head(&video_account, id, folder_mode)?;
+                    folder_stale.set(is_stale);
+                    Ok(fetched)
                 }
                 SubscriptionId::Folder(id) => app.favorites().favorite_page(
                     if collection.search_all.is_some() {
@@ -740,13 +934,17 @@ pub fn page(
                     Some(cookie),
                 ),
             },
-        )?
+        )?;
+        stale = folder_stale.get();
+        result
     };
     check(app, query.purpose(), &account)?;
     let pages = cursor.map_or(1, |cursor| cursor.pages + 1);
     Ok(Page {
         resources: ids,
         watch_later_aids,
+        follows: Default::default(),
+        follow_total: None,
         account: account.uid,
         items,
         next: position
@@ -757,14 +955,16 @@ pub fn page(
                 position,
                 pages,
             }),
+        stale,
     })
 }
 
-fn list_card(item: app_core::list::ListItem, watch_later_aids: &mut WatchLaterIds) -> Option<Card> {
+pub(crate) fn list_card(
+    item: app_core::list::ListItem,
+    watch_later_aids: &mut WatchLaterIds,
+) -> Option<Card> {
     let key = item.key.clone();
-    let owner = item.owner_id;
     let mut card = Card::from_list_item(item)?;
-    card.owner_id = owner;
     match key {
         Some(app_core::list::ListKey::History(key)) => card.history_key = Some(key),
         Some(app_core::list::ListKey::WatchLater(aid)) => {
@@ -780,6 +980,27 @@ mod tests {
     use super::*;
     use app_core::accounts::{Account as Profile, Buvid, Cookies, LoginMethod, Session};
     use std::cell::Cell;
+
+    #[test]
+    fn cached_folder_is_only_used_for_the_default_order_and_scope() {
+        let id = NonZeroU64::MIN;
+        let mut collection = Collection::new(id, SubscriptionId::Folder(id));
+        assert_eq!(collection.cached_folder(), Some(id));
+        collection.reverse = true;
+        assert_eq!(collection.cached_folder(), None);
+        collection.reverse = false;
+        collection.order = Sort::Views;
+        assert_eq!(collection.cached_folder(), None);
+        collection.order = Sort::Added;
+        collection.keyword = "测试".into();
+        assert_eq!(collection.cached_folder(), None);
+        collection.keyword.clear();
+        collection.search_all = Some(id);
+        assert_eq!(collection.cached_folder(), None);
+        collection.search_all = None;
+        collection.id = SubscriptionId::Season(id);
+        assert_eq!(collection.cached_folder(), None);
+    }
 
     struct Accounts {
         selected: Identity,
@@ -1046,6 +1267,7 @@ mod tests {
                 progress: None,
                 duration: None,
                 viewed_at: None,
+                is_live: None,
                 queueable: true,
             },
             &mut watch_later_aids,
@@ -1069,6 +1291,7 @@ mod tests {
                 progress: None,
                 duration: None,
                 viewed_at: None,
+                is_live: None,
                 queueable: true,
             },
             &mut watch_later_aids,

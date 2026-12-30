@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use app_core::{
     VideoDetail,
     comments::{Comment, Emote, EmoteSize},
-    links::LinkTarget,
+    links::{LinkTarget, PageLink},
 };
-use ui_model::comments::{self, Fragment, InlineAction};
+use ui_model::comments::{self, Fragment, InlineAction, InlineIcon};
 
 use crate::catalog::{self, Target};
 
@@ -21,6 +21,27 @@ const MAX_IMAGES: usize = 9;
 pub enum Action {
     Jump(u64),
     Open(Target),
+    Search(String),
+    Web(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkIcon {
+    Search,
+    Link,
+    Video,
+    Comment,
+}
+
+impl LinkIcon {
+    fn from_inline(icon: Option<InlineIcon<'_>>) -> Option<Self> {
+        match icon? {
+            InlineIcon::Search => Some(Self::Search),
+            InlineIcon::Link | InlineIcon::Remote(_) => Some(Self::Link),
+            InlineIcon::Video => Some(Self::Video),
+            InlineIcon::Comment => Some(Self::Comment),
+        }
+    }
 }
 
 impl Action {
@@ -32,7 +53,16 @@ impl Action {
                 if url.as_str().len() > 4096 {
                     return None;
                 }
-                Self::Open(Target::from_link(LinkTarget::parse(url.as_str())?)?)
+                if let Some(target) = LinkTarget::parse(url.as_str()).and_then(Target::from_link) {
+                    return Some(Self::Open(target));
+                }
+                if let Some(PageLink::Search(term)) = PageLink::from_url(&url) {
+                    return Some(Self::Search(term));
+                }
+                if matches!(url.scheme(), "http" | "https") && url.host_str().is_some() {
+                    return Some(Self::Web(url.to_string()));
+                }
+                return None;
             }
         })
     }
@@ -47,7 +77,11 @@ pub struct Choice {
 #[derive(Clone, Debug)]
 pub enum Run {
     Text(String),
-    Link(String, usize),
+    Link {
+        label: String,
+        icon: Option<LinkIcon>,
+        index: usize,
+    },
     Emote {
         source: String,
         large: bool,
@@ -67,6 +101,12 @@ impl Prose {
             runs: vec![Run::Text(message.chars().take(MAX_MESSAGE).collect())],
             choices: vec![],
         }
+    }
+
+    pub fn has_large_emote(&self) -> bool {
+        self.runs
+            .iter()
+            .any(|run| matches!(run, Run::Emote { large: true, .. }))
     }
 
     pub fn description(video: &VideoDetail, follow: bool) -> Self {
@@ -157,18 +197,25 @@ impl Prose {
                 } else {
                     t.into()
                 }),
-                Fragment::Link { label, action, .. } => {
-                    if let Some(index) = Action::from_inline(action)
-                        .filter(allow)
-                        .and_then(|act| result.choice(&label, act))
+                Fragment::Link {
+                    label,
+                    icon,
+                    action,
+                } => {
+                    if let Some(act) = Action::from_inline(action).filter(allow)
+                        && let Some(index) = result.choice(&label, act)
                     {
-                        Run::Link(label.into_owned(), index)
+                        Run::Link {
+                            label: label.into_owned(),
+                            icon: LinkIcon::from_inline(icon),
+                            index,
+                        }
                     } else {
                         Run::Text(label.into_owned())
                     }
                 }
                 Fragment::Emote(emote) => {
-                    if let Some(source) = catalog::image_source(&emote.url) {
+                    if let Some(source) = emote_source(&emote.url) {
                         Run::Emote {
                             source,
                             large: emote.size == EmoteSize::Large,
@@ -243,6 +290,10 @@ impl Picture {
     pub fn motion(&self) -> Option<String> {
         motion_for(&self.url)
     }
+
+    pub fn badge(&self) -> Option<&'static str> {
+        ui_model::comments::picture_badge(&self.url, self.size)
+    }
 }
 
 pub fn pictures(comment: &Comment) -> Vec<Picture> {
@@ -257,10 +308,8 @@ pub(crate) fn images(pictures: &[app_core::comments::Picture], limit: usize) -> 
             if let Some(motion) = &p.motion {
                 register_motion(&url, motion);
             }
-            Some(Picture {
-                url,
-                size: (p.width > 0 && p.height > 0).then_some((p.width, p.height)),
-            })
+            let size = (p.width > 0 && p.height > 0).then_some((p.width, p.height));
+            Some(Picture { url, size })
         })
         .take(limit)
         .collect()
@@ -443,6 +492,16 @@ pub fn live_photo_source(
     }))
 }
 
+pub fn width_thumbnail(url: &str, width: u16) -> Option<String> {
+    let original = catalog::image_source(url)?;
+    let resized = adapter::width_cover_url(&original, width.try_into().ok()?)?;
+    app_core::bili_image_host(&resized).then(|| resized.into())
+}
+
+pub fn emote_source(url: &str) -> Option<String> {
+    width_thumbnail(url, 128)
+}
+
 pub fn thumbnail(url: &str, side: u16) -> Option<String> {
     thumbnail_size(url, side, side)
 }
@@ -474,24 +533,74 @@ mod tests {
     use super::*;
 
     #[test]
-    fn timestamps_video_ids_and_math_do_not_activate_external_urls() {
-        let text = Prose::build(
-            "1:02:03 和 0:15，av123 0:15，https://example.org/11:23，$x^2$。",
-            None,
-            true,
-            true,
+    fn timestamps_video_ids_web_links_keywords_and_math_are_rendered() {
+        let mut links = BTreeMap::new();
+        links.insert(
+            "老吴".into(),
+            app_core::comments::CommentLink {
+                url: "https://search.bilibili.com/all?keyword=%E8%80%81%E5%90%B4"
+                    .parse()
+                    .unwrap(),
+                title: None,
+                icon: None,
+                kind: app_core::comments::CommentLinkKind::WordSearch { match_once: true },
+            },
         );
-        assert_eq!(text.choices.len(), 3);
-        assert_eq!(text.choices[0].action, Action::Jump(3723));
-        assert_eq!(text.choices[1].action, Action::Jump(15));
+        let comment = Comment {
+            id: std::num::NonZeroU64::MIN,
+            root: None,
+            parent: None,
+            author: app_core::comments::Author::default(),
+            message: "老吴 1:02:03 和 0:15，av123 0:15，https://example.org/11:23，$x^2$。".into(),
+            posted_at: 0,
+            ip_location: None,
+            likes: 0,
+            vote: app_core::comments::Vote::None,
+            reply_count: 0,
+            previews: vec![],
+            pictures: vec![],
+            emotes: BTreeMap::new(),
+            mentions: BTreeMap::new(),
+            links,
+            folded: false,
+            pin: None,
+            author_liked: false,
+            author_replied: false,
+            commercial: false,
+        };
+        let text = Prose::comment(&comment, true, true);
+        assert_eq!(text.choices.len(), 5);
+        assert_eq!(text.choices[0].action, Action::Search("老吴".into()));
+        assert_eq!(text.choices[1].action, Action::Jump(3723));
+        assert_eq!(text.choices[2].action, Action::Jump(15));
         assert!(matches!(
-            text.choices[2].action,
+            text.choices[3].action,
             Action::Open(Target::Online(_))
         ));
+        assert_eq!(
+            text.choices[4].action,
+            Action::Web("https://example.org/11:23".into())
+        );
+        assert!(text.runs.iter().any(|r| matches!(
+            r,
+            Run::Link {
+                label,
+                icon: Some(LinkIcon::Search),
+                ..
+            } if label == "老吴"
+        )));
+        assert!(text.runs.iter().any(|r| matches!(
+            r,
+            Run::Link {
+                label,
+                icon: Some(LinkIcon::Link),
+                ..
+            } if label == "https://example.org/11:23"
+        )));
         assert!(
             text.runs
                 .iter()
-                .any(|r| matches!(r,Run::Text(t) if t.contains("x²")))
+                .any(|r| matches!(r, Run::Text(t) if t.contains("x²")))
         );
     }
 
@@ -578,5 +687,27 @@ mod tests {
         assert!(
             save_live_photo_in_dir(dir.path(), "http://bad.example/a.mp4", |_, _| Ok(())).is_err()
         );
+    }
+
+    #[test]
+    fn emote_source_resizes_static_emotes_and_preserves_gif_and_lightbox_originals() {
+        assert_eq!(
+            emote_source("https://i0.hdslb.com/bfs/emote/smile.png").as_deref(),
+            Some("https://i0.hdslb.com/bfs/emote/smile.png@128w.webp")
+        );
+        assert_eq!(
+            emote_source("https://i0.hdslb.com/bfs/emote/anim.gif").as_deref(),
+            Some("https://i0.hdslb.com/bfs/emote/anim.gif")
+        );
+        let original = images(
+            &[app_core::comments::Picture {
+                url: "https://i0.hdslb.com/bfs/new_dyn/full.jpg".into(),
+                width: 3840,
+                height: 2160,
+                motion: None,
+            }],
+            9,
+        );
+        assert_eq!(original[0].url, "https://i0.hdslb.com/bfs/new_dyn/full.jpg");
     }
 }

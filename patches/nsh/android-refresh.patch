@@ -34,12 +34,12 @@
                  // Resistance like a rubber band.
                  setPull(Math.max(0, (e.getY() - startY) * 0.5f));
 -                if (refreshIndicator) showSpinner(Math.min(1, pull / (refreshThreshold * d)));
++                float progress = Math.min(1, pull / (refreshThreshold * d));
++                if (!armed && progress >= 1) {
++                    armed = true;
++                    performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);
++                }
 +                if (refreshIndicator) {
-+                    float progress = Math.min(1, pull / (refreshThreshold * d));
-+                    if (!armed && progress >= 1 && getResources().getConfiguration().smallestScreenWidthDp >= 600) {
-+                        armed = true;
-+                        performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);
-+                    }
 +                    if (android.animation.ValueAnimator.areAnimatorsEnabled() && getResources().getConfiguration().smallestScreenWidthDp >= 600) {
 +                        spinner.setRotation(progress * 135);
 +                        spinner.setScaleX(0.88f + progress * 0.12f);

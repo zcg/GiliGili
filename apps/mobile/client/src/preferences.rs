@@ -10,7 +10,7 @@ pub use ui_model::split_sidebar::SidebarMemory;
 
 use app_core::{
     RequestError,
-    feed::preferences::FeedPrefs,
+    feed::{RankCategory, preferences::FeedPrefs},
     segments::{self, Policy},
     streams::{
         AudioQuality, AudioQualityPreference, Codec, LiveQualityPreference, VideoQualityPreference,
@@ -20,9 +20,8 @@ use app_core::{
 };
 use media_core::{
     playback::{
-        Buffer, DEFAULT_RATES, EnhancementPreset, EnhancementTier, HardwareDecode, HoldRate,
-        PlayerOptions, ProgressStyle, SubtitlePolicy, SuperResolution, Volume, normalize_rates,
-        parse_rates,
+        Buffer, EnhancementPreset, EnhancementTier, HardwareDecode, HoldRate, PlayerOptions,
+        ProgressStyle, SubtitlePolicy, SuperResolution, Volume, normalize_rates,
     },
     playlist::EndBehavior,
 };
@@ -30,35 +29,36 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
 const VERSION: u64 = 1;
+pub const MAX_RANK_PINS: usize = 7;
 pub const BUFFER_MIB: [u16; 6] = [8, 16, 32, 64, 96, 128];
 pub const BUFFER_SECONDS: [u16; 11] = [3, 5, 8, 10, 12, 16, 20, 30, 45, 60, 90];
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+pub const SKIP_SECONDS: [u16; 3] = [5, 10, 15];
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+pub const HOLD_RATES: [u16; 3] = [150, 200, 300];
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 pub const SKIP_SECONDS: [u16; 4] = [5, 10, 15, 30];
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 pub const HOLD_RATES: [u16; 4] = [150, 200, 250, 300];
-pub const MOBILE_SPEED_PRESETS: [u16; 7] = [50, 75, 100, 125, 150, 200, 300];
+pub const RATE_PRESETS: [u16; 8] = [50, 75, 100, 125, 150, 200, 250, 300];
+const MOBILE_SPEED_PRESETS: [u16; 7] = [50, 75, 100, 125, 150, 200, 300];
+
+pub fn default_rates(tv: bool) -> &'static [u16] {
+    if tv {
+        &RATE_PRESETS
+    } else {
+        &MOBILE_SPEED_PRESETS
+    }
+}
+
+pub fn rate_number(rate: u16) -> String {
+    (f64::from(rate) / 100.).to_string()
+}
 
 pub fn format_rate(rate: u16) -> String {
-    if rate.is_multiple_of(100) {
-        format!("{}×", rate / 100)
-    } else if rate.is_multiple_of(10) {
-        format!("{}.{}×", rate / 100, (rate % 100) / 10)
-    } else {
-        format!("{}.{:02}×", rate / 100, rate % 100)
-    }
+    format!("{}×", rate_number(rate))
 }
 
-pub fn mobile_rates(rates: &[u16], active: u16) -> Vec<u16> {
-    let mut list = if rates == DEFAULT_RATES {
-        MOBILE_SPEED_PRESETS.to_vec()
-    } else {
-        rates.to_vec()
-    };
-    if active > 0 && !list.contains(&active) {
-        list.push(active);
-        list.sort_unstable();
-        list.dedup();
-    }
-    list
-}
 pub const CAPTION_SCALES: [u16; 4] = [80, 100, 120, 140];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,6 +215,21 @@ impl LayoutPrefs {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Network {
+    pub proxy: app_core::network::ProxyMode,
+}
+
+impl Network {
+    pub(crate) fn requests(&self) -> app_core::NetworkPrefs {
+        app_core::NetworkPrefs {
+            proxy: self.proxy.clone(),
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -225,10 +240,13 @@ pub struct Preferences {
     pub interactions: app_core::comments::InteractionPrefs,
     pub badges: ui_model::messages::badge::MessagePrefs,
     pub system_notifications: bool,
+    pub clipboard_links: bool,
     pub dynamics: app_core::dynamics::Filters,
     pub feed: FeedPrefs,
     pub navigation: navigation::Navigation,
-    pub network: app_core::NetworkPrefs,
+    pub phone_rank_pins: Vec<RankCategory>,
+    pub live_home: crate::live::discovery::Layout,
+    pub network: Network,
     pub appearance: appearance::Appearance,
     pub visuals: appearance::Local,
     pub card_density: CardDensity,
@@ -244,6 +262,7 @@ pub struct Preferences {
     pub exit_fullscreen: bool,
     pub progress_style: ProgressStyle,
     pub volume_balance: bool,
+    pub volume_level: u16,
     pub audio_delay_ms: i32,
     pub vod_buffer: Buffer,
     pub live_buffer: Buffer,
@@ -256,7 +275,7 @@ pub struct Preferences {
     pub caption_scale: u16,
     pub fullscreen_caption_scale: Option<u16>,
     pub caption_style: subtitles::CaptionStyle,
-    pub rates: Vec<u16>,
+    pub rates: Option<Vec<u16>>,
     pub rate_percent: u16,
     pub hold_rate: HoldRate,
     pub quality: VideoQualityPreference,
@@ -276,6 +295,7 @@ pub struct Preferences {
     pub end_behavior: Option<EndBehavior>,
     pub watch_later_auto_remove: bool,
     pub wifi_only_download: bool,
+    pub auto_check_updates: bool,
     pub update_channel: UpdateChannel,
 }
 
@@ -292,10 +312,13 @@ impl Default for Preferences {
             dynamics: Default::default(),
             feed: FeedPrefs::default(),
             navigation: navigation::Navigation::default(),
-            network: app_core::NetworkPrefs {
-                cache_max_bytes: crate::maintenance::DEFAULT_CACHE_LIMIT,
-                ..Default::default()
-            },
+            phone_rank_pins: vec![
+                RankCategory::Game,
+                RankCategory::Tech,
+                RankCategory::Knowledge,
+            ],
+            live_home: Default::default(),
+            network: Network::default(),
             appearance: Default::default(),
             visuals: Default::default(),
             card_density: CardDensity::default(),
@@ -311,11 +334,13 @@ impl Default for Preferences {
             exit_fullscreen: player.exit_fullscreen,
             progress_style: player.progress_style,
             volume_balance: Volume::default().balance,
+            volume_level: Volume::default().level,
             audio_delay_ms: 0,
             vod_buffer: Buffer::VOD,
             live_buffer: Buffer::LIVE,
             muted: false,
             system_media: Default::default(),
+            clipboard_links: false,
             danmaku: crate::comments::Comments::default(),
             subtitle_policy: SubtitlePolicy::default(),
             caption_position: CaptionPosition::default(),
@@ -323,7 +348,7 @@ impl Default for Preferences {
             caption_scale: 100,
             fullscreen_caption_scale: None,
             caption_style: Default::default(),
-            rates: player.rates,
+            rates: None,
             rate_percent: player.video.rate,
             hold_rate: player.hold_rate,
             quality: VideoQualityPreference::Automatic,
@@ -342,7 +367,8 @@ impl Default for Preferences {
             end_behavior: player.end_behavior,
             watch_later_auto_remove: false,
             wifi_only_download: false,
-            update_channel: UpdateChannel::installed(),
+            auto_check_updates: true,
+            update_channel: UpdateChannel::installed(env!("CARGO_PKG_VERSION")),
         }
     }
 }
@@ -461,9 +487,18 @@ impl Preferences {
         }
     }
 
-    pub fn set_rates(&mut self, value: &str) -> Result<(), &'static str> {
-        self.rates = parse_rates(value)?;
-        Ok(())
+    pub fn playback_rates(&self, tv: bool, active: u16) -> Vec<u16> {
+        let mut rates = self
+            .rates
+            .as_deref()
+            .unwrap_or_else(|| default_rates(tv))
+            .to_vec();
+        if active > 0
+            && let Err(index) = rates.binary_search(&active)
+        {
+            rates.insert(index, active);
+        }
+        rates
     }
 
     pub fn caption_scales(&self) -> subtitles::Scales {
@@ -479,6 +514,14 @@ impl Preferences {
 
     pub fn has_custom_buffers(&self) -> bool {
         self.vod_buffer != Buffer::VOD || self.live_buffer != Buffer::LIVE
+    }
+
+    pub fn volume(&self) -> Volume {
+        Volume {
+            balance: self.volume_balance,
+            level: self.volume_level.min(Volume::default().limit),
+            ..Volume::default()
+        }
     }
 
     pub fn reset_buffers(&mut self) {
@@ -506,20 +549,19 @@ impl Preferences {
                 buffer.seconds = default.seconds;
             }
         }
-        self.network.retry_count = self
-            .network
-            .retry_count
-            .min(app_core::NetworkPrefs::MAX_RETRY_COUNT);
-        self.network.retry_delay_ms = self
-            .network
-            .retry_delay_ms
-            .min(app_core::NetworkPrefs::MAX_RETRY_DELAY_MS);
-        self.network.cache_max_bytes = self
-            .network
-            .cache_max_bytes
-            .min(app_core::NetworkPrefs::MAX_CACHE_BYTES);
         self.appearance.normalize(self.visuals);
         self.navigation.normalize();
+        let mut pins = Vec::new();
+        for rank in self.phone_rank_pins {
+            if rank != RankCategory::All && !pins.contains(&rank) {
+                pins.push(rank);
+                if pins.len() == MAX_RANK_PINS {
+                    break;
+                }
+            }
+        }
+        self.phone_rank_pins = pins;
+        self.live_home.normalize();
         self.comments.normalize();
         self.sidebars.normalize();
         self.split_sidebar.normalize();
@@ -529,18 +571,21 @@ impl Preferences {
         {
             self.audio_quality = Self::default().audio_quality;
         }
-        normalize_rates(&mut self.rates);
-        if self.rates.len() < 2 {
-            self.rates = DEFAULT_RATES.to_vec();
+        if let Some(rates) = &mut self.rates {
+            normalize_rates(rates);
+            if rates.len() < 2 {
+                self.rates = None;
+            }
         }
-        if !self.rates.contains(&self.rate_percent) {
+        let rates = self.rates.as_deref().unwrap_or(&RATE_PRESETS);
+        if !rates.contains(&self.rate_percent) {
             self.rate_percent = Self::default().rate_percent;
         }
         if let HoldRate::Fixed(rate) = self.hold_rate {
             if rate <= 100 {
                 self.hold_rate = HoldRate::Fixed(200);
             } else if !HOLD_RATES.contains(&rate)
-                && !self.rates.contains(&rate)
+                && !rates.contains(&rate)
                 && !matches!(rate, 200 | 400)
             {
                 self.hold_rate = Self::default().hold_rate;
@@ -556,6 +601,7 @@ impl Preferences {
         if !CAPTION_SCALES.contains(&self.caption_scale) {
             self.caption_scale = Self::default().caption_scale;
         }
+        self.volume_level = self.volume_level.min(Volume::default().limit);
         self.audio_delay_ms = media_core::playback::normalize_audio_delay_ms(self.audio_delay_ms);
         self
     }
@@ -571,24 +617,9 @@ impl Preferences {
             dynamics: field(&map, "dynamics", default.dynamics),
             feed: field(&map, "feed", default.feed),
             navigation: field(&map, "navigation", default.navigation),
-            network: match map.get("network").and_then(Value::as_object) {
-                None => default.network,
-                Some(network) => app_core::NetworkPrefs {
-                    proxy: field(network, "proxy", default.network.proxy),
-                    http2: field(network, "http2", default.network.http2),
-                    retry_delay_ms: field(
-                        network,
-                        "retry_delay_ms",
-                        default.network.retry_delay_ms,
-                    ),
-                    retry_count: field(network, "retry_count", default.network.retry_count),
-                    cache_max_bytes: field(
-                        network,
-                        "cache_max_bytes",
-                        default.network.cache_max_bytes,
-                    ),
-                },
-            },
+            phone_rank_pins: field(&map, "phone_rank_pins", default.phone_rank_pins),
+            live_home: field(&map, "live_home", default.live_home),
+            network: field(&map, "network", default.network),
             appearance: field(&map, "appearance", default.appearance),
             visuals: field(&map, "visuals", default.visuals),
             card_density: field(&map, "card_density", default.card_density),
@@ -604,6 +635,7 @@ impl Preferences {
             exit_fullscreen: field(&map, "exit_fullscreen", default.exit_fullscreen),
             progress_style: field(&map, "progress_style", default.progress_style),
             volume_balance: field(&map, "volume_balance", default.volume_balance),
+            volume_level: field(&map, "volume_level", default.volume_level),
             audio_delay_ms: field(&map, "audio_delay_ms", default.audio_delay_ms),
             vod_buffer: field(&map, "vod_buffer", default.vod_buffer),
             live_buffer: field(&map, "live_buffer", default.live_buffer),
@@ -611,6 +643,7 @@ impl Preferences {
             badges: field(&map, "badges", default.badges),
             system_notifications: field(&map, "system_notifications", default.system_notifications),
             system_media: field(&map, "system_media", default.system_media),
+            clipboard_links: field(&map, "clipboard_links", default.clipboard_links),
             danmaku: field(&map, "danmaku", default.danmaku),
             subtitle_policy: field(&map, "subtitle_policy", default.subtitle_policy),
             caption_position: field(&map, "caption_position", default.caption_position),
@@ -649,6 +682,7 @@ impl Preferences {
                 default.watch_later_auto_remove,
             ),
             wifi_only_download: field(&map, "wifi_only_download", default.wifi_only_download),
+            auto_check_updates: field(&map, "auto_check_updates", default.auto_check_updates),
             update_channel: field(&map, "update_channel", default.update_channel),
         }
         .normalized())
@@ -695,17 +729,45 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn system_notification_preferences_default_private_and_round_trip() {
-        let defaults = Preferences::default();
-        assert!(!defaults.system_notifications);
-        assert!(!defaults.badges.notification_preview);
-        let mut prefs = defaults;
-        prefs.system_notifications = true;
-        prefs.badges.notification_preview = true;
-        let encoded = prefs.encode(json!({})).unwrap();
-        let decoded = Preferences::decode(encoded).unwrap();
-        assert!(decoded.system_notifications);
-        assert!(decoded.badges.notification_preview);
+    fn phone_rank_pins_preserve_custom_order_and_an_empty_selection() -> Result<(), RequestError> {
+        use RankCategory::*;
+        let mut prefs = Preferences::decode(json!({}))?;
+        assert_eq!(prefs.phone_rank_pins, [Game, Tech, Knowledge]);
+        prefs.phone_rank_pins = vec![Music, All, Game, Music, Food, Tech, Ent, Car, Tv, Movie];
+        let saved = Preferences::decode(prefs.encode(json!({}))?)?;
+        assert_eq!(
+            saved.phone_rank_pins,
+            [Music, Game, Food, Tech, Ent, Car, Tv]
+        );
+        prefs.phone_rank_pins.clear();
+        assert!(
+            Preferences::decode(prefs.encode(json!({}))?)?
+                .phone_rank_pins
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn live_home_preserves_hidden_sources_and_order_on_restart() {
+        use crate::live::discovery::Source;
+        let mut prefs = Preferences::default();
+        prefs.live_home.following = false;
+        prefs.live_home.pins.reverse();
+        prefs.live_home.blocks.reverse();
+        for (source, count) in &mut prefs.live_home.blocks {
+            if *source == Source::Platform {
+                *count = 0
+            }
+        }
+        let decoded = Preferences::decode(prefs.encode(json!({})).unwrap()).unwrap();
+        assert_eq!(decoded.live_home, prefs.live_home);
+        assert!(
+            !decoded
+                .live_home
+                .visible()
+                .any(|(source, _)| source == Source::Platform)
+        );
     }
 
     #[test]
@@ -750,19 +812,36 @@ mod tests {
     fn output_defaults_and_invalid_buffer_dimensions_are_isolated() {
         let defaults = Preferences::default();
         assert_eq!(defaults.volume_balance, Volume::default().balance);
+        assert_eq!(defaults.volume_level, Volume::default().level);
+        assert_eq!(defaults.volume().level, Volume::default().level);
         assert_eq!(defaults.audio_delay_ms, 0);
         assert_eq!(defaults.vod_buffer, Buffer::VOD);
         assert_eq!(defaults.live_buffer, Buffer::LIVE);
         assert!(!defaults.has_custom_buffers());
         let mut stored = Preferences::decode(json!({
             "volume_balance": false,
+            "volume_level": 42,
             "audio_delay_ms": -163,
             "vod_buffer": {"mib": 512, "seconds": 30},
             "live_buffer": {"mib": 16, "seconds": 0}
         }))
         .unwrap();
         assert!(!stored.volume_balance);
+        assert_eq!(stored.volume_level, 42);
+        assert_eq!(stored.volume().level, 42);
         assert_eq!(stored.audio_delay_ms, -175);
+        assert_eq!(
+            Preferences::decode(json!({"volume_level": 250}))
+                .unwrap()
+                .volume_level,
+            100
+        );
+        assert_eq!(
+            Preferences::decode(json!({"volume_level": "invalid"}))
+                .unwrap()
+                .volume_level,
+            100
+        );
         assert_eq!(
             Preferences::decode(json!({"audio_delay_ms": 9999}))
                 .unwrap()
@@ -776,6 +855,8 @@ mod tests {
             0
         );
         let saved = stored.encode(Value::Null).unwrap();
+        assert_eq!(saved["volume_level"], 42);
+        assert_eq!(Preferences::decode(saved.clone()).unwrap().volume_level, 42);
         assert_eq!(saved["audio_delay_ms"], -175);
         assert_eq!(Preferences::decode(saved).unwrap().audio_delay_ms, -175);
         assert_eq!(
@@ -820,6 +901,18 @@ mod tests {
         assert_eq!(stored.progress_style, ProgressStyle::Hidden);
         let saved = stored.encode(json!({})).unwrap();
         assert_eq!(Preferences::decode(saved).unwrap(), stored);
+    }
+
+    #[test]
+    fn clipboard_links_require_explicit_device_opt_in() {
+        let mut prefs = Preferences::decode(json!({"clipboard_links":"true"})).unwrap();
+        assert!(!prefs.clipboard_links);
+        prefs.clipboard_links = true;
+        assert!(
+            Preferences::decode(prefs.encode(json!({})).unwrap())
+                .unwrap()
+                .clipboard_links
+        );
     }
 
     #[test]
@@ -894,21 +987,6 @@ mod tests {
     }
 
     #[test]
-    fn density_round_trips_and_a_bad_preset_only_resets_the_grid() {
-        for card_density in CardDensity::ALL {
-            let prefs = Preferences {
-                card_density,
-                ..Preferences::default()
-            };
-            let saved = prefs.encode(Value::Null).unwrap();
-            assert_eq!(Preferences::decode(saved).unwrap(), prefs);
-        }
-        let prefs = Preferences::decode(json!({"card_density":"unknown","muted":true})).unwrap();
-        assert_eq!(prefs.card_density, CardDensity::Standard);
-        assert!(prefs.muted);
-    }
-
-    #[test]
     fn grid_widths_keep_the_manual_choice_across_adaptive_and_fill_modes()
     -> Result<(), RequestError> {
         let mut p = Preferences::decode(json!({}))?;
@@ -959,21 +1037,21 @@ mod tests {
     }
 
     #[test]
-    fn rate_editor_rejects_unsupported_input_and_keeps_normal_speed() {
+    fn custom_rates_round_trip_and_reset_to_device_defaults() {
         let mut prefs = Preferences::default();
-        for text in ["4.01", "0.24", "NaN", "1.0", "1.5,broken"] {
-            assert!(prefs.set_rates(text).is_err());
-            assert_eq!(prefs.rates, DEFAULT_RATES);
-        }
-        prefs.set_rates("4×， 1.35、0.25,1.35x").unwrap();
+        assert_eq!(prefs.playback_rates(false, 100), MOBILE_SPEED_PRESETS);
+        assert_eq!(prefs.playback_rates(true, 100), RATE_PRESETS);
+        prefs.rates = Some(RATE_PRESETS.to_vec());
+        assert_eq!(prefs.playback_rates(false, 100), RATE_PRESETS);
+        prefs.rates = Some(vec![400, 135, 25, 135]);
         prefs.rate_percent = 135;
         prefs.hold_rate = HoldRate::Fixed(400);
         let mut saved = Preferences::decode(prefs.encode(Value::Null).unwrap()).unwrap();
-        assert_eq!(saved.rates, [25, 100, 135, 400]);
+        assert_eq!(saved.rates, Some(vec![25, 100, 135, 400]));
         assert_eq!(saved.rate_percent, 135);
-        saved.set_rates("").unwrap();
+        saved.rates = None;
         let reset = saved.normalized();
-        assert_eq!(reset.rates, DEFAULT_RATES);
+        assert_eq!(reset.rates, None);
         assert_eq!(reset.rate_percent, 100);
         assert_eq!(reset.hold_rate, HoldRate::Fixed(400));
     }
@@ -1002,17 +1080,42 @@ mod tests {
         assert_eq!(format_rate(200), "2×");
         assert_eq!(format_rate(250), "2.5×");
         assert_eq!(format_rate(300), "3×");
-        assert_eq!(mobile_rates(DEFAULT_RATES, 100), MOBILE_SPEED_PRESETS);
+
         assert_eq!(
-            mobile_rates(DEFAULT_RATES, 250),
+            Preferences::default().playback_rates(false, 250),
             vec![50, 75, 100, 125, 150, 200, 250, 300]
         );
     }
     #[test]
     fn older_partial_settings_keep_valid_values_and_default_invalid_fields() {
-        let prefs = Preferences::decode(json!({"muted":true,"remember":false,"rate_percent":65535,
-            "quality":{"fixed":"Unknown"},"skip_seconds":0,"continuous":"yes",
-            "opening":null,"ending":"new-policy","caption_position":"unknown","caption_scale":999}))
+        let defaults = Preferences::default();
+        assert!(!defaults.system_notifications);
+        assert!(!defaults.badges.notification_preview);
+        assert!(!defaults.wifi_only_download);
+        assert!(!defaults.watch_later_auto_remove);
+        assert!(defaults.auto_check_updates);
+        assert_eq!(
+            defaults.update_channel,
+            UpdateChannel::installed(env!("CARGO_PKG_VERSION"))
+        );
+
+        let prefs = Preferences::decode(json!({
+            "muted": true,
+            "remember": false,
+            "rate_percent": 65535,
+            "quality": {"fixed": "Unknown"},
+            "skip_seconds": 0,
+            "continuous": "yes",
+            "opening": null,
+            "ending": "new-policy",
+            "caption_position": "unknown",
+            "caption_scale": 999,
+            "card_density": "unknown",
+            "wifi_only_download": "yes",
+            "watch_later_auto_remove": "yes",
+            "auto_check_updates": "no",
+            "update_channel": "nightly"
+        }))
         .unwrap();
         assert!(prefs.muted);
         assert!(!prefs.remember());
@@ -1023,6 +1126,23 @@ mod tests {
         assert!(!prefs.segments().enabled);
         assert_eq!(prefs.quality, VideoQualityPreference::Automatic);
         assert_eq!(prefs.end_behavior, None);
+        assert_eq!(prefs.card_density, CardDensity::Standard);
+        assert!(!prefs.wifi_only_download);
+        assert!(!prefs.watch_later_auto_remove);
+        assert!(prefs.auto_check_updates);
+        assert_eq!(
+            prefs.update_channel,
+            UpdateChannel::installed(env!("CARGO_PKG_VERSION"))
+        );
+        let legacy = Preferences::decode(json!({"muted": true})).unwrap();
+        assert!(legacy.muted);
+        assert!(!legacy.wifi_only_download);
+        assert!(!legacy.watch_later_auto_remove);
+        assert!(legacy.auto_check_updates);
+        assert_eq!(
+            legacy.update_channel,
+            UpdateChannel::installed(env!("CARGO_PKG_VERSION"))
+        );
         let continuous = Preferences::decode(json!({"continuous": true})).unwrap();
         assert_eq!(continuous.end_behavior, Some(EndBehavior::Advance));
         let reset = Preferences::default()
@@ -1031,10 +1151,7 @@ mod tests {
         assert_eq!(Preferences::decode(reset).unwrap().end_behavior, None);
         assert_eq!(prefs.caption_position, CaptionPosition::Bottom);
         assert_eq!(prefs.caption_scale, 100);
-        assert_eq!(
-            Preferences::decode(Value::Null).unwrap(),
-            Preferences::default()
-        );
+        assert_eq!(Preferences::decode(Value::Null).unwrap(), defaults);
     }
 
     #[test]
@@ -1143,33 +1260,33 @@ mod tests {
     }
 
     #[test]
-    fn network_decode_keeps_the_mobile_limit_and_valid_overrides() {
-        let legacy = Preferences::decode(json!({"network":{"http2":false, "retry_count":99, "retry_delay_ms":9000,"proxy":"ftp://host"}})).unwrap();
-        assert_eq!(legacy.network.cache_max_bytes, 64 << 20);
+    fn legacy_network_keeps_only_the_proxy() {
+        let old = json!({"network":{"http2":false, "retry_count":0, "retry_delay_ms":9000, "cache_max_bytes":0,"proxy":"direct"}});
+        let prefs = Preferences::decode(old.clone()).unwrap();
         assert_eq!(
-            legacy.network.retry_count,
-            app_core::NetworkPrefs::MAX_RETRY_COUNT
+            prefs.network.requests(),
+            app_core::NetworkPrefs {
+                proxy: app_core::network::ProxyMode::Direct,
+                ..Default::default()
+            }
         );
         assert_eq!(
-            legacy.network.retry_delay_ms,
-            app_core::NetworkPrefs::MAX_RETRY_DELAY_MS
+            prefs.encode(old).unwrap()["network"],
+            json!({"proxy":"direct"})
         );
-        assert_eq!(legacy.network.proxy, app_core::network::ProxyMode::System);
-        assert!(!legacy.network.http2);
-        assert_eq!(
-            Preferences::decode(legacy.encode(Value::Null).unwrap()).unwrap(),
-            legacy
-        );
+        let invalid = Preferences::decode(json!({"network":{"proxy":"ftp://host"}})).unwrap();
+        assert_eq!(invalid.network, Network::default());
     }
 
     #[test]
     fn preferences_round_trip_without_removing_other_settings() {
-        let prefs = Preferences {
+        let mut prefs = Preferences {
             sidebars: SidebarWidths {
                 navigation: Some(127),
                 detail: Some(390),
                 fullscreen: Some(422),
             },
+            rates: Some(vec![100, 175]),
             rate_percent: 175,
             end_behavior: Some(EndBehavior::RepeatList),
             caption_position: CaptionPosition::Raised,
@@ -1182,17 +1299,33 @@ mod tests {
                 side_margin: 8,
                 bottom_margin: 2,
             },
-            skip_seconds: 30,
+            skip_seconds: 15,
             opening: Policy::SkipOnce,
             ending: Policy::ShowOnly,
             quality: VideoQualityPreference::Fixed(VideoQuality::P1080),
             muted: true,
+            system_notifications: true,
+            wifi_only_download: true,
+            watch_later_auto_remove: true,
+            auto_check_updates: false,
+            update_channel: UpdateChannel::Preview,
             ..Preferences::default()
         };
+        prefs.badges.notification_preview = true;
         let document = prefs.encode(json!({"unrelated":{"value":42}})).unwrap();
         assert_eq!(document["unrelated"]["value"], 42);
         assert_eq!(document["version"], VERSION);
+        assert_eq!(document["wifi_only_download"], true);
+        assert_eq!(document["watch_later_auto_remove"], true);
         assert_eq!(Preferences::decode(document).unwrap(), prefs);
+        for card_density in CardDensity::ALL {
+            let density = Preferences {
+                card_density,
+                ..Preferences::default()
+            };
+            let saved = density.encode(Value::Null).unwrap();
+            assert_eq!(Preferences::decode(saved).unwrap(), density);
+        }
     }
 
     #[test]
@@ -1202,49 +1335,6 @@ mod tests {
         assert!(Preferences::default().encode(future).is_err());
         assert!(Preferences::decode(json!({"version":"invalid"})).is_err());
         assert!(Preferences::default().encode(json!([1, 2])).is_err());
-    }
-
-    #[test]
-    fn wifi_only_download_defaults_false_and_preserves_backward_compatibility()
-    -> Result<(), RequestError> {
-        assert!(!Preferences::default().wifi_only_download);
-
-        let legacy = Preferences::decode(json!({"muted": true}))?;
-        assert!(legacy.muted);
-        assert!(!legacy.wifi_only_download);
-
-        let malformed = Preferences::decode(json!({"wifi_only_download": "yes", "muted": true}))?;
-        assert!(malformed.muted);
-        assert!(!malformed.wifi_only_download);
-
-        let enabled = Preferences::decode(json!({"wifi_only_download": true}))?;
-        assert!(enabled.wifi_only_download);
-        let encoded = enabled.encode(Value::Null)?;
-        assert_eq!(encoded["wifi_only_download"], true);
-        assert!(Preferences::decode(encoded)?.wifi_only_download);
-        Ok(())
-    }
-
-    #[test]
-    fn watch_later_auto_remove_defaults_false_and_preserves_backward_compatibility()
-    -> Result<(), RequestError> {
-        assert!(!Preferences::default().watch_later_auto_remove);
-
-        let legacy = Preferences::decode(json!({"muted": true}))?;
-        assert!(legacy.muted);
-        assert!(!legacy.watch_later_auto_remove);
-
-        let malformed =
-            Preferences::decode(json!({"watch_later_auto_remove": "yes", "muted": true}))?;
-        assert!(malformed.muted);
-        assert!(!malformed.watch_later_auto_remove);
-
-        let enabled = Preferences::decode(json!({"watch_later_auto_remove": true}))?;
-        assert!(enabled.watch_later_auto_remove);
-        let encoded = enabled.encode(Value::Null)?;
-        assert_eq!(encoded["watch_later_auto_remove"], true);
-        assert!(Preferences::decode(encoded)?.watch_later_auto_remove);
-        Ok(())
     }
 
     #[test]

@@ -30,8 +30,8 @@ use std::{
 
 use gpui_kit::{
     AnyWindowHandle, Context, DispatchPhase, Entity, ExternalPaths, FocusHandle, ModifiersChangedEvent,
-    MouseButton, MouseDownEvent, NavigationDirection, PinchEvent, QuitMode, ScrollEvent, ScrollHandle,
-    Subscription, Task, Window, WindowVisibility,
+    MouseButton, MouseDownEvent, NavigationDirection, PinchEvent, QuitMode, ScrollHandle, Subscription,
+    Task, Window, WindowVisibility,
     base::input::{Escape as InputEscape, InputEvent, InputState},
     canvas,
     component::WindowExt,
@@ -152,7 +152,7 @@ pub(crate) struct PageState {
 enum PageContent {
     HomeFeed(RefCell<content::HomeFeed>),
     Pgc(Box<RefCell<PgcBrowse>>),
-    Live(RefCell<live_browse::LiveBrowse>),
+    Live(Box<RefCell<live_browse::LiveBrowse>>),
     Search {
         view: Entity<SearchView>,
         _events: Subscription,
@@ -238,6 +238,7 @@ struct MainView {
     browse_resize: content::BrowseResize,
     messages: Entity<MessagesView>,
     settings_panel: navigation::SettingsPanel,
+    settings_playback: Option<navigation::SavedRoute>,
     search_bar: Option<navigation::SearchBar>,
     live_input: Entity<InputState>,
     live_input_invalid: bool,
@@ -369,6 +370,7 @@ impl MainView {
         });
         let account_view_events = cx.observe(&account_view, |_, _, cx| cx.notify());
         let account_events = cx.observe_global_in::<AccountChanges>(window, |view, window, cx| {
+            view.settings_playback = None;
             SuspendedPlayback::release_for_account_change(cx);
             navigation::PageSnapshotCache::clear(cx);
             ui_core::feed::VideoIntent::clear(cx);
@@ -423,11 +425,9 @@ impl MainView {
             }
         });
         let quit = cx.on_app_quit(move |view, cx| {
-            let session = primary.then(|| view.session(cx)).flatten().map(|session| {
-                let api = application(cx);
-                let revision = api.snapshots().revision();
-                (session, api, revision)
-            });
+            let session = primary
+                .then(|| view.save_session_on_quit(ui_settings::restarting_version(cx), cx))
+                .flatten();
             view.stop_card_previews(None, cx);
             SuspendedPlayback::release(cx);
             view.close_gallery(None, cx);
@@ -437,10 +437,16 @@ impl MainView {
                 Route::Live { view, .. } => view.update(cx, |view, cx| view.stop(None, cx)),
                 _ => {}
             }
+            let history_flush = LocalHistory::pending_flush(cx);
+            let flush_downloads = downloads::global(cx).read(cx).flush_handle();
             let backend = playback_backend(cx);
             cx.background_executor().spawn(async move {
-                if let Some((session, api, revision)) = session {
-                    session.save(api, revision);
+                history_flush.await;
+                if let Some(session) = session {
+                    session.await;
+                }
+                if let Some(flush) = flush_downloads {
+                    flush();
                 }
                 backend.wait_for_stopped_players();
             })
@@ -502,6 +508,7 @@ impl MainView {
             pgc_library: pgc_browse::PgcLibrary::default(),
             browse_resize: content::BrowseResize::default(),
             messages,
+            settings_playback: None,
             settings_panel: navigation::SettingsPanel::Deferred {
                 error: settings_error,
                 sample: None,
@@ -523,6 +530,7 @@ impl MainView {
             _follow_snapshot_changes: cx
                 .observe_global::<FollowSnapshotChanged>(Self::follow_snapshot_changed),
             _incognito: cx.observe_global::<Incognito>(|view, cx| {
+                view.settings_playback = None;
                 ui_core::feed::VideoIntent::clear(cx);
                 view.stop_card_previews(None, cx);
                 view.home_privacy_changed(cx);
@@ -544,6 +552,8 @@ impl MainView {
         cx.observe_global::<ReclaimCaches>(|view, cx| view.history.discard_recent(cx))
             .detach();
         cx.observe_global::<ui_core::feed::PlatformBlocksChanged>(Self::reload_platform_blocks)
+            .detach();
+        cx.observe_global::<ui_core::feed::LocalBlocks>(Self::local_blocks_changed)
             .detach();
         view.apply_theme(window, cx);
         if view.settings.wallpaper.path.is_some() {
@@ -817,6 +827,11 @@ impl MainView {
         } else {
             departure
         };
+        let playback = if matches!(page, Page::Settings(_)) && self.history.current().is_playback() {
+            self.playback_for_update(cx)
+        } else {
+            None
+        };
         self.push_route(departure, window, cx, |view, window, cx| {
             let route = match cached {
                 Some(state) => Route::List(page, state),
@@ -831,6 +846,9 @@ impl MainView {
             };
             (route, subpage)
         });
+        if playback.is_some() && self.background_playback().is_none() {
+            self.settings_playback = playback;
+        }
     }
 
     fn list_route(
@@ -848,7 +866,7 @@ impl MainView {
             }
             Page::Section(Destination::Anime | Destination::Film) => PageContent::Pgc(Box::default()),
             Page::Section(Destination::Live) => {
-                PageContent::Live(RefCell::new(live_browse::LiveBrowse::new(cx)))
+                PageContent::Live(Box::new(RefCell::new(live_browse::LiveBrowse::new(cx))))
             }
             Page::Section(Destination::Search) => {
                 let search = cx.new(|cx| SearchView::new(window, settings, cx));
@@ -1071,6 +1089,7 @@ impl MainView {
                 self.open_settings(OpenSettings::Section(SettingsSection::Accounts), window, cx)
             }
             DynamicsEvent::User(uid) => self.open_space(SpaceLink::home(*uid), window, cx),
+            DynamicsEvent::Live(room) => self.open_live(*room, window, cx),
             DynamicsEvent::Search(query) => self.search_text(query, window, cx),
             DynamicsEvent::Link(url) => self.open_content_url(url.as_str(), window, cx),
             DynamicsEvent::Share(card) => self.share_message(card.clone(), window, cx),
@@ -1581,6 +1600,7 @@ impl MainView {
                     RouteEntry::NewDetail => {
                         view.prune_history_snapshots(window, cx);
                         view.enter_playback_history(window, cx);
+                        view.sync_search_bar(window, cx);
                         cx.notify();
                     }
                 }
@@ -1601,6 +1621,9 @@ impl MainView {
         self.close_search(window, cx);
         self.set_theater_view(None, window, cx);
         self.playback.cancel_settling();
+        if departure != Departure::SameView {
+            self.settings_playback = None;
+        }
         self.remember_current_subpage(cx);
         if let Some(view) = self.settings_panel.view() {
             view.update(cx, |settings, _| settings.deactivate());
@@ -1817,7 +1840,6 @@ impl MainView {
                 if restored.settings {
                     view.reload_restored_settings(window, cx);
                 }
-                view.refresh_local_blocks(cx);
                 cx.notify();
             }),
             cx.observe_window_visibility(window, |view, visibility, window, cx| {
@@ -2042,6 +2064,7 @@ impl MainView {
             self.history.replace_current(route);
             self.sync_window_title(window, cx);
         }
+        self.sync_search_bar(window, cx);
         if delayed {
             if let Route::Detail { view, .. } = self.history.current() {
                 let focus = view.read(cx).keyboard_focus().clone();
@@ -2053,7 +2076,6 @@ impl MainView {
             cx.notify();
             return;
         }
-        self.sync_search_bar(window, cx);
         self.refresh_platform_blocks(cx);
         let subpage = self.history.entry_subpage(&self.settings.navigation);
         match self.history.current() {
@@ -2079,7 +2101,7 @@ impl MainView {
                     page if page.library() == Some(Library::Offline) => {
                         self.activate_offline(window, cx);
                     }
-                    Page::Mine(MineTab::Blacklist) => self.refresh_local_blocks(cx),
+                    Page::Mine(MineTab::Blacklist) => self.enter_local_blacklist(cx),
                     Page::Mine(MineTab::Media | MineTab::Profile | MineTab::Connections) => {
                         self.refresh_mine_account(true, window, cx);
                     }
@@ -2094,17 +2116,15 @@ impl MainView {
                     }
                     _ => {}
                 }
-                if let Page::Settings(section) = page {
-                    if let Some(PageContent::Settings(visit)) =
+                if let Page::Settings(section) = page
+                    && let Some(PageContent::Settings(visit)) =
                         self.current_page().map(|page| &page.content)
-                    {
-                        let visit = visit.clone();
-                        let detail = self.settings_detail();
-                        self.settings_view(window, cx).update(cx, |settings, cx| {
-                            settings.activate(section, visit, detail, window, cx);
-                        });
-                    }
-                    self.refresh_local_blocks(cx);
+                {
+                    let visit = visit.clone();
+                    let detail = self.settings_detail();
+                    self.settings_view(window, cx).update(cx, |settings, cx| {
+                        settings.activate(section, visit, detail, window, cx);
+                    });
                 }
                 if let Page::Messages(tab) = page
                     && let Some(messages) = self.current_messages()
@@ -2422,17 +2442,19 @@ impl Render for MainView {
         };
         let view = cx.weak_entity();
         let pointer_navigation = canvas(
-            |_, _, _| {},
-            move |_, (), window, _| {
+            |bounds, window, _| window.insert_hitbox(bounds, gpui_kit::HitboxBehavior::Normal),
+            move |_, hitbox, window, _| {
                 let scroll_view = view.clone();
-                window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Capture
-                        && scroll_view
-                            .update(cx, |view, cx| view.capture_history_swipe(event, window, cx))
-                            .unwrap_or(false)
-                    {
-                        cx.stop_propagation();
-                    }
+                navigation::swipe::on_page_scroll(window, hitbox.id, move |event, window, cx| {
+                    let _ = scroll_view.update(cx, |view, cx| {
+                        let Some(event) = event else {
+                            view.cancel_history_swipe(cx);
+                            return;
+                        };
+                        if view.capture_history_swipe(event, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    });
                 });
                 let pinch_view = view.clone();
                 window.on_mouse_event(move |_: &PinchEvent, phase, _, cx| {
@@ -2693,7 +2715,7 @@ impl Render for MainView {
                     .children(mini_player),
             ))
             .children(bar)
-            .children(search_width.and_then(|width| self.search_layer(width, palette, cx)))
+            .children(search_width.and_then(|width| self.search_layer(width, palette, window, cx)))
             .children(self.gallery.clone())
             .children(self.lightbox.clone())
             .children(self.scale_hud(player_fullscreen, window, cx));
@@ -2810,6 +2832,7 @@ fn run_with<B: Backend + 'static>(
             wallpaper,
             api,
             history,
+            local_blocks,
         } = data;
         if let Err(error) = InterfaceFonts::install(fonts, cx) {
             local.record_error("自定义字体加载失败", &error);
@@ -2826,6 +2849,7 @@ fn run_with<B: Backend + 'static>(
             settings.media.system_media.enabled = false;
         }
         cx.set_global(history);
+        cx.set_global(local_blocks);
         let backend = playback_backend(api.clone());
         Services::install(api, local.clone(), Arc::new(backend), cx);
         AccountChanges::on_publish(watch_sync::reconcile, cx);

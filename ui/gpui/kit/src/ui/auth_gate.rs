@@ -68,8 +68,10 @@ impl AuthGateEmptyState {
                 "登录以管理个人内容",
                 "同步你的观看记录、稍后再看、收藏夹与订阅。",
             ),
-            Self::WatchLater => (IconName::Clock, "登录以查看稍后再看", "同步你添加到稍后再看的视频。"),
-            Self::Favorites => (IconName::Bookmark, "登录以查看收藏", "同步你的收藏夹和收藏的内容。"),
+            Self::WatchLater => {
+                (IconName::SquarePlay, "登录以查看稍后再看", "同步你添加到稍后再看的视频。")
+            }
+            Self::Favorites => (IconName::Star, "登录以查看收藏", "同步你的收藏夹和收藏的内容。"),
             Self::Subscriptions => {
                 (IconName::Bookmark, "登录以查看订阅", "查看你订阅的收藏夹及其更新。")
             }

@@ -1,10 +1,9 @@
 use super::{
-    Macos,
+    Macos, chrome,
     processes::{Session, identity},
 };
 use crate::{
-    adapters::{AppTarget, TargetKind, TargetName, chrome},
-    metrics::ProcessIdentity,
+    core::{AppTarget, TargetKind, TargetName, metrics::ProcessIdentity},
     platform::{ProcessTreeSampler, Shutdown},
 };
 use anyhow::{Context, Result, bail, ensure};

@@ -5,6 +5,7 @@ mod layouts;
 pub mod policy;
 mod sidebar;
 pub mod theme;
+mod updates;
 
 use features::{library, sleep_timer};
 use kit::{picker, status::Notice, style};
@@ -79,9 +80,13 @@ struct Platform {
     #[serde(default)]
     pip: bool,
     #[serde(default)]
+    multi_window: bool,
+    #[serde(default)]
     can_rotate: Option<bool>,
     #[serde(default)]
     incoming: bool,
+    #[serde(default)]
+    foreground_links: bool,
     #[serde(default)]
     clipboard: bool,
     #[serde(default)]
@@ -91,7 +96,13 @@ struct Platform {
     #[serde(default)]
     screenshot: bool,
     #[serde(default)]
+    app_update: bool,
+    #[serde(default)]
+    auto_update_check: bool,
+    #[serde(default)]
     fullscreen_input: bool,
+    #[serde(default)]
+    offline_replay: bool,
 }
 
 impl Platform {
@@ -146,11 +157,16 @@ struct Shell {
     can_rotate: Signal<bool>,
     orientation: Signal<OrientationMode>,
     orientation_epoch: Stored<u64>,
+    manual_rotate: Stored<bool>,
     incoming: bool,
+    foreground_links: bool,
     clipboard: bool,
     qr_scan: bool,
     voice_search: bool,
+    search_cache: Stored<features::search::Cache>,
     screenshot: bool,
+    app_update: bool,
+    auto_update_check: bool,
     fullscreen_input: bool,
     watched_epoch: Signal<u64>,
     in_pip: Signal<bool>,
@@ -166,10 +182,16 @@ struct Shell {
     secure_storage: bool,
     identity_epoch: Signal<u64>,
     cloud: cloud::Cloud,
+    updates: updates::Updates,
     creator_change: Signal<Option<library::CreatorChange>>,
     platform_blocks: Stored<std::collections::HashSet<std::num::NonZeroU64>>,
     block_load: Task,
     preferences: Signal<mobile_client::preferences::Preferences>,
+    web: features::web::WebOverlay,
+}
+
+fn spawn_in(owner: Owner, job: impl Future<Output = ()> + 'static) {
+    owner.run(|| spawn(job));
 }
 
 #[derive(Clone, Copy)]
@@ -217,6 +239,10 @@ type LoadResult = Result<Box<dyn Any + Send>, RequestError>;
 type Load = Box<dyn FnOnce(&app_core::Application) -> LoadResult + Send>;
 
 impl Shell {
+    fn supports_clipboard_links(self) -> bool {
+        self.incoming && self.clipboard && self.foreground_links && !self.tv
+    }
+
     fn policy(self) -> policy::UiContext {
         self.ui_ctx.get()
     }
@@ -233,6 +259,18 @@ impl Shell {
         self.family != UiFamily::Phone && !self.tv
     }
 
+    pub(crate) fn open_web(self, req: features::web::WebRequest) {
+        self.web.open(self, req);
+    }
+
+    pub(crate) fn open_external_url(
+        self,
+        url: impl Into<String>,
+        on_error: Option<features::web::ErrorHook>,
+    ) {
+        self.web.open_external(url.into(), on_error);
+    }
+
     fn supports_playback_wheel(self) -> bool {
         self.family != UiFamily::Phone
     }
@@ -242,6 +280,9 @@ impl Shell {
             return;
         }
         on_host_event("giligili.key", move |event| {
+            if self.web.visible_untracked() {
+                return;
+            }
             if let Some(key) = event.as_str() {
                 handler(key);
             }
@@ -253,6 +294,9 @@ impl Shell {
             return;
         }
         on_host_event("giligili.shortcut", move |event| {
+            if self.web.visible_untracked() {
+                return;
+            }
             if let Some(key) = event.as_str() {
                 handler(key);
             }
@@ -283,7 +327,7 @@ impl Shell {
         source: &mut Value,
         records_progress: bool,
         title: impl FnOnce() -> String,
-    ) {
+    ) -> bool {
         let (publish, media, step) = self.preferences.with_untracked(|p| {
             (
                 p.publish_media_title(records_progress),
@@ -293,8 +337,10 @@ impl Shell {
         });
         source["title"] = Value::String(if publish { title() } else { "GiliGili".into() });
         source["systemMedia"] = media.enabled.into();
-        source["pauseOnDisconnect"] = media.pause_on_disconnect.into();
+        source["pauseOnDisconnect"] =
+            (self.family == UiFamily::Phone || media.pause_on_disconnect).into();
         source["skipSeconds"] = step.into();
+        publish
     }
 
     fn can_balance_volume(self) -> bool {
@@ -370,17 +416,30 @@ impl Shell {
     }
 
     fn rotate_screen(self, denied: impl FnOnce() + 'static) {
-        if !self.can_rotate.get_untracked() || self.in_pip.get_untracked() {
+        if !self.can_rotate.get_untracked()
+            || self.in_pip.get_untracked()
+            || self.policy_untracked().multi_window
+        {
             return;
         }
+        self.manual_rotate.replace(true);
         spawn(async move {
             if !matches!(
                 host_call("giligili.rotate", Value::String("toggle".into())).await,
                 Ok(Value::Bool(true))
             ) {
+                self.manual_rotate.replace(false);
                 denied();
             }
         });
+    }
+
+    fn take_manual_rotation(self) -> bool {
+        self.manual_rotate.replace(false)
+    }
+
+    fn clear_manual_rotation(self) {
+        self.manual_rotate.replace(false);
     }
 
     fn set_orientation_locked(
@@ -389,7 +448,11 @@ impl Shell {
         changed: impl FnOnce(bool) + 'static,
         denied: impl FnOnce() + 'static,
     ) {
-        if lock && (!self.can_rotate.get_untracked() || self.in_pip.get_untracked()) {
+        if lock
+            && (!self.can_rotate.get_untracked()
+                || self.in_pip.get_untracked()
+                || self.policy_untracked().multi_window)
+        {
             denied();
             return;
         }
@@ -430,10 +493,20 @@ impl Shell {
 
     fn release_orientation(self) {
         let was_locked = self.orientation.get_untracked().is_locked();
+        self.manual_rotate.replace(false);
         self.bump_orientation_epoch();
         self.orientation.set(OrientationMode::Unlocked);
         if was_locked || self.can_rotate.get_untracked() {
             host_post("giligili.rotate", Value::String("release".into()));
+        }
+    }
+
+    fn return_portrait_orientation(self) {
+        self.manual_rotate.replace(false);
+        self.bump_orientation_epoch();
+        self.orientation.set(OrientationMode::Unlocked);
+        if self.can_rotate.get_untracked() {
+            host_post("giligili.rotate", Value::String("return_portrait".into()));
         }
     }
 
@@ -476,6 +549,34 @@ impl Shell {
         let client = self.client.get();
         task.start(async move {
             let result = client.read(priority, load).await;
+            done(result);
+        });
+    }
+
+    fn load_local<T: Send + 'static>(
+        self,
+        task: Task,
+        load: impl FnOnce(&app_core::Application) -> Result<T, RequestError> + Send + 'static,
+        done: impl FnOnce(Result<T, RequestError>) + 'static,
+    ) {
+        self.load_local_any(
+            task,
+            Box::new(move |app| load(app).map(|value| Box::new(value) as Box<dyn Any + Send>)),
+            Box::new(move |result| {
+                done(result.and_then(|value| {
+                    value
+                        .downcast::<T>()
+                        .map(|value| *value)
+                        .map_err(|_| RequestError::InvalidResponse("加载结果类型不匹配".into()))
+                }))
+            }),
+        );
+    }
+
+    fn load_local_any(self, task: Task, load: Load, done: Box<dyn FnOnce(LoadResult)>) {
+        let client = self.client.get();
+        task.start(async move {
+            let result = client.read_local(load).await;
             done(result);
         });
     }
@@ -586,9 +687,14 @@ impl Drop for VisibleClient {
 async fn bootstrap(params: Value) -> Result<(Client, Platform), String> {
     let launch: Launch = serde_json::from_value(params).map_err(|_| "无法获取应用目录")?;
     let offline = launch.platform.offline && !launch.platform.device().is_tv();
-    let client = Client::open(launch.files, launch.cache, offline)
-        .await
-        .map_err(|e| describe(&e))?;
+    let client = Client::open_with_replay(
+        launch.files,
+        launch.cache,
+        offline,
+        launch.platform.offline_replay,
+    )
+    .await
+    .map_err(|e| describe(&e))?;
     let platform = launch.platform;
     #[cfg(feature = "screenshots")]
     let platform = {
@@ -610,6 +716,10 @@ pub fn incoming_links() -> nsh_core::url_scheme::AppLinks {
         .filter_map(|host| WebLink::new(host, std::iter::empty::<String>()).ok())
         .collect();
     AppLinks::new(Vec::new(), web)
+}
+
+pub fn webview_hosts() -> &'static [&'static str] {
+    mobile_client::web::HOSTS
 }
 
 #[component]
@@ -748,13 +858,18 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
                     flv,
                     system_menu,
                     pip,
+                    multi_window: initial_multi_window,
                     can_rotate: initial_rotation,
                     incoming,
+                    foreground_links,
                     clipboard,
                     qr_scan,
                     voice_search,
                     screenshot,
+                    app_update,
+                    auto_update_check,
                     fullscreen_input,
+                    offline_replay: _,
                 } = platform;
                 let tv = device_kind.is_tv();
                 let keys = signal(tv);
@@ -765,8 +880,10 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
                 }
                 theme::install(preferences, tv);
                 let sidebars = sidebar::Sidebars::new();
+                let multi_window = signal(!tv && initial_multi_window);
                 let ui_ctx = computed(move || {
                     let mut ctx = base.get();
+                    ctx.multi_window = multi_window.get();
                     if ctx.is_tablet() {
                         ctx.sidebars = sidebars.widths(preferences);
                     }
@@ -775,6 +892,17 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
                 let can_rotate = signal(!tv && initial_rotation == Some(true));
                 let orientation = signal(OrientationMode::Unlocked);
                 let orientation_epoch = stored(0u64);
+                if !tv {
+                    on_host_event("giligili.multiWindow", move |value| {
+                        if let Some(active) = value.as_bool() {
+                            multi_window.set(active);
+                            if active {
+                                orientation_epoch.with(|e| *e += 1);
+                                orientation.set(OrientationMode::Unlocked);
+                            }
+                        }
+                    });
+                }
                 if !tv && initial_rotation.is_some() {
                     on_host_event("giligili.canRotate", move |value| {
                         let allowed = value.as_bool() == Some(true);
@@ -800,21 +928,10 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
                 let background_download = background_download && offline && !tv;
                 if background_download {
                     client.set_background_downloads(true);
-                    let updates = client.background_download_stream();
+                    let mut updates = client.background_download_stream();
                     spawn(async move {
-                        while let Some(progress) = updates.next().await {
-                            host_post(
-                                "giligili.backgroundDownload",
-                                serde_json::json!({
-                                    "active": progress.active,
-                                    "backgroundRunning": progress.background_running,
-                                    "waitingForWifi": progress.waiting_for_wifi,
-                                    "activeCount": progress.active_count,
-                                    "title": progress.current_title,
-                                    "bytes": progress.bytes,
-                                    "total": progress.total,
-                                }),
-                            );
+                        while let Some(progress) = updates.next_change().await {
+                            host_post("giligili.backgroundDownload", serde_json::json!(progress));
                         }
                     });
                     let control_client = client.clone();
@@ -851,11 +968,16 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
                     can_rotate,
                     orientation,
                     orientation_epoch,
+                    manual_rotate: stored(false),
                     incoming,
+                    foreground_links,
                     clipboard,
                     qr_scan: qr_scan && !tv,
                     voice_search: voice_search && tv,
+                    search_cache: stored(features::search::Cache::default()),
                     screenshot: screenshot && !tv,
+                    app_update,
+                    auto_update_check,
                     fullscreen_input,
                     watched_epoch: signal(0u64),
                     in_pip,
@@ -870,15 +992,25 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
                     secure_storage,
                     identity_epoch: signal(0),
                     cloud: cloud::Cloud::new(),
+                    updates: updates::Updates::new(),
                     creator_change: signal_with(None, SignalEquals::Never),
                     platform_blocks: stored(Default::default()),
                     block_load: Task::new(),
+                    web: features::web::WebOverlay::new(),
                 };
                 let recording = computed(move || preferences.with(|p| p.remember()));
                 effect(move || {
-                    shell.identity_epoch.get();
+                    let epoch = shell.identity_epoch.get();
                     recording.get();
                     shell.cdn_sample.replace(None);
+                    if epoch > 0 {
+                        untracked(|| shell.web.on_identity_changed(shell));
+                    }
+                });
+                on_host_event("giligili.key", move |event| {
+                    if let Some(key) = event.as_str() {
+                        let _ = shell.web.key(key);
+                    }
                 });
                 spawn(async move {
                     if let Ok(Value::Array(available)) =
@@ -887,8 +1019,17 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
                         shell.codecs.replace(codec_order(&available));
                     }
                 });
+                let content = page(shell).into_element();
                 shell.observe_cloud();
-                page(shell).into_element()
+                shell.observe_updates();
+                if shell.offline {
+                    let client = shell.client.get();
+                    spawn(async move {
+                        next_frame().await;
+                        client.start_downloads();
+                    });
+                }
+                content
             }),
             Some(Err(reason)) => startup_error(startup(), reason, start).into_element(),
             None if missing.get() => {
@@ -902,10 +1043,8 @@ fn with_shell(page: fn(Shell) -> View) -> impl IntoElement {
 }
 
 #[cfg(test)]
-fn fixture_storage() -> &'static std::path::Path {
-    static ROOT: std::sync::LazyLock<tempfile::TempDir> =
-        std::sync::LazyLock::new(|| tempfile::tempdir().unwrap());
-    ROOT.path()
+pub(crate) fn fixture_root() -> mobile_client::IsolatedProcessGuard {
+    mobile_client::IsolatedProcessGuard::new().unwrap()
 }
 
 #[cfg(test)]
@@ -1021,18 +1160,18 @@ mod tests {
             })
         }
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture_root();
         let root = nsh_testing::windowed_root::<OrientationHarness>()
             .app_id("io.github.giligili.orientation.test")
-            .capabilities_json(r#"{"host":["giligili.environment","giligili.getEnvironment","giligili.codecs","giligili.rotate","giligili.canRotate","giligili.pipMode"]}"#);
+            .capabilities_json(r#"{"host":["giligili.environment","giligili.getEnvironment","giligili.codecs","giligili.rotate","giligili.canRotate","giligili.pipMode","giligili.multiWindow"]}"#);
         let mut cfg = nsh_engine::EngineConfig::new(root);
         cfg.environment.os = nsh_core::platform::Os::Android;
         cfg.viewport = Size {
             width: px(800.),
             height: px(1280.),
         };
-        cfg.support_dir = Some(dir.path().join("runtime"));
-        cfg.data_dir = Some(dir.path().join("state"));
+        cfg.support_dir = Some(dir.runtime());
+        cfg.data_dir = Some(dir.state());
         cfg.host
             .send(
                 "giligili.environment",
@@ -1042,8 +1181,9 @@ mod tests {
                     "can_rotate": true,
                     "pip": true,
                     "secure_storage": false,
-                    "files": fixture_storage().join("files"),
-                    "cache": fixture_storage().join("cache")
+                    "offline_replay": true,
+                    "files": dir.files(),
+                    "cache": dir.cache()
                 }),
             )
             .unwrap();
@@ -1164,11 +1304,35 @@ mod tests {
         )
         .unwrap();
 
+        ui.send_host_event("giligili.pipMode", serde_json::json!(false))
+            .unwrap();
+        ui.press("id:lock-orientation").unwrap();
+        ui.wait_for_within(
+            "text:can=true locked=true status=locked",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        ui.send_host_event("giligili.multiWindow", serde_json::json!(true))
+            .unwrap();
+        ui.wait_for_within(
+            "text:can=true locked=false status=locked",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        ui.press("id:lock-orientation").unwrap();
+        ui.wait_for_within(
+            "text:can=true locked=false status=lock-denied",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        ui.send_host_event("giligili.multiWindow", serde_json::json!(false))
+            .unwrap();
+
         let recorded = calls.lock().unwrap().clone();
         assert_eq!(
             recorded,
             vec![
-                "toggle", "lock", "lock", "unlock", "lock", "release", "lock", "lock"
+                "toggle", "lock", "lock", "unlock", "lock", "release", "lock", "lock", "lock"
             ]
         );
     }

@@ -5,6 +5,8 @@ import android.app.Activity;
 import android.content.ContentResolver;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.ImageFormat;
 import android.graphics.Matrix;
@@ -23,6 +25,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.SystemClock;
 import android.util.Size;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -34,21 +37,36 @@ import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import com.google.zxing.BinaryBitmap;
+import com.google.zxing.DecodeHintType;
+import com.google.zxing.LuminanceSource;
+import com.google.zxing.PlanarYUVLuminanceSource;
+import com.google.zxing.RGBLuminanceSource;
+import com.google.zxing.ReaderException;
+import com.google.zxing.common.HybridBinarizer;
+import com.google.zxing.qrcode.QRCodeReader;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class QrScannerActivity extends Activity {
+    public static final int RESULT_PASTE = RESULT_FIRST_USER;
     public static final String EXTRA_RESULT = "qr_result";
     private static final int REQUEST_CAMERA = 1001;
     private static final int REQUEST_ALBUM = 1002;
     private static final int MAX_IMAGE_BYTES = 20 * 1024 * 1024;
-
-    private static native String decodeLuma(int width, int height, byte[] luma);
-    private static native String decodeImageBytes(byte[] bytes);
+    private static final int MAX_IMAGE_SIDE = 2048;
+    private static final int SCREEN_LUMA_THRESHOLD = 100;
+    private static final long SCAN_INTERVAL_MS = 120;
+    private final ExecutorService decoder = Executors.newSingleThreadExecutor(
+            work -> new Thread(work, "giligili-qr-decode"));
+    private long lastScan;
 
     private TextureView previewView;
     private TextView hintView;
@@ -102,7 +120,7 @@ public final class QrScannerActivity extends Activity {
         root.addView(reticle, reticleParams);
 
         hintView = new TextView(this);
-        hintView.setText("对准桌面端、TV 或网页端的登录二维码");
+        hintView.setText("对准登录二维码");
         hintView.setTextColor(Color.argb(230, 245, 245, 247));
         hintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         hintView.setGravity(Gravity.CENTER);
@@ -123,12 +141,12 @@ public final class QrScannerActivity extends Activity {
         topBar.setPadding(dp(16), dp(12), dp(16), dp(12));
         topBar.setBackgroundColor(Color.argb(135, 12, 13, 16));
 
-        TextView closeBtn = actionPill("返回", false);
+        TextView closeBtn = actionPill("返回");
         closeBtn.setOnClickListener(v -> finishCancelled());
         topBar.addView(closeBtn);
 
         TextView title = new TextView(this);
-        title.setText("扫码授权登录");
+        title.setText("扫码授权");
         title.setTextColor(Color.WHITE);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
         LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(
@@ -147,11 +165,22 @@ public final class QrScannerActivity extends Activity {
         bottomBar.setPadding(dp(20), dp(16), dp(20), dp(20));
         bottomBar.setBackgroundColor(Color.argb(150, 12, 13, 16));
 
-        TextView albumBtn = actionPill("从相册选择", true);
+        TextView albumBtn = actionPill("相册");
         albumBtn.setOnClickListener(v -> openAlbumPicker());
         bottomBar.addView(albumBtn);
 
-        torchButton = actionPill("手电筒", false);
+        TextView pasteButton = actionPill("粘贴");
+        pasteButton.setOnClickListener(v -> {
+            if (!finished.compareAndSet(false, true)) return;
+            setResult(RESULT_PASTE);
+            finish();
+        });
+        LinearLayout.LayoutParams pasteParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        pasteParams.leftMargin = dp(14);
+        bottomBar.addView(pasteButton, pasteParams);
+
+        torchButton = actionPill("手电筒");
         LinearLayout.LayoutParams torchParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         torchParams.leftMargin = dp(14);
@@ -174,7 +203,7 @@ public final class QrScannerActivity extends Activity {
         return root;
     }
 
-    private TextView actionPill(String label, boolean accent) {
+    private TextView actionPill(String label) {
         TextView view = new TextView(this);
         view.setText(label);
         view.setTextColor(Color.WHITE);
@@ -183,7 +212,7 @@ public final class QrScannerActivity extends Activity {
         view.setPadding(dp(18), dp(10), dp(18), dp(10));
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(20));
-        bg.setColor(accent ? Color.rgb(251, 114, 153) : Color.argb(180, 38, 40, 48));
+        bg.setColor(Color.argb(180, 38, 40, 48));
         view.setBackground(bg);
         return view;
     }
@@ -206,7 +235,7 @@ public final class QrScannerActivity extends Activity {
             permissionRequested = true;
             requestPermissions(new String[]{Manifest.permission.CAMERA}, REQUEST_CAMERA);
         } else {
-            hintView.setText("未授予相机权限，可点击下方「从相册选择」识别二维码");
+            hintView.setText("未开启相机权限，可从相册选择");
         }
     }
 
@@ -217,16 +246,21 @@ public final class QrScannerActivity extends Activity {
         super.onPause();
     }
 
+    @Override protected void onDestroy() {
+        decoder.shutdownNow();
+        super.onDestroy();
+    }
+
     @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(code, permissions, results);
         if (code != REQUEST_CAMERA) return;
         if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
-            hintView.setText("对准桌面端、TV 或网页端的登录二维码");
+            hintView.setText("对准登录二维码");
             if (previewView.isAvailable()) {
                 openCamera();
             }
         } else {
-            hintView.setText("未授予相机权限，可点击下方「从相册选择」识别二维码");
+            hintView.setText("未开启相机权限，可从相册选择");
         }
     }
 
@@ -246,17 +280,18 @@ public final class QrScannerActivity extends Activity {
         if (requestCode != REQUEST_ALBUM || resultCode != RESULT_OK || data == null) return;
         Uri uri = data.getData();
         if (uri == null || !ContentResolver.SCHEME_CONTENT.equals(uri.getScheme())) return;
-        hintView.setText("正在识别图片中的二维码…");
+        hintView.setText("正在识别…");
         decodingAlbum = true;
-        new Thread(() -> {
+        decoder.execute(() -> {
             byte[] bytes = readBounded(uri);
             String result = bytes == null ? null : decodeImageBytes(bytes);
             runOnUiThread(() -> {
+                if (finished.get() || isDestroyed()) return;
                 decodingAlbum = false;
                 if (result != null && !result.isEmpty()) {
                     finishWithResult(result);
                 } else {
-                    hintView.setText("未在所选图片中识别到二维码");
+                    hintView.setText("未识别到二维码，请换一张图片");
                     if (resumed && checkSelfPermission(Manifest.permission.CAMERA)
                             == PackageManager.PERMISSION_GRANTED && previewView.isAvailable()) {
                         startCameraThread();
@@ -264,7 +299,7 @@ public final class QrScannerActivity extends Activity {
                     }
                 }
             });
-        }, "giligili-qr-album").start();
+        });
     }
 
     private byte[] readBounded(Uri uri) {
@@ -287,7 +322,8 @@ public final class QrScannerActivity extends Activity {
 
     private final TextureView.SurfaceTextureListener surfaceListener = new TextureView.SurfaceTextureListener() {
         @Override public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
-            if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            if (resumed && !decodingAlbum
+                    && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
                 openCamera();
             }
         }
@@ -326,13 +362,13 @@ public final class QrScannerActivity extends Activity {
         if (cameraDevice != null || cameraHandler == null) return;
         CameraManager manager = getSystemService(CameraManager.class);
         if (manager == null) {
-            hintView.setText("当前设备相机不可用，可点击「从相册选择」");
+            hintView.setText("相机不可用，可从相册选择");
             return;
         }
         try {
             String cameraId = chooseCamera(manager);
             if (cameraId == null) {
-                hintView.setText("未找到可用相机，可点击「从相册选择」");
+                hintView.setText("相机不可用，可从相册选择");
                 return;
             }
             CameraCharacteristics chars = manager.getCameraCharacteristics(cameraId);
@@ -343,18 +379,28 @@ public final class QrScannerActivity extends Activity {
             runOnUiThread(() -> torchButton.setVisibility(flashAvailable ? View.VISIBLE : View.GONE));
 
             StreamConfigurationMap map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
-            if (map == null) return;
+            if (map == null) {
+                hintView.setText("相机不可用，可从相册选择");
+                return;
+            }
             previewSize = chooseSize(map.getOutputSizes(SurfaceTexture.class), 1280, 720);
-            Size analysisSize = chooseSize(map.getOutputSizes(ImageFormat.YUV_420_888), 960, 720);
+            Size analysisSize = chooseSize(map.getOutputSizes(ImageFormat.YUV_420_888), 1920, 1080);
             runOnUiThread(() -> configureTransform(previewView.getWidth(), previewView.getHeight()));
 
             imageReader = ImageReader.newInstance(
                     analysisSize.getWidth(), analysisSize.getHeight(), ImageFormat.YUV_420_888, 2);
             imageReader.setOnImageAvailableListener(onImageAvailable, cameraHandler);
+            ImageReader activeReader = imageReader;
+            hintView.setText("对准登录二维码");
+            hintView.postDelayed(() -> {
+                if (resumed && imageReader == activeReader && captureSession != null && !finished.get()) {
+                    hintView.setText("请靠近二维码，保持画面清晰");
+                }
+            }, 3000);
 
             manager.openCamera(cameraId, stateCallback, cameraHandler);
         } catch (CameraAccessException | RuntimeException ignored) {
-            hintView.setText("无法启动相机，可点击「从相册选择」");
+            hintView.setText("相机不可用，可从相册选择");
         }
     }
 
@@ -374,11 +420,9 @@ public final class QrScannerActivity extends Activity {
     private static Size chooseSize(Size[] choices, int targetW, int targetH) {
         if (choices == null || choices.length == 0) return new Size(targetW, targetH);
         Size best = choices[0];
-        long targetArea = (long) targetW * targetH;
         long bestDiff = Long.MAX_VALUE;
         for (Size option : choices) {
-            long area = (long) option.getWidth() * option.getHeight();
-            long diff = Math.abs(area - targetArea);
+            long diff = Math.abs(option.getWidth() - targetW) + Math.abs(option.getHeight() - targetH);
             if (diff < bestDiff) {
                 best = option;
                 bestDiff = diff;
@@ -421,7 +465,7 @@ public final class QrScannerActivity extends Activity {
         @Override public void onError(CameraDevice camera, int error) {
             camera.close();
             if (cameraDevice == camera) cameraDevice = null;
-            runOnUiThread(() -> hintView.setText("相机启动异常，可点击「从相册选择」"));
+            runOnUiThread(() -> hintView.setText("相机不可用，可从相册选择"));
         }
     };
 
@@ -450,15 +494,19 @@ public final class QrScannerActivity extends Activity {
                             captureSession = session;
                             try {
                                 session.setRepeatingRequest(previewRequest.build(), null, cameraHandler);
-                            } catch (CameraAccessException | IllegalStateException ignored) {}
+                            } catch (CameraAccessException | IllegalStateException ignored) {
+                                runOnUiThread(() -> hintView.setText("相机不可用，可从相册选择"));
+                            }
                         }
 
                         @Override public void onConfigureFailed(CameraCaptureSession session) {
-                            runOnUiThread(() -> hintView.setText("相机预览初始化失败，可点击「从相册选择」"));
+                            runOnUiThread(() -> hintView.setText("相机不可用，可从相册选择"));
                         }
                     },
                     cameraHandler);
-        } catch (CameraAccessException | IllegalStateException ignored) {}
+        } catch (CameraAccessException | IllegalStateException ignored) {
+            runOnUiThread(() -> hintView.setText("相机不可用，可从相册选择"));
+        }
     }
 
     private void toggleTorch() {
@@ -472,48 +520,96 @@ public final class QrScannerActivity extends Activity {
         } catch (CameraAccessException | IllegalStateException ignored) {}
     }
 
-    private final ImageReader.OnImageAvailableListener onImageAvailable = reader -> {
-        Image image = reader.acquireLatestImage();
-        if (image == null) return;
-        if (finished.get() || !decoding.compareAndSet(false, true)) {
-            image.close();
-            return;
+    private static String decode(LuminanceSource source) {
+        String decoded = readCode(source);
+        if (decoded != null) return decoded;
+        int width = source.getWidth();
+        int height = source.getHeight();
+        byte[] pixels = source.getMatrix();
+        byte[] contrast = new byte[width * height];
+        for (int i = 0; i < contrast.length; i++) {
+            contrast[i] = (byte) ((pixels[i] & 255) < SCREEN_LUMA_THRESHOLD ? 0 : 255);
         }
+        return readCode(new PlanarYUVLuminanceSource(contrast, width, height, 0, 0, width, height, false));
+    }
+
+    private static String readCode(LuminanceSource source) {
         try {
-            int width = image.getWidth();
-            int height = image.getHeight();
-            Image.Plane yPlane = image.getPlanes()[0];
-            ByteBuffer buffer = yPlane.getBuffer();
-            int rowStride = yPlane.getRowStride();
-            int pixelStride = yPlane.getPixelStride();
-            byte[] luma = new byte[width * height];
-            if (pixelStride == 1 && rowStride == width) {
-                buffer.get(luma);
+            BinaryBitmap bitmap = new BinaryBitmap(new HybridBinarizer(source));
+            return new QRCodeReader().decode(bitmap,
+                    Collections.singletonMap(DecodeHintType.TRY_HARDER, true)).getText();
+        } catch (ReaderException | RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static String decodeImageBytes(byte[] bytes) {
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
+        if (options.outWidth <= 0 || options.outHeight <= 0) return null;
+        options.inJustDecodeBounds = false;
+        options.inSampleSize = 1;
+        while (Math.max(options.outWidth, options.outHeight) / options.inSampleSize > MAX_IMAGE_SIDE) {
+            options.inSampleSize *= 2;
+        }
+        Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
+        if (bitmap == null) return null;
+        int width = bitmap.getWidth();
+        int height = bitmap.getHeight();
+        int[] pixels = new int[width * height];
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height);
+        bitmap.recycle();
+        return decode(new RGBLuminanceSource(width, height, pixels));
+    }
+
+    private static PlanarYUVLuminanceSource centerLuma(Image image) {
+        int side = Math.min(image.getWidth(), image.getHeight());
+        Image.Plane plane = image.getPlanes()[0];
+        ByteBuffer buffer = plane.getBuffer();
+        int rowStride = plane.getRowStride();
+        int pixelStride = plane.getPixelStride();
+        int start = buffer.position() + (image.getHeight() - side) / 2 * rowStride
+                + (image.getWidth() - side) / 2 * pixelStride;
+        byte[] luma = new byte[side * side];
+        for (int y = 0; y < side; y++) {
+            int offset = start + y * rowStride;
+            if (pixelStride == 1) {
+                buffer.position(offset);
+                buffer.get(luma, y * side, side);
             } else {
-                byte[] row = new byte[rowStride];
-                for (int y = 0; y < height; y++) {
-                    int remaining = buffer.remaining();
-                    if (remaining <= 0) break;
-                    int toRead = Math.min(rowStride, remaining);
-                    buffer.get(row, 0, toRead);
-                    if (pixelStride == 1) {
-                        System.arraycopy(row, 0, luma, y * width, Math.min(width, toRead));
-                    } else {
-                        for (int x = 0; x < width && x * pixelStride < toRead; x++) {
-                            luma[y * width + x] = row[x * pixelStride];
-                        }
-                    }
+                for (int x = 0; x < side; x++) {
+                    luma[y * side + x] = buffer.get(offset + x * pixelStride);
                 }
             }
-            String decoded = decodeLuma(width, height, luma);
-            if (decoded != null && !decoded.isEmpty()) {
-                runOnUiThread(() -> finishWithResult(decoded));
-            }
-        } catch (RuntimeException ignored) {
-        } finally {
-            image.close();
-            decoding.set(false);
         }
+        return new PlanarYUVLuminanceSource(luma, side, side, 0, 0, side, side, false);
+    }
+
+    private final ImageReader.OnImageAvailableListener onImageAvailable = reader -> {
+        PlanarYUVLuminanceSource frame;
+        try (Image image = reader.acquireLatestImage()) {
+            long now = SystemClock.elapsedRealtime();
+            if (image == null || !resumed || finished.get() || decodingAlbum
+                    || now - lastScan < SCAN_INTERVAL_MS || decoding.get()) return;
+            lastScan = now;
+            frame = centerLuma(image);
+        } catch (IllegalStateException ignored) {
+            return;
+        }
+        decoding.set(true);
+        decoder.execute(() -> {
+            try {
+                String result = decode(frame);
+                if (result != null && !result.isEmpty()) {
+                    runOnUiThread(() -> {
+                        if (resumed && reader == imageReader && !decodingAlbum) finishWithResult(result);
+                    });
+                }
+            } finally {
+                decoding.set(false);
+            }
+        });
     };
 
     private void closeCamera() {

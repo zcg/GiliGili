@@ -1,7 +1,4 @@
-use crate::{
-    local::WindowBounds,
-    viewport::{Display, Pixels},
-};
+use super::super::geometry::{Display, Pixels, WindowBounds};
 use anyhow::{Context, Result};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSScreen};

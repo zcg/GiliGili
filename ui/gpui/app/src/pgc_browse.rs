@@ -15,8 +15,8 @@ use app_core::{
     links::LinkTarget,
     pgc::{FollowStatus, SeasonLink},
     pgc_browse::{
-        AirDay, CardPage, FilmCategory, FollowedSeason, IndexCategory, IndexField, IndexFilters,
-        IndexGroup, IndexPageSnapshot, PgcCard,
+        CardPage, FilmCategory, FollowedSeason, IndexCategory, IndexField, IndexFilters, IndexGroup,
+        IndexPageSnapshot, PgcCard,
     },
     snapshots::{self, SnapshotLookup, SnapshotStore},
     streams::PreviewProgress,
@@ -43,15 +43,15 @@ use crate::{
     browse_nav::{BrowseSubpage, FilmTab, PgcCardList as CardList, PgcMode as Mode},
     content::{
         BrowseCardLayout, CardGrid, GridSelection, PaginationTrigger, TitleLayout, adjacent_category,
-        plain_browse_grid, selection_outline,
+        selection_outline,
     },
     navigation::{Route, Subpage, chrome::ToolbarTab},
     shortcuts::GridCommand,
     ui::{
         self, Palette,
         browse::{
-            BrowseSections, FilterBar, FilterSelection, StripPlacement, filter_select, reset_filters,
-            sort_select, sub_tab, sub_tab_bar,
+            BrowseSections, FilterBar, FilterSelection, filter_select, reset_filters, sort_select,
+            sub_tab,
         },
         page::section_more_link,
         reveal::{CoverBatch, CoverReveal, CoverStyle, CoverTile, CoverVisual},
@@ -82,7 +82,6 @@ pub(crate) struct PgcBrowse {
     mode: Mode,
     recommendations: PagedCards,
     index: Index,
-    schedule: Schedule,
 }
 
 #[derive(Default)]
@@ -131,10 +130,9 @@ impl PgcBrowse {
 
     pub(crate) fn film_tab(&self) -> FilmTab {
         match self.mode {
-            Mode::Cards(CardList::Recommendations) => FilmTab::Featured,
+            Mode::Cards(CardList::Recommendations) | Mode::Schedule => FilmTab::Featured,
             Mode::Cards(CardList::Follows) => FilmTab::Following,
             Mode::Cards(CardList::Index) => FilmTab::Category(self.index.film_category),
-            Mode::Schedule => unreachable!(),
         }
     }
 
@@ -158,7 +156,7 @@ impl PgcBrowse {
         match self.mode {
             Mode::Cards(CardList::Follows) => &[],
             Mode::Cards(list) => &self.cards(list).cards,
-            Mode::Schedule => self.schedule.selected_day().map_or(&[], |day| day.cards.as_slice()),
+            Mode::Schedule => &self.recommendations.cards,
         }
     }
 
@@ -237,36 +235,6 @@ impl IndexChoices {
             );
         }
         menu
-    }
-}
-
-#[derive(Default)]
-struct Schedule {
-    selected: Option<u64>,
-    days: SnapshotRead<Vec<AirDay>>,
-}
-
-impl Schedule {
-    fn pick_day(selected: Option<u64>, days: &[AirDay]) -> Option<&AirDay> {
-        days.iter()
-            .find(|day| Some(day.timestamp) == selected)
-            .or_else(|| days.iter().find(|day| day.today))
-            .or_else(|| days.first())
-    }
-
-    fn sync_selection(&mut self) {
-        self.selected = self
-            .days
-            .ready()
-            .and_then(|days| Self::pick_day(self.selected, days))
-            .map(|day| day.timestamp);
-    }
-
-    fn selected_day(&self) -> Option<&AirDay> {
-        let Read::Ready(days) = &self.days.read else {
-            return None;
-        };
-        days.iter().find(|day| Some(day.timestamp) == self.selected)
     }
 }
 
@@ -520,21 +488,20 @@ struct PgcCardStyle {
 
 enum PgcRows<'a> {
     Cards(&'a [PgcCard]),
-    Scheduled(&'a [PgcCard], &'a PgcLibrary),
     Following(Vec<&'a FollowedSeason>),
 }
 
 impl<'a> PgcRows<'a> {
     fn len(&self) -> usize {
         match self {
-            Self::Cards(cards) | Self::Scheduled(cards, _) => cards.len(),
+            Self::Cards(cards) => cards.len(),
             Self::Following(items) => items.len(),
         }
     }
 
     fn card(&self, index: usize) -> &'a PgcCard {
         match self {
-            Self::Cards(cards) | Self::Scheduled(cards, _) => &cards[index],
+            Self::Cards(cards) => &cards[index],
             Self::Following(items) => &items[index].card,
         }
     }
@@ -546,13 +513,6 @@ impl<'a> PgcRows<'a> {
     fn preview(&self, index: usize) -> PgcCardPreview<'a> {
         match self {
             Self::Cards(cards) => PgcCardPreview::Standard(&cards[index]),
-            Self::Scheduled(cards, library) => {
-                let card = &cards[index];
-                PgcCardPreview::Scheduled(
-                    card,
-                    card.season_id.is_some_and(|id| library.follows(BrowseKind::Anime, id)),
-                )
-            }
             Self::Following(items) => {
                 PgcCardPreview::Following(items[index], FollowCardPresentation::Full)
             }
@@ -568,7 +528,6 @@ enum PgcPoster<'a> {
 enum PgcCardPreview<'a> {
     Standard(&'a PgcCard),
     Following(&'a FollowedSeason, FollowCardPresentation),
-    Scheduled(&'a PgcCard, bool),
 }
 
 #[derive(Clone, Copy)]
@@ -639,7 +598,7 @@ impl<'a> PgcCardPreview<'a> {
 
     fn card(&self) -> &'a PgcCard {
         match self {
-            Self::Standard(card) | Self::Scheduled(card, _) => card,
+            Self::Standard(card) => card,
             Self::Following(item, _) => &item.card,
         }
     }
@@ -709,6 +668,10 @@ impl MainView {
     }
 
     pub(crate) fn enter_anime(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        let mode = match mode {
+            Mode::Schedule => Mode::Cards(CardList::Recommendations),
+            other => other,
+        };
         let Some(page) = self.pgc_page() else {
             return;
         };
@@ -732,10 +695,11 @@ impl MainView {
             page.pgc().borrow_mut().select_film_tab(tab);
             page.reset_scroll();
         }
-        if tab == FilmTab::Following {
-            self.load_follow_library(BrowseKind::Film, false, cx);
-        } else {
+        if tab != FilmTab::Following {
             Self::enter_pgc(page, BrowseKind::Film, cx);
+        }
+        if !matches!(tab, FilmTab::Category(_)) {
+            self.load_follow_library(BrowseKind::Film, false, cx);
         }
     }
 
@@ -746,7 +710,9 @@ impl MainView {
             Mode::Cards(list @ CardList::Recommendations) => {
                 Self::load_pgc_head(page, kind, list, LoadMode::Open, cx);
             }
-            Mode::Schedule => Self::load_pgc_schedule(page, LoadMode::Open, cx),
+            Mode::Schedule => {
+                Self::load_pgc_head(page, kind, CardList::Recommendations, LoadMode::Open, cx);
+            }
             Mode::Cards(CardList::Follows) => {}
         }
     }
@@ -758,7 +724,6 @@ impl MainView {
                 state.recommendations = PagedCards::default();
                 state.index.filters = SnapshotRead::default();
                 state.index.cards = PagedCards::default();
-                state.schedule = Schedule::default();
                 *state.grid_reveal.get_mut() = PgcGridReveal::default();
                 if state.mode != Mode::Cards(CardList::Follows) {
                     page.reset_scroll();
@@ -782,7 +747,6 @@ impl MainView {
             if let PageContent::Pgc(state) = &page.content {
                 let mut state = state.borrow_mut();
                 state.index.filters.retain_until_refresh();
-                state.schedule.days.retain_until_refresh();
                 state.recommendations.retain_until_refresh();
                 state.index.cards.retain_until_refresh();
             }
@@ -811,15 +775,8 @@ impl MainView {
             return;
         };
         let mode = page.pgc().borrow().mode;
-        match (kind, mode) {
-            (
-                BrowseKind::Anime,
-                Mode::Schedule | Mode::Cards(CardList::Recommendations | CardList::Follows),
-            )
-            | (BrowseKind::Film, Mode::Cards(CardList::Follows)) => {
-                self.load_follow_library(kind, refresh, cx);
-            }
-            _ => {}
+        if matches!(mode, Mode::Cards(CardList::Recommendations | CardList::Follows)) {
+            self.load_follow_library(kind, refresh, cx);
         }
     }
 
@@ -1052,76 +1009,6 @@ impl MainView {
         }
     }
 
-    fn load_pgc_schedule(visit: &Rc<PageState>, mode: LoadMode, cx: &mut Context<Self>) {
-        let api = crate::application(cx);
-        let mut state = visit.pgc().borrow_mut();
-        let reader = BrowseIdentity::recommendations(cx).reader(&api);
-        let snapshot = snapshots::SCHEDULE.for_reader(reader.as_ref().ok().and_then(Reader::uid));
-        let (hydrated, fetch) = state.schedule.days.begin(
-            mode,
-            || {
-                reader
-                    .as_ref()
-                    .map_or(SnapshotLookup::Miss, |_| snapshot.read(api.snapshots()))
-            },
-            |days| days,
-        );
-        if hydrated {
-            state.schedule.sync_selection();
-            cx.notify();
-        }
-        if !fetch {
-            return;
-        }
-
-        let target = Rc::downgrade(visit);
-        let revision = api.snapshots().revision();
-        let task = cx.spawn(async move |view, cx| {
-            let request = api.clone();
-            let result = cx
-                .background_executor()
-                .spawn_read(Priority::page(hydrated), async move {
-                    request.season_directory().pgc_schedule(reader?.cookie().as_ref())
-                })
-                .await;
-            let Some(target) = target.upgrade() else {
-                return;
-            };
-            let _ = view.update(cx, |_, cx| {
-                if let Ok(days) = &result {
-                    snapshot.write_at(api.snapshots(), revision, days);
-                }
-                let mut state = target.pgc().borrow_mut();
-                let PgcBrowse { schedule, grid_reveal, mode, .. } = &mut *state;
-                if *mode == Mode::Schedule
-                    && let Ok(days) = &result
-                    && let Some(previous) = schedule.selected_day()
-                {
-                    let next = Schedule::pick_day(schedule.selected, days);
-                    if let Some(next) = next.filter(|next| next.timestamp == previous.timestamp) {
-                        if next.cards != previous.cards {
-                            grid_reveal.get_mut().titles = None;
-                            retain_posters(
-                                &mut grid_reveal.get_mut().covers,
-                                &previous.cards,
-                                &next.cards,
-                            );
-                        }
-                    } else {
-                        *grid_reveal.get_mut() = PgcGridReveal::default();
-                    }
-                }
-                if schedule.days.finish(result) {
-                    schedule.sync_selection();
-                }
-                cx.notify();
-            });
-        });
-        if state.schedule.days.track(task) {
-            cx.notify();
-        }
-    }
-
     pub(crate) fn pgc_shortcut_tabs(&self, kind: BrowseKind, cx: &Context<Self>) -> Vec<ToolbarTab> {
         let active = self.browse_subpage();
         let Some(page) = self.pgc_page() else {
@@ -1137,7 +1024,6 @@ impl MainView {
 
     pub(crate) fn pgc_refreshing(&self, kind: BrowseKind, state: &PgcBrowse) -> bool {
         match state.mode {
-            Mode::Schedule => state.schedule.days.loading(),
             Mode::Cards(CardList::Follows) => self.pgc_library.refreshing(kind),
             Mode::Cards(list) => {
                 let cards = state.cards(list);
@@ -1145,6 +1031,7 @@ impl MainView {
                     || cards.is_refreshing()
                     || !cards.is_loaded() && matches!(cards.status, AppendPage::Loading { .. })
             }
+            Mode::Schedule => false,
         }
     }
 
@@ -1158,7 +1045,9 @@ impl MainView {
             Mode::Cards(CardList::Follows) => {}
             Mode::Cards(CardList::Index) => Self::load_pgc_filters(&page, kind, LoadMode::Refresh, cx),
             Mode::Cards(list) => Self::load_pgc_head(&page, kind, list, LoadMode::Refresh, cx),
-            Mode::Schedule => Self::load_pgc_schedule(&page, LoadMode::Refresh, cx),
+            Mode::Schedule => {
+                Self::load_pgc_head(&page, kind, CardList::Recommendations, LoadMode::Refresh, cx);
+            }
         }
     }
 
@@ -1170,8 +1059,7 @@ impl MainView {
         match command {
             GridCommand::Top => true,
             GridCommand::PreviousCategory | GridCommand::NextCategory => {
-                state.mode == Mode::Schedule
-                    || (kind == BrowseKind::Film && state.mode == Mode::Cards(CardList::Index))
+                kind == BrowseKind::Film && state.mode == Mode::Cards(CardList::Index)
             }
             _ => state.keyboard.borrow().has_items(),
         }
@@ -1193,7 +1081,7 @@ impl MainView {
                 page.reset_scroll();
             }
             GridCommand::PreviousCategory | GridCommand::NextCategory => {
-                let mut state = page.pgc().borrow_mut();
+                let state = page.pgc().borrow_mut();
                 let next = command == GridCommand::NextCategory;
                 match state.mode {
                     Mode::Cards(CardList::Index) if kind == BrowseKind::Film => {
@@ -1206,19 +1094,6 @@ impl MainView {
                                 window,
                                 cx,
                             );
-                        }
-                    }
-                    Mode::Schedule => {
-                        if let (Some(active), Read::Ready(days)) =
-                            (state.schedule.selected, &state.schedule.days.read)
-                        {
-                            let dates: Vec<_> = days.iter().map(|day| day.timestamp).collect();
-                            if let Some(date) = adjacent_category(&dates, active, next) {
-                                state.schedule.selected = Some(date);
-                                state.keyboard.get_mut().clear();
-                                *state.grid_reveal.get_mut() = PgcGridReveal::default();
-                                page.reset_scroll();
-                            }
                         }
                     }
                     _ => return false,
@@ -1318,28 +1193,75 @@ impl MainView {
                 sections.render().child(contents)
             }
             Mode::Cards(CardList::Follows) => self.follow_contents(kind, has_items, cards, palette, cx),
-            Mode::Cards(CardList::Recommendations) if kind == BrowseKind::Anime => BrowseSections::new()
-                .render()
-                .children(self.continue_following(page, grid, palette, window, cx))
-                .child(
+            Mode::Cards(CardList::Recommendations) | Mode::Schedule => {
+                let continue_rail = self.continue_following(page, kind, grid, palette, window, cx);
+                let has_rail = continue_rail.is_some();
+                let follows_label = match kind {
+                    BrowseKind::Anime => "我的追番",
+                    BrowseKind::Film => "我的追剧",
+                };
+                let film_category = state.index.film_category;
+                BrowseSections::new().render().children(continue_rail).child(
                     div()
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child(Self::anime_section_header(
-                            page,
-                            "featured-recommendations-all",
-                            "精选推荐",
-                            "查看全部",
-                            CardList::Index,
-                            palette,
-                            cx,
-                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div().text_sm().font_weight(FontWeight::SEMIBOLD).child("精选推荐"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .when(!has_rail, |actions| {
+                                            actions.child(
+                                                section_more_link(
+                                                    "featured-follows-all",
+                                                    follows_label,
+                                                    palette,
+                                                    cx,
+                                                )
+                                                .on_click(Self::select_browse_tab(
+                                                    page,
+                                                    Self::pgc_subpage(
+                                                        kind,
+                                                        CardList::Follows,
+                                                        film_category,
+                                                    ),
+                                                    cx,
+                                                )),
+                                            )
+                                        })
+                                        .child(
+                                            section_more_link(
+                                                "featured-recommendations-all",
+                                                "查看全部",
+                                                palette,
+                                                cx,
+                                            )
+                                            .on_click(
+                                                Self::select_browse_tab(
+                                                    page,
+                                                    Self::pgc_subpage(
+                                                        kind,
+                                                        CardList::Index,
+                                                        film_category,
+                                                    ),
+                                                    cx,
+                                                ),
+                                            ),
+                                        ),
+                                ),
+                        )
                         .child(self.pgc_card_list(kind, CardList::Recommendations, cards, palette, cx)),
-                ),
-            Mode::Cards(list) => plain_browse_grid(self.settings.scale())
-                .child(self.pgc_card_list(kind, list, cards, palette, cx)),
-            Mode::Schedule => self.pgc_schedule(page, &state.schedule, cards, palette, cx),
+                )
+            }
         }
     }
 
@@ -1380,25 +1302,35 @@ impl MainView {
         div().min_w_0().child(controls.leading_filter(leading))
     }
 
-    fn anime_section_header(
+    fn pgc_subpage(kind: BrowseKind, list: CardList, film_category: FilmCategory) -> BrowseSubpage {
+        match (kind, list) {
+            (BrowseKind::Anime, list) => BrowseSubpage::Anime(Mode::Cards(list)),
+            (BrowseKind::Film, CardList::Recommendations) => BrowseSubpage::Film(FilmTab::Featured),
+            (BrowseKind::Film, CardList::Follows) => BrowseSubpage::Film(FilmTab::Following),
+            (BrowseKind::Film, CardList::Index) => BrowseSubpage::Film(FilmTab::Category(film_category)),
+        }
+    }
+
+    fn following_section_header(
         page: &Rc<PageState>,
-        id: &'static str,
+        kind: BrowseKind,
         title: &'static str,
-        link: &'static str,
-        list: CardList,
         palette: Palette,
         cx: &Context<Self>,
     ) -> Div {
+        let film_category = page.pgc().borrow().index.film_category;
         div()
             .flex()
             .items_center()
             .justify_between()
             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
-            .child(section_more_link(id, link, palette, cx).on_click(Self::select_browse_tab(
-                page,
-                BrowseSubpage::Anime(Mode::Cards(list)),
-                cx,
-            )))
+            .child(section_more_link("continue-following-all", "全部", palette, cx).on_click(
+                Self::select_browse_tab(
+                    page,
+                    Self::pgc_subpage(kind, CardList::Follows, film_category),
+                    cx,
+                ),
+            ))
     }
 
     fn pgc_card_list(
@@ -1628,86 +1560,6 @@ impl MainView {
         }
     }
 
-    fn pgc_schedule(
-        &self,
-        page: &Rc<PageState>,
-        state: &Schedule,
-        cards: Div,
-        palette: Palette,
-        cx: &Context<Self>,
-    ) -> Div {
-        let refresh = || {
-            let visit = Rc::downgrade(page);
-            ui::button("pgc-refresh-schedule", "刷新时间表", true).on_click(cx.listener(
-                move |view, _, _, cx| {
-                    if let Some(page) = view.active_page(&visit) {
-                        Self::load_pgc_schedule(&page, LoadMode::Refresh, cx);
-                    }
-                },
-            ))
-        };
-        let Read::Ready(days) = &state.days.read else {
-            let notice = match &state.days.read {
-                Read::Failed(error) => {
-                    ui::status(palette, ui::Notice::Error, "时间表加载失败", Some(&error.to_string()))
-                        .child(refresh())
-                }
-                _ => ui::notice(palette, "正在加载时间表…", None),
-            };
-            return plain_browse_grid(self.settings.scale()).child(notice);
-        };
-        let contents = match state.selected_day() {
-            Some(day) if !day.cards.is_empty() => cards,
-            Some(_) => ui::notice(palette, "当天暂无更新", None),
-            None => ui::notice(palette, "暂无更新日期", None),
-        };
-        let visit = Rc::downgrade(page);
-        let dates = sub_tab_bar(
-            "pgc-schedule-dates",
-            days.iter().map(|day| {
-                let timestamp = day.timestamp;
-                let weekday = match day.weekday {
-                    1 => "周一",
-                    2 => "周二",
-                    3 => "周三",
-                    4 => "周四",
-                    5 => "周五",
-                    6 => "周六",
-                    7 => "周日",
-                    _ => "",
-                };
-                let label = format!("{} {}", day.date, if day.today { "今天" } else { weekday });
-                sub_tab(
-                    ("pgc-schedule-date", timestamp),
-                    label,
-                    None,
-                    Some(timestamp) == state.selected,
-                    palette,
-                )
-                .on_click(cx.listener({
-                    let visit = visit.clone();
-                    move |view, _, _, cx| {
-                        let Some(page) = view.active_page(&visit) else {
-                            return;
-                        };
-                        let mut state = page.pgc().borrow_mut();
-                        if state.schedule.selected == Some(timestamp) {
-                            return;
-                        }
-                        state.schedule.selected = Some(timestamp);
-                        state.keyboard.get_mut().clear();
-                        *state.grid_reveal.get_mut() = PgcGridReveal::default();
-                        page.reset_scroll();
-                        cx.notify();
-                    }
-                }))
-            }),
-            palette,
-            StripPlacement::InPage,
-        );
-        BrowseSections::tabbed(dates, palette).render().child(contents)
-    }
-
     fn pgc_grid(
         &self,
         kind: BrowseKind,
@@ -1841,8 +1693,6 @@ impl MainView {
     fn pgc_rows<'a>(&'a self, kind: BrowseKind, state: &'a PgcBrowse) -> PgcRows<'a> {
         if state.mode == Mode::Cards(CardList::Follows) {
             PgcRows::Following(self.pgc_library.visible(kind, self.settings.pgc_follow_filter))
-        } else if state.mode == Mode::Schedule {
-            PgcRows::Scheduled(state.active_cards(), &self.pgc_library)
         } else {
             PgcRows::Cards(state.active_cards())
         }
@@ -1862,13 +1712,14 @@ impl MainView {
             .with_target(LinkTarget::parse(&item.card.target.address()).as_ref());
         let visit = Rc::downgrade(page);
         let id = item.id;
-        let play = ui::toolbar::icon_button("follow-play", IconName::Play, "继续观看", 28. * scale)
-            .on_click(cx.listener(move |view, _, window, cx| {
+        let play = CardOverlay::icon_button("follow-play", IconName::Play, "继续观看", scale).on_click(
+            cx.listener(move |view, _, window, cx| {
                 cx.stop_propagation();
                 if view.active_page(&visit).is_some() {
                     view.activate_follow(kind, id, FollowAction::Resume, window, cx);
                 }
-            }));
+            }),
+        );
         menu.attach(
             tile.group(CardOverlay::GROUP)
                 .child(CardOverlay::new(play, scale).selected(selected)),
@@ -1899,7 +1750,6 @@ impl MainView {
                 || "新".into(),
                 |latest| format!("更新至第{latest}{}", episode_unit(kind)),
             )),
-            PgcCardPreview::Scheduled(_, true) => Some("已追番".into()),
             _ => None,
         };
         let badge = card
@@ -2118,7 +1968,7 @@ mod tests {
 
     use super::{
         AppendPage, BrowseKind, BrowseSubpage, CardPage, CardRequest, FilmCategory, FilmTab, LoadMode,
-        PagedCards, PgcBrowse, PgcCard, SeasonLink, compact_pgc_details,
+        PagedCards, PgcBrowse, PgcCard, SeasonLink,
     };
 
     #[test]
@@ -2129,8 +1979,6 @@ mod tests {
             PgcBrowse::default().toolbar_tabs(BrowseKind::Anime),
             [
                 (BrowseSubpage::Anime(Mode::Cards(CardList::Recommendations)), "精选"),
-                (BrowseSubpage::Anime(Mode::Cards(CardList::Follows)), "我的追番"),
-                (BrowseSubpage::Anime(Mode::Schedule), "时间表"),
                 (BrowseSubpage::Anime(Mode::Cards(CardList::Index)), "全部番剧"),
             ],
         );
@@ -2142,7 +1990,6 @@ mod tests {
         let expected_tabs = |category| {
             [
                 (BrowseSubpage::Film(FilmTab::Featured), "精选"),
-                (BrowseSubpage::Film(FilmTab::Following), "我的追剧"),
                 (BrowseSubpage::Film(FilmTab::Category(category)), "全部影视"),
             ]
         };
@@ -2162,8 +2009,8 @@ mod tests {
                     selected,
                     match tab {
                         FilmTab::Featured => Some(0),
-                        FilmTab::Following => Some(1),
-                        FilmTab::Category(_) => Some(2),
+                        FilmTab::Following => None,
+                        FilmTab::Category(_) => Some(1),
                     }
                 );
             }
@@ -2172,7 +2019,7 @@ mod tests {
 
     #[test]
     fn poster_targets_and_previews_preserve_season_and_episode_identity() {
-        use super::{PgcCard, PgcCardPreview, PgcLibrary, PgcRows, SeasonLink};
+        use super::{PgcCard, PgcRows, SeasonLink};
         use std::num::NonZeroU64;
         let id = NonZeroU64::MIN;
         let targets = [SeasonLink::Episode(id), SeasonLink::Season(id), SeasonLink::Episode(id)];
@@ -2184,47 +2031,10 @@ mod tests {
             badge: None,
             details: Vec::new(),
         });
-        let library = PgcLibrary::default();
-        for rows in [PgcRows::Cards(&cards), PgcRows::Scheduled(&cards, &library)] {
-            assert!(rows.targets().eq(targets));
-            for i in [2, 0, 1] {
-                assert!(std::ptr::eq(rows.preview(i).card(), &cards[i]));
-            }
+        let rows = PgcRows::Cards(&cards);
+        assert!(rows.targets().eq(targets));
+        for i in [2, 0, 1] {
+            assert!(std::ptr::eq(rows.preview(i).card(), &cards[i]));
         }
-        assert!(matches!(
-            PgcRows::Scheduled(&cards, &library).preview(0),
-            PgcCardPreview::Scheduled(_, false)
-        ));
-    }
-
-    #[test]
-    fn anime_details_keep_dates_and_episode_information() {
-        assert_eq!(
-            compact_pgc_details(&["2021年12月25日上映 · 9.6亿次播放".into()], BrowseKind::Anime,),
-            "2021年12月25日上映 · 9.6亿播放",
-        );
-        assert_eq!(
-            compact_pgc_details(
-                &["19:30".into(), "第12话".into(), "延期至1月6日".into()],
-                BrowseKind::Anime,
-            ),
-            "19:30 · 第12话 · 延期至1月6日",
-        );
-    }
-
-    #[test]
-    fn film_details_fit_a_short_metadata_line() {
-        assert_eq!(
-            compact_pgc_details(&["2021年12月25日上映 · 837.4万追剧".into()], BrowseKind::Film),
-            "2021 · 837.4万追剧",
-        );
-        assert_eq!(
-            compact_pgc_details(&["全16集".into(), "9.6亿次播放".into()], BrowseKind::Film),
-            "全16集 · 9.6亿播放",
-        );
-        assert_eq!(
-            compact_pgc_details(&["看到第3集".into(), "尚未上映".into()], BrowseKind::Film),
-            "看到第3集 · 尚未上映",
-        );
     }
 }

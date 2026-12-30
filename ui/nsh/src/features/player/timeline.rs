@@ -8,6 +8,8 @@ use mobile_client::watched::{self, Tracker as WatchedTracker};
 use nsh_core::{ResizeMode, element::ImageSrc};
 
 use super::*;
+use crate::features::output::{self, PinchGesture, in_edge_guard};
+use crate::policy::Experience;
 
 #[derive(Clone, Copy)]
 pub(super) struct Watched {
@@ -30,6 +32,12 @@ impl Watched {
     pub(super) fn reset(self) {
         self.load.cancel();
         self.tracker.replace(WatchedTracker::default());
+        self.ranges.set(Arc::from([]));
+    }
+
+    fn clear(self) {
+        self.load.cancel();
+        self.tracker.with(WatchedTracker::clear);
         self.ranges.set(Arc::from([]));
     }
 }
@@ -72,6 +80,8 @@ impl SheetCache {
 pub(super) struct Guide {
     started: Stored<bool>,
     chapters: Signal<Option<Result<Arc<[Chapter]>, ()>>>,
+    heat_data: Stored<Option<Heatmap>>,
+    heat_duration_ms: Stored<u64>,
     heat: Signal<Option<ImageSrc>>,
     board: Stored<Option<Storyboard>>,
     load_chapters: Task,
@@ -83,6 +93,8 @@ pub(super) struct Guide {
     clear: Task,
     discard: Task,
     gesture: Stored<ActiveGesture>,
+    pinch_by_touch: Stored<bool>,
+    scrub_chapter: Stored<Option<usize>>,
 }
 
 impl Guide {
@@ -90,6 +102,8 @@ impl Guide {
         Self {
             started: stored(false),
             chapters: signal(None),
+            heat_data: stored(None),
+            heat_duration_ms: stored(0),
             heat: signal(None),
             board: stored(None),
             load_chapters: Task::new(),
@@ -103,6 +117,8 @@ impl Guide {
             gesture: stored(ActiveGesture::Idle {
                 suppress_click: false,
             }),
+            pinch_by_touch: stored(false),
+            scrub_chapter: stored(None),
         }
     }
 
@@ -115,12 +131,32 @@ impl Guide {
         self.discard.cancel();
         self.started.replace(false);
         self.chapters.set(None);
+        self.heat_data.replace(None);
+        self.heat_duration_ms.replace(0);
         self.heat.set(None);
         self.board.replace(None);
         self.gesture.replace(ActiveGesture::Idle {
             suppress_click: false,
         });
+        self.pinch_by_touch.replace(false);
+        self.scrub_chapter.replace(None);
         self.drop_sheet();
+    }
+
+    pub(super) fn sync_heat(self, duration_ms: u64) {
+        if duration_ms == 0 {
+            return;
+        }
+        if self.heat_duration_ms.get() == duration_ms && self.heat.with_untracked(Option::is_some) {
+            return;
+        }
+        let markup = self
+            .heat_data
+            .with(|heat| heat.as_ref().and_then(|heat| graph(heat, duration_ms)));
+        if let Some(markup) = markup {
+            self.heat_duration_ms.replace(duration_ms);
+            self.heat.set(Some(ImageSrc::svg_markup(&markup)));
+        }
     }
 
     fn drop_sheet(self) {
@@ -142,6 +178,7 @@ impl Guide {
                 });
                 true
             }
+            ActiveGesture::Pinch(_) | ActiveGesture::PinchCooldown => true,
             ActiveGesture::Idle {
                 suppress_click: false,
             }
@@ -150,6 +187,15 @@ impl Guide {
             | ActiveGesture::Relative { .. }
             | ActiveGesture::Vertical { .. } => false,
         }
+    }
+
+    fn chapter_index(self, seconds: f64) -> Option<usize> {
+        self.chapters.with_untracked(|value| {
+            let chapters = value.as_ref()?.as_ref().ok()?;
+            let at = chapters.partition_point(|chapter| chapter.start <= seconds);
+            let index = at.checked_sub(1)?;
+            (chapters.get(index)?.end > seconds).then_some(index)
+        })
     }
 
     fn current_chapter(self, seconds: f64) -> Option<String> {
@@ -184,15 +230,14 @@ impl Player {
             return;
         }
         let heat = index.clone();
-        let duration = self.duration_ms_untracked();
         self.shell.load(
             guide.load_heat,
             Priority::Background,
-            move |app| Ok(heat.heat(app)?.and_then(|heat| graph(&heat, duration))),
+            move |app| heat.heat(app),
             move |result| {
-                if let Ok(Some(markup)) = result {
-                    guide.heat.set(Some(ImageSrc::svg_markup(&markup)));
-                }
+                guide.heat_data.replace(result.ok().flatten());
+                guide.heat_duration_ms.replace(0);
+                self.sync_heat(self.duration_ms_untracked());
             },
         );
         self.shell.load(
@@ -343,11 +388,21 @@ impl Player {
     }
 
     pub(super) fn show_sample(self, target: u64, momentary: bool) {
-        if self.scrub.get_untracked().is_none() {
+        let starting = self.scrub.get_untracked().is_none();
+        if starting {
             self.clear_hint.cancel();
             self.hint.set(None);
             self.guide.discard.cancel();
+            self.guide
+                .scrub_chapter
+                .replace(self.guide.chapter_index(target as f64 / 1000.));
             self.reveal();
+        } else if !momentary {
+            let next = self.guide.chapter_index(target as f64 / 1000.);
+            let prev = self.guide.scrub_chapter.replace(next);
+            if prev.is_some() && next.is_some() && prev != next {
+                crate::kit::trigger_haptic(self.shell.policy_untracked(), Haptic::Selection);
+            }
         }
         self.scrub.set(Some(target));
         self.update_tile();
@@ -365,7 +420,9 @@ impl Player {
             ActiveGesture::Bar { .. }
             | ActiveGesture::Pending { .. }
             | ActiveGesture::Relative { .. }
-            | ActiveGesture::Vertical { .. } => false,
+            | ActiveGesture::Vertical { .. }
+            | ActiveGesture::Pinch(_)
+            | ActiveGesture::PinchCooldown => false,
         };
         if let ActiveGesture::Vertical { vertical, .. } = self
             .guide
@@ -375,6 +432,7 @@ impl Player {
             match vertical {
                 Some(Vertical::Level(level)) => level.cancel(self),
                 Some(Vertical::Caption(_)) => self.caption_preview.set(None),
+                Some(Vertical::Details(_)) => self.finish_details(true),
                 None => {}
             }
         }
@@ -383,6 +441,7 @@ impl Player {
         }
         self.scrub.set(None);
         self.guide.cell.set(None);
+        self.guide.scrub_chapter.replace(None);
         self.guide.discard.start(async move {
             timer(Duration::from_secs(12)).await;
             self.guide.load_sheet.cancel();
@@ -391,13 +450,73 @@ impl Player {
         self.reveal();
     }
 
-    // A bar gesture sets absolute time. On the video the movement is relative
-    // to the position at touch down. Neither seeks the player on Move.
+    pub(super) fn pinch_end_fallback(self, scale: f32) {
+        if self.guide.pinch_by_touch.replace(false) {
+            return;
+        }
+        if let Some(action) = output::pinch_action_from_scale(scale) {
+            self.handle_pinch(action);
+        }
+    }
+
     pub(super) fn scrub_input(self, event: &TouchEvent, bar: Option<f32>, height: f32) {
         let guide = self.guide;
         if self.hold.touching() {
             if event.phase != TouchPhase::Move || event.points.len() != 1 {
                 self.release_touch();
+                if bar.is_some() || event.points.len() < 2 {
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+        if bar.is_none() && event.points.len() >= 2 {
+            guide.pinch_by_touch.replace(true);
+            if event.phase == TouchPhase::Cancel {
+                self.end_sample();
+                guide.gesture.replace(ActiveGesture::Idle {
+                    suppress_click: true,
+                });
+                return;
+            }
+            if event.phase == TouchPhase::End {
+                let remaining = event.points.iter().filter(|p| !p.changed).count();
+                if remaining == 0 {
+                    self.end_sample();
+                    guide.gesture.replace(ActiveGesture::Idle {
+                        suppress_click: true,
+                    });
+                } else if remaining == 1 {
+                    self.end_sample();
+                    guide.gesture.replace(ActiveGesture::PinchCooldown);
+                }
+                return;
+            }
+            if !self.can_stage_pinch() {
+                self.end_sample();
+                guide.gesture.replace(ActiveGesture::PinchCooldown);
+                return;
+            }
+            match guide.gesture.get() {
+                ActiveGesture::Pinch(mut pinch) => {
+                    if event.phase == TouchPhase::Move {
+                        let action = pinch.update(&event.points);
+                        guide.gesture.replace(ActiveGesture::Pinch(pinch));
+                        if let Some(action) = action {
+                            self.handle_pinch(action);
+                            guide.gesture.replace(ActiveGesture::PinchCooldown);
+                        }
+                    }
+                }
+                ActiveGesture::PinchCooldown => {}
+                _ => {
+                    self.cancel_hold();
+                    self.end_sample();
+                    self.levels.clear();
+                    let pinch = PinchGesture::start(&event.points[0], &event.points[1]);
+                    guide.gesture.replace(ActiveGesture::Pinch(pinch));
+                }
             }
             return;
         }
@@ -408,6 +527,18 @@ impl Player {
             });
             return;
         };
+        if matches!(
+            guide.gesture.get(),
+            ActiveGesture::Pinch(_) | ActiveGesture::PinchCooldown
+        ) && event.phase != TouchPhase::Start
+        {
+            if matches!(event.phase, TouchPhase::End | TouchPhase::Cancel) {
+                guide.gesture.replace(ActiveGesture::Idle {
+                    suppress_click: true,
+                });
+            }
+            return;
+        }
         if event.phase == TouchPhase::Cancel {
             self.end_sample();
             guide.gesture.replace(ActiveGesture::Idle {
@@ -417,8 +548,15 @@ impl Player {
         }
         if event.phase == TouchPhase::Start {
             self.cancel_hold();
+            guide.pinch_by_touch.replace(false);
             let duration = self.duration_ms_untracked();
-            if duration == 0 {
+            let edge = point.pointer_type == PointerType::Touch
+                && self.shell.policy_untracked().touch_gestures_enabled()
+                && in_edge_guard(
+                    point.page.x.0,
+                    self.shell.ui_ctx.get_untracked().viewport.width.0,
+                );
+            if (bar.is_some() && duration == 0) || (bar.is_none() && edge) {
                 guide.gesture.replace(ActiveGesture::Idle {
                     suppress_click: false,
                 });
@@ -430,18 +568,24 @@ impl Player {
             let width = bar.unwrap_or_else(|| self.width.get_untracked()).max(1.);
             let next = if bar.is_some() {
                 ActiveGesture::Bar {
+                    edge: edge.then_some(point.page.x.0),
                     id: point.id,
                     width,
                     duration,
                 }
             } else {
-                let vertical =
-                    if let Some(drag) = self.start_caption_drag(point.location, width, height) {
-                        Some(Vertical::Caption(drag))
-                    } else {
-                        self.start_level(point.location.x.0 / width, height)
-                            .map(Vertical::Level)
-                    };
+                let fraction = point.location.x.0 / width;
+                let vertical = self
+                    .start_caption_drag(point.location, width, height)
+                    .map(Vertical::Caption)
+                    .or_else(|| {
+                        (crate::features::output::level_zone(fraction).is_none()
+                            && untracked(|| self.portrait_fullscreen())
+                            && !self.selecting()
+                            && !self.has_error_untracked())
+                        .then(|| Vertical::Details(untracked(|| self.detail_fraction())))
+                    })
+                    .or_else(|| self.start_level(fraction, height).map(Vertical::Level));
                 ActiveGesture::Pending {
                     id: point.id,
                     x: point.page.x.0,
@@ -462,13 +606,26 @@ impl Player {
             self.end_sample();
             return;
         }
+        if let ActiveGesture::Bar {
+            edge: Some(start), ..
+        } = gesture
+        {
+            if (point.page.x.0 - start).abs() >= 8. {
+                self.end_sample();
+                return;
+            }
+            if event.phase != TouchPhase::End {
+                return;
+            }
+        }
         let target = gesture.update(point.page.x.0, point.page.y.0, point.location.x.0);
         let moved = !matches!(gesture, ActiveGesture::Pending { .. });
-        if let ActiveGesture::Vertical { y, vertical, .. } = gesture {
-            let dy = point.page.y.0 - y;
+        if let ActiveGesture::Vertical { y, vertical, .. } = &mut gesture {
+            let dy = point.page.y.0 - *y;
             match vertical {
                 Some(Vertical::Level(level)) => level.update(self, dy),
                 Some(Vertical::Caption(drag)) => drag.update(self, dy),
+                Some(Vertical::Details(start)) => self.drag_details(*start, dy),
                 None => {}
             }
         }
@@ -478,8 +635,9 @@ impl Player {
             });
             if let ActiveGesture::Vertical { vertical, .. } = gesture {
                 match vertical {
-                    Some(Vertical::Level(_)) => self.levels.finish(),
+                    Some(Vertical::Level(level)) => level.finish(self),
                     Some(Vertical::Caption(_)) => self.finish_caption_drag(),
+                    Some(Vertical::Details(_)) => self.finish_details(false),
                     None => {}
                 }
             }
@@ -529,6 +687,7 @@ impl Player {
                 }
             })
             .child(timeline::preview_card(
+                self.shell.tv,
                 dynamic(move || {
                     let src = guide.sheet_cache.with(SheetCache::image)?;
                     let grid = guide
@@ -588,28 +747,20 @@ impl Player {
                 label(
                     move || caption.get(),
                     if self.shell.tv { 19. } else { 14. },
-                    PRIMARY,
+                    tokens::player::INK,
                 )
                 .max_w(relative(1.))
                 .mx(px(4.)),
             ))
     }
 
-    pub(super) fn heat_strip(self, offset: f32) -> impl IntoElement {
-        dynamic(move || {
-            self.guide.heat.get().map(|picture| {
-                timeline::heat_strip(picture, offset, if self.shell.tv { 19. } else { 15. })
-            })
-        })
+    pub(super) fn sync_heat(self, duration_ms: u64) {
+        self.guide.sync_heat(duration_ms);
     }
 
-    pub(super) fn chapter_ticks(self) -> impl IntoElement {
-        let duration = computed(move || self.duration_ms() / 1000);
-        dynamic(move || {
-            let total = duration.get() as f64;
-            let state = self.guide.chapters.get()?.ok()?;
-            timeline::chapter_ticks(state.iter().map(|chapter| chapter.start), total)
-        })
+    pub(super) fn chapter_ticks(self, duration: f64) -> Option<nsh_core::element::Image> {
+        let chapters = self.guide.chapters.get()?.ok()?;
+        timeline::chapter_ticks(chapters.iter().map(|chapter| chapter.start), duration)
     }
 
     pub(super) fn prepare_watched(self, position_secs: f64) {
@@ -624,28 +775,36 @@ impl Player {
         let same_media = watched.tracker.with(|t| t.media() == media.as_ref());
         if !same_media {
             watched.load.cancel();
-            watched.tracker.with(|t| t.select(media.clone()));
+            watched.tracker.with(|t| t.select(media));
             watched.ranges.set(Arc::from([]));
+            self.load_watched();
         }
         watched.tracker.with(|t| t.start(position_secs));
-        let Some(media) = media else {
+    }
+
+    fn load_watched(self) {
+        let watched = self.watched;
+        let epoch = self.shell.watched_epoch.get_untracked();
+        watched.epoch.replace(epoch);
+        let Some(media) = watched.tracker.with(|t| t.media().cloned()) else {
             return;
         };
-        if same_media {
-            return;
-        }
-        let Some(history) = detail.history else {
+        let Some(history) = self
+            .detail
+            .get()
+            .history
+            .filter(|h| h.recording.is_current())
+        else {
             return;
         };
         let identity = history.identity;
-        let epoch = self.shell.watched_epoch.get_untracked();
-        watched.epoch.replace(epoch);
-        self.shell.load(
+        self.shell.load_local(
             watched.load,
-            Priority::Background,
             move |app| watched::load(app, identity, media),
             move |result| {
-                if self.shell.watched_epoch.get_untracked() != epoch {
+                if self.shell.watched_epoch.get_untracked() != epoch
+                    || !history.recording.is_current()
+                {
                     return;
                 }
                 if let Ok((key, coverage)) = result {
@@ -670,9 +829,8 @@ impl Player {
         }
         let epoch = self.shell.watched_epoch.get_untracked();
         if self.watched.epoch.get() != epoch {
-            self.watched.epoch.replace(epoch);
-            self.watched.tracker.with(WatchedTracker::clear);
-            self.watched.ranges.set(Arc::from([]));
+            self.watched.clear();
+            self.load_watched();
         }
         let changed = self.watched.tracker.with(|tracker| {
             tracker.observe(
@@ -722,58 +880,81 @@ impl Player {
     pub(super) fn clear_watched(self) {
         let client = self.shell.client.get();
         let shell = self.shell;
-        self.watched.load.cancel();
-        self.watched.tracker.with(WatchedTracker::clear);
-        self.watched.ranges.set(Arc::from([]));
-        let next_epoch = shell.watched_epoch.get_untracked().wrapping_add(1);
-        shell.watched_epoch.set(next_epoch);
-        self.watched.epoch.replace(next_epoch);
-        spawn(async move {
-            match client.write(watched::clear_all).await {
+        self.watched.clear();
+        let player = self.watched.load.owner;
+        spawn_in(shell.owner, async move {
+            let result = client.write(watched::clear_all).await;
+            if result.is_ok() {
+                shell
+                    .watched_epoch
+                    .update(|epoch| *epoch = epoch.wrapping_add(1));
+            }
+            if !player.is_live() {
+                return;
+            }
+            self.load_watched();
+            match result {
                 Ok(()) => self.message("已清除已看区间"),
                 Err(_) => self.message("清除已看区间失败，请重试"),
             }
         });
     }
 
-    pub(super) fn watched_marks(self) -> impl IntoElement {
+    pub(super) fn watched_strip(self, width: Signal<f32>) -> impl IntoElement {
         let duration = computed(move || self.duration_ms() as f64 / 1000.);
-        dynamic(move || {
-            let total = duration.get();
-            if total <= 0. {
-                return None;
-            }
-            let ranges = self.watched.ranges.get();
-            if ranges.is_empty() {
-                return None;
-            }
-            Some(
-                view()
-                    .absolute()
-                    .inset_0()
-                    .pointer_events(PointerEvents::None)
-                    .test_id("player-watched-ranges")
-                    .children(ranges.iter().filter_map(move |range| {
-                        let start = (range.start() / total).clamp(0., 1.) as f32;
-                        let end = (range.end() / total).clamp(start as f64, 1.) as f32;
-                        let span = end - start;
-                        (span > 0.001).then(|| {
-                            view()
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .left(relative(start))
-                                .w(relative(span))
-                                .bg(rgb(0xf6c358).opacity(0.62))
-                        })
-                    })),
+        let spans = computed(move || {
+            watched_spans(
+                &self.watched.ranges.get(),
+                duration.get(),
+                width.get() * pixel_ratio(),
             )
+        });
+        let has_ranges = computed(move || spans.with(|ranges| !ranges.is_empty()));
+        dynamic(move || {
+            let picture = self.guide.heat.get();
+            if picture.is_none() && !has_ranges.get() {
+                return None;
+            }
+            let height = heat_strip_height(self.shell.policy().experience);
+            Some(timeline::watched_strip(picture, height, spans))
         })
     }
 }
 
+fn watched_spans(ranges: &[TimeRange], duration: f64, pixels: f32) -> Vec<timeline::Span> {
+    let mut spans: Vec<timeline::Span> = Vec::new();
+    let pixels = pixels.round();
+    if duration <= 0. || pixels < 1. {
+        return spans;
+    }
+    let snap = |time| (timeline::fraction(time, duration) * pixels).round();
+    for range in ranges.iter().take_while(|range| range.start() < duration) {
+        let left = snap(range.start());
+        let right = snap(range.end());
+        if right <= left {
+            continue;
+        }
+        if let Some(last) = spans.last_mut()
+            && left <= last.left + last.width
+        {
+            last.width = right - last.left;
+        } else {
+            spans.push(timeline::Span {
+                left,
+                width: right - left,
+            });
+        }
+    }
+    for span in &mut spans {
+        span.left /= pixels;
+        span.width /= pixels;
+    }
+    spans
+}
+
 #[derive(Clone, Copy)]
 enum Vertical {
+    Details(f32),
     Level(levels::Drag),
     Caption(caption_drag::Drag),
 }
@@ -784,6 +965,7 @@ enum ActiveGesture {
         suppress_click: bool,
     },
     Bar {
+        edge: Option<f32>,
         id: u32,
         width: f32,
         duration: u64,
@@ -809,12 +991,14 @@ enum ActiveGesture {
         y: f32,
         vertical: Option<Vertical>,
     },
+    Pinch(PinchGesture),
+    PinchCooldown,
 }
 
 impl ActiveGesture {
     fn pointer_id(self) -> Option<u32> {
         match self {
-            Self::Idle { .. } => None,
+            Self::Idle { .. } | Self::Pinch(_) | Self::PinchCooldown => None,
             Self::Bar { id, .. }
             | Self::Pending { id, .. }
             | Self::Relative { id, .. }
@@ -837,12 +1021,20 @@ impl ActiveGesture {
             let dy = y - oy;
             if dx.abs().max(dy.abs()) >= 14. {
                 *self = if dx.abs() > dy.abs() * 1.2 {
-                    Self::Relative {
-                        id,
-                        x: ox,
-                        width,
-                        position,
-                        duration,
+                    if duration > 0 {
+                        Self::Relative {
+                            id,
+                            x: ox,
+                            width,
+                            position,
+                            duration,
+                        }
+                    } else {
+                        Self::Vertical {
+                            id,
+                            y: oy,
+                            vertical: None,
+                        }
                     }
                 } else {
                     Self::Vertical {
@@ -869,8 +1061,20 @@ impl ActiveGesture {
                 let delta = (dx / width * span as f32) as i64;
                 Some(position.saturating_add_signed(delta).min(duration))
             }
-            Self::Idle { .. } | Self::Pending { .. } | Self::Vertical { .. } => None,
+            Self::Idle { .. }
+            | Self::Pending { .. }
+            | Self::Vertical { .. }
+            | Self::Pinch(_)
+            | Self::PinchCooldown => None,
         }
+    }
+}
+
+fn heat_strip_height(experience: Experience) -> f32 {
+    match experience {
+        Experience::Phone => 14.,
+        Experience::Tablet => 18.,
+        Experience::Tv => 22.,
     }
 }
 
@@ -910,6 +1114,7 @@ mod tests {
     #[test]
     fn bar_clamps_to_media_and_short_clip_fits_a_swipe() {
         let mut bar = ActiveGesture::Bar {
+            edge: None,
             id: 1,
             width: 1000.,
             duration: 200_000,
@@ -923,35 +1128,142 @@ mod tests {
     }
 
     #[test]
-    fn sheet_cache_distinguishes_fetching_ready_and_failed_urls() {
-        let empty = SheetCache::Empty;
-        assert!(!empty.is_fetching());
-        assert!(!empty.is_ready());
-        assert!(!empty.matches_url("https://example.invalid/s1"));
-
-        let fetching = SheetCache::Fetching {
-            url: "https://example.invalid/s1".into(),
-        };
-        assert!(fetching.is_fetching());
-        assert!(!fetching.is_ready());
-        assert!(fetching.matches_url("https://example.invalid/s1"));
-
-        let failed = SheetCache::Failed {
-            url: "https://example.invalid/s1".into(),
-        };
-        assert!(!failed.is_fetching());
-        assert!(!failed.is_ready());
-        assert!(failed.matches_url("https://example.invalid/s1"));
-        assert!(!failed.matches_url("https://example.invalid/s2"));
+    fn watched_spans_keep_seek_gaps_and_merge_only_at_display_resolution() {
+        use timeline::Span;
+        let ranges = [(0., 24.9), (25.1, 50.), (75., 110.), (120., 130.)]
+            .map(|(start, end)| TimeRange::new(start, end).unwrap());
+        assert!(watched_spans(&ranges, 0., 400.).is_empty());
+        assert!(watched_spans(&ranges, 100., 0.).is_empty());
+        assert_eq!(
+            watched_spans(&ranges, 100., 400.),
+            [
+                Span {
+                    left: 0.,
+                    width: 0.5
+                },
+                Span {
+                    left: 0.75,
+                    width: 0.25
+                }
+            ]
+        );
+        assert_eq!(watched_spans(&ranges, 100., 1000.).len(), 3);
     }
 
     #[test]
-    fn heat_graph_has_bounded_size_keeps_peaks_and_respects_early_end() {
-        let mut samples = vec![0.; 25_000];
-        samples[12_501] = 60.;
-        let heat = Heatmap::normalize(0.1, samples).unwrap().unwrap();
-        let graph = graph(&heat, 5_000_000).unwrap();
-        assert_eq!(graph.matches('L').count(), 251);
-        assert!(graph.contains("L250 1L") && graph.len() < 4096);
+    fn guide_rebuilds_heat_strip_when_duration_arrives_later() -> Result<(), String> {
+        use nsh_core::platform::Os;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::{Headless, windowed_root};
+
+        #[component]
+        fn HeatSyncFixture() -> impl IntoElement {
+            let guide = Guide::new();
+            let heat = Heatmap::normalize(1., vec![1., 4., 2.]).unwrap().unwrap();
+            guide.heat_data.replace(Some(heat));
+            guide.sync_heat(0);
+            let spans = computed(|| {
+                vec![timeline::Span {
+                    left: 0.25,
+                    width: 0.5,
+                }]
+            });
+            let markers = signal(false);
+            let watched = dynamic(move || {
+                timeline::watched_strip(
+                    guide.heat.get(),
+                    heat_strip_height(Experience::Phone),
+                    spans,
+                )
+            });
+            let marks = dynamic(move || {
+                let segment = markers.get().then(|| {
+                    timeline::Span {
+                        left: 0.25,
+                        width: 0.25,
+                    }
+                    .view(rgb(0xd25669))
+                    .test_id("segment")
+                });
+                let ticks = markers
+                    .get()
+                    .then(|| timeline::chapter_ticks([1.], 3.))
+                    .flatten();
+                timeline::marker_strip(segment, ticks)
+            });
+            view()
+                .size_full()
+                .child(
+                    view()
+                        .size(px(44.))
+                        .test_id("set-duration")
+                        .on_press(move || guide.sync_heat(3000)),
+                )
+                .child(
+                    view()
+                        .size(px(44.))
+                        .test_id("add-markers")
+                        .on_press(move || markers.set(true)),
+                )
+                .child(
+                    timeline::Rail::playback(3.)
+                        .view(|| 0.5, || 0.75)
+                        .test_id("rail")
+                        .child(timeline::annotations(watched, marks)),
+                )
+        }
+
+        let mut config = EngineConfig::new(windowed_root::<HeatSyncFixture>());
+        config.environment.os = Os::Android;
+        let mut ui = Headless::start(config).map_err(|e| e.to_string())?;
+        ui.first_render()?;
+        assert!(ui.screen().id("id:player-heat-strip").is_err());
+        let bounds = |ui: &Headless, id: &str| -> Result<_, String> {
+            let item = ui.screen().layout(id)?.ok_or_else(|| id.to_string())?;
+            assert!(!item.hidden && !item.clipped, "{id}");
+            Ok(item.bounds)
+        };
+        let rail = bounds(&ui, "id:rail")?;
+        let flat = bounds(&ui, "id:player-watched-ranges")?;
+        assert!(flat.origin.y + flat.size.height < rail.origin.y);
+        assert!(ui.screen().id("id:player-marker-strip").is_err());
+        ui.press("id:add-markers")?;
+        ui.wait_for("id:player-marker-strip")?;
+        let flat = bounds(&ui, "id:player-watched-ranges")?;
+        let marks = bounds(&ui, "id:player-marker-strip")?;
+        assert!(flat.origin.y + flat.size.height < marks.origin.y);
+        assert!(marks.origin.y + marks.size.height < rail.origin.y);
+        ui.press("id:set-duration")?;
+        ui.wait_for("id:player-heat-strip")?;
+        assert!(ui.screen().id("id:player-watched-ranges").is_err());
+        for (width, height) in [(360., 720.), (720., 360.)] {
+            ui.set_viewport(Size {
+                width: px(width),
+                height: px(height),
+            })?;
+            let rail = bounds(&ui, "id:rail")?;
+            let wave = bounds(&ui, "id:player-heat-strip")?;
+            let marks = bounds(&ui, "id:player-marker-strip")?;
+            let segment = bounds(&ui, "id:segment")?;
+            let played = bounds(&ui, "id:player-progress-played")?;
+            assert_eq!(wave.size.width, rail.size.width);
+            assert_eq!(marks.size.width, rail.size.width);
+            assert!(wave.origin.y + wave.size.height < marks.origin.y);
+            assert!(segment.origin.y + segment.size.height < rail.origin.y);
+            assert_eq!(played.origin, rail.origin);
+            assert_eq!(played.size.width, rail.size.width * 0.5);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn edge_guard_excludes_left_and_right_back_gesture_strips() {
+        assert!(in_edge_guard(10., 421.));
+        assert!(in_edge_guard(30., 421.));
+        assert!(!in_edge_guard(31., 421.));
+        assert!(!in_edge_guard(390., 421.));
+        assert!(in_edge_guard(391., 421.));
+        assert!(in_edge_guard(418., 421.));
+        assert!(!in_edge_guard(10., 100.));
     }
 }

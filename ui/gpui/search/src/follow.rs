@@ -22,7 +22,7 @@ use gpui_kit::{
 
 use ui_core::accounts::{AccountChanges, VideoIdentity};
 use ui_core::card_follow::{CardFollows, FollowTarget, FollowState};
-use ui_kit::ui::{page::soft_accent_colors, rem};
+use ui_kit::ui::rem;
 
 use super::{LiveFollowing, SearchAccount, SearchView};
 
@@ -199,12 +199,7 @@ impl SearchView {
         cx.notify();
     }
 
-    pub(super) fn follow_control(
-        &self,
-        uid: NonZeroU64,
-        label: &'static str,
-        cx: &Context<Self>,
-    ) -> Div {
+    pub(super) fn follow_control(&self, uid: NonZeroU64, cx: &Context<Self>) -> Div {
         let revision = AccountChanges::revision(cx, Purpose::Main);
         let target = FollowTarget::User(uid);
         let state = CardFollows::state(target, cx);
@@ -232,17 +227,16 @@ impl SearchView {
             return control.child(button);
         };
         let saving = matches!(state, Some(FollowState::Saving(_)));
-        let colors = if !saving && !followed {
-            const FOLLOW_PRESSED_OPACITY: f32 = 0.28;
-            soft_accent_colors(self.palette, cx)
-                .active(rgb(self.palette.accent).opacity(FOLLOW_PRESSED_OPACITY).into())
+        let ink = if saving || followed {
+            self.palette.muted
         } else {
-            ButtonCustomVariant::new(cx)
-                .color(self.palette.subtle_fill().into())
-                .foreground(rgb(self.palette.muted).into())
-                .hover(self.palette.pressed_fill().into())
-                .active(self.palette.pressed_fill().into())
+            self.palette.ink
         };
+        let colors = ButtonCustomVariant::new(cx)
+            .color(self.palette.subtle_fill().into())
+            .foreground(rgb(ink).into())
+            .hover(self.palette.pressed_fill().into())
+            .active(self.palette.pressed_fill().into());
 
         let error = match state {
             Some(FollowState::Failed { error, .. }) => Some(error.to_string()),
@@ -253,14 +247,14 @@ impl SearchView {
             .px_2p5()
             .rounded(px(6.))
             .disabled(saving)
-            .when(!saving && !followed, |button| button.icon(IconName::Plus).label(label))
+            .when(!saving && !followed, |button| button.label(ui_core::space::FOLLOW_LABEL))
             .when(saving, |button| button.label("处理中"))
             .when(!saving && followed, |button| {
                 button
                     .icon(IconName::Check)
-                    .label(format!("已{label}"))
-                    .tooltip(format!("取消{label}"))
-                    .accessibility_label(format!("已{label}，点击取消{label}"))
+                    .label("已关注")
+                    .tooltip("取消关注")
+                    .accessibility_label("已关注，点击取消关注")
             })
             .when_some(error.clone(), |button, error| button.tooltip(error))
             .on_click(move |_, _, cx| {

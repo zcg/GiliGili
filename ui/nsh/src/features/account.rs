@@ -1,5 +1,8 @@
 mod authorize;
 mod login;
+mod phone;
+#[cfg(test)]
+mod tests;
 
 use authorize::Authorize;
 use login::Form;
@@ -12,7 +15,7 @@ use std::{
 
 use app_core::accounts::{Identity, LoginRequest, Purpose};
 use mobile_client::account::{self, AccountSnapshot, QrForeground, QrLogin, QrStatus};
-use ui_nsh_widgets::login::{Matrix, Method};
+use ui_nsh_widgets::login::{Matrix, Method, Progress};
 
 use super::feed::{Browser, PageRail};
 use super::*;
@@ -37,6 +40,7 @@ enum QrStage {
 enum NativeStep {
     Input,
     PhoneConfirm(String),
+    Sending { phone_confirm: Option<String> },
     Submitting { phone_confirm: Option<String> },
     Captcha { phone_confirm: Option<String> },
 }
@@ -46,14 +50,10 @@ impl NativeStep {
         match self {
             Self::Input => None,
             Self::PhoneConfirm(masked) => Some(masked.as_str()),
-            Self::Submitting { phone_confirm } | Self::Captcha { phone_confirm } => {
-                phone_confirm.as_deref()
-            }
+            Self::Sending { phone_confirm }
+            | Self::Submitting { phone_confirm }
+            | Self::Captcha { phone_confirm } => phone_confirm.as_deref(),
         }
-    }
-
-    fn is_submitting(&self) -> bool {
-        matches!(self, Self::Submitting { .. })
     }
 
     fn is_captcha(&self) -> bool {
@@ -65,6 +65,42 @@ impl NativeStep {
 enum LoginState {
     Qr(QrStage),
     Native(NativeStep),
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum LoginHealth {
+    #[default]
+    Pending,
+    Valid,
+    SignIn,
+    Unknown,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct ProfileState {
+    avatar: Option<String>,
+    health: LoginHealth,
+}
+
+impl ProfileState {
+    fn refreshed(&mut self, result: Result<Option<String>, RequestError>) {
+        self.health = match result {
+            Ok(avatar) => {
+                self.avatar = avatar
+                    .as_deref()
+                    .and_then(|raw| mobile_client::rich::thumbnail(raw, 96));
+                LoginHealth::Valid
+            }
+            Err(error) => {
+                log::warn!("account profile: {}", error.diagnostic());
+                if error.needs_sign_in() {
+                    LoginHealth::SignIn
+                } else {
+                    LoginHealth::Unknown
+                }
+            }
+        };
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -89,10 +125,17 @@ impl AccountMode {
     }
 
     fn is_busy(&self) -> bool {
+        self.progress() != Progress::Ready
+    }
+
+    fn progress(&self) -> Progress {
         match self {
-            Self::Saving => true,
-            Self::Login(LoginState::Native(step)) => step.is_submitting() || step.is_captcha(),
-            Self::Directory { .. } | Self::Login(LoginState::Qr(_)) | Self::Authorize => false,
+            Self::Login(LoginState::Native(NativeStep::Sending { .. })) => Progress::Sending,
+            Self::Saving
+            | Self::Login(LoginState::Native(
+                NativeStep::Submitting { .. } | NativeStep::Captcha { .. },
+            )) => Progress::Submitting,
+            _ => Progress::Ready,
         }
     }
 
@@ -151,6 +194,9 @@ struct AccountPage {
     owner: Owner,
     snapshot: Stored<Option<AccountSnapshot>>,
     rows: Signal<Vec<Row<Purpose>>>,
+    revealed: Signal<Option<NonZeroU64>>,
+    profiles: Signal<HashMap<NonZeroU64, ProfileState>>,
+    profile_request: Task,
     scope: Signal<Option<Purpose>>,
     initial_scope: Option<Purpose>,
     mode: Signal<AccountMode>,
@@ -159,6 +205,7 @@ struct AccountPage {
     reading: Signal<bool>,
     session_health: Stored<HashMap<NonZeroU64, String>>,
     check_request: Task,
+    checking: Signal<Option<NonZeroU64>>,
     form: Form,
     authorize: Authorize,
     image: Signal<Option<Matrix>>,
@@ -184,9 +231,18 @@ pub(super) fn entry_page(
     shell: Shell,
     browser: Option<Browser>,
     entry: Entry,
+    feedback: Signal<String>,
     close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
-    open_page(shell, browser, false, None, entry, stored(Rc::new(close)))
+    open_page(
+        shell,
+        browser,
+        false,
+        None,
+        entry,
+        Some(feedback),
+        stored(Rc::new(close)),
+    )
 }
 
 pub(super) fn scoped_page(
@@ -202,18 +258,19 @@ pub(super) fn scoped_page(
         login,
         purpose,
         Entry::Directory,
+        None,
         stored(Rc::new(close)),
     )
 }
 
-fn open_page(
+fn account_page(
     shell: Shell,
     browser: Option<Browser>,
-    login: bool,
     purpose: Option<Purpose>,
     entry: Entry,
+    feedback: Option<Signal<String>>,
     close: Stored<Rc<dyn Fn()>>,
-) -> impl IntoElement {
+) -> AccountPage {
     let purpose = if shell.tv { None } else { purpose };
     let refresh_target = match entry {
         Entry::RefreshLogin(mid) => Some(mid),
@@ -221,8 +278,8 @@ fn open_page(
     };
     let mode = signal(AccountMode::Directory { remove: None });
     let form = Form::new();
-    let authorize = Authorize::new();
-    let page = AccountPage {
+    let authorize = Authorize::new(shell, feedback);
+    AccountPage {
         form,
         authorize,
         rail: PageRail::new(browser, Primary::Mine, move || {
@@ -235,6 +292,9 @@ fn open_page(
         owner: Owner::current(),
         snapshot: stored(None),
         rows: signal_with(Vec::new(), SignalEquals::Never),
+        revealed: signal(None),
+        profiles: signal(HashMap::new()),
+        profile_request: Task::new(),
         scope: signal(purpose),
         initial_scope: purpose,
         mode,
@@ -243,6 +303,7 @@ fn open_page(
         reading: signal(true),
         session_health: stored(HashMap::new()),
         check_request: Task::new(),
+        checking: signal(None),
         image: signal_with(None, SignalEquals::Never),
         flow: stored(None),
         foreground: stored(None),
@@ -251,12 +312,27 @@ fn open_page(
         polling: Task::new(),
         expiry: Task::new(),
         list: element_ref(),
-    };
+    }
+}
+
+fn open_page(
+    shell: Shell,
+    browser: Option<Browser>,
+    login: bool,
+    purpose: Option<Purpose>,
+    entry: Entry,
+    feedback: Option<Signal<String>>,
+    close: Stored<Rc<dyn Fn()>>,
+) -> impl IntoElement {
+    let page = account_page(shell, browser, purpose, entry, feedback, close);
     page.rebuild();
-    page.reload();
+    page.reload(true);
     if login || entry != Entry::Directory {
         let pending = stored(true);
         effect(move || {
+            if entry == Entry::Authorize && lifecycle() != Lifecycle::Active {
+                return;
+            }
             if lifecycle() != Lifecycle::Active
                 || page
                     .mode
@@ -270,7 +346,7 @@ fn open_page(
             }
             match entry {
                 Entry::Authorize => {
-                    if pending.replace(false) && page.can_authorize_device() {
+                    if pending.replace(false) {
                         page.from_prompt.replace(true);
                         untracked(|| page.begin_authorize());
                     }
@@ -310,7 +386,7 @@ fn open_page(
     });
     effect(move || {
         if lifecycle() != Lifecycle::Active {
-            form.hide_sensitive();
+            page.form.hide_sensitive();
         }
         if lifecycle() != Lifecycle::Active && page.mode.with(AccountMode::is_qr_live) {
             page.stop_qr();
@@ -324,6 +400,10 @@ fn open_page(
     shell.on_key(move |key| {
         let key = step_key(key, false);
         page.shell.note_key_event(key);
+        if page.authorize.picking.get_untracked() {
+            page.authorize_picker_key(key);
+            return;
+        }
         if key == "back" {
             page.leave();
             return;
@@ -361,20 +441,51 @@ fn open_page(
             false,
         );
     });
+    page_view(page, entry)
+}
+
+fn page_view(page: AccountPage, entry: Entry) -> View {
+    let shell = page.shell;
     on_back_press(move || {
         page.leave();
         true
     });
+    let remove = move || page.mode.with(AccountMode::remove_target);
+    let covered = move || {
+        page.mode.with(AccountMode::is_authorize)
+            || (shell.family == UiFamily::Phone && remove().is_some())
+    };
+    view()
+        .absolute()
+        .inset_0()
+        .child(
+            (entry != Entry::Authorize)
+                .then(|| page_content(page).accessibility_elements_hidden(covered)),
+        )
+        .child(
+            (shell.family == UiFamily::Phone)
+                .then(|| dynamic(move || remove().map(|mid| page.confirm_removal(mid)))),
+        )
+        .child(when(
+            move || page.mode.with(AccountMode::is_authorize),
+            move || page.authorize_view(),
+        ))
+        .child(when(
+            move || page.authorize.picking.get(),
+            move || page.authorize_picker(),
+        ))
+}
+
+fn page_content(page: AccountPage) -> View {
+    let shell = page.shell;
     let ctx = shell.ui_ctx;
     let in_login = move || page.mode.with(AccountMode::is_login);
-    let in_authorize = move || page.mode.with(AccountMode::is_authorize);
-    let in_subpage = move || in_login() || in_authorize();
 
-    crate::kit::transition::page(ctx)
+    kit::back::page(crate::kit::transition::page(ctx))
         .absolute()
         .inset_0()
         .bg(tokens::BG)
-        .child(when(in_subpage, move || {
+        .child(when(in_login, move || {
             view()
                 .w_full()
                 .flex_none()
@@ -397,7 +508,7 @@ fn open_page(
                 )
         }))
         .child(when(
-            move || !in_subpage(),
+            move || !in_login(),
             move || {
                 toolbar(
                     ctx,
@@ -443,14 +554,16 @@ fn open_page(
                 view()
                     .map(crate::kit::transition::changes(
                         ctx,
-                        in_subpage,
+                        in_login,
                         crate::kit::transition::ordered,
                     ))
                     .flex_1()
                     .min_h_0()
                     .child(when(
                         move || {
-                            !in_subpage() && (page.reading.get() || !page.message.get().is_empty())
+                            shell.family != UiFamily::Phone
+                                && !in_login()
+                                && (page.reading.get() || !page.message.get().is_empty())
                         },
                         move || {
                             view()
@@ -475,16 +588,17 @@ fn open_page(
                         },
                     ))
                     .child(when(in_login, move || page.login_view()))
-                    .child(when(in_authorize, move || page.authorize_view()))
                     .child(when(
-                        move || !in_subpage(),
+                        move || !in_login(),
                         move || {
                             view()
                                 .flex_1()
                                 .min_h_0()
                                 .pr(move || px(ctx.get().overscan_padding().right))
                                 .pb(move || px(ctx.get().overscan_padding().bottom))
-                                .child(
+                                .child(if shell.family == UiFamily::Phone {
+                                    page.phone_directory().into_element()
+                                } else {
                                     list(
                                         move || page.rows.with(|rows| rows.len()),
                                         move |at| page.row(at),
@@ -503,10 +617,11 @@ fn open_page(
                                     })
                                     .content_padding(px(tokens::space::SM))
                                     .row_gap(px(tokens::space::XS))
-                                    .on_scroll_drag_start(
-                                        move |_: &Point<Points>| page.shell.note_touch_input(),
-                                    ),
-                                )
+                                    .on_scroll_drag_start(move |_: &Point<Points>| {
+                                        page.shell.note_touch_input()
+                                    })
+                                    .into_element()
+                                })
                         },
                     )),
                 || false,
@@ -565,17 +680,25 @@ impl AccountPage {
                 self.focus.set(2);
             }
             AccountMode::Authorize => {
-                if !self.authorize.is_busy() {
+                if self.authorize.picking.get_untracked() {
+                    self.authorize.picking.set(false);
+                } else if !self.authorize.is_busy() {
                     self.cancel_authorize();
                 }
             }
             AccountMode::Directory { remove } => {
+                if self.revealed.get_untracked().is_some() {
+                    self.revealed.set(None);
+                    return;
+                }
                 if self.rail.key("back", false) {
                     return;
                 }
                 if remove.is_some() {
                     self.mode.set(AccountMode::Directory { remove: None });
-                    self.rebuild();
+                    if self.shell.family != UiFamily::Phone {
+                        self.rebuild();
+                    }
                     return;
                 }
                 self.stop_qr();
@@ -620,10 +743,8 @@ impl AccountPage {
                     s.accounts
                         .iter()
                         .map(|p| {
-                            let status = self
-                                .session_health
-                                .with(|health| health.get(&p.mid).cloned());
-                            Profile::new(p.mid, p.name.clone()).with_status(status)
+                            Profile::new(p.mid, p.name.clone())
+                                .with_status(self.session_status(p.mid))
                         })
                         .collect()
                 })
@@ -642,13 +763,18 @@ impl AccountPage {
                 .to_vec();
             let manager = Manager { profiles, roles };
             let remove = self.mode.with_untracked(AccountMode::remove_target);
-            if self.shell.tv {
+            if self.shell.family == UiFamily::Phone {
+                if saved.is_some() {
+                    manager.phone_rows(scope)
+                } else {
+                    Vec::new()
+                }
+            } else if self.shell.tv {
                 manager.family_rows(remove, saved.is_some())
             } else {
                 manager.rows(
                     scope,
                     remove,
-                    self.shell.family == UiFamily::LargeScreen,
                     saved.is_some(),
                     target,
                     self.can_authorize_device(),
@@ -660,22 +786,80 @@ impl AccountPage {
         self.rows.set(rows);
     }
 
-    fn reload(self) {
+    fn avatar(self, mid: NonZeroU64, size: f32) -> View {
+        ui_nsh_widgets::UserCard::reactive_avatar(
+            move || {
+                self.profiles
+                    .with(|profiles| profiles.get(&mid)?.avatar.clone())
+            },
+            move || size,
+        )
+    }
+
+    fn reload(self, refresh_profiles: bool) {
+        self.revealed.set(None);
+        self.profile_request.cancel();
+        self.check_request.cancel();
+        self.checking.set(None);
+        self.reading.set(true);
+        let mut previous = self.profiles.get_untracked();
         self.shell.load(
             self.request,
             Priority::Interactive,
-            |app| account::snapshot(app).map_err(account_error),
+            move |app| {
+                let snapshot = account::snapshot(app).map_err(account_error)?;
+                let mut profiles = HashMap::new();
+                let mut mids = Vec::new();
+                for account in &snapshot.accounts {
+                    let mid = account.mid;
+                    let mut profile = previous.remove(&mid).unwrap_or_else(|| ProfileState {
+                        avatar: account::cached_avatar(app, mid)
+                            .as_deref()
+                            .and_then(|raw| mobile_client::rich::thumbnail(raw, 96)),
+                        ..Default::default()
+                    });
+                    if refresh_profiles || profile.health == LoginHealth::Pending {
+                        profile.health = LoginHealth::Pending;
+                        mids.push(mid);
+                    }
+                    profiles.insert(mid, profile);
+                }
+                Ok((snapshot, profiles, mids))
+            },
             move |result| {
                 match result {
-                    Ok(snapshot) => {
+                    Ok((snapshot, profiles, mids)) => {
+                        self.profiles.set(profiles);
                         self.snapshot.replace(Some(snapshot));
                         self.rebuild();
+                        self.refresh_profiles(mids);
                     }
                     Err(error) => self.message.set(message(&error)),
                 }
                 self.reading.set(false);
             },
         );
+    }
+
+    fn refresh_profiles(self, mids: Vec<NonZeroU64>) {
+        if mids.is_empty() {
+            return;
+        }
+        let client = self.shell.client.get();
+        self.profile_request.start(async move {
+            for mid in mids {
+                let result = client
+                    .read(Priority::Background, move |app| {
+                        account::refresh_avatar(app, mid)
+                    })
+                    .await;
+                self.profiles.update(|profiles| {
+                    if let Some(profile) = profiles.get_mut(&mid) {
+                        profile.refreshed(result);
+                    }
+                });
+            }
+        });
     }
 
     fn activate(self, at: usize) {
@@ -687,9 +871,8 @@ impl AccountPage {
             return;
         }
         if at == 1 {
-            self.reading.set(true);
             self.message.set(String::new());
-            self.reload();
+            self.reload(true);
             return;
         }
         let Some(command) = self
@@ -698,12 +881,21 @@ impl AccountPage {
         else {
             return;
         };
+        self.perform(command);
+    }
+
+    fn perform(self, command: Command<Purpose>) {
+        if self.mode.with_untracked(AccountMode::is_saving) {
+            return;
+        }
+        self.revealed.set(None);
         match command {
             Command::Login => self.begin(),
             Command::AuthorizeDevice => self.begin_authorize(),
             Command::Scope(scope) => {
                 self.scope.set(scope);
                 self.message.set(match scope {
+                    _ if self.shell.family == UiFamily::Phone => String::new(),
                     None => "更改所有用途的账号".into(),
                     Some(Purpose::Main) => "跟随原主账号的用途将同步切换".into(),
                     Some(purpose) => format!("仅更改「{}」的账号", purpose.label()),
@@ -728,7 +920,9 @@ impl AccountPage {
             Command::Remove(mid) => {
                 self.stop_qr();
                 self.mode.set(AccountMode::Directory { remove: Some(mid) });
-                self.rebuild();
+                if self.shell.family != UiFamily::Phone {
+                    self.rebuild();
+                }
             }
             Command::ConfirmLocalRemove(mid) => {
                 self.session_health.with(|health| {
@@ -746,10 +940,16 @@ impl AccountPage {
         }
     }
 
+    fn session_status(self, mid: NonZeroU64) -> Option<String> {
+        if self.checking.get_untracked() == Some(mid) {
+            Some("正在检查会话…".into())
+        } else {
+            self.session_health.with(|health| health.get(&mid).cloned())
+        }
+    }
+
     fn check_session(self, mid: NonZeroU64) {
-        self.session_health.with(|health| {
-            health.insert(mid, "正在检查会话…".into());
-        });
+        self.checking.set(Some(mid));
         self.message.set("正在检查登录会话…".into());
         self.rebuild();
         self.shell.load(
@@ -761,10 +961,11 @@ impl AccountPage {
                     Ok(checked) => format!("登录会话有效（{}）", checked.name),
                     Err(error) => format!("会话检查失败：{}", message(&error)),
                 };
+                self.message.set(status.clone());
                 self.session_health.with(|health| {
-                    health.insert(mid, status.clone());
+                    health.insert(mid, status);
                 });
-                self.message.set(status);
+                self.checking.set(None);
                 self.rebuild();
             },
         );
@@ -806,7 +1007,7 @@ impl AccountPage {
                             self.message.set(text);
                         }
                     }
-                    self.reload();
+                    self.reload(false);
                 }
             });
         });
@@ -816,7 +1017,11 @@ impl AccountPage {
         self,
         write: impl FnOnce(&app_core::Application) -> Result<(), RequestError> + Send + 'static,
     ) {
-        self.write_with("正在保存账号选择…", "账号选择已保存。", write);
+        if self.shell.family == UiFamily::Phone {
+            self.write_with("正在切换…", "", write);
+        } else {
+            self.write_with("正在保存账号选择…", "账号选择已保存。", write);
+        }
     }
 
     fn write_with(
@@ -839,7 +1044,7 @@ impl AccountPage {
                     self.mode.set(AccountMode::Directory { remove: None });
                     self.message
                         .set(result.as_ref().map_or_else(message, |_| done.into()));
-                    self.reload();
+                    self.reload(false);
                 }
             });
         });
@@ -1002,7 +1207,7 @@ impl AccountPage {
                         Ok(account) => format!("{} 已登录。", account.name),
                         Err(error) => message(&error),
                     });
-                    self.reload();
+                    self.reload(true);
                 }
             });
         });
@@ -1024,7 +1229,7 @@ impl AccountPage {
             let row = list_item(self.rows, at)?;
             let item = row.view(
                 ctx,
-                self.shell.family == UiFamily::LargeScreen,
+                move |mid| self.avatar(mid, 26.),
                 focused,
                 enabled,
                 press,

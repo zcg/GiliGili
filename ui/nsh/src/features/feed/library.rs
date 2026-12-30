@@ -11,8 +11,8 @@ use crate::{
 };
 use app_core::favorites::SubscriptionId;
 pub(super) use cloud_history::CloudHistory;
-pub(super) use large_screen::{large_bar, swipe_target};
-use mobile_client::library::{self, Collection, HistoryFilter, Query, Sort};
+pub(super) use large_screen::{history_slide, large_bar, swipe_history, swipe_target};
+use mobile_client::library::{self, HistoryFilter, Query, Sort};
 pub(super) use watch_later::{CleanupMode, WatchLaterBatch};
 
 const LABELS: [&str; 4] = ["本机历史", "稍后再看", "收藏夹", "云端历史"];
@@ -97,10 +97,28 @@ impl Browser {
         }
     }
 
+    fn follow_affected(route: &Browse) -> bool {
+        matches!(
+            route,
+            Browse::Channel(Channel::Following(_))
+                | Browse::Library(
+                    mobile_client::library::Query::Category(
+                        app_core::favorites::FavoriteCategory::Pgc(..),
+                    ),
+                    _,
+                )
+        )
+    }
+
+    pub(in crate::features) fn follows_changed_quiet(self) {
+        self.invalidate_creators(Self::follow_affected);
+        self.anime.invalidate(self);
+        self.continue_watching.invalidate(self);
+    }
+
     pub(in crate::features) fn follows_changed(self) {
-        let affected = |route: &Browse| matches!(route, Browse::Channel(Channel::Following(_)));
-        self.invalidate_creators(affected);
-        if self.route.with_untracked(affected) {
+        self.follows_changed_quiet();
+        if self.route.with_untracked(Self::follow_affected) {
             self.reset_grid();
             self.fetch(Load::Open);
         }
@@ -433,10 +451,11 @@ pub(super) fn cloud_history(route: &Browse) -> bool {
 }
 
 pub(super) fn history(route: &Browse) -> bool {
-    matches!(
-        route,
-        Browse::History(_) | Browse::Library(Query::History { .. }, _)
-    )
+    discovery::is_history(route)
+        || matches!(
+            route,
+            Browse::History(_) | Browse::Library(Query::History { .. }, _)
+        )
 }
 
 pub(super) fn uses_rows(ctx: UiContext, route: &Browse) -> bool {
@@ -728,7 +747,6 @@ fn sections_bar(b: Browser) -> View {
         .justify_center()
         .flex_none()
         .h(px(46.))
-        .bg(tokens::CHROME)
         .border_b_1()
         .border_color(tokens::hairline)
         .pl(move || px(b.left_inset() + if compact() { 4. } else { 14. }))
@@ -780,7 +798,7 @@ enum Action {
     ChooseSubscriptions,
     NewFolder,
     FolderActions(SubscriptionId),
-    ToggleSubscribe(SubscriptionId, String),
+    Reorder(std::num::NonZeroU64),
     WatchLaterSelect,
     WatchLaterCleanup(CleanupMode),
     CloudHistoryTogglePause,
@@ -1076,61 +1094,7 @@ impl SheetState {
                 }));
                 self.show("收藏夹和排序", rows, folder.then_some(0));
             }
-            Query::Collection(c) => {
-                let mut rows = vec![
-                    (
-                        Choice::new("选择我的收藏夹", "", false),
-                        Action::ChooseFolder,
-                    ),
-                    (
-                        Choice::new("订阅合集", "", false),
-                        Action::ChooseSubscriptions,
-                    ),
-                ];
-                let subscribed = untracked(|| self.b.favorites.is_subscribed(c.id));
-                rows.push((
-                    Choice::new(if subscribed { "取消订阅" } else { "订阅" }, "", false),
-                    Action::ToggleSubscribe(c.id, name.clone()),
-                ));
-                rows.push((
-                    Choice::new("更多操作", "分享或复制链接", false),
-                    Action::FolderActions(c.id),
-                ));
-                if !c.season() || c.search_all.is_some() {
-                    for order in Sort::ALL {
-                        rows.push((
-                            Choice::new(order.label(), "", c.order == order),
-                            Action::Go(
-                                Query::Collection(Collection { order, ..c.clone() }),
-                                name.clone(),
-                            ),
-                        ));
-                    }
-                }
-                if !c.season() || c.search_all.is_none() {
-                    for (reverse, caption) in [(false, "正序"), (true, "倒序")] {
-                        rows.push((
-                            Choice::new(caption, "", reverse == c.reverse),
-                            Action::Go(
-                                Query::Collection(Collection {
-                                    reverse,
-                                    ..c.clone()
-                                }),
-                                name.clone(),
-                            ),
-                        ));
-                    }
-                }
-                self.show(
-                    if name.is_empty() {
-                        label
-                    } else {
-                        name.as_str()
-                    },
-                    rows,
-                    Some(0),
-                );
-            }
+            Query::Collection(c) => self.order(c, name),
             _ => {}
         }
     }
@@ -1435,12 +1399,11 @@ impl SheetState {
                 self.b.favorites.load(self.b, false);
                 self.b.sheet.set(Some(Sheet::FavoriteFolder(None)));
             }
+            Some(Action::Reorder(id)) => {
+                self.b.sheet.set(Some(Sheet::FavoriteResourceOrder(id)));
+            }
             Some(Action::FolderActions(id)) => {
                 self.b.sheet.set(Some(Sheet::FavoriteFolderActions(id)));
-            }
-            Some(Action::ToggleSubscribe(id, title)) => {
-                self.b.sheet.set(None);
-                self.b.favorites.toggle_subscription(self.b, id, title);
             }
             Some(Action::WatchLaterSelect) => {
                 self.b.sheet.set(None);
@@ -1509,14 +1472,12 @@ mod tests {
     fn FollowsInvalidationFixture() -> impl IntoElement {
         crate::with_shell(|shell| {
             let b = browser(shell);
-            let follow_anime = Browse::Channel(Channel::Following(FollowQuery {
-                kind: BrowseKind::Anime,
-                status: Some(app_core::pgc::FollowStatus::Watching),
-            }));
-            let follow_film = Browse::Channel(Channel::Following(FollowQuery {
-                kind: BrowseKind::Film,
-                status: None,
-            }));
+            let follow_anime = Browse::Channel(Channel::Following(FollowQuery::new(
+                BrowseKind::Anime,
+                Some(app_core::pgc::FollowStatus::Watching),
+            )));
+            let follow_film =
+                Browse::Channel(Channel::Following(FollowQuery::new(BrowseKind::Film, None)));
             let home_anime = Browse::Home(Home::Anime);
             let make_rows = |id: &str| {
                 let mut rows = Rows::default();
@@ -1604,7 +1565,7 @@ mod tests {
     #[test]
     fn follows_changed_purges_cached_following_tabs_and_reloads_active_route() -> Result<(), String>
     {
-        let private = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let private = crate::fixture_root();
         let root = windowed_root::<FollowsInvalidationFixture>()
             .app_id("io.github.giligili.follows")
             .capabilities_json(
@@ -1616,8 +1577,8 @@ mod tests {
             width: px(360.),
             height: px(740.),
         };
-        cfg.support_dir = Some(private.path().join("runtime"));
-        cfg.data_dir = Some(private.path().join("state"));
+        cfg.support_dir = Some(private.runtime());
+        cfg.data_dir = Some(private.state());
         cfg.host
             .send(
                 "giligili.environment",
@@ -1625,8 +1586,9 @@ mod tests {
                     "tv": false,
                     "smallest_width_dp": 360,
                     "secure_storage": true,
-                    "files": crate::fixture_storage().join("files"),
-                    "cache": crate::fixture_storage().join("cache")
+                    "offline_replay": true,
+                    "files": private.files(),
+                    "cache": private.cache()
                 }),
             )
             .map_err(|e| e.to_string())?;
@@ -1737,7 +1699,7 @@ mod tests {
         use nsh_testing::{Headless, windowed_root};
         use serde_json::json;
 
-        let private = tempfile::tempdir().unwrap();
+        let private = crate::fixture_root();
         let root = windowed_root::<TvSubSheetFixture>()
             .app_id("io.github.giligili.tv.subsheet")
             .capabilities_json(
@@ -1749,8 +1711,8 @@ mod tests {
             width: px(960.),
             height: px(540.),
         };
-        cfg.support_dir = Some(private.path().join("runtime"));
-        cfg.data_dir = Some(private.path().join("state"));
+        cfg.support_dir = Some(private.runtime());
+        cfg.data_dir = Some(private.state());
         cfg.host
             .send(
                 "giligili.environment",
@@ -1758,8 +1720,9 @@ mod tests {
                     "tv": true,
                     "smallest_width_dp": 540,
                     "secure_storage": true,
-                    "files": crate::fixture_storage().join("files"),
-                    "cache": crate::fixture_storage().join("cache")
+                    "offline_replay": true,
+                    "files": private.files(),
+                    "cache": private.cache()
                 }),
             )
             .unwrap();
@@ -1829,10 +1792,7 @@ mod tests {
         assert!(local == Browse::History("电影".into()));
         assert_eq!(history_heading(&local), "观看记录  ·  电影");
         assert!(HistorySource::Cloud.route(&local) == with_keyword(section(3), "电影"));
-    }
 
-    #[test]
-    fn library_heading_matches_scope_and_secure_storage() {
         assert_eq!(heading(&Browse::History(String::new()), true), "媒体库");
         assert_eq!(
             heading(&Browse::History("rust".into()), true),
@@ -1987,8 +1947,11 @@ mod tests {
         })
     }
 
-    fn library_ui(width: u16, tv: bool) -> Result<(tempfile::TempDir, Headless), String> {
-        let private = tempfile::tempdir().unwrap();
+    fn library_ui(
+        width: u16,
+        tv: bool,
+    ) -> Result<(mobile_client::IsolatedProcessGuard, Headless), String> {
+        let private = crate::fixture_root();
         let root = windowed_root::<LibraryParityPage>()
             .app_id("io.github.giligili.library.parity")
             .capabilities_json(
@@ -2000,14 +1963,14 @@ mod tests {
             width: px(f32::from(width)),
             height: px(780.),
         };
-        cfg.support_dir = Some(private.path().join("runtime"));
-        cfg.data_dir = Some(private.path().join("state"));
+        cfg.support_dir = Some(private.runtime());
+        cfg.data_dir = Some(private.state());
         cfg.host
             .send(
                 "giligili.environment",
-                json!({"tv":tv,"smallest_width_dp":width,"secure_storage":true,
-                    "files":crate::fixture_storage().join("files"),
-                    "cache":crate::fixture_storage().join("cache")}),
+                json!({"tv":tv,"smallest_width_dp":width,"secure_storage":true,"offline_replay":true,
+                    "files":private.files(),
+                    "cache":private.cache()}),
             )
             .unwrap();
         cfg.host
@@ -2131,7 +2094,7 @@ mod tests {
             assert!(ui.screen().id("id:history-select-0").is_err());
             ui.press("id:history-layout")?;
             ui.wait_for("text:更早")?;
-            ui.wait_for("text:已看 01:05")?;
+            ui.wait_for("text:继续 01:05")?;
             ui.press("id:history-edit")?;
             ui.press("id:history-select-completed")?;
             ui.wait_for("text:已选 1")?;

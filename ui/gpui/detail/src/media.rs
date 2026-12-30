@@ -13,8 +13,8 @@ use app_core::{
     Application, RequestError,
     pgc::{PlaybackEpisode, SeasonKind},
     streams::{
-        AudioQualityPreference, AudioTranslation, PlaybackAccess, QualityAvailability, Selection,
-        StreamCatalog, VideoQuality, VideoQualityPreference,
+        AudioQualityPreference, AudioTranslation, PlaybackAccess, Selection, StreamCatalog,
+        VideoQuality, VideoQualityPreference,
     },
 };
 use gpui_kit::{
@@ -182,9 +182,11 @@ impl MediaState {
     }
 
     pub(super) fn access(&self) -> PlaybackAccess {
-        self.streams
-            .as_ref()
-            .map_or(PlaybackAccess::Full, |streams| streams.catalog.access)
+        self.stream_access().unwrap_or(PlaybackAccess::Full)
+    }
+
+    pub(super) fn stream_access(&self) -> Option<PlaybackAccess> {
+        self.streams.as_ref().map(|streams| streams.catalog.access)
     }
 
     pub(super) fn cancel_translation(&mut self) {
@@ -240,12 +242,8 @@ impl DetailView {
         cx: &mut Context<Self>,
     ) {
         let previous = self.player_volume();
-        let viewers_changed = self.media_prefs.online_viewers != prefs.online_viewers;
         self.sync_picture_preferences(&prefs, cx);
         self.media_prefs = prefs;
-        if viewers_changed {
-            self.sync_online_viewers(window.is_visible() && window.is_window_active(), cx);
-        }
         let volume = self.player_volume();
         if previous != volume {
             self.volume.sync_slider(self.media_prefs.volume, window, cx);
@@ -255,6 +253,10 @@ impl DetailView {
     }
 
     pub fn sync_picture_preferences(&mut self, prefs: &MediaPrefs, cx: &mut Context<Self>) {
+        if self.media_prefs.show_online_viewers != prefs.show_online_viewers {
+            self.media_prefs.show_online_viewers = prefs.show_online_viewers;
+            cx.notify();
+        }
         if prefs.hdr == self.media_prefs.hdr
             && prefs.interpolation == self.media_prefs.interpolation
             && prefs.enhancement == self.media_prefs.enhancement
@@ -552,7 +554,8 @@ impl DetailView {
             return;
         };
         self.cancel_player_input(cx);
-        self.start_player(source, title, start, quality_switch, window, cx);
+        let notice = quality_switch.map(super::StartNotice::QualitySwitch);
+        self.start_player(source, title, start, notice, window, cx);
     }
 
     fn set_streams(&mut self, selection: Selection, window: &mut Window, cx: &mut Context<Self>) {
@@ -647,14 +650,8 @@ impl DetailView {
         }
         std::iter::once((None, "自动".into()))
             .chain(
-                streams
-                    .catalog
-                    .video_qualities()
-                    .into_iter()
-                    .filter(|option| option.availability == QualityAvailability::Playable)
-                    .map(|option| {
-                        (Some(option.quality), video_label(option.quality, option.label).to_owned())
-                    }),
+                ui_core::format::playable_video_qualities(&streams.catalog)
+                    .map(|(quality, label)| (Some(quality), label.to_owned())),
             )
             .collect()
     }

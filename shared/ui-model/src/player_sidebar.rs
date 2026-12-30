@@ -9,7 +9,7 @@ pub const DRAG_DISTANCE: f32 = 16.;
 pub const DEFAULT_WIDTH: f32 = 360.;
 pub const THEATER_PUSH_MIN_VIEWPORT: f32 = 960.;
 pub const FULLSCREEN_SURFACE: u32 = 0x16181deb;
-pub const COMPACT_EPISODE_ROWS: usize = 4;
+pub const COMPACT_EPISODE_ROWS: usize = 5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]

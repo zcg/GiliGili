@@ -164,14 +164,19 @@ fn toolbar_inset(ctx: UiContext) -> f32 {
 }
 
 fn toolbar_surface(ctx: Memo<UiContext>) -> View {
-    navigation_surface(ctx, false)
-        .w_full()
+    let phone = ctx.get_untracked().is_phone();
+    let base = if phone {
+        view().border_b_1().border_color(tokens::hairline)
+    } else {
+        navigation_surface(ctx, false)
+            .border_b_1()
+            .border_color(tokens::BORDER)
+    };
+    base.w_full()
         .flex_none()
         .pt(move || px(ctx.get().overscan_padding().top))
         .pl(move || px(ctx.get().overscan_padding().left + toolbar_inset(ctx.get())))
         .pr(move || px(ctx.get().overscan_padding().right + toolbar_inset(ctx.get())))
-        .border_b_1()
-        .border_color(tokens::BORDER)
 }
 
 pub fn toolbar_at(
@@ -213,6 +218,7 @@ pub fn toolbar_at(
             .child(
                 view()
                     .flex_1()
+                    .when(ctx.get_untracked().is_phone(), |v| v.h_full())
                     .pl(move || px(shift.get().max(0.)))
                     .pr(move || px((-shift.get()).max(0.)))
                     .min_w_0()

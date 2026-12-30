@@ -2,6 +2,8 @@ use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
     num::NonZeroU64,
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
     time::Duration,
 };
 
@@ -12,7 +14,9 @@ use app_core::{
     list::{List, ListKey, Progress},
     network::ReadContext,
     pgc::SeasonLink,
-    pgc_browse::{BrowseKind, FollowFilter, FollowLibrary, FollowResume, FollowedSeason},
+    pgc_browse::{
+        BrowseKind, FollowFilter, FollowLibrary, FollowResume, FollowWatchTargets, FollowedSeason,
+    },
     snapshots::SnapshotLoad,
     video::VideoIdentity,
 };
@@ -181,53 +185,125 @@ fn read_follow_seasons(
     identity: &VideoIdentity,
 ) -> Result<Vec<SeasonEntry>, RequestError> {
     let context = ReadContext::current();
+    if context.cancelled() {
+        return Ok(Vec::new());
+    }
     let directory = app.season_directory();
     let account = identity.account();
-    let Some(mut library) = FollowLibrary::load(
-        directory,
-        BrowseKind::Anime,
-        &account,
-        FollowFilter::Watching,
-        || context.cancelled(),
-    )?
-    else {
+    let targets = FollowWatchTargets::default();
+    let stop_others = AtomicBool::new(false);
+    let (anime, film, history) = thread::scope(|scope| {
+        let history_task = scope.spawn(|| {
+            context.run(|| {
+                FollowLibrary::watch_history_for(directory, account.cookie, &targets, || {
+                    context.cancelled() || stop_others.load(Ordering::Relaxed)
+                })
+            })
+        });
+        let film_task = scope.spawn(|| {
+            context.run(|| {
+                FollowLibrary::load(
+                    directory,
+                    BrowseKind::Film,
+                    &account,
+                    FollowFilter::Watching,
+                    || context.cancelled() || stop_others.load(Ordering::Relaxed),
+                )
+            })
+        });
+        let anime = FollowLibrary::load(
+            directory,
+            BrowseKind::Anime,
+            &account,
+            FollowFilter::Watching,
+            || context.cancelled(),
+        );
+        if !matches!(&anime, Ok(Some(_))) || context.cancelled() {
+            stop_others.store(true, Ordering::Relaxed);
+        }
+        let film = match film_task.join() {
+            Ok(result) => result,
+            Err(_) => Ok(None),
+        };
+        match &anime {
+            Ok(Some(anime_lib)) if !context.cancelled() => {
+                let mut season_ids: HashSet<_> =
+                    anime_lib.items.iter().map(|item| item.id).collect();
+                if let Ok(Some(film_lib)) = &film {
+                    season_ids.extend(film_lib.items.iter().map(|item| item.id));
+                }
+                targets.set(season_ids);
+            }
+            _ => {
+                stop_others.store(true, Ordering::Relaxed);
+            }
+        }
+        let history = history_task.join().ok();
+        (anime, film, history)
+    });
+    let mut libraries = Vec::with_capacity(2);
+    match anime {
+        Ok(Some(library)) => libraries.push((BrowseKind::Anime, library)),
+        Ok(None) => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    }
+    match film {
+        Ok(Some(library)) => libraries.push((BrowseKind::Film, library)),
+        Ok(None) => return Ok(Vec::new()),
+        Err(error) => {
+            log::warn!("continue watching film follows: {}", error.diagnostic());
+        }
+    }
+    if libraries.is_empty() || context.cancelled() {
         return Ok(Vec::new());
-    };
-    let season_ids: HashSet<NonZeroU64> = library.items.iter().map(|item| item.id).collect();
-    library.merge_history(FollowLibrary::watch_history(
-        directory,
-        account.cookie,
-        season_ids,
-        || context.cancelled(),
-    ));
+    }
     app.verify_reader(Purpose::Main, Identity::Saved(account.mid))?;
-    Ok(library
-        .items
-        .iter()
-        .filter(|item| {
-            !item.is_complete()
-                && (item.has_update() || item.watch.is_some() || item.position().is_some())
-        })
-        .map(|item| season_entry_from_follow(item, account.mid))
-        .collect())
+    let mut entries = Vec::new();
+    for (kind, mut library) in libraries {
+        if let Some(history) = &history {
+            for item in &mut library.items {
+                item.watch = history.get(item.id);
+            }
+        }
+        entries.extend(
+            library
+                .items
+                .iter()
+                .filter(|item| {
+                    !item.is_complete()
+                        && (item.has_update() || item.watch.is_some() || item.position().is_some())
+                })
+                .map(|item| season_entry_from_follow(item, kind, account.mid)),
+        );
+    }
+    Ok(entries)
 }
 
-fn season_entry_from_follow(item: &FollowedSeason, mid: NonZeroU64) -> SeasonEntry {
+fn season_entry_from_follow(
+    item: &FollowedSeason,
+    kind: BrowseKind,
+    mid: NonZeroU64,
+) -> SeasonEntry {
     let has_update = item.has_update();
+    let kind_label = match kind {
+        BrowseKind::Anime => "追番",
+        BrowseKind::Film => "追剧",
+    };
     let badge = if has_update {
         "有更新".to_owned()
     } else {
-        "追番".to_owned()
+        kind_label.to_owned()
     };
+    let unit = ui_model::format::episode_unit(kind);
     let subtitle = if has_update {
-        match (item.latest, item.position()) {
-            (Some(latest), Some(pos)) => format!("更新至第{latest}话 · 看到第{}话", pos.episode),
-            (Some(latest), None) => format!("更新至第{latest}话"),
-            (None, Some(pos)) => format!("有更新 · 看到第{}话", pos.episode),
+        match (item.latest, item.position().and_then(|pos| pos.episode)) {
+            (Some(latest), Some(ep)) => format!("更新至第{latest}{unit} · 看到第{ep}{unit}"),
+            (Some(latest), None) => format!("更新至第{latest}{unit}"),
+            (None, Some(ep)) => format!("有更新 · 看到第{ep}{unit}"),
             (None, None) => "有更新".to_owned(),
         }
     } else {
-        ui_model::format::compact_follow_details(item, BrowseKind::Anime)
+        ui_model::format::compact_follow_details(item, kind)
     };
     let (duration, progress) = match item.watch {
         Some(watch) => match watch.progress {
@@ -641,12 +717,50 @@ mod tests {
             position: watched_ep
                 .and_then(NonZeroU32::new)
                 .map(|episode| FollowPosition {
-                    episode,
+                    episode: Some(episode),
                     elapsed: Some(Duration::from_secs(120)),
                 }),
             watch,
+            meta: None,
+            progress_text: None,
         };
-        season_entry_from_follow(&followed, NonZeroU64::MIN)
+        season_entry_from_follow(&followed, BrowseKind::Anime, NonZeroU64::MIN)
+    }
+
+    #[test]
+    fn film_season_uses_drama_badge_and_timestamp_only_progress() {
+        let sid = NonZeroU64::new(77).unwrap();
+        let followed = FollowedSeason {
+            id: sid,
+            card: PgcCard {
+                target: SeasonLink::Season(sid),
+                season_id: Some(sid),
+                title: "剧场版电影".into(),
+                cover: None,
+                badge: None,
+                details: vec![],
+            },
+            status: FollowStatus::Watching,
+            total: NonZeroU32::new(1),
+            latest: None,
+            ongoing: false,
+            unread: false,
+            updated_at: None,
+            position: Some(FollowPosition {
+                episode: None,
+                elapsed: Some(Duration::from_secs(95)),
+            }),
+            watch: None,
+            meta: Some("电影 · 日本".into()),
+            progress_text: Some("看到 1:35".into()),
+        };
+        let entry = season_entry_from_follow(&followed, BrowseKind::Film, NonZeroU64::MIN);
+        assert_eq!(entry.badge, "追剧");
+        assert_eq!(entry.subtitle, "看到 1:35");
+        assert_eq!(
+            entry.progress,
+            Some(Progress::Elapsed(Duration::from_secs(95)))
+        );
     }
 
     #[test]
@@ -790,10 +904,6 @@ mod tests {
             items[0].progress,
             Some(Progress::Elapsed(Duration::from_secs(180)))
         );
-    }
-
-    #[test]
-    fn empty_sources_produce_empty_list() {
         assert!(merge(None, None).is_empty());
         assert!(merge(Some(&LocalData::default()), Some(&RemoteData::default())).is_empty());
     }

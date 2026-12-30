@@ -1,209 +1,421 @@
+mod editor;
 use super::*;
-use crate::picker::{Choice, Picker};
-use mobile_client::live::{self, Browse as Section, LiveArea};
+use crate::{
+    kit::search::{field_action, search_input},
+    tokens::ControlContext,
+};
+use mobile_client::live::{Browse as Section, LiveArea};
 
-#[derive(Clone, Copy)]
-struct Directory {
-    browser: Browser,
-    areas: Stored<Vec<LiveArea>>,
-    picker: Picker,
-    request: Task,
-    parent: Stored<Option<usize>>,
-    error: Signal<bool>,
-    loaded: Signal<bool>,
+pub(super) fn page(b: Browser) -> View {
+    let request = Task::new();
+    let result = signal(None);
+    let fetch = move || {
+        result.set(None);
+        request.start(async move {
+            let areas = b.live_home.directory(b, Priority::Interactive, false).await;
+            result.set(Some(areas));
+        });
+    };
+    fetch();
+    directory(b, result, fetch)
 }
 
-pub(super) fn page(browser: Browser) -> View {
-    let d = Directory {
-        browser,
-        areas: stored(vec![]),
-        picker: Picker::for_shell(browser.shell),
-        request: Task::new(),
-        parent: stored(None),
-        error: signal(false),
-        loaded: signal(false),
-    };
-    d.fetch();
-    on_back_press(move || {
-        d.back();
-        true
-    });
-    browser.shell.on_key(move |key| {
-        if d.loaded.get_untracked() {
-            d.picker.key(key, move || d.back(), move |i| d.choose(i));
-        } else if key == "back" {
-            d.back();
-        } else if key == "ok" && d.error.get_untracked() {
-            d.fetch();
+type Areas = Result<Rc<Vec<LiveArea>>, String>;
+
+pub(super) fn directory(
+    b: Browser,
+    result: Signal<Option<Areas>>,
+    fetch: impl Fn() + Copy + 'static,
+) -> View {
+    let editor = editor::Editor::new(b);
+    view()
+        .size_full()
+        .child(dynamic(move || match editor.mode.get() {
+            editor::Mode::Browse => browse(b, result, fetch, editor),
+            editor::Mode::Layout => editor.layout(),
+            editor::Mode::Pins(_) => editor.pins(),
+        }))
+}
+
+fn browse(
+    b: Browser,
+    result: Signal<Option<Areas>>,
+    fetch: impl Fn() + Copy + 'static,
+    editor: editor::Editor,
+) -> View {
+    let ctx = b.shell.ui_ctx;
+    let parent = signal(None::<usize>);
+    let query = signal(String::new());
+    let input = element_ref();
+    let back = move || {
+        input.blur();
+        dismiss_keyboard();
+        if !query.get_untracked().is_empty() {
+            query.set(String::new());
+        } else if parent.get_untracked().is_some() {
+            parent.set(None);
+        } else {
+            b.sheet.set(None);
         }
+    };
+    let title = move || {
+        if query.get().trim().is_empty()
+            && let Some(i) = parent.get()
+            && let Some(Ok(areas)) = result.get()
+        {
+            return areas[i].name.clone();
+        }
+        "直播分区".to_owned()
+    };
+    let hot = move || {
+        view()
+            .role(AccessibilityRole::Button)
+            .label("热门直播")
+            .test_id("areas-hot")
+            .h(px(44.))
+            .px(px(tokens::space::MD))
+            .justify_center()
+            .active(|s| s.opacity(0.65))
+            .on_press(move || index::open(b, Tab::Live.root()))
+            .child(label("热门直播", 16., tokens::ACCENT))
+    };
+    let action = discovery::action("首页布局", "live-layout", move || {
+        editor.open(editor::Mode::Layout)
     });
-    view().absolute().inset_0().child(
-        when(d.loaded, move || {
-            d.picker.view(move || d.back(), move |i| d.choose(i))
-        })
-        .otherwise(move || {
-            crate::kit::status::pending_choices(
-                browser.shell,
-                "直播分区",
-                "正在加载分区…",
-                move || d.error.get().then(|| "直播分区暂时不可用".to_owned()),
-                move || d.back(),
-                ("重试", move || d.fetch()),
+    let body = dynamic(move || {
+        let areas = match result.get() {
+            None => return Notice::Loading.panel(ctx, "正在加载分区…", None),
+            Some(Err(error)) => return Notice::Error.action(ctx, error, "重试", || false, fetch),
+            Some(Ok(areas)) if areas.is_empty() => {
+                return Notice::Empty.action(ctx, "暂无直播分区", "重新加载", || false, fetch);
+            }
+            Some(Ok(areas)) => areas,
+        };
+        b.live_home.areas.set(areas.clone());
+        let active =
+            match b.route.get_untracked() {
+                Browse::Live(section, _) => mobile_client::live::discovery::selection(section)
+                    .map_or(section, |a| Section::Area {
+                        parent: a.parent,
+                        child: a.child,
+                    }),
+                _ => Section::Hot,
+            };
+        let search = view()
+            .flex_row()
+            .items_center()
+            .h(move || px(ui_nsh_widgets::search::field_height(ctx.get().controls())))
+            .bg(tokens::SEGMENT_TROUGH)
+            .rounded(px(tokens::radius::MD))
+            .border(move || px(1. / pixel_ratio().max(1.)))
+            .border_color(tokens::hairline)
+            .mx(px(tokens::space::LG))
+            .my(px(tokens::space::MD))
+            .pl(px(10.))
+            .pr(px(3.))
+            .gap(px(6.))
+            .child(icon(SEARCH, 16., || tokens::MUTED.rgba()))
+            .child(
+                search_input(ctx, "搜索分区或游戏", 64)
+                    .test_id("area-query")
+                    .element_ref(&input)
+                    .value(query)
+                    .on_change(move |s: &str| query.set(s.to_owned()))
+                    .on_submit(move |_: &str| {
+                        input.blur();
+                        dismiss_keyboard();
+                    }),
             )
-        }),
+            .child(when(
+                move || !query.get().is_empty(),
+                move || {
+                    field_action(
+                        ctx,
+                        CLOSE,
+                        "清空搜索",
+                        || false,
+                        move || query.set(String::new()),
+                    )
+                    .test_id("area-clear")
+                },
+            ));
+        let browsing = computed(move || query.get().trim().is_empty());
+        let overview = overview(b, &areas, active, parent, browsing, editor);
+        let detail_areas = areas.clone();
+        view().flex_1().min_h_0().child(search).child(
+            view()
+                .flex_1()
+                .min_h_0()
+                .child(overview)
+                .child(dynamic(move || {
+                    let i = parent.get()?;
+                    let area = &detail_areas[i];
+                    let entries = (0..=area.children.len()).map(|child| (i, child)).collect();
+                    Some(
+                        view()
+                            .absolute()
+                            .inset_0()
+                            .style_when(move || !browsing.get(), |s| s.invisible())
+                            .child(choices(b, detail_areas.clone(), entries, active, false)),
+                    )
+                }))
+                .child(dynamic(move || {
+                    let term = query.get().trim().to_lowercase();
+                    if term.is_empty() {
+                        return None;
+                    }
+                    let mut matches = Vec::new();
+                    for (i, area) in areas.iter().enumerate() {
+                        for (child, name) in std::iter::once(&area.name)
+                            .chain(area.children.iter().map(|c| &c.name))
+                            .enumerate()
+                        {
+                            let name = name.to_lowercase();
+                            if let Some(offset) = name.find(&term) {
+                                matches.push((name != term, offset, i, child));
+                            }
+                        }
+                    }
+                    matches.sort_unstable();
+                    let entries = matches
+                        .into_iter()
+                        .map(|(_, _, i, child)| (i, child))
+                        .collect();
+                    Some(view().absolute().inset_0().child(choices(
+                        b,
+                        areas.clone(),
+                        entries,
+                        active,
+                        true,
+                    )))
+                })),
+        )
+    });
+    let body = view()
+        .flex_1()
+        .child(when(
+            move || parent.get().is_none() && query.get().is_empty(),
+            move || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(hot())
+                    .child(
+                        discovery::action("编辑常用", "live-pins", move || {
+                            editor.open(editor::Mode::Pins(false))
+                        })
+                        .mr(px(8.)),
+                    )
+            },
+        ))
+        .child(body);
+    index::frame(b, title, back, action, body).test_id("live-directory")
+}
+
+fn overview(
+    b: Browser,
+    areas: &[LiveArea],
+    active: Section,
+    parent: Signal<Option<usize>>,
+    browsing: Memo<bool>,
+    editor: editor::Editor,
+) -> View {
+    let ctx = b.shell.ui_ctx;
+    view().flex_1().child(
+        scroll()
+            .flex_1()
+            .test_id("live-areas")
+            .style_when(
+                move || parent.get().is_some() || !browsing.get(),
+                |s| s.invisible(),
+            )
+            .child(
+                view()
+                    .px(px(tokens::space::LG))
+                    .child(editor.overview(areas))
+                    .children(areas.iter().enumerate().map(|(i, area)| {
+                        let current =
+                            matches!(active, Section::Area {parent, ..} if parent == area.id);
+                        let current_child = match active {
+                            Section::Area {
+                                child: Some(id), ..
+                            } if current => area.children.iter().find(|c| c.id == id),
+                            _ => None,
+                        };
+                        let names = current_child
+                            .into_iter()
+                            .chain(area.children.iter().filter(|c| Some(*c) != current_child))
+                            .take(3)
+                            .map(|c| c.name.clone())
+                            .collect::<Vec<_>>();
+                        let preview = move || {
+                            let trailing =
+                                if current { 2. } else { 1. } * (19. + tokens::space::SM);
+                            let available =
+                                ctx.get().safe_width() - 2. * tokens::space::LG - trailing;
+                            let mut n = names.len();
+                            while n > 1
+                                && measure_text("400 15px sans-serif", &names[..n].join("  ·  ")).0
+                                    > available
+                            {
+                                n -= 1;
+                            }
+                            names[..n].join("  ·  ")
+                        };
+                        let leaf = area.children.is_empty();
+                        let name = area.name.clone();
+                        let section = Section::Area {
+                            parent: area.id,
+                            child: None,
+                        };
+                        view()
+                            .role(AccessibilityRole::Button)
+                            .label(area.name.clone())
+                            .accessibility_state(move || selection(current))
+                            .test_id(&format!("live-area-{i}"))
+                            .min_h(px(64.))
+                            .py(px(tokens::space::MD))
+                            .border_b(move || px(1. / pixel_ratio().max(1.)))
+                            .border_color(tokens::hairline())
+                            .flex_row()
+                            .items_center()
+                            .gap(px(tokens::space::SM))
+                            .active(|s| s.opacity(0.65))
+                            .on_press(move || {
+                                if leaf {
+                                    index::open(b, Browse::Live(section, name.clone()));
+                                } else {
+                                    parent.set(Some(i));
+                                }
+                            })
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(tokens::space::XS))
+                                    .child(
+                                        label(
+                                            area.name.clone(),
+                                            18.,
+                                            if current { tokens::ACCENT } else { tokens::INK },
+                                        )
+                                        .font_weight(tokens::TITLE_WEIGHT),
+                                    )
+                                    .children((!leaf).then(|| label(preview, 15., tokens::MUTED))),
+                            )
+                            .children(current.then(|| icon(DONE, 19., || tokens::ACCENT.rgba())))
+                            .children(
+                                (!leaf).then(|| icon(CHEVRON_RIGHT, 19., || tokens::MUTED.rgba())),
+                            )
+                    })),
+            ),
     )
 }
 
-impl Directory {
-    fn fetch(self) {
-        self.error.set(false);
-        self.browser.shell.load(
-            self.request,
-            Priority::Interactive,
-            live::areas,
-            move |result| match result {
-                Ok(areas) if !areas.is_empty() => {
-                    self.areas.replace(areas);
-                    self.roots(None);
-                    self.loaded.set(true);
-                }
-                _ => self.error.set(true),
-            },
-        );
-    }
-
-    fn current(self) -> Section {
-        match self.browser.route.get_untracked() {
-            Browse::Live(section, _) => section,
-            _ => Section::Hot,
-        }
-    }
-
-    fn roots(self, focus: Option<usize>) {
-        self.parent.replace(None);
-        let active = self.current();
-        let items = self.areas.with(|areas| root_choices(areas, active));
-        self.picker.set("直播分区", items, focus);
-    }
-
-    fn back(self) {
-        if let Some(parent) = self.parent.get() {
-            self.roots(Some(parent + 1));
-        } else {
-            self.browser.sheet.set(None);
-        }
-    }
-
-    fn open(self, section: Section, name: String) {
-        self.browser.sheet.set(None);
-        self.browser.go(Browse::Live(section, name));
-    }
-
-    fn choose(self, index: usize) {
-        if let Some(parent) = self.parent.get() {
-            self.areas.with(|areas| {
-                let Some(area) = areas.get(parent) else {
-                    return;
-                };
-                let (child, label) = if index == 0 {
-                    (None, area.name.clone())
-                } else if let Some(child) = area.children.get(index - 1) {
-                    (Some(child.id), child.name.clone())
-                } else {
-                    return;
-                };
-                self.open(
-                    Section::Area {
-                        parent: area.id,
-                        child,
-                    },
-                    label,
-                );
+fn choices(
+    b: Browser,
+    areas: Rc<Vec<LiveArea>>,
+    entries: Vec<(usize, usize)>,
+    active: Section,
+    searching: bool,
+) -> impl IntoElement {
+    let ctx = b.shell.ui_ctx;
+    let count = entries.len();
+    let entries = Rc::new(entries);
+    let key = entries.clone();
+    let start = if let Section::Area { parent, child } = active
+        && !searching
+    {
+        entries
+            .iter()
+            .position(|&(i, j)| {
+                let area = &areas[i];
+                area.id == parent && j > 0 && Some(area.children[j - 1].id) == child
             })
-        } else if index == 0 {
-            self.open(Section::Hot, "热门".into());
-        } else {
-            let active = self.current();
-            self.areas.with(|areas| {
-                let Some(area) = areas.get(index - 1) else {
-                    return;
-                };
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    list(
+        move || count,
+        move |at| {
+            let entries = entries.clone();
+            let areas = areas.clone();
+            view().child(dynamic(move || {
+                let &(i, j) = entries.get(at.index())?;
+                let area = &areas[i];
+                let child = j.checked_sub(1).map(|n| &area.children[n]);
                 let section = Section::Area {
                     parent: area.id,
-                    child: None,
+                    child: child.map(|c| c.id),
                 };
-                if area.children.is_empty() {
-                    self.open(section, area.name.clone());
-                    return;
+                let name = child.map_or(&area.name, |c| &c.name).clone();
+                let caption = if child.is_none() {
+                    format!("全部{}", area.name)
+                } else {
+                    name.clone()
+                };
+                let choose = move || index::open(b, Browse::Live(section, name.clone()));
+                let selected = section == active;
+                if searching {
+                    return Some(
+                        view()
+                            .test_id(&format!("area-result-{i}-{j}"))
+                            .role(AccessibilityRole::Button)
+                            .label(caption.clone())
+                            .accessibility_state(move || selection(selected))
+                            .h(px(56.))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(tokens::space::SM))
+                            .border_b(move || px(1. / pixel_ratio().max(1.)))
+                            .border_color(tokens::hairline())
+                            .active(|s| s.opacity(0.65))
+                            .on_press(choose)
+                            .child(
+                                label(
+                                    caption,
+                                    17.,
+                                    if selected {
+                                        tokens::ACCENT
+                                    } else {
+                                        tokens::INK
+                                    },
+                                )
+                                .flex_1(),
+                            )
+                            .children(child.map(|_| label(area.name.clone(), 15., tokens::MUTED)))
+                            .child(icon(CHEVRON_RIGHT, 17., || tokens::MUTED.rgba())),
+                    );
                 }
-                self.parent.replace(Some(index - 1));
-                let items = ui_nsh_widgets::browse::subareas(
-                    area.children.iter().map(|c| (c.id, c.name.as_str())),
+                Some(
+                    index::option(caption, move || selected, choose)
+                        .test_id(&format!("live-subarea-{j}"))
+                        .min_h(px(54.))
+                        .border_b(move || px(1. / pixel_ratio().max(1.)))
+                        .border_color(tokens::hairline()),
                 )
-                .map(|(child, label)| {
-                    Choice::new(
-                        label,
-                        "",
-                        active
-                            == Section::Area {
-                                parent: area.id,
-                                child,
-                            },
-                    )
-                })
-                .collect();
-                self.picker.set(area.name.clone(), items, None);
-            });
-        }
-    }
-}
-
-fn root_choices(areas: &[LiveArea], active: Section) -> Vec<Choice> {
-    let mut items = vec![Choice::new("热门直播", "", active == Section::Hot)];
-    items.extend(areas.iter().map(|a| {
-        let selected = matches!(active, Section::Area { parent, .. } if parent == a.id);
-        let has_children = !a.children.is_empty();
-        let detail = if has_children {
-            format!("{} 个分区", a.children.len())
+            }))
+        },
+    )
+    .flex_1()
+    .key_at(move |i| key.get(i).copied())
+    .initial_scroll_index(start)
+    .keyboard_taps(KeyboardTaps::Handled)
+    .columns(move || {
+        if searching {
+            1
         } else {
-            String::new()
-        };
-        Choice::new(a.name.clone(), detail, selected).submenu(has_children)
-    }));
-    items
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use mobile_client::live::LiveSubarea;
-    use std::num::NonZeroU32;
-
-    #[test]
-    fn root_choices_mark_only_parent_categories_as_submenu() {
-        let areas = vec![
-            LiveArea {
-                id: NonZeroU32::new(2).unwrap(),
-                name: "网游".into(),
-                children: vec![LiveSubarea {
-                    id: NonZeroU32::new(86).unwrap(),
-                    name: "英雄联盟".into(),
-                }],
-            },
-            LiveArea {
-                id: NonZeroU32::new(3).unwrap(),
-                name: "电台".into(),
-                children: vec![],
-            },
-        ];
-        let items = root_choices(&areas, Section::Hot);
-        assert_eq!(items.len(), 3);
-        assert_eq!(items[0].label, "热门直播");
-        assert!(!items[0].submenu);
-        assert_eq!(items[1].label, "网游");
-        assert_eq!(items[1].detail, "1 个分区");
-        assert!(items[1].submenu);
-        assert_eq!(items[2].label, "电台");
-        assert!(!items[2].submenu);
-    }
+            (ctx.get().safe_width() / 170.).floor().clamp(2., 5.) as u32
+        }
+    })
+    .content_padding_x(px(tokens::space::LG))
+    .column_gap(px(tokens::space::LG))
+    .estimated_item_size(px(if searching { 56. } else { 54. }))
+    .empty(view().p(px(tokens::space::XL)).items_center().child(label(
+        "未找到匹配的分区",
+        16.,
+        tokens::MUTED,
+    )))
 }

@@ -23,7 +23,11 @@ use super::{
 };
 
 const PADDING: Rems = rem(1.);
+const LARGE_EMOTE_PADDING: Rems = rem(2.);
 const LINE_HEIGHT: Rems = rem(22.);
+const LARGE_EMOTE_SIZE: Rems = rem(40.);
+const LARGE_LINE_HEIGHT: Rems = rem(44.);
+const PREVIEW_EMOTE_SIZE: Rems = rem(18.);
 const LINK_ICON_SIZE: Rems = rem(14.);
 const WEB_ICON_SIZE: Rems = rem(12.);
 const SEARCH_ICON_SIZE: Rems = rem(10.);
@@ -66,20 +70,37 @@ impl Message {
         Self::from_fragments(emote_parts(message, emotes), rem_size)
     }
 
+    pub fn preview(message: &str, emotes: &BTreeMap<String, Emote>, rem_size: Pixels) -> Self {
+        Self::from_fragments_sized(emote_parts(message, emotes), rem_size, true)
+    }
+
     pub(super) fn from_fragments(fragments: Vec<Fragment<'_>>, rem_size: Pixels) -> Self {
+        Self::from_fragments_sized(fragments, rem_size, false)
+    }
+
+    fn from_fragments_sized(
+        fragments: Vec<Fragment<'_>>,
+        rem_size: Pixels,
+        compact_emotes: bool,
+    ) -> Self {
         let (mut text, mut images, mut targets) = (String::new(), Vec::new(), Vec::new());
         let padding = PADDING.to_pixels(rem_size);
+        let large_padding = LARGE_EMOTE_PADDING.to_pixels(rem_size);
         let mut has_large_emote = false;
         for fragment in fragments {
             let start = text.len();
             match fragment {
                 Fragment::Text(value) => text.push_str(value),
                 Fragment::Emote(emote) => {
-                    let size = match emote.size {
-                        EmoteSize::Small => rem(20.),
-                        EmoteSize::Large => {
-                            has_large_emote = true;
-                            rem(28.)
+                    let (size, emote_padding) = if compact_emotes {
+                        (PREVIEW_EMOTE_SIZE, padding)
+                    } else {
+                        match emote.size {
+                            EmoteSize::Small => (rem(20.), padding),
+                            EmoteSize::Large => {
+                                has_large_emote = true;
+                                (LARGE_EMOTE_SIZE, large_padding)
+                            }
                         }
                     };
                     let emote = emote.clone();
@@ -88,7 +109,7 @@ impl Message {
                             start,
                             ImageSource::Emote(ui::emote::inline_source(&emote.url)),
                             size.to_pixels(rem_size),
-                            padding,
+                            emote_padding,
                         )
                         .copy_as(emote.token.clone())
                         .tooltip(move |palette, _, cx| emote_preview(&emote, palette, cx)),
@@ -144,7 +165,7 @@ impl Message {
 
     pub(super) fn line_height(&self) -> Pixels {
         if self.has_large_emote {
-            rem(30.)
+            LARGE_LINE_HEIGHT
         } else {
             LINE_HEIGHT
         }
@@ -157,7 +178,135 @@ impl Message {
     }
 
     pub(super) fn exceeds_lines(&self, width: Pixels, limit: usize, window: &Window) -> bool {
+        if limit == 0 || self.text.is_empty() {
+            return false;
+        }
+        if !self.may_exceed_lines(width, limit) {
+            return false;
+        }
         inline_text::exceeds_lines(&self.text, self.rem_size, &self.images, width, limit, window)
+    }
+
+    fn may_exceed_lines(&self, width: Pixels, limit: usize) -> bool {
+        let rem = f32::from(self.rem_size).max(1.0);
+        let available = f32::from(width) - rem * 2.0;
+        let ascii_w = rem * 1.1;
+        let wide_w = rem * 2.0;
+        if available <= wide_w {
+            return true;
+        }
+        let mut lines = 1usize;
+        let mut line_w = 0.0f32;
+        let mut image_ix = 0usize;
+        let bytes = self.text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\n' {
+                lines += 1;
+                if lines > limit {
+                    return true;
+                }
+                line_w = 0.0;
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'\r' {
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    i += 1;
+                    continue;
+                }
+                return true;
+            }
+            if bytes[i] == b'\t' || bytes[i].is_ascii_control() {
+                return true;
+            }
+            if bytes[i].is_ascii() {
+                if bytes[i] == b' ' {
+                    if line_w > 0.0 && line_w + ascii_w > available {
+                        lines += 1;
+                        if lines > limit {
+                            return true;
+                        }
+                        line_w = ascii_w;
+                    } else {
+                        line_w += ascii_w;
+                    }
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                while i < bytes.len()
+                    && bytes[i].is_ascii()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !bytes[i].is_ascii_control()
+                {
+                    i += 1;
+                }
+                let token_w = (i - start) as f32 * ascii_w;
+                if line_w > 0.0 && line_w + token_w > available {
+                    lines += 1;
+                    line_w = token_w;
+                } else {
+                    line_w += token_w;
+                }
+                if line_w > available {
+                    let extra = (line_w / available).ceil() as usize;
+                    let wrapped = extra.saturating_sub(1);
+                    lines = lines.saturating_add(wrapped);
+                    let rem_w = line_w - wrapped as f32 * available;
+                    line_w = if rem_w <= 0.0 {
+                        available
+                    } else {
+                        rem_w.min(available)
+                    };
+                }
+                if lines > limit {
+                    return true;
+                }
+                continue;
+            }
+            let Some(ch) = self.text[i..].chars().next() else {
+                break;
+            };
+            if matches!(ch, '\u{0085}' | '\u{2028}' | '\u{2029}') {
+                lines += 1;
+                if lines > limit {
+                    return true;
+                }
+                line_w = 0.0;
+                i += ch.len_utf8();
+                continue;
+            }
+            let char_w = if ch == INLINE_OBJECT {
+                let mut w = wide_w;
+                while image_ix < self.images.len() && self.images[image_ix].offset() < i {
+                    image_ix += 1;
+                }
+                if let Some(image) = self.images.get(image_ix)
+                    && image.offset() == i
+                {
+                    w = f32::from(image.inline_width());
+                    image_ix += 1;
+                }
+                w
+            } else {
+                wide_w
+            };
+            if char_w > available {
+                return true;
+            }
+            if line_w > 0.0 && line_w + char_w > available {
+                lines += 1;
+                if lines > limit {
+                    return true;
+                }
+                line_w = char_w;
+            } else {
+                line_w += char_w;
+            }
+            i += ch.len_utf8();
+        }
+        false
     }
 
     pub fn into_text(self, tokens: Vec<String>, hints: bool, palette: Palette) -> AnyElement {
@@ -418,5 +567,64 @@ mod tests {
             cx.update(|_, cx| assert_eq!(view.read(cx).opened, vec![url.clone(); count]));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod exceeds_tests {
+    use super::*;
+    use gpui_kit::{TestAppContext, TestDispatcher, px};
+
+    #[test]
+    fn may_exceed_lines_never_underestimates_shaped_line_count() {
+        let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+        let cx = app.add_empty_window();
+        let emotes = BTreeMap::new();
+        let long_cjk = "很长的一段评论文本用来验证在窄宽度下的自动换行判断是否保守且准确".repeat(12);
+        let long_ascii = "supercalifragilisticexpialidocious ".repeat(18);
+        let many_spaces = format!("a{}", " ".repeat(400));
+        let with_tabs = "a\tb\tc\td\te";
+        let exact_multiple = format!("{} b", "a".repeat(20));
+        let cases = [
+            ("短评打卡", 6, px(640.)),
+            ("这是一段包含 English words and CJK characters 的普通评论。", 6, px(640.)),
+            ("a\nb\nc\nd\ne\nf\ng", 6, px(640.)),
+            (long_cjk.as_str(), 6, px(240.)),
+            (long_ascii.as_str(), 3, px(200.)),
+            (many_spaces.as_str(), 6, px(640.)),
+            (with_tabs, 1, px(640.)),
+            (exact_multiple.as_str(), 2, px(208.)),
+        ];
+        cx.update(|window, _| {
+            let rem_size = window.rem_size();
+            for (text, limit, width) in cases {
+                let message = Message::new(text, &emotes, rem_size);
+                let exact = inline_text::exceeds_lines(
+                    &message.text,
+                    message.rem_size,
+                    &message.images,
+                    width,
+                    limit,
+                    window,
+                );
+                if exact {
+                    assert!(
+                        message.may_exceed_lines(width, limit),
+                        "underestimated for len={} limit={limit} width={width:?}",
+                        text.len()
+                    );
+                }
+                assert_eq!(message.exceeds_lines(width, limit, window), exact);
+            }
+            let short = Message::new("短评打卡", &emotes, rem_size);
+            assert!(!short.may_exceed_lines(px(640.), 6));
+            let spaces = Message::new(&many_spaces, &emotes, rem_size);
+            assert!(spaces.may_exceed_lines(px(640.), 6));
+            let tabs = Message::new(with_tabs, &emotes, rem_size);
+            assert!(tabs.may_exceed_lines(px(640.), 6));
+            let exact_width = px(f32::from(rem_size) * 13.0);
+            let multiple = Message::new(&exact_multiple, &emotes, rem_size);
+            assert!(multiple.may_exceed_lines(exact_width, 2));
+        });
     }
 }

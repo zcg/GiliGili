@@ -385,7 +385,7 @@ pub(super) fn rail_icon(item: Primary) -> (&'static str, &'static str) {
         Primary::Home => (HOME, "rail-home"),
         Primary::Search => (SEARCH, "rail-search"),
         Primary::History => (HISTORY, "rail-history"),
-        Primary::WatchLater => (CLOCK, "rail-watch-later"),
+        Primary::WatchLater => (WATCH_LATER, "rail-watch-later"),
         Primary::Favorites => (STAR, "rail-favorites"),
         Primary::Live => (BROADCAST, "rail-live"),
         Primary::Anime => (ANIME, "rail-anime"),
@@ -698,7 +698,7 @@ impl Browser {
     ) -> impl IntoElement {
         when(
             move || !covered(),
-            move || dynamic(move || self.destination_rail(false, owner)),
+            move || dynamic(move || self.destination_rail(false, owner, None)),
         )
         .otherwise(move || {
             view().w(move || {
@@ -708,12 +708,12 @@ impl Browser {
         })
     }
 
-    pub(super) fn rail(self, horizontal: bool) -> View {
-        self.destination_rail(horizontal, RailOwner::Browse)
+    pub(super) fn rail(self, horizontal: bool, search_open_id: Memo<bool>) -> View {
+        self.destination_rail(horizontal, RailOwner::Browse, Some(search_open_id))
     }
 
     pub(in crate::features) fn detail_rail(self) -> View {
-        self.destination_rail(false, RailOwner::Detail)
+        self.destination_rail(false, RailOwner::Detail, None)
     }
 
     pub(in crate::features) fn detail_search(self) {
@@ -726,11 +726,7 @@ impl Browser {
     }
 
     pub(in crate::features) fn detail_forward(self) -> bool {
-        if !self.detail_can_forward() {
-            return false;
-        }
-        let departed = self.detail.depart();
-        self.travel_with(true, departed)
+        self.travel(true)
     }
 
     pub(in crate::features) fn detail_nav_key(self, key: &str) -> bool {
@@ -788,6 +784,10 @@ impl Browser {
 
     fn leave_for(self, item: Primary) {
         let place = self.current_destination();
+        if place == item && self.shell.policy_untracked().is_tablet() {
+            self.detail.return_to_grid();
+            return;
+        }
         let path = self.detail.depart();
         if place != item {
             self.departed.replace(path);
@@ -795,7 +795,12 @@ impl Browser {
         }
     }
 
-    fn destination_rail(self, horizontal: bool, owner: RailOwner) -> View {
+    fn destination_rail(
+        self,
+        horizontal: bool,
+        owner: RailOwner,
+        search_open_id: Option<Memo<bool>>,
+    ) -> View {
         let nav = self.chrome.get();
         let placement = if horizontal {
             RailPlacement::Bottom
@@ -807,6 +812,7 @@ impl Browser {
         let reselect =
             matches!(owner, RailOwner::Browse) && self.shell.policy_untracked().is_tablet();
         let double = double_tap();
+        let search_open = search_open_id.is_some_and(|flag| flag.get());
         let items = nav
             .primary
             .iter()
@@ -814,13 +820,8 @@ impl Browser {
             .map(|value| {
                 let (glyph, id) = if value == Primary::Search
                     && self.shell.family == UiFamily::Phone
-                    && !self.search.get()
-                    && !self.phone_downloads.get()
-                    && self.route.with(|r| {
-                        Tab::of(r).is_some()
-                            || social::phone_index(r).is_some()
-                            || matches!(r, Browse::Mine)
-                    }) {
+                    && search_open
+                {
                     (SEARCH, "search-open")
                 } else if value == Primary::Mine && self.shell.family == UiFamily::LargeScreen {
                     (PROFILE, "rail-account")

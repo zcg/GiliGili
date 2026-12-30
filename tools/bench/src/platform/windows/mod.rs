@@ -8,8 +8,10 @@ mod native {
         format_os_version, normalize_windows_path, select_memory_bytes,
     };
     use crate::{
-        adapters::{AppTarget, TargetKind, TargetName},
-        metrics::{ProcessIdentity, ProcessSample},
+        core::{
+            AppTarget, TargetKind, TargetName,
+            metrics::{ProcessIdentity, ProcessSample},
+        },
         platform::{
             Environment, ProcessTree, ProcessTreeSampler, Shutdown, descendants, mark_interrupted,
         },

@@ -1,0 +1,163 @@
+---
+import { readFile } from 'node:fs/promises';
+import Command from './Command.astro';
+import { downloads, github, notes, publish, version } from '../release';
+
+const required = new Set((await readFile('../.github/desktop-installers', 'utf8')).trim().split(/\r?\n/));
+const platforms = [
+  {
+    id: 'macos', icon: 'mac', title: 'macOS',
+    packages: [
+      ['Apple 芯片', 'ARM64 · DMG', 'giligili-macos-arm64.dmg'],
+      ['Intel 芯片', 'x64 · DMG', 'giligili-macos-x64.dmg'],
+    ],
+  },
+  {
+    id: 'windows', icon: 'windows', title: 'Windows',
+    packages: [
+      ['安装程序', 'x64 · EXE', 'giligili-windows-x64.exe'],
+      ['安装程序', 'ARM64 · EXE', 'giligili-windows-arm64.exe'],
+    ],
+  },
+  {
+    id: 'linux', icon: 'linux', title: 'Linux',
+    packages: [
+      ['AppImage', 'x64', 'giligili-linux-x64.AppImage'],
+      ['AppImage', 'ARM64', 'giligili-linux-arm64.AppImage'],
+      ['Arch Linux', 'x64 · PKG.TAR.ZST', 'giligili-arch-x64.pkg.tar.zst'],
+      ['Flatpak', 'x64', 'giligili-linux-x64.flatpak'],
+    ],
+  },
+];
+---
+<section id="download" class="section download" aria-labelledby="download-title">
+  <div class="section-heading">
+    <div>
+      <h2 id="download-title">下载安装</h2>
+      <p class="release-meta">
+        <span>{version}</span>
+        {publish && <><span class="meta-divider">/</span><time datetime="@DATE@">@DATE@ 发布</time></>}
+      </p>
+    </div>
+    {publish && (
+      <div class="source-switch" role="group" aria-label="安装包下载源">
+        <button data-source={downloads} aria-pressed="true">Cloudflare</button>
+        <button data-source={github} aria-pressed="false">GitHub Releases</button>
+      </div>
+    )}
+  </div>
+  <div class="download-grid">
+    {platforms.map(({ id, title, icon, packages }) => (
+      <article class="platform" id={id}>
+        <div class="platform-heading">
+          <svg aria-hidden="true"><use href={`#i-${icon}`} /></svg><h3>{title}</h3>
+        </div>
+        <div class="download-rows">
+          {id === 'windows' && (
+            <a class="download-row" href="https://apps.microsoft.com/detail/9nwjwfppwdzq">
+              <span>Microsoft Store<small>微软商店 · 自动更新</small></span>
+              <span class="file-meta"><svg aria-hidden="true"><use href="#i-external" /></svg></span>
+            </a>
+          )}
+          {packages.map(([label, type, name]) => (
+            <>
+              {publish && !required.has(name) && `@OPTIONAL:${name}@`}
+              <a class="download-row" data-asset={name} href={downloads + name}>
+                <span>{label}<small>{type}</small></span>
+                <span class="file-meta">
+                  {publish && `@SIZE:${name}@ MiB`}
+                  <svg aria-hidden="true"><use href="#i-arrow" /></svg>
+                </span>
+              </a>
+              {publish && !required.has(name) && '@END@'}
+            </>
+          ))}
+        </div>
+        {id === 'macos' && (
+          <a class="platform-footnote" href="#install-tips">
+            Homebrew 与首次打开<svg aria-hidden="true"><use href="#i-chevron" /></svg>
+          </a>
+        )}
+        {id === 'windows' && <Command label="winget 安装命令" command="winget install 9NWJWFPPWDZQ" />}
+        {id === 'linux' && <Command label="AUR 安装命令" command="paru -S giligili-bin" />}
+      </article>
+    ))}
+  </div>
+  <details id="install-tips" class="install-tips">
+    <summary>
+      <span>安装说明</span>
+      <span class="tips-summary">首次运行与文件校验<svg aria-hidden="true"><use href="#i-chevron" /></svg></span>
+    </summary>
+    <div class="tips-content">
+      <div>
+        <h3>macOS</h3>
+        <p>打开 DMG，将 GiliGili 拖到「应用程序」。也可以使用 Homebrew 安装，安装后可直接运行 <code>gili</code> 或 <code>giligili</code>。</p>
+        <Command label="Homebrew 安装命令" command="brew install --cask mengdehong/tap/giligili" />
+        <p>当前安装包未经 Apple 公证。如果系统拦截，请先核实下载来源与文件完整性。以下命令会移除整个应用包的下载隔离属性。</p>
+        <Command label="macOS 命令" command={'xattr -dr com.apple.quarantine "/Applications/GiliGili.app"'} />
+      </div>
+      <div>
+        <h3>Windows</h3>
+        <p>推荐从 Microsoft Store 安装。使用 EXE 安装时，勾选添加到用户 PATH 后，<code>gili</code> 和 <code>giligili</code> 会优先启动独立版。请重新打开终端。直接下载的 EXE 未签名，浏览器可能拦截下载。</p>
+        <h3>AppImage</h3>
+        <p>添加执行权限即可运行。ARM64 用户请将文件名中的 x64 改为 arm64。</p>
+        <Command label="AppImage 权限命令" command="chmod +x giligili-linux-x64.AppImage" />
+        <p>也可以安装到当前用户目录，然后打开安装后的文件。</p>
+        <Command label="AppImage 用户安装命令" command="install -Dm755 giligili-linux-x64.AppImage ~/.local/opt/giligili/GiliGili.AppImage" />
+        <p>AppImage 和 macOS DMG 版可在「设置 → 系统 → 通用 → 窗口与系统」开启<a href="/assets/terminal-commands.webp">「终端命令」</a>。若终端找不到命令，请在 shell 配置中加入 <code>export PATH="$HOME/.local/bin:$PATH"</code> 并打开新终端。</p>
+      </div>
+      <div>
+        <h3>Flatpak</h3>
+        <p>也可以通过软件源安装 x64 版，方便后续更新。</p>
+        <Command label="Flatpak 安装命令" command="flatpak install --user --from https://download.giligili.wenmou.top/flatpak/top.wenmou.giligili.flatpakref" />
+        <p>安装后可从应用菜单打开 GiliGili，也可在终端运行以下命令。</p>
+        <Command label="Flatpak 启动命令" command="flatpak run top.wenmou.giligili" />
+      </div>
+      <div>
+        <h3>Arch Linux</h3>
+        <p>从 AUR 安装预编译版 <a href="https://aur.archlinux.org/packages/giligili-bin">giligili-bin</a>，或从源码构建 <a href="https://aur.archlinux.org/packages/giligili">giligili</a>。</p>
+        <Command label="AUR 源码构建命令" command="paru -S giligili" />
+      </div>
+      <p class="checksum">下载后可校验文件完整性。
+        <a href={publish ? `/releases/${version}/SHA256SUMS` : notes}>
+          {publish ? '查看 SHA-256 清单' : '在 GitHub 查看校验值'}<svg aria-hidden="true"><use href="#i-external" /></svg>
+        </a>
+      </p>
+    </div>
+  </details>
+  <div id="copy-status" class="toast" role="status"></div>
+</section>
+
+<script>
+  const sources = document.querySelectorAll<HTMLButtonElement>('.source-switch [data-source]');
+  for (const button of sources) {
+    button.addEventListener('click', () => {
+      for (const link of document.querySelectorAll<HTMLAnchorElement>('[data-asset]')) {
+        link.href = button.dataset.source! + link.dataset.asset;
+      }
+      for (const item of sources) item.setAttribute('aria-pressed', String(item === button));
+    });
+  }
+
+  function platformId() {
+    if (/Android|iPhone|iPad|iPod/.test(navigator.userAgent)) return;
+    if (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints < 2) return 'macos';
+    if (/Windows/.test(navigator.userAgent)) return 'windows';
+    if (/Linux/.test(navigator.userAgent)) return 'linux';
+  }
+
+  const id = platformId();
+  const platform = id && document.getElementById(id);
+  if (platform) {
+    const primary = document.querySelector<HTMLAnchorElement>('#primary-download')!;
+    primary.href = '#' + platform.id;
+    primary.querySelector('span')!.textContent = `下载 ${platform.querySelector('h3')!.textContent} 版`;
+    primary.querySelector('use')!.setAttribute('href', platform.querySelector('use')!.getAttribute('href')!);
+  }
+
+  document.querySelector('.platform-footnote')!.addEventListener('click', () => {
+    const details = document.querySelector<HTMLDetailsElement>('#install-tips')!;
+    details.open = true;
+    details.querySelector('summary')!.focus({ preventScroll: true });
+  });
+</script>

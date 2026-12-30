@@ -16,6 +16,7 @@ const OFFSETS: [i32; 15] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Panel {
     Tracks,
+    Settings,
     Second,
     Delay,
     Position,
@@ -23,9 +24,19 @@ pub(super) enum Panel {
 }
 
 impl Panel {
+    pub(super) fn parent(self, tv: bool) -> Option<Self> {
+        match self {
+            Self::Tracks => None,
+            Self::Settings => Some(Self::Tracks),
+            _ if tv => Some(Self::Tracks),
+            _ => Some(Self::Settings),
+        }
+    }
+
     pub(super) fn title(self) -> &'static str {
         match self {
             Self::Tracks => "字幕",
+            Self::Settings => "字幕设置",
             Self::Second => "第二字幕",
             Self::Delay => "字幕时间校正",
             Self::Position => "字幕位置",
@@ -122,10 +133,12 @@ impl State {
         self.local.with(|local| !local.is_empty())
     }
 
-    fn options(self, panel: Panel, can_load_local: bool) -> Vec<(String, Action)> {
+    fn options(self, panel: Panel, ctx: crate::policy::UiContext) -> Vec<(String, Action)> {
+        let tv = ctx.is_tv();
+        let phone = ctx.is_phone();
         let tracks = self.all_tracks();
         let failed = matches!(self.catalog.get_untracked(), Some(Err(())));
-        if tracks.is_empty() && failed && !can_load_local {
+        if tracks.is_empty() && failed && tv {
             return vec![("重新读取字幕目录".into(), Action::Retry)];
         }
         let primary = self.active.get_untracked().map(|s| s.primary);
@@ -133,15 +146,19 @@ impl State {
         match panel {
             Panel::Tracks => {
                 if !tracks.is_empty() {
-                    let label = primary
-                        .and_then(|i| tracks.get(i))
-                        .filter(|_| self.choice.get().primary == Choice::Default)
-                        .map_or_else(
-                            || "使用默认偏好".to_string(),
-                            |t| format!("默认  ·  {}", t.title()),
-                        );
+                    let label = if phone {
+                        "默认".into()
+                    } else {
+                        primary
+                            .and_then(|i| tracks.get(i))
+                            .filter(|_| self.choice.get().primary == Choice::Default)
+                            .map_or_else(
+                                || "跟随默认设置".to_string(),
+                                |t| format!("默认  ·  {}", t.title()),
+                            )
+                    };
                     choices.push((label, Action::Default));
-                    choices.push(("关闭字幕".into(), Action::Off));
+                    choices.push((if phone { "关闭" } else { "关闭字幕" }.into(), Action::Off));
                     choices.extend(
                         tracks
                             .iter()
@@ -151,27 +168,34 @@ impl State {
                 } else if failed {
                     choices.push(("重新读取字幕目录".into(), Action::Retry));
                 }
-                if can_load_local {
+                if !tv && !phone {
                     choices.push(("载入本地字幕".into(), Action::LoadLocal));
                     if self.has_local() {
                         choices.push(("清除本地字幕".into(), Action::ClearLocal));
                     }
                 }
-                if !tracks.is_empty() {
+                if !tracks.is_empty() && self.presentation.get_untracked() != Presentation::Theater
+                {
                     choices.push(("字幕文本与搜索".into(), Action::Reader));
-                    if tracks.len() > 1 {
-                        choices.push(("第二字幕".into(), Action::SecondMenu));
+                }
+                if phone {
+                    choices.push(("导入".into(), Action::LoadLocal));
+                }
+                if !tracks.is_empty() {
+                    if tv {
+                        self.settings(&mut choices, tracks.len());
+                    } else {
+                        choices.push((
+                            Panel::Settings.title().into(),
+                            Action::Open(Panel::Settings),
+                        ));
                     }
-                    let offset = offset_label(self.delay.get_untracked());
-                    choices.push((format!("时间校正  ·  {offset}"), Action::Open(Panel::Delay)));
-                    choices.push((
-                        format!("字幕位置  ·  {}", self.position.get_untracked().label()),
-                        Action::Open(Panel::Position),
-                    ));
-                    choices.push((
-                        format!("字幕大小  ·  {}%", self.scale()),
-                        Action::Open(Panel::Size),
-                    ));
+                }
+            }
+            Panel::Settings => {
+                self.settings(&mut choices, tracks.len());
+                if phone && self.has_local() {
+                    choices.push(("清除本地字幕".into(), Action::ClearLocal));
                 }
             }
             Panel::Second => {
@@ -204,23 +228,56 @@ impl State {
         choices
     }
 
+    fn settings(self, choices: &mut Vec<(String, Action)>, tracks: usize) {
+        if tracks > 1 {
+            choices.push((Panel::Second.title().into(), Action::Open(Panel::Second)));
+        }
+        let offset = offset_label(self.delay.get_untracked());
+        choices.push((format!("时间校正  ·  {offset}"), Action::Open(Panel::Delay)));
+        choices.push((
+            format!("字幕位置  ·  {}", self.position.get_untracked().label()),
+            Action::Open(Panel::Position),
+        ));
+        choices.push((
+            format!("字幕大小  ·  {}%", self.scale()),
+            Action::Open(Panel::Size),
+        ));
+    }
+
     pub(super) fn entry(self, index: usize) -> (bool, bool) {
-        self.actions.with(|a| match a.get(index) {
-            Some(Action::Reader) => (true, true),
-            Some(Action::LoadLocal) => (true, false),
-            Some(Action::Open(_) | Action::SecondMenu) => (false, true),
-            _ => (false, false),
+        self.actions.with(|actions| {
+            let divider = index > 0 && matches!(actions.get(index), Some(Action::LoadLocal));
+            let link = matches!(actions.get(index), Some(Action::Reader | Action::Open(_)));
+            (divider, link)
         })
     }
 
-    pub(super) fn labels(self, panel: Panel, can_load_local: bool) -> Vec<String> {
-        let (labels, actions) = self.options(panel, can_load_local).into_iter().unzip();
+    pub(super) fn trigger(self, panel: Panel) -> Option<usize> {
+        self.actions
+            .with(|a| a.iter().position(|v| *v == Action::Open(panel)))
+    }
+
+    pub(super) fn phone_action(
+        self,
+        index: usize,
+    ) -> Option<(&'static str, &'static str, &'static str)> {
+        self.actions.with(|actions| match actions.get(index)? {
+            Action::LoadLocal => Some(("caption-import", FOLDER, "导入本地字幕")),
+            Action::Reader => Some(("caption-reader", LIST, "字幕列表")),
+            Action::Open(Panel::Settings) => Some(("caption-settings", SETTINGS, "字幕设置")),
+            _ => None,
+        })
+    }
+
+    pub(super) fn labels(self, panel: Panel, ctx: crate::policy::UiContext) -> Vec<String> {
+        let (labels, actions) = self.options(panel, ctx).into_iter().unzip();
         self.actions.replace(actions);
         labels
     }
 
-    pub(super) fn current(self, panel: Panel) -> usize {
+    pub(super) fn current(self, panel: Panel) -> Option<usize> {
         let action = match panel {
+            Panel::Settings => return None,
             Panel::Delay => Action::Delay(self.delay.get_untracked()),
             Panel::Second => Action::Second(self.active.get_untracked().and_then(|c| c.secondary)),
             Panel::Position => Action::Position(self.position.get_untracked()),
@@ -234,8 +291,7 @@ impl State {
                     .map_or(Action::Off, |s| Action::Primary(s.primary)),
             },
         };
-        self.actions
-            .with(|a| a.iter().position(|v| *v == action).unwrap_or(0))
+        self.actions.with(|a| a.iter().position(|v| *v == action))
     }
 }
 
@@ -255,7 +311,6 @@ enum Action {
     Second(Option<usize>),
     Delay(i32),
     Reader,
-    SecondMenu,
     Open(Panel),
     Position(CaptionPosition),
     Size(u16),
@@ -277,6 +332,11 @@ impl Player {
             move |result| {
                 state.catalog.set(Some(result.map_err(|_| ())));
                 self.sync_captions(state.choice.get());
+                if self.shell.family == UiFamily::Phone
+                    && self.active_menu_untracked() == Some(Menu::Caption(Panel::Tracks))
+                {
+                    self.subtitle_menu();
+                }
             },
         );
     }
@@ -393,9 +453,7 @@ impl Player {
             }
             let name = file.name.clone();
             let result = client
-                .read(Priority::Interactive, move |app| {
-                    parse_local_subtitle(app, &name, file.data.bytes())
-                })
+                .read_local(move |app| parse_local_subtitle(app, &name, file.data.bytes()))
                 .await;
             match result {
                 Ok((track, doc)) => {
@@ -442,6 +500,9 @@ impl Player {
         let Some(action) = state.actions.with(|a| a.get(index).copied()) else {
             return;
         };
+        if !matches!(action, Action::Open(_)) {
+            self.set_surface(PlayerSurface::None);
+        }
         let mut choice = state.choice.get();
         let tracks = state.all_tracks();
         match action {
@@ -477,16 +538,12 @@ impl Player {
             Action::Second(n) => {
                 choice.secondary = n.and_then(|i| tracks.get(i).cloned());
             }
-            Action::SecondMenu => {
-                if state.active.get_untracked().is_none() {
+            Action::Open(panel) => {
+                if panel == Panel::Second && state.active.get_untracked().is_none() {
                     self.message("请先选择主字幕");
                 } else {
-                    self.show_menu(Menu::Caption(Panel::Second));
+                    self.show_menu(Menu::Caption(panel));
                 }
-                return;
-            }
-            Action::Open(panel) => {
-                self.show_menu(Menu::Caption(panel));
                 return;
             }
             Action::Position(position) => {

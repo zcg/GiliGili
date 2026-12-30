@@ -16,7 +16,7 @@ PACKAGE=io.github.giligili
 ACTIVITY=$PACKAGE/com.longbridge.nsh.MainActivity
 export MOBILE ROOT
 runtime_key=
-export RUSTUP_HOME="$TOOLCHAINS/rustup" CARGO_HOME="${GILIGILI_CARGO_HOME:-$TOOLCHAINS/cargo}" CARGO_TARGET_DIR="$MOBILE/build/target"
+export RUSTUP_HOME="$TOOLCHAINS/rustup" CARGO_HOME="${GILIGILI_CARGO_HOME:-$TOOLCHAINS/cargo}" CARGO_TARGET_DIR="${GILIGILI_MOBILE_TARGET_DIR:-$MOBILE/build/target}"
 export RUSTUP_TOOLCHAIN=$RUST CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" TMPDIR="$MOBILE/tmp"
 export ANDROID_HOME="$TOOLCHAINS/sdk" ANDROID_USER_HOME="$MOBILE/runtime/android" GRADLE_USER_HOME="$MOBILE/build/gradle"
 export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK"
@@ -110,7 +110,9 @@ select_cache() {
         mkdir -p "$task_dir"
         printf '%s\n' "$slot" > "$task_dir/$group.slot"
     fi
-    export CARGO_TARGET_DIR="$build_dir/target"
+    if [[ -z "${GILIGILI_MOBILE_TARGET_DIR:-}" ]]; then
+        export CARGO_TARGET_DIR="$build_dir/target"
+    fi
     printf 'Build slot %s/%s: %s\n' "$group" "$slot" "$build_dir" >&2
 }
 
@@ -164,12 +166,16 @@ stage_runtime() {
             staged=$(mktemp -d "$MOBILE/tmp/nsh.XXXXXX")
             git -C "$NSH_DIR" archive "$NSH" | tar -xf - -C "$staged"
             (cd "$staged" && GIT_CEILING_DIRECTORIES="$MOBILE" git apply --no-index "${patches[@]}")
+            nsh_mtime=$(git -C "$NSH_DIR" show -s --format=%ct "$NSH")
+            find "$staged/crates" -type f -exec touch -d "@$nsh_mtime" {} +
             mv "$staged" "$dest"
         fi
         if [[ ! "$RUNTIME" -ef "$dest" ]]; then
             # Cargo uses mtimes. A previously cached tree may be older
             # than its replacement, including files restored by a revert.
-            find "$dest/crates" -type f -exec touch {} +
+            if [[ -e "$RUNTIME" || -L "$RUNTIME" ]]; then
+                find "$dest/crates" -type f -exec touch {} +
+            fi
             link=$(mktemp -d "$MOBILE/tmp/link.XXXXXX")
             ln -s "${dest##*/}" "$link/runtime"
             mv -Tf "$link/runtime" "$RUNTIME"
@@ -239,7 +245,9 @@ host_setup() {
     if [[ ! -x "$RUST_BIN/cargo" ]]; then
         rustup toolchain install "$RUST" --profile minimal --component clippy,rustfmt
     fi
-    cargo fetch --manifest-path tools/ci/Cargo.toml --locked --target x86_64-unknown-linux-gnu
+    if [[ "${GILIGILI_SKIP_FETCH:-0}" != 1 ]]; then
+        cargo fetch --manifest-path tools/ci/Cargo.toml --locked --target x86_64-unknown-linux-gnu
+    fi
     rustc --version
     printf 'NSH %s\n' "$NSH"
 }
@@ -271,14 +279,38 @@ setup() {
 host_test() {
     reserve_slot mobile
     stage_runtime
-    if [[ ${1:-} != host-ci ]]; then
+    local mpv_target="${GILIGILI_MOBILE_MPV_TARGET_DIR:-$CARGO_TARGET_DIR}"
+    local use_nextest=0
+    if command -v cargo-nextest >/dev/null; then
+        use_nextest=1
+    fi
+    if [[ ${1:-} == host-ci ]]; then
+        if (( use_nextest )); then
+            CARGO_TARGET_DIR="$mpv_target" cargo nextest run --manifest-path apps/mobile/mpv/Cargo.toml --locked --lib --no-fail-fast
+            mobile_cargo nextest run --locked -p ui-nsh-widgets --lib --no-fail-fast
+            mobile_cargo nextest run --workspace --locked --lib --test kit --test integration --test architecture --no-fail-fast
+        else
+            CARGO_TARGET_DIR="$mpv_target" cargo test --manifest-path apps/mobile/mpv/Cargo.toml --locked --lib
+            mobile_cargo test --locked -p ui-nsh-widgets --lib
+            mobile_cargo test --workspace --locked --lib --test kit --test integration --test architecture --no-fail-fast
+        fi
+        return
+    fi
+    if [[ ${1:-} != host-ci-full ]]; then
         scripts/ci mobile fmt
         scripts/ci mobile clippy
     fi
-    cargo test --manifest-path apps/mobile/mpv/Cargo.toml --locked --lib
-    mobile_cargo test --locked -p ui-nsh-widgets --lib
-    mobile_cargo test --workspace --locked --no-fail-fast
-    mobile_cargo test --locked -p ui-nsh --features screenshots --test screenshots
+    if (( use_nextest )); then
+        CARGO_TARGET_DIR="$mpv_target" cargo nextest run --manifest-path apps/mobile/mpv/Cargo.toml --locked --lib --no-fail-fast
+        mobile_cargo nextest run --locked -p ui-nsh-widgets --lib --no-fail-fast
+        mobile_cargo nextest run --workspace --locked --no-fail-fast
+        mobile_cargo nextest run --locked -p ui-nsh --features screenshots --test screenshots --no-fail-fast
+    else
+        CARGO_TARGET_DIR="$mpv_target" cargo test --manifest-path apps/mobile/mpv/Cargo.toml --locked --lib
+        mobile_cargo test --locked -p ui-nsh-widgets --lib
+        mobile_cargo test --workspace --locked --no-fail-fast
+        mobile_cargo test --locked -p ui-nsh --features screenshots --test screenshots
+    fi
     python3 -m unittest scripts/mobile/test_screenshots.py
     cargo test --manifest-path tools/ci/Cargo.toml --locked
 }
@@ -334,13 +366,36 @@ build_mpv() {
     llvm-strip --strip-unneeded -o "$GILIGILI_NATIVE_LIBS/$abi/libgili_mpv.so" "$CARGO_TARGET_DIR/$triple/$variant/libgili_mpv.so"
 }
 
+android_gradle() (
+    local -a cmd=(gradle --console=plain -p apps/android "$@")
+    if [[ ${GITHUB_ACTIONS:-} != true ]]; then
+        exec "${cmd[@]}"
+    fi
+    local log status
+    log=$(mktemp)
+    trap 'rm -f "$log"' EXIT
+    if "${cmd[@]}" 2>&1 | tee "$log"; then
+        return 0
+    else
+        status=$?
+    fi
+    grep -Eq 'Could not (GET|HEAD) ' "$log" &&
+        grep -Eq 'Remote host terminated the handshake|Connection reset|Read timed out|Connect timed out' "$log" ||
+        return "$status"
+    echo 'Retrying Gradle after a dependency download was interrupted' >&2
+    sleep 5
+    "${cmd[@]}"
+)
+
 build_apk() {
-    local variant=$1 arch=$2 abi triple output apk
+    local variant=$1 arch=${2:-x86_64} abi triple
     local -a flags=() app_flags=() abis
     local -x GILIGILI_SCREENSHOTS=0
     if [[ ${GILIGILI_TABLET_PREVIEW:-0} == 1 ]]; then
         [[ $variant == release && $arch == x86_64 ]] || fail 'Tablet preview requires an x86_64 release build'
         app_flags+=(--features ui-nsh/emulator-preview)
+    elif [[ $variant == release ]]; then
+        arch=${2:-arm64-v8a}
     fi
     case "$variant" in
         debug) ;;
@@ -373,9 +428,21 @@ build_apk() {
     exec 9>"$MOBILE/build/build.lock"
     flock 9
     stage_java
-    gradle --console=plain -p apps/android :app:clean ":app:assemble${variant^}"
+    if [[ $variant == release && ${GILIGILI_TABLET_PREVIEW:-0} != 1 ]]; then
+        android_gradle :app:assembleRelease :app:assembleTv
+        finish_apk release "$arch"
+        finish_apk tv "$arch"
+    else
+        android_gradle ":app:assemble${variant^}"
+        finish_apk "$variant" "$arch" "${3:-}"
+    fi
+    exec 9>&-
+}
+
+finish_apk() {
+    local variant=$1 arch=$2 output apk
     apk="apps/android/app/build/outputs/apk/$variant/app-$variant.apk"
-    if [[ $variant == release && ${GILIGILI_ANDROID_UNSIGNED:-0} == 1 ]]; then
+    if [[ $variant != debug && ${GILIGILI_ANDROID_UNSIGNED:-0} == 1 ]]; then
         apk="${apk%.apk}-unsigned.apk"
     else
         apksigner verify --verbose "$apk"
@@ -392,12 +459,11 @@ build_apk() {
         publish_apk "$apk" "$output"
     fi
     if [[ ${3:-} == instrument ]]; then
-        gradle --console=plain -p apps/android :app:assembleDebugAndroidTest
+        android_gradle :app:assembleDebugAndroidTest
         publish_apk "$apk" "$MOBILE/build/instrument.apk"
         publish_apk apps/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk "$MOBILE/build/instrument-test.apk"
     fi
     sha256sum "$output"
-    exec 9>&-
 }
 
 avd_name() {
@@ -538,8 +604,13 @@ reserve_cargo() {
 
 case "${1:-help}" in
     setup) setup;;
-    host-setup) host_setup; mobile_cargo fetch --locked --target x86_64-unknown-linux-gnu;;
-    host-ci|host-test) host_test "$1";;
+    host-setup)
+        host_setup
+        if [[ "${GILIGILI_SKIP_FETCH:-0}" != 1 ]]; then
+            mobile_cargo fetch --locked --target x86_64-unknown-linux-gnu
+        fi
+        ;;
+    host-ci|host-ci-full|host-test) host_test "$1";;
     perfetto)
         [[ $(uname -sm) == 'Linux x86_64' ]] || fail 'The trace processor targets Linux x86_64'
         download 'https://commondatastorage.googleapis.com/perfetto-luci-artifacts/v60.0/linux-amd64/trace_processor_shell' \
@@ -554,7 +625,7 @@ case "${1:-help}" in
             *) fail 'ABI must be arm64-v8a, x86_64 or universal';;
         esac
         ;;
-    build) reserve_slot mobile; build_apk "${2:-debug}" "${3:-x86_64}";;
+    build) reserve_slot mobile; build_apk "${2:-debug}" "${3:-}";;
     instrument) shift; instrument "$@";;
     avd) avd "${2:-tablet}" "${3:-}";;
     wait) wait_boot "${2:-}" "${3:-120}";;

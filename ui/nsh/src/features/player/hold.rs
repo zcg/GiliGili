@@ -16,6 +16,7 @@ pub(super) struct Hold {
     state: Signal<State>,
     height: Signal<f32>,
     delay: Task,
+    leave_playing: Task,
 }
 
 impl Hold {
@@ -24,6 +25,7 @@ impl Hold {
             state: signal(State::Idle),
             height: signal(56.),
             delay: Task::new(),
+            leave_playing: Task::new(),
         }
     }
 
@@ -38,7 +40,7 @@ impl Hold {
         }
     }
 
-    pub(super) fn indicator(self) -> Option<View> {
+    pub(super) fn indicator(self, tv: bool) -> Option<View> {
         let (State::Key(percent) | State::Touch(percent)) = self.state.get() else {
             return None;
         };
@@ -53,18 +55,28 @@ impl Hold {
                     view()
                         .test_id("player-hold")
                         .on_layout(move |b: &Bounds<Points>| self.height.set(b.size.height.0 + 16.))
-                        .rounded(px(tokens::radius::MD))
-                        .bg(rgb(tokens::player::SCRIM).opacity(0.84))
-                        .border_1()
-                        .border_color(rgb(tokens::player::BORDER))
-                        .px(px(tokens::space::LG + 2.))
-                        .py(px(tokens::space::SM))
-                        .child(label(
-                            format!("长按 {}×", f64::from(percent) / 100.),
-                            16.,
-                            tokens::player::INK,
-                        )),
-                ),
+                        .when(tv, |v| {
+                            v.rounded(px(tokens::radius::MD))
+                                .bg(rgb(tokens::player::SCRIM).opacity(0.84))
+                                .border_1()
+                                .border_color(rgb(tokens::player::BORDER))
+                                .px(px(tokens::space::LG + 2.))
+                                .py(px(tokens::space::SM))
+                        })
+                        .child(
+                            label(
+                                format!("长按 {}×", f64::from(percent) / 100.),
+                                if tv {
+                                    16.
+                                } else {
+                                    tokens::TypeScale::HANDHELD.body
+                                },
+                                tokens::player::INK,
+                            )
+                            .when(!tv, tokens::overlay_text),
+                        ),
+                )
+                .map(crate::kit::transition::fade(120.)),
         )
     }
 }
@@ -142,9 +154,36 @@ impl Player {
     fn apply_hold(self, state: fn(u16) -> State) {
         let base = (self.speed.get_untracked() * 100.).round() as u16;
         let rate = self.shell.preferences.with_untracked(|p| p.held_rate(base));
-        self.hold.state.set(state(rate));
+        let next = state(rate);
+        self.hold.leave_playing.cancel();
+        self.hold.state.set(next);
+        if matches!(next, State::Touch(_)) {
+            crate::kit::trigger_haptic(
+                self.shell.policy_untracked(),
+                Haptic::Impact(HapticImpact::Light),
+            );
+        }
         self.video.command("hold", json!(f64::from(rate) / 100.));
         self.chrome.hide();
+    }
+
+    pub(super) fn sync_hold_playing(self, playing: bool) {
+        if playing {
+            self.hold.leave_playing.cancel();
+            return;
+        }
+        match self.hold.state.get_untracked() {
+            State::Idle => {}
+            State::Waiting => self.cancel_hold(),
+            State::Key(_) | State::Touch(_) => {
+                self.hold.leave_playing.start(async move {
+                    timer(Duration::from_millis(500)).await;
+                    if !self.is_playing_untracked() {
+                        self.cancel_hold();
+                    }
+                });
+            }
+        }
     }
 
     pub(super) fn release_touch(self) {
@@ -159,6 +198,7 @@ impl Player {
             return;
         }
         self.hold.delay.cancel();
+        self.hold.leave_playing.cancel();
         self.hold.state.set(State::Idle);
         if matches!(previous, State::Key(_) | State::Touch(_)) {
             self.video.command("hold", json!(0));

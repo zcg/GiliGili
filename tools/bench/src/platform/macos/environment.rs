@@ -2,11 +2,12 @@ use super::{
     Macos,
     commands::{bounded, first_line, status_detail},
     footprint,
+    geometry::{Display, Pixels},
+    presets::INSTALLED_PRESETS,
     windows::{primary_display, screen_capture_access},
 };
 use crate::{
-    adapters::presets::INSTALLED_PRESETS,
-    metrics::{FootprintReading, ProcessIdentity},
+    core::metrics::{FootprintReading, ProcessIdentity},
     platform::{Environment, Gpu},
 };
 use anyhow::{Result, ensure};
@@ -181,7 +182,7 @@ fn refresh_rate(display: &Value) -> Option<f64> {
         .filter(|rate| rate.is_finite() && *rate > 0.0)
 }
 
-fn physical_pixels(value: &str) -> Option<crate::viewport::Pixels> {
+fn physical_pixels(value: &str) -> Option<Pixels> {
     value.match_indices(['x', 'X', '×']).find_map(|(index, separator)| {
         let start = value[..index]
             .trim_end()
@@ -194,14 +195,14 @@ fn physical_pixels(value: &str) -> Option<crate::viewport::Pixels> {
             .next()?
             .parse()
             .ok()?;
-        (width > 0 && height > 0).then_some(crate::viewport::Pixels { width, height })
+        (width > 0 && height > 0).then_some(Pixels { width, height })
     })
 }
 
-pub fn active_displays() -> Result<Vec<crate::viewport::Display>> {
+pub fn active_displays() -> Result<Vec<Display>> {
     let output = bounded(Command::new(std::env::current_exe()?).arg("display-probe"), PROBE_TIMEOUT)?;
     ensure!(output.status.success(), "display probe: {}", status_detail(&output));
-    let mut displays: Vec<crate::viewport::Display> = serde_json::from_slice(&output.stdout)?;
+    let mut displays: Vec<Display> = serde_json::from_slice(&output.stdout)?;
     ensure!(!displays.is_empty(), "no active macOS desktop displays found");
     let profile = display_profile_with_detail("full");
     for display in &mut displays {
@@ -233,7 +234,7 @@ mod tests {
 
     #[test]
     fn physical_resolution_parser_requires_paired_dimensions() {
-        use crate::viewport::Pixels;
+        use super::Pixels;
         assert_eq!(
             physical_pixels("spdisplays_2560x1664Retina"),
             Some(Pixels { width: 2560, height: 1664 })

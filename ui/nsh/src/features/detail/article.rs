@@ -45,15 +45,12 @@ enum Focus {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Menu {
-    Unfollow,
     Scale,
     Contents,
 }
 
 #[derive(Clone, Copy)]
 enum Entry {
-    Cancel,
-    Unfollow,
     Scale(usize),
     Author,
     Copy,
@@ -86,7 +83,7 @@ fn visible_media(blocks: &[Block], first: usize, last: usize) -> Option<Inline> 
     let mut distance = usize::MAX;
     for row in first.max(1)..=last.min(blocks.len()) {
         match &blocks[row - 1] {
-            Block::Repost(items) => {
+            Block::Repost { blocks: items, .. } => {
                 if let Some(media) = visible_media(items, 1, items.len()) {
                     return Some(media);
                 }
@@ -119,6 +116,7 @@ enum Relation {
 
 #[derive(Clone, Copy)]
 struct Reader {
+    owner: Owner,
     shell: Shell,
     nav: Navigation,
     grid_link: GridLink,
@@ -202,7 +200,7 @@ pub(super) fn page(
             }
         }
     });
-    crate::kit::transition::navigate(shell.ui_ctx, returning)
+    kit::back::page(crate::kit::transition::navigate(shell.ui_ctx, returning))
         .test_id("article")
         .absolute()
         .inset_0()
@@ -256,6 +254,7 @@ impl Reader {
             },
         );
         let this = Self {
+            owner: Owner::current(),
             shell,
             nav,
             grid_link,
@@ -308,10 +307,19 @@ impl Reader {
             this.comments.set(true);
             this.discussion.show();
         }
-        links.bind(move |action| {
-            if let mobile_client::rich::Action::Open(target) = action {
-                this.follow(target)
+        links.bind(move |action| match action {
+            mobile_client::rich::Action::Open(target) => this.follow(target),
+            mobile_client::rich::Action::Search(term) => {
+                this.nav
+                    .search_article(this.location(), term, this.grid_link);
             }
+            mobile_client::rich::Action::Web(url) => {
+                if !this.shell.tv {
+                    this.shell
+                        .open_web(crate::features::web::WebRequest::link(url));
+                }
+            }
+            mobile_client::rich::Action::Jump(_) => {}
         });
         on_back_press(move || {
             this.key("back");
@@ -364,11 +372,6 @@ impl Reader {
             entries.push(entry);
         };
         let title = match menu {
-            Menu::Unfollow => {
-                add(Entry::Cancel, "取消".into(), "", false);
-                add(Entry::Unfollow, "取消关注".into(), "", false);
-                "取消关注这位 UP 主？"
-            }
             Menu::Scale => {
                 for (i, scale) in ZOOM.iter().enumerate() {
                     add(
@@ -434,12 +437,20 @@ impl Reader {
                     add(Entry::Section(index + 1), label.clone(), "章节", false);
                 }
                 for (i, reference) in doc.body.references.iter().enumerate() {
+                    if self.shell.tv && matches!(reference.target, service::Link::Web(_)) {
+                        continue;
+                    }
                     let label = if reference.label.is_empty() {
                         format!("链接 {}", i + 1)
                     } else {
                         reference.label.clone()
                     };
-                    add(Entry::Link(i), label, "站内链接", false);
+                    let kind = match &reference.target {
+                        service::Link::Target(_) => "站内链接",
+                        service::Link::Search(_) => "搜索",
+                        service::Link::Web(_) => "网页链接",
+                    };
+                    add(Entry::Link(i), label, kind, false);
                 }
                 "目录与链接"
             }
@@ -455,14 +466,6 @@ impl Reader {
             return;
         };
         match entry {
-            Entry::Cancel => {}
-            Entry::Unfollow => {
-                if let Relation::Ready(status) = self.following.get_untracked()
-                    && status.following
-                {
-                    self.change_follow(status)
-                }
-            }
             Entry::Section(row) => self.go_to(row),
             Entry::Post => self.follow(Target::Reading(self.document.get().source.as_post())),
             Entry::Reactions => self.open_reactions(),
@@ -481,11 +484,12 @@ impl Reader {
             Entry::ShareDm => self.share_dm.set(true),
             Entry::Web => {
                 let url = self.document.get().source.url();
-                spawn(async move {
-                    if !open_url(url.to_string()).await {
-                        self.feedback.set("无法打开链接".into());
-                    }
-                });
+                self.shell.open_external_url(
+                    url.to_string(),
+                    Some(std::rc::Rc::new(move |msg| {
+                        self.feedback.set(msg.to_owned())
+                    })),
+                );
             }
             Entry::Author => {
                 if let Some(author) = &self.document.get().author {
@@ -496,7 +500,7 @@ impl Reader {
                 let top = self.top.get();
                 self.scale.set(value);
                 self.focus.set(Focus::Body);
-                spawn(async move {
+                spawn_in(self.owner, async move {
                     next_frame().await;
                     self.go_to(top);
                 });
@@ -508,7 +512,21 @@ impl Reader {
 
     fn link(self, i: usize) {
         if let Some(link) = self.document.get().body.references.get(i) {
-            self.follow(link.target.clone());
+            match &link.target {
+                service::Link::Target(target) => self.follow(target.clone()),
+                service::Link::Search(term) => {
+                    self.nav
+                        .search_article(self.location(), term.clone(), self.grid_link);
+                }
+                service::Link::Web(url) => {
+                    if !self.shell.tv {
+                        self.shell.open_web(
+                            crate::features::web::WebRequest::link(url.clone())
+                                .on_error(move |msg| self.feedback.set(msg.to_owned())),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -992,10 +1010,16 @@ impl Reader {
                             .border_color(DIVIDER)
                             .child(self.sort_bar(false))
                     } else {
-                        view().px(px(18.)).py(px(7.)).child(self.row(i))
+                        view().px(px(16.)).py(px(5.)).child(self.row(i))
                     }
                 }),
-                move |list| if combined { self.track(list) } else { list },
+                move |list| {
+                    self.discussion.wrap_pull_refresh(if combined {
+                        self.track(list)
+                    } else {
+                        list
+                    })
+                },
             ))
             .child(self.discussion.phone_replies(self.panel, login))
     }
@@ -1087,8 +1111,8 @@ impl Reader {
             })
             .estimated_item_size(px(136.))
             .content_padding_x(px(pad_x))
-            .content_padding_y(px(16.))
-            .row_gap(px(14.))
+            .content_padding_y(px(14.))
+            .row_gap(px(10.))
             .flex_1()
             .w_full()
             .max_w(px(if self.shell.tv { 920. } else { 720. }))
@@ -1179,16 +1203,15 @@ impl Reader {
                         Relation::Failed => "重试",
                         Relation::Loading => "处理中",
                         Relation::Ready(s) if s.following => "已关注",
-                        _ => "＋ 关注",
+                        _ => ui_model::space::FOLLOW_LABEL,
                     },
                     ButtonVariant::Ghost,
                     || false,
-                    move || !matches!(self.following.get(),Relation::Ready(s) if s.following),
+                    || false,
                     move || self.following.get() != Relation::Loading,
                     move || {
                         self.shell.note_touch_input();
                         match self.following.get_untracked() {
-                            Relation::Ready(s) if s.following => self.open_menu(Menu::Unfollow),
                             Relation::Ready(s) => self.change_follow(s),
                             Relation::Guest => self.feedback.set("登录主账号后可关注".into()),
                             Relation::Failed => self.load_follow(),
@@ -1218,13 +1241,11 @@ impl Reader {
         Owner::detached().run(|| {
             spawn(async move {
                 let result = client.write(move |app| doc.update(app, action)).await;
-                if self.working.try_get().is_some()
+                if self.working.try_set(false)
                     && self.shell.identity_epoch.try_get() == Some(epoch)
+                    && let Err(error) = result
                 {
-                    self.working.set(false);
-                    if let Err(error) = result {
-                        self.feedback.set(describe(&error));
-                    }
+                    self.feedback.set(describe(&error));
                 }
             })
         });
@@ -1235,7 +1256,7 @@ impl Reader {
             self.document.get().source.url().to_string(),
             "已复制链接",
         );
-        spawn(async move {
+        spawn_in(self.owner, async move {
             self.feedback.set(copy.await.into());
         });
     }
@@ -1303,7 +1324,7 @@ impl Reader {
 
     fn export_image(self) {
         if let Some(meta) = &self.document.get().dynamic {
-            modals::export_long_image(self.shell, meta.post.clone(), move |msg| {
+            modals::export_long_image(self.shell, self.owner, meta.post.clone(), move |msg| {
                 self.feedback.set(msg);
             });
         }
@@ -1321,16 +1342,14 @@ impl Reader {
         self.feedback.set(String::new());
         let client = self.shell.client.get();
         let epoch = self.shell.identity_epoch.get_untracked();
-        spawn(async move {
+        spawn_in(self.owner, async move {
             let result = client
                 .write(move |app| social::action(app, id, DynamicAction::Pin(pinned)))
                 .await;
-            if self.working.try_get().is_none()
-                || self.shell.identity_epoch.try_get() != Some(epoch)
-            {
+            self.working.set(false);
+            if self.shell.identity_epoch.get_untracked() != epoch {
                 return;
             }
-            self.working.set(false);
             match result {
                 Ok(()) => {
                     self.pinned.set(pinned);
@@ -1364,16 +1383,14 @@ impl Reader {
         self.feedback.set(String::new());
         let client = self.shell.client.get();
         let epoch = self.shell.identity_epoch.get_untracked();
-        spawn(async move {
+        spawn_in(self.owner, async move {
             let result = client
                 .write(move |app| social::toggle_reservation(app, id, &reservation))
                 .await;
-            if self.reservation_busy.try_get().is_none()
-                || self.shell.identity_epoch.try_get() != Some(epoch)
-            {
+            self.reservation_busy.set(false);
+            if self.shell.identity_epoch.get_untracked() != epoch {
                 return;
             }
-            self.reservation_busy.set(false);
             match result {
                 Ok(update) => {
                     self.reservation.update(|current| {
@@ -1411,7 +1428,7 @@ impl Reader {
                     return None;
                 }
                 let post_id = meta.id;
-                let busy = self.reservation_busy.get();
+                let busy = move || self.reservation_busy.get();
                 let desktop = self.shell.ui_ctx.get_untracked().is_tablet();
                 Some(
                     view()
@@ -1441,11 +1458,11 @@ impl Reader {
                                     {
                                         self.follow(target);
                                     } else {
-                                        spawn(async move {
-                                            if !open_url(url).await {
-                                                self.feedback.set("无法打开链接".into());
-                                            }
-                                        });
+                                        self.shell.open_web(
+                                            crate::features::web::WebRequest::link(url).on_error(
+                                                move |msg| self.feedback.set(msg.to_owned()),
+                                            ),
+                                        );
                                     }
                                 },
                             )
@@ -1502,7 +1519,8 @@ impl Reader {
     fn title(self) -> View {
         let doc = self.document.get();
         let tv = self.shell.tv;
-        let topic = doc.dynamic.as_ref().and_then(|d| d.topic.clone());
+        let is_dynamic = doc.dynamic.is_some();
+        let topic = doc.dynamic.as_ref().and_then(|d| d.topic.as_ref());
         let uid = doc.author.as_ref().map(|a| a.id);
         view()
             .w_full()
@@ -1510,8 +1528,16 @@ impl Reader {
             .child(dynamic(move || {
                 let doc = self.document.get();
                 let mut info = vec![];
+                let mut badges = vec![];
                 if self.pinned.get() {
-                    info.push("置顶".to_owned());
+                    if is_dynamic {
+                        badges.push(("置顶".to_owned(), true));
+                    } else {
+                        info.push("置顶".to_owned());
+                    }
+                }
+                if doc.dynamic.as_ref().is_some_and(|d| d.private) {
+                    badges.push(("仅自己可见".to_owned(), false));
                 }
                 if let Some(date) = &doc.published {
                     info.push(date.to_owned());
@@ -1526,7 +1552,9 @@ impl Reader {
                 {
                     info.push(format!("{} 赞", number(likes)));
                 }
-                if let Some(comments) = doc.comments {
+                if (!is_dynamic || tv)
+                    && let Some(comments) = doc.comments
+                {
                     info.push(format!("{} 评论", number(comments)));
                 }
                 reader::Header {
@@ -1535,7 +1563,9 @@ impl Reader {
                         .author
                         .as_ref()
                         .map(|a| (a.name.clone(), a.avatar.clone())),
-                    meta: info.join("  ·  "),
+                    meta: info.join(" · "),
+                    badges,
+                    dynamic: is_dynamic,
                 }
                 .render(
                     tv,
@@ -1547,38 +1577,84 @@ impl Reader {
                     interactive.then(|| self.author_button()),
                 )
             }))
-            .child(topic.map(|tag| {
-                let topic_id = tag.id;
-                let label = format!("#{}#", tag.name.trim_matches('#'));
-                view().flex_row().child(
-                    view()
-                        .test_id("article-topic-chip")
-                        .px(px(10.))
-                        .py(px(4.))
-                        .rounded_full()
-                        .bg(tokens::SELECTION)
-                        .role(AccessibilityRole::Button)
-                        .label(label.clone())
-                        .on_press(move || {
-                            self.follow(Target::Social(social::Link::Topic(topic_id)));
-                        })
-                        .child(text(label).text_size(px(12.)).text_color(tokens::ACCENT)),
-                )
-            }))
+            .child(topic.and_then(|tag| self.topic(tag, None)))
+    }
+
+    fn topic(self, tag: &app_core::dynamics::Topic, repost_id: Option<&str>) -> Option<View> {
+        let id = tag.id;
+        reader::topic(
+            &tag.name,
+            self.shell.policy_untracked().is_phone(),
+            repost_id,
+            move || {
+                self.follow(Target::Social(social::Link::Topic(id)));
+            },
+        )
+    }
+
+    fn font_size(self) -> f32 {
+        (if self.shell.tv { 21. } else { 15. }) * ZOOM[self.scale.get()]
     }
 
     fn block(self, block: Option<&Block>) -> View {
+        self.block_in(block, false, 0)
+    }
+
+    fn block_in(self, block: Option<&Block>, quoted: bool, depth: usize) -> View {
         let doc = self.document.get();
         match block {
-            Some(Block::Repost(items)) => view()
-                .w_full()
-                .bg(tokens::SURFACE)
-                .border_1()
-                .border_color(DIVIDER)
-                .rounded(px(10.))
-                .p(px(12.))
-                .gap(px(10.))
-                .children(items.iter().map(|b| self.block(Some(b)))),
+            Some(Block::Repost { meta, blocks }) => {
+                let source = meta.source;
+                let author_uid = meta.author.as_ref().map(|a| a.id);
+                let header = reader::RepostHeader {
+                    author: meta
+                        .author
+                        .as_ref()
+                        .map(|a| (a.name.clone(), a.avatar.clone())),
+                    published: meta.published.clone(),
+                    title: meta.title.clone(),
+                };
+                let body_end = blocks
+                    .iter()
+                    .take_while(|b| matches!(b, Block::Paragraph(TextKind::Paragraph, _)))
+                    .count();
+                let id = format!("{depth}");
+                let mut children = Vec::new();
+                let mut remaining = blocks.as_slice();
+                if !self.shell.tv && body_end > 0 {
+                    let paragraphs = blocks[..body_end]
+                        .iter()
+                        .filter_map(|b| match b {
+                            Block::Paragraph(_, runs) => Some(self.paragraph_spans(runs)),
+                            _ => None,
+                        })
+                        .collect();
+                    children.push(reader::repost_body(
+                        id.clone(),
+                        paragraphs,
+                        move || self.font_size(),
+                        move |i| self.link(i),
+                    ));
+                    remaining = &blocks[body_end..];
+                }
+                children.extend(
+                    remaining
+                        .iter()
+                        .map(|item| self.block_in(Some(item), true, depth + 1)),
+                );
+                reader::repost_card(
+                    &id,
+                    header,
+                    self.shell.tv,
+                    move || self.font_size(),
+                    move || self.follow(Target::Reading(source)),
+                    author_uid.map(|uid| move || self.follow(Target::Creator(uid.into()))),
+                    meta.topic
+                        .as_ref()
+                        .and_then(|tag| self.topic(tag, Some(&id))),
+                    children,
+                )
+            }
             Some(Block::Tag(label)) => view().flex_row().child(
                 view()
                     .bg(RAISED)
@@ -1588,7 +1664,12 @@ impl Reader {
                     .child(text(label.clone()).text_size(px(12.)).text_color(MUTED)),
             ),
             Some(Block::Paragraph(kind, runs)) => self.paragraph(*kind, runs),
-            Some(Block::Media { reference, cover }) => {
+            Some(Block::Media {
+                reference,
+                cover,
+                badge,
+                meta,
+            }) => {
                 let idx = *reference;
                 let label = &doc.body.references[idx].label;
                 let tv = self.shell.tv;
@@ -1597,25 +1678,39 @@ impl Reader {
                         && self.focus.get() == Focus::Body
                         && self.visible_media.get() == Some(Inline::Link(idx))
                 };
-                reader::media(idx, label.clone(), cover.clone(), tv, selected, move || {
-                    self.link(idx)
-                })
+                reader::media(
+                    idx,
+                    label.clone(),
+                    cover.clone(),
+                    badge.clone(),
+                    meta.clone(),
+                    tv,
+                    selected,
+                    move || self.link(idx),
+                )
             }
             Some(Block::Rule) => crate::kit::divider(),
             Some(Block::Album(range)) => {
                 let start = range.start;
-                view().items_center().child(rich::post_grid(
+                let grid = rich::post_grid(
                     &format!("article-{start}"),
                     &doc.body.images[range.clone()],
                     range.len(),
                     move |i| self.show_picture(start + i),
-                ))
+                );
+                if quoted {
+                    view().w_full().child(grid)
+                } else {
+                    view().w_full().items_start().child(grid)
+                }
             }
             Some(&Block::Image(i)) => {
                 let picture = &doc.body.images[i];
+                let display = mobile_client::rich::width_thumbnail(&picture.url, 960)
+                    .unwrap_or_else(|| picture.url.clone());
                 reader::picture(
                     i,
-                    picture.url.clone(),
+                    display,
                     picture.size,
                     move || {
                         self.shell.keys.get()
@@ -1631,24 +1726,25 @@ impl Reader {
             None => view(),
         }
     }
-    fn paragraph(self, kind: TextKind, runs: &[Run]) -> View {
-        let kind = match kind {
-            TextKind::Heading => reader::Kind::Heading,
-            TextKind::Quote => reader::Kind::Quote,
-            TextKind::Code => reader::Kind::Code,
-            TextKind::Paragraph => reader::Kind::Paragraph,
-        };
-        let spans = runs
-            .iter()
+    fn paragraph_spans(self, runs: &[Run]) -> Vec<reader::Span<usize>> {
+        let doc = self.document.get();
+        runs.iter()
             .map(|r| {
                 let s = &r.span;
+                let interactive_ref = r.reference.filter(|&idx| {
+                    !(self.shell.tv
+                        && matches!(
+                            doc.body.references.get(idx).map(|r| &r.target),
+                            Some(service::Link::Web(_))
+                        ))
+                });
                 let run = if let Some(source) = &s.emoji {
                     RichRun::Emote {
                         source: source.clone(),
                         label: s.text.clone(),
-                        large: false,
+                        large: s.emoji_size == app_core::comments::EmoteSize::Large,
                     }
-                } else if let Some(i) = r.reference {
+                } else if let Some(i) = interactive_ref {
                     RichRun::link(s.text.clone(), i)
                 } else {
                     RichRun::Plain(s.text.clone())
@@ -1660,11 +1756,20 @@ impl Reader {
                     strike: s.strike,
                 }
             })
-            .collect();
+            .collect()
+    }
+
+    fn paragraph(self, kind: TextKind, runs: &[Run]) -> View {
+        let kind = match kind {
+            TextKind::Heading => reader::Kind::Heading,
+            TextKind::Quote => reader::Kind::Quote,
+            TextKind::Code => reader::Kind::Code,
+            TextKind::Paragraph => reader::Kind::Paragraph,
+        };
         reader::paragraph(
             kind,
-            spans,
-            move || (if self.shell.tv { 21. } else { 15.5 }) * ZOOM[self.scale.get()],
+            self.paragraph_spans(runs),
+            move || self.font_size(),
             move |i| self.link(i),
         )
     }

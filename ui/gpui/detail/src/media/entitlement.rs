@@ -177,15 +177,37 @@ impl DetailView {
         )
     }
 
+    pub(crate) fn partial_actions(&self, cx: &Context<Self>) -> Div {
+        let official = self.official_episode_button().or_else(|| {
+            let url = self.share_link(self.selected_part(), None)?.to_url();
+            Some(
+                ui::button("open-partial-source", "在 B 站查看", false)
+                    .on_click(move |_, _, cx| ui_core::browser::open(url.as_str(), cx)),
+            )
+        });
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                ui::button("refresh-source", "重新获取", false)
+                    .ghost()
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.close_control_panel();
+                        window.focus(&view.focus, cx);
+                        view.reload_video(window, cx);
+                    })),
+            )
+            .children(official)
+    }
+
     pub(crate) fn access_banner(&self, cx: &Context<Self>) -> Option<Div> {
         if !self.playback.is_active() {
             return None;
         }
         let (notice, account) = match self.media.access() {
-            PlaybackAccess::Full => return None,
-            PlaybackAccess::Partial { available, total } => {
-                (ui_core::format::partial_source(available, total), None)
-            }
+            PlaybackAccess::Full | PlaybackAccess::Partial { .. } => return None,
             PlaybackAccess::Preview { restriction, .. } => {
                 let notice = match restriction {
                     PlaybackRestriction::Unspecified => "当前仅提供试看".to_owned(),

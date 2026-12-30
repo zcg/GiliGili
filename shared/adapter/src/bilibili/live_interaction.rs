@@ -569,7 +569,7 @@ impl From<WireRankEntry> for RankEntry {
         Self {
             uid: value.uid,
             name: value.name,
-            score: value.score,
+            score: value.score.filter(|&score| score > 0),
         }
     }
 }
@@ -583,5 +583,29 @@ fn report_code(reason: ReportReason) -> &'static str {
         ReportReason::Political => "5",
         ReportReason::HarmfulToMinors => "6",
         ReportReason::Other => "0",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_rank_entry_drops_zero_scores() {
+        let zero: RankEntry = WireRankEntry {
+            uid: NonZeroU64::new(1),
+            name: Some("甲".into()),
+            score: Some(0),
+        }
+        .into();
+        assert_eq!(zero.score, None);
+
+        let positive: RankEntry = WireRankEntry {
+            uid: NonZeroU64::new(2),
+            name: Some("乙".into()),
+            score: Some(12450),
+        }
+        .into();
+        assert_eq!(positive.score, Some(12450));
     }
 }

@@ -3,8 +3,7 @@ use std::rc::Rc;
 use gpui_base::{LayoutDirection, LogicalStyledExt as _};
 
 use crate::{
-    ActiveTheme, Icon, IconName, InteractiveElementExt as _, StyledExt, h_flex,
-    tooltip::Tooltip,
+    ActiveTheme, Icon, IconName, InteractiveElementExt as _, StyledExt, h_flex, tooltip::Tooltip,
 };
 #[cfg(target_os = "linux")]
 use gpui::Subscription;
@@ -54,7 +53,6 @@ pub struct TitleBar {
     on_close_window: Option<Rc<Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>>>,
     on_minimize_window: Option<fn(&mut Window, &mut App)>,
     window_controls: bool,
-    button_layout: Option<WindowButtonLayout>,
 }
 
 impl TitleBar {
@@ -67,7 +65,6 @@ impl TitleBar {
             on_close_window: None,
             on_minimize_window: None,
             window_controls: true,
-            button_layout: None,
         }
     }
 
@@ -92,18 +89,13 @@ impl TitleBar {
         }
     }
 
-    pub fn button_layout(mut self, layout: WindowButtonLayout) -> Self {
-        self.button_layout = Some(layout);
-        self
-    }
-
     pub fn control_widths(&self, window: &Window, cx: &App) -> (f32, f32) {
         if !self.window_controls || !WindowControls::available(window) {
             return (0., 0.);
         }
-        let layout = self.button_layout.unwrap_or_else(|| window_button_layout(cx));
+        let layout = window_button_layout(cx);
         let width = |buttons| {
-            let buttons = WindowControls::resolve(buttons, self.button_layout.is_some(), window);
+            let buttons = supported_buttons(buttons, window.window_controls());
             buttons.len() as f32 * f32::from(WINDOW_CONTROL_WIDTH)
         };
         (width(layout.left), width(layout.right))
@@ -306,21 +298,19 @@ struct WindowControl {
 }
 
 impl RenderOnce for WindowControl {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let is_linux = cfg!(target_os = "linux");
         let is_windows = cfg!(target_os = "windows");
         let icon = self.icon;
         let hover_fg = icon.hover_fg(cx);
         let hover_bg = icon.hover_bg(cx);
         let active_bg = icon.active_bg(cx);
-        let controls = window.window_controls();
-        let disabled = is_linux && match &icon {
-            ControlIcon::Minimize => !controls.minimize,
-            ControlIcon::Maximize | ControlIcon::Restore => !controls.maximize,
-            ControlIcon::Close { .. } => false,
+        let active_fg = if icon.is_close() {
+            gpui::white()
+        } else {
+            hover_fg
         };
         let label = gpui::SharedString::from(icon.label());
-        let tooltip = if disabled { "当前窗口管理器不支持此操作".into() } else { label.clone() };
         let clicked = icon.clone();
         let on_close_window = match &icon {
             ControlIcon::Close { on_close_window } => on_close_window.clone(),
@@ -331,8 +321,8 @@ impl RenderOnce for WindowControl {
             .id(icon.id())
             .test_support()
             .role(Role::Button)
-            .aria_label(label)
-            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .aria_label(label.clone())
+            .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
             .flex()
             .w(WINDOW_CONTROL_WIDTH)
             .group(icon.id())
@@ -343,9 +333,17 @@ impl RenderOnce for WindowControl {
             .items_center()
             .rounded_tl(self.corner_radii.top_left)
             .rounded_tr(self.corner_radii.top_right)
-            .when(disabled, |this| this.opacity(0.4))
             .when(is_windows, |this| {
                 this.window_control_area(icon.window_control_area())
+                    // Windows acts on the button through the caption hit test.
+                    // Mark the press as taken so the bar does not read it, plus
+                    // any drift, as the start of a window move: that move
+                    // releases the mouse capture the press holds, and the click
+                    // is lost. Propagation is left alone so the native press
+                    // still ends in the button's action.
+                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                        window.prevent_default();
+                    })
             })
             .when(is_linux, |this| {
                 this.on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -354,9 +352,6 @@ impl RenderOnce for WindowControl {
                 })
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
-                    if disabled {
-                        return;
-                    }
                     match clicked {
                         ControlIcon::Minimize => match self.on_minimize_window {
                             Some(minimize) => minimize(window, cx),
@@ -382,11 +377,8 @@ impl RenderOnce for WindowControl {
                     .size(px(28.))
                     .max_h_full()
                     .rounded(px(5.))
-                    .when(!disabled, |face| {
-                        let active_fg = if icon.is_close() { gpui::white() } else { hover_fg };
-                        face.group_hover(icon.id(), |style| style.bg(hover_bg).text_color(hover_fg))
-                            .group_active(icon.id(), |style| style.bg(active_bg).text_color(active_fg))
-                    })
+                    .group_hover(icon.id(), |style| style.bg(hover_bg).text_color(hover_fg))
+                    .group_active(icon.id(), |style| style.bg(active_bg).text_color(active_fg))
                     .child(Icon::new(icon.icon()).size(px(14.))),
             )
     }
@@ -422,7 +414,6 @@ fn control_corner_radii(
 struct WindowControls {
     id: &'static str,
     buttons: [Option<WindowButton>; gpui::MAX_BUTTONS_PER_SIDE],
-    explicit_layout: bool,
     divider: Option<Hsla>,
     divider_on_left: bool,
     /// The window corner this group sits in: its top-left radius at the left
@@ -450,20 +441,6 @@ impl WindowControls {
         !cfg!(target_os = "linux")
             || matches!(window.window_decorations(), Decorations::Client { .. })
     }
-
-    fn resolve(
-        buttons: [Option<WindowButton>; gpui::MAX_BUTTONS_PER_SIDE],
-        explicit_layout: bool,
-        window: &Window,
-    ) -> SmallVec<[WindowButton; gpui::MAX_BUTTONS_PER_SIDE]> {
-        // The window manager declares which controls it can honor; a tiling
-        // compositor may support neither minimize nor maximize.
-        if explicit_layout {
-            buttons.into_iter().flatten().collect()
-        } else {
-            supported_buttons(buttons, window.window_controls())
-        }
-    }
 }
 
 impl RenderOnce for WindowControls {
@@ -471,7 +448,7 @@ impl RenderOnce for WindowControls {
         if !Self::available(window) {
             return div().id(self.id).test_support();
         }
-        let buttons = Self::resolve(self.buttons, self.explicit_layout, window);
+        let buttons = supported_buttons(self.buttons, window.window_controls());
         let count = buttons.len();
         let rtl = LayoutDirection::global(cx).is_rtl();
 
@@ -556,7 +533,7 @@ impl RenderOnce for TitleBar {
                 .observe_button_layout_changed(_window, |_, _, cx| cx.notify()),
         });
         let radii = crate::window_corner_radii(window, cx);
-        let button_layout = self.button_layout.unwrap_or_else(|| window_button_layout(cx));
+        let button_layout = window_button_layout(cx);
         // The start controls (Linux only) sit after the bar's left padding,
         // so they round concentrically with the window corner. An absolute
         // padding the application sets moves them with it.
@@ -674,7 +651,6 @@ impl RenderOnce for TitleBar {
                 .when(is_linux && self.window_controls, |this| {
                     this.child(WindowControls {
                         id: "window-controls-start",
-                        explicit_layout: self.button_layout.is_some(),
                         buttons: button_layout.left,
                         divider: self.controls_divider,
                         divider_on_left: false,
@@ -690,6 +666,9 @@ impl RenderOnce for TitleBar {
                         .justify_between()
                         .flex_shrink_0()
                         .flex_1()
+                        // Without it the bar is never narrower than its content,
+                        // and wide content pushes the window controls off the window.
+                        .min_w_0()
                         .when(!is_web, |this| {
                             this.window_control_area(WindowControlArea::Drag)
                                 .when(is_linux && window.is_fullscreen(), |this| {
@@ -719,7 +698,6 @@ impl RenderOnce for TitleBar {
                 .when(self.window_controls, |this| {
                     this.child(WindowControls {
                         id: "window-controls",
-                        explicit_layout: self.button_layout.is_some(),
                         buttons: button_layout.right,
                         divider: self.controls_divider,
                         divider_on_left: is_linux || !LayoutDirection::global(cx).is_rtl(),
@@ -850,6 +828,51 @@ mod tests {
 
     const CONTENT: &str = "title-bar-content";
 
+    const WIDE_CONTENT_END: &str = "title-bar-wide-content-end";
+
+    struct WideBar;
+
+    impl Render for WideBar {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            TitleBar::new().child(
+                div()
+                    .flex()
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().w(px(5000.)).child("Tabs")),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(10.))
+                            .debug_selector(|| WIDE_CONTENT_END.to_string()),
+                    ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn wide_content_stays_inside_the_window(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let view = cx.new(|_| WideBar);
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), {
+                let view = view.clone();
+                move |window, cx| cx.new(|cx| crate::Root::new(view.clone(), window, cx))
+            })
+        });
+        let window = cx.foreground_executor().block_test(window).unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let end = cx.debug_bounds(WIDE_CONTENT_END).expect("the end is drawn");
+        let width = cx.update(|window, _| window.viewport_size().width);
+        assert!(end.right() <= width, "{:?} > {:?}", end.right(), width);
+    }
+
     struct Bar {
         window_controls: bool,
         start_padding: Option<Pixels>,
@@ -971,6 +994,24 @@ mod tests {
                 assert_eq!(control.label(), Some(name), "{id}");
             }
         });
+    }
+
+    /// On Windows the controls act through the native caption hit test. A
+    /// press on one that drifts by a pixel must stay the control's, not turn
+    /// into a window move (the test platform panics in `start_window_move`).
+    #[cfg(feature = "test-support")]
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn a_press_on_a_window_control_does_not_move_the_window(cx: &mut TestAppContext) {
+        use gpui::ElementId;
+
+        let mut cx = open_bar(true, None, cx);
+        let close = cx.update(|window, _| {
+            gpui_base::test_support::find(window, &[], &ElementId::from("close"))
+                .expect("the close button is drawn")
+                .bounds()
+        });
+        click_with_drift(&mut cx, close.center());
     }
 
     #[gpui::test]

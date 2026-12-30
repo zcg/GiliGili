@@ -1,5 +1,8 @@
 use super::*;
-use crate::kit::sheet::confirmation_dialog;
+use crate::kit::{
+    controls::{ButtonVariant, button},
+    sheet::{confirmation_dialog, confirmation_surface},
+};
 use mobile_client::backup::{self, Operation};
 use nsh_core::picker::{FilePickRequest, PickedStatus};
 
@@ -8,13 +11,19 @@ pub(super) enum Confirm {
     Cache,
     OfflineFiles,
     SearchHistory,
-    Block(mobile_client::blocks::Scope, std::num::NonZeroU64),
     Reset,
     ClearAllData,
     Wallpaper,
     Font,
     Upload,
     Restore,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResetChoice {
+    Backup,
+    Cancel,
+    Reset,
 }
 
 #[derive(Clone, Copy)]
@@ -24,6 +33,7 @@ pub(super) struct Panel {
     password: Stored<String>,
     has_password: Signal<bool>,
     candidate: Stored<Option<(Preferences, Preferences)>>,
+    reset_choice: Signal<ResetChoice>,
 }
 
 impl Panel {
@@ -34,6 +44,7 @@ impl Panel {
             password: stored(String::new()),
             has_password: signal(false),
             candidate: stored(None),
+            reset_choice: signal(ResetChoice::Cancel),
         }
     }
 
@@ -103,15 +114,9 @@ impl Editor {
         let ctx = self.shell.ui_ctx;
         let rows = move || {
             self.shell.preferences.with(|p| {
-                let net = format!(
-                    "{} · HTTP/2 {} · 重试 {} 次",
-                    network::proxy_name(&p.network.proxy),
-                    if p.network.http2 { "开" } else { "关" },
-                    p.network.retry_count
-                );
                 let danmaku_rules = format!("{} 条", p.danmaku.rules().len());
                 [
-                    ("网络请求", net),
+                    ("代理设置", Setting::Proxy.value(p)),
                     ("视频过滤", Detail::Video.summary(p)),
                     ("评论屏蔽", Detail::Comments.summary(p)),
                     ("弹幕屏蔽", danmaku_rules),
@@ -131,25 +136,78 @@ impl Editor {
 
     pub(super) fn ask(self, confirm: Confirm) {
         self.yes.set(false);
+        if confirm == Confirm::Reset && !self.shell.tv {
+            self.backup.reset_choice.set(ResetChoice::Cancel);
+        }
         self.open_overlay(Overlay::Confirm(confirm));
+    }
+
+    fn choose_reset(self, choice: ResetChoice) {
+        if self.busy.get_untracked()
+            || self.overlay.get_untracked() != Some(Overlay::Confirm(Confirm::Reset))
+        {
+            return;
+        }
+        self.confirm_action(choice == ResetChoice::Reset);
+        if choice == ResetChoice::Backup {
+            self.open_detail(Detail::Backup);
+        }
+    }
+
+    pub(super) fn reset_key(self, key: &str) {
+        use ResetChoice::*;
+        let selected = self.backup.reset_choice;
+        let current = selected.get_untracked();
+        match key {
+            "left" | "shiftTab" => selected.set(if current == Reset { Cancel } else { Backup }),
+            "right" | "tab" => selected.set(if current == Backup { Cancel } else { Reset }),
+            "back" => self.choose_reset(Cancel),
+            "ok" => self.choose_reset(current),
+            _ => {}
+        }
+    }
+
+    fn reset_dialog(
+        self,
+        title: &'static str,
+        message: &'static str,
+        action: &'static str,
+    ) -> View {
+        let ctx = self.shell.ui_ctx;
+        let press = move |choice| {
+            self.shell.note_touch_input();
+            self.choose_reset(choice);
+        };
+        let item = |label: &'static str, variant, choice| {
+            button(
+                ctx,
+                None,
+                label,
+                variant,
+                move || self.shell.keys.get() && self.backup.reset_choice.get() == choice,
+                || false,
+                move || !self.busy.get(),
+                move || press(choice),
+            )
+            .px(px(tokens::space::SM))
+            .h(move || px(ControlScale::for_distance(ctx.get().distance).button))
+        };
+        let actions = view()
+            .flex_row()
+            .gap(px(tokens::space::SM))
+            .child(
+                item("先导出备份", ButtonVariant::Ghost, ResetChoice::Backup)
+                    .test_id("settings-reset-backup"),
+            )
+            .child(item("取消", ButtonVariant::Outlined, ResetChoice::Cancel).flex_1())
+            .child(item(action, ButtonVariant::Destructive, ResetChoice::Reset).flex_1());
+        confirmation_surface(ctx, title, Some(message.into()), actions, move || {
+            press(ResetChoice::Cancel)
+        })
     }
 
     pub(super) fn confirm_dialog(self, confirm: Confirm) -> View {
         let (id, title, message, action) = match confirm {
-            Confirm::Block(scope, uid) => {
-                let group = blocks::kind(scope);
-                return confirmation_dialog(
-                    self.shell,
-                    format!("{}？", group.info(true).1),
-                    Some(format!("UID {uid}\n{}", group.description()).into()),
-                    "确认添加",
-                    true,
-                    self.yes,
-                    move || !self.busy.get(),
-                    move |yes| self.confirm_action(yes),
-                )
-                .test_id("settings-confirm-block");
-            }
             Confirm::SearchHistory => (
                 "settings-confirm-search",
                 "清空本机搜索记录？",
@@ -158,7 +216,7 @@ impl Editor {
             ),
             Confirm::Cache => (
                 "settings-confirm-cache",
-                "清理请求与页面缓存？",
+                "清理资源与页面缓存？",
                 if self.shell.offline {
                     "保留离线下载、账号、观看记录和设置。"
                 } else {
@@ -203,20 +261,23 @@ impl Editor {
             Confirm::Upload => (
                 "settings-confirm-upload",
                 "上传到 WebDAV？",
-                "将覆盖目录中的 giligili-mobile-settings.json。文件包含外观、导航、播放、空降助手、过滤和网络请求规则，不含账号或历史。",
+                "将覆盖目录中的 giligili-mobile-settings.json。文件包含外观、导航、播放、空降助手、过滤和代理设置，不含账号或历史。",
                 "上传",
             ),
             Confirm::Restore => (
                 "settings-confirm-restore",
                 "应用备份中的设置？",
                 if self.shell.tv {
-                    "将同步播放、过滤规则、空降助手与网络请求配置；外观保持电视默认深色。保留本机账号、缓存上限和记录偏好。"
+                    "将同步播放、过滤规则、空降助手与代理设置；外观保持电视默认深色。保留本机账号和记录偏好。"
                 } else {
-                    "将替换外观、导航、播放、空降助手、过滤和网络请求规则。保留本机账号、缓存上限、记录与同步偏好和下载。"
+                    "将替换外观、导航、播放、空降助手、过滤和代理设置。保留本机账号、记录与同步偏好和下载。"
                 },
                 "恢复",
             ),
         };
+        if confirm == Confirm::Reset && !self.shell.tv {
+            return self.reset_dialog(title, message, action).test_id(id);
+        }
         confirmation_dialog(
             self.shell,
             title,
@@ -243,7 +304,6 @@ impl Editor {
             return;
         }
         match action {
-            Confirm::Block(scope, uid) => self.confirm_block(scope, uid),
             Confirm::Cache => self.clear_cache(),
             Confirm::OfflineFiles => self.clear_residual_offline(),
             Confirm::SearchHistory => self.clear_search_history(),
@@ -304,6 +364,8 @@ impl Editor {
                         .identity_epoch
                         .update(|epoch| *epoch = epoch.wrapping_add(1));
                     diagnostics.clear_state();
+                    self.network
+                        .enter(self.shell, self.category.get_untracked());
                     let notice = match host {
                         Some(Ok(Value::Bool(false))) => {
                             mobile_client::maintenance::record_error(

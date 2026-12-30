@@ -1,6 +1,11 @@
-use super::{Round, Scene, mobile};
+use super::{desktop, mobile};
 #[cfg(any(test, target_os = "macos"))]
-use crate::metrics;
+use crate::core::metrics;
+use crate::{
+    core::{app_version, positive, process},
+    platform::check_interrupted,
+    report::perf::{Round, Scene},
+};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
@@ -22,9 +27,9 @@ pub(super) struct Options {
     app: Option<PathBuf>,
     #[arg(long)]
     udid: Option<String>,
-    #[arg(long, default_value = "1", value_parser = mobile::positive)]
+    #[arg(long, default_value = "1", value_parser = positive)]
     interval: f64,
-    #[arg(long, default_value = "30", value_parser = mobile::positive)]
+    #[arg(long, default_value = "30", value_parser = positive)]
     timeout: f64,
 }
 
@@ -42,7 +47,7 @@ struct Simulator {
 }
 
 fn output(cmd: &mut Command, seconds: u64) -> Result<String> {
-    let bytes = mobile::capture(cmd, Duration::from_secs(seconds), 1024 * 1024)?;
+    let bytes = process::capture(cmd, Duration::from_secs(seconds), 1024 * 1024)?;
     Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
 }
 
@@ -140,7 +145,7 @@ impl Simulator {
         let mut rounds = Vec::new();
         let mut memory_metric = None;
         for _ in 0..plan.runs {
-            super::check_interrupted()?;
+            check_interrupted()?;
             let dir = self.log_directory()?;
             let launched = output(&mut self.launch(plan, dir.path())?, 60);
             let result = launched
@@ -162,7 +167,7 @@ impl Simulator {
                     if let Some(round) = ready {
                         return Ok(round);
                     }
-                    mobile::sleep(plan.warmup)?;
+                    process::sleep(plan.warmup)?;
                     let (round, metric) = sample(pid, plan.sample_seconds, args.interval)?;
                     ensure!(
                         memory_metric.get_or_insert(metric) == &metric,
@@ -172,7 +177,7 @@ impl Simulator {
                     check_playback(&log(dir.path(), "stderr")?)?;
                     Ok(round)
                 });
-            let stopped = mobile::capture_cleanup(
+            let stopped = process::capture_cleanup(
                 self.command("terminate").args([&self.udid, self.bundle]),
                 Duration::from_secs(30),
                 65536,
@@ -207,7 +212,7 @@ fn wait_ready(dir: &Path, scene: Scene, timeout: f64) -> Result<Option<Round>> {
         check_playback(&stderr)?;
         match scene {
             Scene::Startup => {
-                if let Some(us) = super::window_presented_us(&stderr) {
+                if let Some(us) = desktop::window_presented_us(&stderr) {
                     let mut round = Round::default();
                     round.add("Window ms", us as f64 / 1000.);
                     return Ok(Some(round));
@@ -234,17 +239,17 @@ fn wait_ready(dir: &Path, scene: Scene, timeout: f64) -> Result<Option<Round>> {
             started.elapsed().as_secs_f64() < timeout,
             "模拟器未报告场景就绪，请检查已安装的构建"
         );
-        mobile::sleep(0.05)?;
+        process::sleep(0.05)?;
     }
 }
 
 fn opening(events: &str, trace: &str) -> Result<Option<Round>> {
     if events.lines().any(|l| l.starts_with("opening "))
-        && let Ok(round) = super::opening(events, trace)
+        && let Ok(round) = desktop::opening(events, trace)
     {
         return Ok(Some(round));
     }
-    let latency = super::first_frame_us(trace)?.map(|us| us as f64 / 1000.).or_else(|| {
+    let latency = desktop::first_frame_us(trace)?.map(|us| us as f64 / 1000.).or_else(|| {
         trace.lines().chain(events.lines()).find_map(|line| {
             let digits = line
                 .split_once("[mpv-test] firstFrameMs=")
@@ -291,7 +296,7 @@ fn sample(pid: i32, seconds: f64, interval: f64) -> Result<(Round, &'static str)
         if elapsed >= duration && samples.len() >= 2 {
             break;
         }
-        super::wait_until(start + duration.min(elapsed.saturating_add(interval)))?;
+        crate::platform::wait_until(start + duration.min(elapsed.saturating_add(interval)))?;
     }
     usage(&samples)
 }
@@ -345,10 +350,11 @@ pub(super) fn run(platform: Platform, args: Options) -> Result<()> {
         .unwrap_or_else(|_| "Apple Silicon".into());
     let conditions = json!({"runtime":format!("{name}-simulator"),"os":os,"chip":chip,"variant":args.variant,"memory_metric":"phys_footprint_mb"});
     let mut sim = None;
+    let version = app_version();
     mobile::run(
         &args.perf,
         &format!("{name}-sim"),
-        env!("CARGO_PKG_VERSION"),
+        &version,
         conditions,
         package,
         |plan, conditions| {

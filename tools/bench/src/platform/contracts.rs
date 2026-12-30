@@ -1,4 +1,4 @@
-use crate::metrics::{ProcessIdentity, ProcessSample};
+use crate::core::metrics::{ProcessIdentity, ProcessSample};
 use anyhow::Result;
 
 #[derive(Debug)]

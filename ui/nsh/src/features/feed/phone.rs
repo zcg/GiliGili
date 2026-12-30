@@ -1,31 +1,34 @@
 use super::*;
+use nsh_core::{TouchEvent, TouchPhase};
 
-fn slide(old: &Browse, new: &Browse) -> f32 {
-    fn position(route: &Browse) -> Option<(usize, usize)> {
-        if chart(route) {
-            return None;
-        }
-        if let Some(tab) = Tab::of(route) {
-            return PHONE_TABS
-                .iter()
-                .position(|item| *item == tab.primary())
-                .map(|i| (0, i));
-        }
-        if let Some(index) = social::phone_index(route) {
-            return Some((1, index));
-        }
-        (route == &Browse::Mine).then_some((2, 0))
+fn slide(b: Browser, old: &Browse, new: &Browse) -> Option<f32> {
+    fn primary(route: &Browse) -> bool {
+        !phone_subpage(route)
+            && (Tab::of(route).is_some()
+                || social::phone_index(route).is_some()
+                || route == &Browse::Mine)
     }
-    if let (Browse::Search(a), Browse::Search(b)) = (old, new) {
-        return filters::slide(a, b);
+    if let (Some(from), Some(to)) = (ranking::range(b, old), ranking::range(b, new)) {
+        return Some(crate::kit::transition::ordered(&from.0, &to.0));
     }
-    match (position(old), position(new)) {
-        (Some(a), Some(b)) if a < b => 16.,
-        (Some(a), Some(b)) if a > b => -16.,
-        (Some(_), None) => 22.,
-        (None, Some(_)) => -18.,
-        _ => 0.,
+    if let Some(delta) = subpage_slide(old, new) {
+        return Some(delta);
     }
+    match (primary(old), primary(new)) {
+        (true, false) => Some(16.),
+        (false, true) => Some(-12.),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PhoneContentKind {
+    SpaceAccount(std::num::NonZeroU64, mobile_client::creator::Section),
+    Directory,
+    Posts,
+    LiveDetail,
+    Home,
+    Feed,
 }
 
 impl Browser {
@@ -34,21 +37,38 @@ impl Browser {
         let shell = self.shell;
         let route = self.route;
         let ctx = shell.ui_ctx;
-        let in_chart = computed(move || route.with(chart));
+        let in_subpage = computed(move || route.with(phone_subpage));
         let embedded_downloads = move || b.phone_downloads.get() && shell.offline;
         let embedded_search = move || b.search.get() && !embedded_downloads();
-        let workspace = view()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .map(crate::kit::transition::changes(
-                ctx,
-                move || (embedded_search(), embedded_downloads()),
-                |_, next| if next.0 || next.1 { 18. } else { -12. },
-            ));
+        let search_open_id = computed(move || {
+            !b.search.get()
+                && !b.phone_downloads.get()
+                && route.with(|r| {
+                    Tab::of(r).is_some()
+                        || social::phone_index(r).is_some()
+                        || matches!(r, Browse::Mine)
+                })
+        });
+        let pager = stored(None);
+        let content_kind = computed(move || {
+            if let Some((uid, section)) = route.with(mine::space::account) {
+                PhoneContentKind::SpaceAccount(uid, section)
+            } else if route.with(discovery::subpage) {
+                PhoneContentKind::LiveDetail
+            } else if !in_subpage.get() && route.with(home_index).is_some() {
+                PhoneContentKind::Home
+            } else if route.with(social::directory) {
+                PhoneContentKind::Directory
+            } else if route.with(social::posts) {
+                PhoneContentKind::Posts
+            } else {
+                PhoneContentKind::Feed
+            }
+        });
+        let workspace = view().flex_1().min_w_0().min_h_0();
         let row = view().flex_1().min_h_0().flex_row().child(when(
-            move || !b.geometry.get().bottom && !in_chart.get(),
-            move || dynamic(move || b.rail(false)),
+            move || !b.geometry.get().bottom && !in_subpage.get(),
+            move || dynamic(move || b.rail(false, search_open_id)),
         ));
         view()
             .flex_1()
@@ -69,41 +89,44 @@ impl Browser {
                             )
                         })
                         .otherwise(move || {
-                            when(embedded_search, move || b.global_search()).otherwise(move || {
+                            b.with_search(embedded_search, move || {
                                 view()
                                     .flex_1()
                                     .min_w_0()
                                     .flex_col()
-                                    .pt(move || {
-                                        px(if route.get() == Browse::Mine {
-                                            ctx.get().overscan_padding().top
-                                        } else {
-                                            0.
-                                        })
-                                    })
                                     .child(when(
-                                        move || route.get() != Browse::Mine && !in_chart.get(),
+                                        move || !in_subpage.get(),
                                         move || {
                                             when(
-                                                move || route.with(Tab::of).is_some(),
-                                                move || b.phone_header(false),
+                                                move || route.get() == Browse::Mine,
+                                                move || b.mine_header(),
                                             )
                                             .otherwise(
                                                 move || {
                                                     when(
-                                                        move || {
-                                                            route
-                                                                .with(social::phone_index)
-                                                                .is_some()
-                                                        },
-                                                        move || b.phone_header(true),
+                                                        move || route.with(Tab::of).is_some(),
+                                                        move || b.phone_header(false, pager),
                                                     )
-                                                    .otherwise(move || b.phone_subpage_bar())
+                                                    .otherwise(move || {
+                                                        when(
+                                                            move || {
+                                                                route
+                                                                    .with(social::phone_index)
+                                                                    .is_some()
+                                                            },
+                                                            move || b.phone_header(true, pager),
+                                                        )
+                                                        .otherwise(move || b.phone_subpage_bar())
+                                                    })
                                                 },
                                             )
                                         },
                                     ))
-                                    .child(when(in_chart, move || b.chart_header()))
+                                    .child(when(in_subpage, move || b.chart_header()))
+                                    .child(when(
+                                        move || route.with(discovery::personal),
+                                        move || discovery::personal_tabs(b),
+                                    ))
                                     .child(when(
                                         move || {
                                             route.with(|r| {
@@ -120,7 +143,7 @@ impl Browser {
                                         move || {
                                             route.with(|r| library::favorites::active(ctx.get(), r))
                                         },
-                                        move || b.favorites.phone_bar(b),
+                                        move || b.favorites.phone_categories(b),
                                     ))
                                     .child(when(
                                         move || {
@@ -128,13 +151,6 @@ impl Browser {
                                                 && b.watch_later_batch.selecting.get()
                                         },
                                         move || b.watch_later_batch.phone_bar(b),
-                                    ))
-                                    .child(when(
-                                        move || {
-                                            !in_chart.get()
-                                                && route.with(|r| channels::controls(r).is_some())
-                                        },
-                                        move || channels::bar(b),
                                     ))
                                     .child(when(
                                         move || {
@@ -152,13 +168,13 @@ impl Browser {
                                                 .flex_none()
                                                 .pl(move || px(b.left_inset()))
                                                 .pr(move || px(ctx.get().overscan_padding().right))
-                                                .child(dynamic(move || {
-                                                    if b.route.with(mine::space::own) {
-                                                        b.space.header(b)
-                                                    } else {
-                                                        b.creator.view(b)
-                                                    }
-                                                }))
+                                                .child(
+                                                    when(
+                                                        move || b.route.with(mine::space::own),
+                                                        move || b.space.header(b),
+                                                    )
+                                                    .otherwise(move || b.creator.view(b)),
+                                                )
                                         },
                                     ))
                                     .child(when(
@@ -179,13 +195,13 @@ impl Browser {
                                             .flex_1()
                                             .min_w_0()
                                             .min_h_0()
-                                            .map(crate::kit::transition::changes(
+                                            .map(crate::kit::transition::changes_when(
                                                 ctx,
                                                 move || route.get(),
-                                                slide,
+                                                move |old, new| slide(b, old, new),
                                             ))
                                             .pl(move || {
-                                                if b.geometry.get().bottom || in_chart.get() {
+                                                if b.geometry.get().bottom || in_subpage.get() {
                                                     px(ctx.get().overscan_padding().left)
                                                 } else {
                                                     px(0.)
@@ -198,28 +214,9 @@ impl Browser {
                                                     move || b.mine(),
                                                 )
                                                 .otherwise(move || {
-                                                    swipe_from(shell, move |swipe, x| {
-                                                        b.swipe(swipe, x)
+                                                    dynamic(move || {
+                                                        b.phone_content(content_kind.get(), pager)
                                                     })
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .min_h_0()
-                                                    .child(dynamic(move || {
-                                                        if let Some((uid, section)) =
-                                                            route.with(mine::space::account)
-                                                        {
-                                                            return untracked(|| {
-                                                                b.space.account(b, uid, section)
-                                                            });
-                                                        }
-                                                        if route.with(social::directory) {
-                                                            b.grid(true, false)
-                                                        } else if route.with(social::posts) {
-                                                            b.grid(false, true)
-                                                        } else {
-                                                            b.grid(false, false)
-                                                        }
-                                                    }))
                                                 }),
                                             ),
                                     )
@@ -232,6 +229,15 @@ impl Browser {
                                             px(ctx.get().overscan_padding().bottom)
                                         }
                                     })
+                                    .child(when(
+                                        move || {
+                                            b.favorites.selecting.get()
+                                                && route.with(|r| {
+                                                    library::favorites::active(ctx.get(), r)
+                                                })
+                                        },
+                                        move || b.favorites.phone_batch(b),
+                                    ))
                                     .child(b.detail.audio_strip(shell))
                             })
                         }),
@@ -241,20 +247,69 @@ impl Browser {
             .child(when(
                 move || {
                     b.geometry.get().bottom
+                        && !in_subpage.get()
                         && !((b.search.get() || route.with(|r| mine::space::account(r).is_some()))
                             && keyboard_height().0 > 0.)
                 },
-                move || dynamic(move || b.rail(true)),
+                move || dynamic(move || b.rail(true, search_open_id)),
             ))
     }
-    fn phone_header(self, social: bool) -> View {
+
+    fn with_search(
+        self,
+        open: impl Fn() -> bool + Copy + 'static,
+        content: impl FnOnce() -> View,
+    ) -> View {
+        view()
+            .flex_1()
+            .child(
+                content()
+                    .accessibility_elements_hidden(open)
+                    .pointer_events(move || {
+                        if open() {
+                            PointerEvents::None
+                        } else {
+                            PointerEvents::Auto
+                        }
+                    })
+                    .style_when(open, |s| s.invisible()),
+            )
+            .child(when(open, move || {
+                self.global_search().absolute().inset_0()
+            }))
+    }
+
+    fn phone_content(self, kind: PhoneContentKind, pager: Stored<Option<Pager>>) -> View {
+        let content = match kind {
+            PhoneContentKind::Home => {
+                let page = Pager::new(self);
+                pager.replace(Some(page));
+                cleanup(move || {
+                    pager.replace(None);
+                });
+                return page.view(self);
+            }
+            PhoneContentKind::SpaceAccount(uid, section) => {
+                untracked(|| self.space.account(self, uid, section))
+            }
+            PhoneContentKind::Directory => self.grid(true, false),
+            PhoneContentKind::Posts => self.grid(false, true),
+            PhoneContentKind::LiveDetail => self.grid_with_header(false, false, GridHeader::Live),
+            PhoneContentKind::Feed => self.grid(false, false),
+        };
+        swipe_from(self.shell, move |direction, x| self.swipe(direction, x))
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(content)
+    }
+
+    fn phone_header(self, social: bool, pager: Stored<Option<Pager>>) -> View {
         let ctx = self.shell.ui_ctx;
-        let live = move || matches!(self.route.get(), Browse::Live(..));
         let private = move || !self.shell.preferences.with(|prefs| prefs.remember());
         view()
             .w_full()
             .flex_none()
-            .bg(tokens::CHROME)
             .border_b_1()
             .border_color(tokens::hairline)
             .pt(move || px(ctx.get().overscan_padding().top))
@@ -267,147 +322,23 @@ impl Browser {
                     .items_center()
                     .h(move || px(ctx.get().top_bar_height()))
                     .test_id("phone-toolbar")
-                    .child(self.phone_tabs(social))
+                    .child(self.phone_tabs(social, pager))
                     .child(when(
                         move || social && self.shell.secure_storage,
                         move || self.social.compose_button(self),
                     )),
             )
             .child(when(
-                move || !social && (live() || private()),
+                move || !social && private(),
                 move || {
                     view()
-                        .w_full()
-                        .h(move || {
-                            px(if !live() {
-                                28.
-                            } else if ctx.get().window == crate::policy::WindowClass::ShortWide {
-                                40.
-                            } else {
-                                44.
-                            })
-                        })
+                        .h(px(28.))
+                        .justify_center()
+                        .px(px(tokens::space::SM))
                         .child(
-                            scroll()
-                                .horizontal()
-                                .scrollbar(false)
-                                .w_full()
-                                .h_full()
-                                .child(
-                                    view()
-                                        .h_full()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(tokens::space::SM))
-                                        .px(px(tokens::space::SM))
-                                        .child(when(live, move || {
-                                            let is_area = move || {
-                                                matches!(
-                                                    self.route.get(),
-                                                    Browse::Live(
-                                                        mobile_client::live::Browse::Area { .. }
-                                                            | mobile_client::live::Browse::All,
-                                                        _
-                                                    )
-                                                )
-                                            };
-                                            let area_focused =
-                                                move || self.focused(Focus::Filter(2));
-                                            view()
-                                                .flex_row()
-                                                .flex_none()
-                                                .items_center()
-                                                .gap(px(tokens::space::SM))
-                                                .child(
-                                                    crate::kit::SegmentedControl::new()
-                                                        .compact(true)
-                                                        .view(
-                                                            ctx,
-                                                            vec![
-                                                                crate::kit::SegmentedItem::new(
-                                                                    "关注",
-                                                                )
-                                                                .with_test_id("live-tab-following"),
-                                                                crate::kit::SegmentedItem::new(
-                                                                    "热门",
-                                                                )
-                                                                .with_test_id("live-tab-hot"),
-                                                            ],
-                                                            move || match self.route.get() {
-                                                                Browse::Live(
-                                                                    mobile_client::live::Browse::Following,
-                                                                    _,
-                                                                ) => Some(0),
-                                                                Browse::Live(
-                                                                    mobile_client::live::Browse::Hot,
-                                                                    _,
-                                                                ) => Some(1),
-                                                                _ => None,
-                                                            },
-                                                            move |index| {
-                                                                self.focused(Focus::Filter(index))
-                                                            },
-                                                            || true,
-                                                            move |index| {
-                                                                self.shell.note_touch_input();
-                                                                channels::select_tab(self, index);
-                                                            },
-                                                        )
-                                                        .h(move || px(32.))
-                                                        .test_id("live-tab-segment"),
-                                                )
-                                                .child(
-                                                    crate::kit::controls::button(
-                                                        ctx,
-                                                        Some(FILTER),
-                                                        move || match self.route.get() {
-                                                            Browse::Live(
-                                                                mobile_client::live::Browse::Area {
-                                                                    ..
-                                                                },
-                                                                name,
-                                                            ) => name
-                                                                .chars()
-                                                                .take(10)
-                                                                .collect::<String>(),
-                                                            _ => "直播分区".to_owned(),
-                                                        },
-                                                        crate::kit::controls::ButtonVariant::Quiet,
-                                                        area_focused,
-                                                        is_area,
-                                                        || true,
-                                                        move || {
-                                                            self.shell.note_touch_input();
-                                                            channels::select_tab(self, 2);
-                                                        },
-                                                    )
-                                                    .px(px(tokens::space::SM))
-                                                    .gap(px(tokens::space::XS))
-                                                    .child(icon(CHEVRON_DOWN, 13., move || {
-                                                        if is_area()
-                                                            || crate::kit::focus::shows_focus(
-                                                                ctx.get(),
-                                                                area_focused(),
-                                                            )
-                                                        {
-                                                            tokens::ACCENT.rgba()
-                                                        } else {
-                                                            tokens::MUTED.rgba()
-                                                        }
-                                                    }))
-                                                    .test_id("areas-open"),
-                                                )
-                                        }))
-                                        .child(when(private, move || {
-                                            text(move || {
-                                                self.shell
-                                                    .preferences
-                                                    .with(|p| p.history_mode.label())
-                                            })
-                                            .text_color(tokens::status::WARNING)
-                                            .text_size(px(13.))
-                                        })),
-                                ),
+                            text(move || self.shell.preferences.with(|p| p.history_mode.label()))
+                                .text_color(tokens::status::WARNING)
+                                .text_size(px(13.)),
                         )
                 },
             ))
@@ -417,7 +348,6 @@ impl Browser {
         let ctx = self.shell.ui_ctx;
         view()
             .flex_none()
-            .bg(tokens::CHROME)
             .pt(move || px(ctx.get().overscan_padding().top))
             .pl(move || px(self.left_inset() + 4.))
             .pr(move || px(ctx.get().overscan_padding().right + 4.))
@@ -484,16 +414,20 @@ impl Browser {
     fn phone_favorites_bar(self) -> View {
         let ctx = self.shell.ui_ctx;
         let guest = move || self.load.with(FeedLoad::needs_sign_in);
-        let searchable = move || !guest() && self.route.with(|r| library::keyword(r).is_some());
+        let selecting = self.favorites.selecting;
+        let searching = move || {
+            self.route
+                .with(|r| library::keyword(r).is_some_and(|q| !q.is_empty()))
+        };
         let trigger = view()
-            .flex_1()
+            .flex_shrink(1.)
             .min_w_0()
             .flex_row()
             .items_center()
             .child(when(guest, move || {
                 text("收藏与订阅")
                     .test_id("favorites-heading")
-                    .flex_1()
+                    .flex_shrink(1.)
                     .min_w_0()
                     .text_size(move || px(TypeScale::for_distance(ctx.get().distance).section))
                     .text_color(tokens::INK)
@@ -501,7 +435,7 @@ impl Browser {
                     .number_of_lines(1)
             }))
             .child(when(
-                move || !guest(),
+                move || !guest() && !selecting.get() && !searching(),
                 move || {
                     let focused = move || self.focused(Focus::Tool(DIRECTORY_TOOL));
                     let visual = crate::kit::focus::focus_chrome(
@@ -533,6 +467,7 @@ impl Browser {
                     .pointer_events(PointerEvents::None);
                     view()
                         .test_id("favorites-toggle")
+                        .flex_shrink(1.)
                         .min_w_0()
                         .h(px(44.))
                         .justify_center()
@@ -548,10 +483,10 @@ impl Browser {
                 },
             ));
         view()
+            .test_id("favorites-toolbar")
             .flex_row()
             .h(move || px(ctx.get().top_bar_height()))
             .items_center()
-            .gap(px(4.))
             .pl(move || {
                 px(if self.phone_library_root() {
                     tokens::space::SM
@@ -560,12 +495,357 @@ impl Browser {
                 })
             })
             .child(when(
-                move || !self.phone_library_root(),
+                move || !self.phone_library_root() && !selecting.get(),
                 move || self.tool_icon(BACK_TOOL, BACK, "返回", "browse-back"),
             ))
             .child(trigger)
-            .child(when(searchable, move || {
-                self.tool_icon(SEARCH_TOOL, SEARCH, "搜索收藏夹", "favorites-search")
+            .child(when(
+                move || !guest(),
+                move || self.favorites.phone_actions(self),
+            ))
+    }
+}
+
+pub(super) fn home_index(route: &Browse) -> Option<usize> {
+    let tab = Tab::of(route)?.primary();
+    PHONE_TABS.iter().position(|&t| t == tab)
+}
+
+impl Tab {
+    fn header(self) -> GridHeader {
+        match self {
+            Self::Live => GridHeader::Live,
+            Self::Feed(Home::Anime) => GridHeader::Anime,
+            Self::Feed(Home::Film) => GridHeader::Film,
+            _ => GridHeader::None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Pager {
+    index: Memo<Option<usize>>,
+    width: Stored<f32>,
+    x: AnimatedValue,
+    neighbor: Signal<Option<usize>>,
+    settle: Task,
+}
+
+impl Pager {
+    fn new(b: Browser) -> Self {
+        Self {
+            index: computed(move || b.route.with(home_index)),
+            width: stored(0.),
+            x: animated_value(0.),
+            neighbor: signal(None),
+            settle: Task::new(),
+        }
+    }
+
+    fn reset(self) {
+        self.settle.cancel();
+        self.neighbor.set(None);
+        self.x.set(0.);
+    }
+
+    fn drag_target(self, dx: f32) -> Option<usize> {
+        let direction = if dx < 0. {
+            Swipe::Next
+        } else if dx > 0. {
+            Swipe::Previous
+        } else {
+            return None;
+        };
+        direction.adjacent(self.index.get_untracked()?, PHONE_TABS.len())
+    }
+
+    pub(super) fn select(self, b: Browser, target: usize) {
+        if Some(target) == self.index.get_untracked() {
+            self.reset();
+            b.home(PHONE_TABS[target]);
+        } else {
+            self.finish(b, Some(target));
+        }
+    }
+
+    fn finish(self, b: Browser, target: Option<usize>) {
+        let width = self.width.get();
+        if b.covered() {
+            self.reset();
+            return;
+        }
+        let Some(current) = self.index.get_untracked() else {
+            self.reset();
+            return;
+        };
+        let done = (width > 0. && !untracked(reduce_motion)).then(|| {
+            let end = match target {
+                Some(next) => {
+                    self.neighbor.set(target);
+                    if next > current { -width } else { width }
+                }
+                None => 0.,
+            };
+            self.x.timing(
+                end,
+                if target.is_some() { 150. } else { 110. },
+                Easing::EaseOut,
+            )
+        });
+        self.settle.start(async move {
+            if let Some(done) = done
+                && !done.await
+            {
+                return;
+            }
+            self.x.set(0.);
+            if let Some(next) = target
+                && self.index.get_untracked() == Some(current)
+                && !b.covered()
+            {
+                b.home(PHONE_TABS[next]);
+                if self.neighbor.get_untracked() == target {
+                    next_frame().await;
+                }
+            }
+            self.neighbor.set(None);
+        });
+    }
+
+    fn view(self, b: Browser) -> View {
+        let width = animated_value(1.);
+        let start = stored(None);
+        let drag_offset = stored(None);
+        let direction = animated_value(0.);
+        let distance = direction.mul(&width);
+        let offset = self
+            .x
+            .div(&width)
+            .mul(&direction)
+            .interpolate(&[0., 1.], &[0., 1.])
+            .mul(&distance);
+        effect(move || {
+            direction.set(match (self.index.get(), self.neighbor.get()) {
+                (Some(current), Some(next)) if next > current => -1.,
+                (Some(current), Some(next)) if next < current => 1.,
+                _ => 0.,
+            });
+        });
+        view()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .on_layout(move |bounds: &Bounds<Points>| {
+                let w = bounds.size.width.0;
+                if self.width.replace(w) != w {
+                    self.reset();
+                    start.replace(None);
+                    width.set(w.max(1.));
+                }
+            })
+            .pan_values(Some(&self.x), None)
+            .on_touch(move |event: &TouchEvent| {
+                if event.points.len() != 1 || event.phase == TouchPhase::Cancel {
+                    start.replace(None);
+                    return;
+                }
+                let point = &event.points[0];
+                if event.phase == TouchPhase::Start {
+                    drag_offset.replace(None);
+                    start.replace(
+                        (point.pointer_type == PointerType::Touch && !b.covered())
+                            .then_some(point.page.x.0),
+                    );
+                } else if event.phase == TouchPhase::Move
+                    && let (Some(x), Some(offset)) = (start.get(), drag_offset.get())
+                {
+                    let dx = point.page.x.0 - x + offset;
+                    self.neighbor.set(self.drag_target(dx));
+                }
+            })
+            .on_pan_start(move |event: &PanEvent| {
+                self.settle.cancel();
+                if start.get().is_some() {
+                    let dx = event.value_x.unwrap_or(event.translation.x.0);
+                    drag_offset.replace(Some(dx - event.translation.x.0));
+                    self.neighbor.set(self.drag_target(dx));
+                }
+            })
+            .on_pan_end(move |event: &PanEvent| {
+                let target = if start.replace(None).is_some() && !event.cancelled {
+                    self.drag_target(event.value_x.unwrap_or(event.translation.x.0))
+                } else {
+                    None
+                };
+                if target.is_some() {
+                    b.shell.note_touch_input();
+                }
+                self.finish(b, target);
+            })
+            .child(
+                view()
+                    .test_id("home-page")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .bind_translate_x(&offset)
+                    .child(dynamic(move || {
+                        let tab = PHONE_TABS[self.index.get()?];
+                        Some(
+                            b.grid_with_header(false, false, tab.header())
+                                .key(tab.label()),
+                        )
+                    })),
+            )
+            .child(dynamic(move || {
+                let next = self.neighbor.get()?;
+                Some(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .test_id("home-preview")
+                        .bg(tokens::BG)
+                        .overflow_hidden()
+                        .pointer_events(PointerEvents::None)
+                        .accessibility_elements_hidden(true)
+                        .bind_translate_x(&offset.sub(&distance))
+                        .child(untracked(|| b.home_preview(PHONE_TABS[next]))),
+                )
             }))
+    }
+}
+
+impl Browser {
+    pub(super) fn in_home_pager(self) -> bool {
+        self.shell.family == UiFamily::Phone
+            && self
+                .route
+                .with_untracked(|r| !phone_subpage(r) && home_index(r).is_some())
+    }
+
+    fn home_preview(self, tab: Tab) -> View {
+        use ui_model::grid::GridKind;
+        let (route, items, discovery, saved) = self.tabs.with(|tabs| {
+            let route = tabs.last(tab);
+            let page = tabs.saved.iter().find(|page| page.route == route);
+            (
+                route,
+                page.map(|p| p.rows.items.clone()).unwrap_or_default(),
+                page.and_then(|p| p.rows.discovery.clone()),
+                page.map(|p| (p.geometry, p.offset)),
+            )
+        });
+        if tab == Tab::Live
+            && saved.is_none()
+            && self.live_home.areas.with_untracked(|a| a.is_empty())
+        {
+            let epoch = self.shell.identity_epoch.get_untracked();
+            spawn(async move {
+                if let Ok(areas) = self
+                    .live_home
+                    .directory(self, Priority::Background, false)
+                    .await
+                    && self.shell.identity_epoch.get_untracked() == epoch
+                    && self.live_home.areas.with_untracked(|a| a.is_empty())
+                {
+                    self.live_home.areas.set(areas);
+                }
+            });
+        }
+        let ctx = self.shell.policy_untracked();
+        let count = items.len();
+        let mut geometry = Geometry::for_pane(
+            0.,
+            ctx,
+            if route.portrait() {
+                GridKind::Posters
+            } else {
+                GridKind::Home
+            },
+            self.chrome.get_untracked().primary.len(),
+            self.shell.preferences.with_untracked(|p| p.card_density),
+            saved.map(|(g, _)| g.columns as u16),
+        );
+        if tab == Tab::Feed(Home::Recommended) {
+            geometry.feature_first(ctx, count);
+        }
+        let offset = saved.filter(|(g, _)| *g == geometry).map_or(0., |(_, y)| y);
+        let preview_count = signal(count);
+        let preview = Browser {
+            route: signal(route),
+            geometry: computed(move || {
+                let mut layout = geometry;
+                if tab == Tab::Feed(Home::Recommended) {
+                    layout.feature_first(ctx, preview_count.get());
+                }
+                layout
+            }),
+            rows: stored(Rows {
+                items,
+                discovery,
+                ..Default::default()
+            }),
+            count: preview_count,
+            list: element_ref(),
+            revision: signal(0),
+            load: signal(if count == 0 {
+                FeedLoad::Loading {
+                    mode: Load::Open,
+                    refreshing: false,
+                }
+            } else {
+                FeedLoad::Idle
+            }),
+            ..self
+        };
+        if saved.is_none()
+            && let Tab::Feed(home) = tab
+        {
+            preview.prepare_home(home);
+        }
+        preview.grid_content(false, false, tab.header(), Some(offset))
+    }
+
+    fn prepare_home(self, tab: Home) {
+        let shell = self.shell;
+        let owner = shell.identity_epoch.get_untracked();
+        let epoch = snapshots::epoch();
+        let client = shell.client.get();
+        let prefs = shell.preferences.with_untracked(|p| p.feed.clone());
+        cleanup(move || {
+            self.prepared_home.replace(None);
+        });
+        spawn(async move {
+            let selection = prefs.clone();
+            let Ok(mut opening) = client
+                .read_local(move |app| snapshots::open(app, tab, SnapshotLoad::Open, &selection))
+                .await
+            else {
+                return;
+            };
+            if shell.identity_epoch.get_untracked() != owner
+                || epoch != snapshots::epoch()
+                || shell.preferences.with_untracked(|p| p.feed != prefs)
+            {
+                return;
+            }
+            if let Some(loaded) = &mut opening.cached {
+                self.filter_blocked(&mut loaded.page);
+                let layout = self.geometry.get_untracked();
+                let rows = (shell.policy_untracked().content_height() / layout.estimated.max(1.))
+                    .ceil() as usize;
+                let count = (rows * layout.columns.max(1)).min(loaded.page.items.len());
+                self.rows.with(|r| {
+                    r.items
+                        .extend(loaded.page.items.iter().take(count).cloned().map(Rc::new))
+                });
+                self.count.set(count);
+                self.revision.update(|n| *n += 1);
+                self.load.set(FeedLoad::Idle);
+            }
+            self.prepared_home
+                .replace(Some(Recent::new(owner, epoch, (prefs, opening))));
+        });
     }
 }

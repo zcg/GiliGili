@@ -16,8 +16,8 @@ use ui_kit::ui::settings::{hint, section, status_row, settings_switch};
 use crate::{SettingsView, SettingsDetail};
 impl gpui_kit::EventEmitter<crate::SettingsEvent> for CloudPrivacy {}
 
-pub(super) const RECORDING: &str = "暂停 B 站观看记录";
-pub(super) const WATCH_SYNC: &str = "同步观看记录到 B 站";
+pub(super) const RECORDING: &str = "关闭 B 站历史记录";
+pub(super) const WATCH_SYNC: &str = "同步本机观看记录";
 
 impl SettingsView {
     pub(super) fn cloud_settings(&self, cx: &Context<Self>) -> Div {

@@ -7,7 +7,6 @@ use crate::{
     policy::DeviceKind,
 };
 use mobile_client::maintenance;
-use nsh_core::element::ClipboardWrite;
 use ui_model::format::format_bytes;
 
 #[derive(Clone, Copy)]
@@ -179,15 +178,13 @@ impl Editor {
         let Some(data) = data else {
             return;
         };
-        let answer = set_clipboard_text(data);
-        spawn(async move {
-            let message = match answer.await {
-                ClipboardWrite::Written => "运行日志已复制",
-                ClipboardWrite::Requested => "已请求复制运行日志",
-                ClipboardWrite::Failed => "无法复制运行日志",
-            };
-            self.message.set(message.into());
-        });
+        self.copy_setting(
+            Setting::ErrorLog,
+            data,
+            "运行日志已复制",
+            "已请求复制运行日志",
+            "无法复制运行日志",
+        );
     }
 
     pub(super) fn error_log_key(self, key: &str) {
@@ -242,21 +239,33 @@ impl Editor {
                     .items_center()
                     .gap(px(tokens::space::XS))
                     .children(self.shell.clipboard.then(|| {
-                        button(
-                            ctx,
-                            None,
-                            "复制日志",
-                            ButtonVariant::Outlined,
-                            || false,
-                            || false,
-                            move || !self.busy.get() && has_content(),
-                            move || {
-                                self.shell.note_touch_input();
-                                self.copy_error_log();
-                            },
-                        )
-                        .h(px(34.))
-                        .test_id("settings-copy-error-log")
+                        dynamic(move || {
+                            let status = self.copied.get().and_then(|(item, status)| {
+                                (item == Setting::ErrorLog).then_some(status)
+                            });
+                            let (glyph, caption, active) = match status {
+                                Some(CopyStatus::Copied) => (tokens::icons::DONE, "已复制", true),
+                                Some(CopyStatus::Failed) => {
+                                    (tokens::icons::COPY, "复制失败", false)
+                                }
+                                None => (tokens::icons::COPY, "复制日志", false),
+                            };
+                            button(
+                                ctx,
+                                Some(glyph),
+                                caption,
+                                ButtonVariant::Outlined,
+                                || false,
+                                move || active,
+                                move || !self.busy.get() && has_content(),
+                                move || {
+                                    self.shell.note_touch_input();
+                                    self.copy_error_log();
+                                },
+                            )
+                            .h(px(34.))
+                            .test_id("settings-copy-error-log")
+                        })
                     }))
                     .child(
                         button(
@@ -358,27 +367,12 @@ impl Editor {
             .environment()
             .map(|(key, value)| format!("{key}  {value}"))
             .join("\n");
-        let answer = set_clipboard_text(data);
-        spawn(async move {
-            let message = match answer.await {
-                ClipboardWrite::Written => "诊断信息已复制",
-                ClipboardWrite::Requested => "已请求复制诊断信息",
-                ClipboardWrite::Failed => "无法复制诊断信息",
-            };
-            self.message.set(message.into());
-        });
-    }
-
-    pub(super) fn open_project(self, setting: Setting) {
-        let url = if setting == Setting::Feedback {
-            format!("{}/issues", app_core::REPOSITORY_URL)
-        } else {
-            app_core::REPOSITORY_URL.into()
-        };
-        spawn(async move {
-            if !open_url(url).await {
-                self.message.set("无法打开浏览器".into());
-            }
-        });
+        self.copy_setting(
+            Setting::CopyInfo,
+            data,
+            "诊断信息已复制",
+            "已请求复制诊断信息",
+            "无法复制诊断信息",
+        );
     }
 }

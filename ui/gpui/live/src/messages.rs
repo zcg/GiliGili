@@ -19,7 +19,10 @@ use gpui_kit::{
     prelude::*, px, rgb,
 };
 
-use ui_core::preferences::media::{LiveDisplay, MediaChange, SuperChatDisplay};
+use ui_core::{
+    network::{Priority, ReadExecutor},
+    preferences::media::{LiveDisplay, MediaChange, SuperChatDisplay},
+};
 use ui_kit::ui::{
     export,
     player::danmaku::{Cue, Overlay, Style, Timeline, VideoOverlay},
@@ -88,6 +91,32 @@ impl LiveView {
         self.messages.cleared_at = Some(Instant::now());
     }
 
+    pub(super) fn start_messages_eager(
+        &mut self,
+        room: NonZeroU64,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.messages.set_room(room);
+        if self.messages.listener.is_some() {
+            return;
+        }
+        self.messages.overlay = Some(cx.new(|_| Overlay::default()));
+        self.messages.error = None;
+        let api = ui_core::services::application(cx);
+        self.messages.listener = Some(cx.spawn_in(window, async move |view, cx| {
+            let account_api = api.clone();
+            let (uid, cookie) = cx
+                .background_executor()
+                .spawn_read(Priority::Interactive, async move { account_api.playback_account() })
+                .await
+                .ok()
+                .map_or((None, None), |account| (account.uid, account.cookie));
+            let events = api.live_events().live_events(room, uid, cookie);
+            run_message_loop(view, room, events, cx).await;
+        }));
+    }
+
     pub(super) fn start_messages(
         &mut self,
         room: NonZeroU64,
@@ -107,29 +136,7 @@ impl LiveView {
             account.cookie,
         );
         self.messages.listener = Some(cx.spawn_in(window, async move |view, cx| {
-            while let Ok(first) = events.recv().await {
-                let batch = collect_message_batch(
-                    &events,
-                    first,
-                    cx.background_executor().timer(CHAT_BATCH_INTERVAL),
-                )
-                .await;
-                let result = view.update_in(cx, |view, _, cx| {
-                    if view.messages.room != Some(room) {
-                        return false;
-                    }
-                    view.apply_message_batch(batch, cx);
-                    true
-                });
-                if !matches!(result, Ok(true)) {
-                    return;
-                }
-            }
-            let _ = view.update(cx, |view, _| {
-                if view.messages.room == Some(room) {
-                    view.messages.listener.take();
-                }
-            });
+            run_message_loop(view, room, events, cx).await;
         }));
     }
 
@@ -141,6 +148,9 @@ impl LiveView {
         let mut super_chats_changed = false;
         for (received_at, event) in batch {
             match event {
+                Ok(LiveEvent::Connected) => {
+                    self.messages.error = None;
+                }
                 Ok(LiveEvent::Danmaku(message)) => {
                     self.messages.error = None;
                     let show_row = self
@@ -154,6 +164,15 @@ impl LiveView {
                         self.chat.shields(),
                         show_row,
                     );
+                }
+                Ok(LiveEvent::HistoryDanmaku(message)) => {
+                    self.messages.error = None;
+                    let show_row = self
+                        .messages
+                        .cleared_at
+                        .is_none_or(|cleared_at| received_at >= cleared_at);
+                    self.messages
+                        .push_chat(*message, received_at, false, self.chat.shields(), show_row);
                 }
                 Ok(LiveEvent::SuperChat(chat)) => {
                     self.messages.error = None;
@@ -235,7 +254,7 @@ impl LiveView {
                 overlay: overlay.clone(),
                 cues: self.messages.cues.clone(),
                 style: Style {
-                    font_size: f32::from(prefs.danmaku_size),
+                    font_size: prefs.danmaku_font_size(),
                     font_weight: 600,
                     outline: ui_core::preferences::danmaku::Style::STANDARD_OUTLINE,
                     line_height: 1.5,
@@ -305,58 +324,37 @@ impl LiveView {
         self.messages.error.as_deref()
     }
 
-    pub(super) fn export_chat(&mut self, chat: SuperChat, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn export_chat(
+        &mut self,
+        chat: SuperChat,
+        prompt: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.messages.export.is_some() {
             return;
         }
         let name = ui_core::export::super_chat_filename(&chat.author, self.room.get());
-        let directory = ui_kit::ui::export::prompt_directory(ui_kit::ui::export::ExportKind::Card);
-        let prompt = cx.prompt_for_new_path(&directory, Some(&name));
         let title = self.title();
         let url = self.url();
         self.messages.export = Some(cx.spawn_in(window, async move |view, cx| {
-            let result = match prompt.await {
-                Ok(Ok(Some(path))) => Some(
-                    cx.background_executor()
-                        .spawn(async move {
-                            if !path
-                                .extension()
-                                .and_then(|ext| ext.to_str())
-                                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
-                            {
-                                return Err("文件名需以 .png 结尾。".into());
-                            }
-                            let row = export::ExportRow {
-                                author: chat.author,
-                                message: chat.message,
-                                timestamp: format!("¥{}", chat.price),
-                                depth: 0,
-                                images: Vec::new(),
-                            };
-                            export::save_png(
-                                &path,
-                                &format!("{title} · SuperChat"),
-                                &[row],
-                                Some(&url),
-                            )?;
-                            Ok::<_, String>(path)
-                        })
-                        .await,
-                ),
-                Ok(Ok(None)) => None,
-                _ => Some(Err("无法打开保存对话框。".into())),
-            };
+            let result = export::save_file(export::ExportKind::Png, name, prompt, cx, move |file| {
+                let row = export::ExportRow {
+                    author: chat.author,
+                    message: chat.message,
+                    timestamp: format!("¥{}", chat.price),
+                    depth: 0,
+                    images: Vec::new(),
+                };
+                export::write_card_png(file, &format!("{title} · SuperChat"), &[row], Some(&url))
+            })
+            .await;
             let _ = view.update_in(cx, |view, window, cx| {
                 view.messages.export.take();
                 match result {
-                    Some(Ok(path)) => {
-                        window.push_notification(
-                            format!("SuperChat 已保存到 {}", ui_kit::ui::export::display_path(&path)),
-                            cx,
-                        );
-                    }
-                    Some(Err(error)) => window.push_notification(error, cx),
-                    None => {}
+                    Ok(Some(path)) => export::notify_saved("SuperChat", &path, window, cx),
+                    Err(error) => window.push_notification(error, cx),
+                    Ok(None) => {}
                 }
                 cx.notify();
             });
@@ -524,6 +522,60 @@ impl Messages {
             self.super_chats.push(chat);
         }
     }
+}
+
+async fn run_message_loop(
+    view: gpui_kit::WeakEntity<LiveView>,
+    room: NonZeroU64,
+    events: async_channel::Receiver<Events>,
+    cx: &mut gpui_kit::AsyncWindowContext,
+) {
+    let mut received_content = false;
+    while let Ok(first) = events.recv().await {
+        let batch = if !received_content {
+            drain_immediate_batch(&events, first)
+        } else {
+            collect_message_batch(&events, first, cx.background_executor().timer(CHAT_BATCH_INTERVAL))
+                .await
+        };
+        if !received_content
+            && batch.iter().any(|(_, event)| {
+                matches!(
+                    event,
+                    Ok(LiveEvent::Danmaku(_) | LiveEvent::HistoryDanmaku(_) | LiveEvent::SuperChat(_))
+                )
+            })
+        {
+            received_content = true;
+        }
+        let result = view.update_in(cx, |view, _, cx| {
+            if view.messages.room != Some(room) {
+                return false;
+            }
+            view.apply_message_batch(batch, cx);
+            true
+        });
+        if !matches!(result, Ok(true)) {
+            return;
+        }
+    }
+    let _ = view.update(cx, |view, _| {
+        if view.messages.room == Some(room) {
+            view.messages.listener.take();
+        }
+    });
+}
+
+fn drain_immediate_batch(
+    events: &async_channel::Receiver<Events>,
+    first: Events,
+) -> Vec<(Instant, Events)> {
+    let mut batch = vec![(Instant::now(), first)];
+    while batch.len() < CHAT_ROWS {
+        let Ok(event) = events.try_recv() else { break };
+        batch.push((Instant::now(), event));
+    }
+    batch
 }
 
 async fn collect_message_batch(
@@ -708,6 +760,19 @@ mod tests {
                 view.refresh_live_cues();
                 assert_eq!(view.messages.cues.len(), 1);
                 assert_eq!(view.messages.rows.len(), 2);
+
+                view.apply_message_batch(
+                    vec![(
+                        cutoff + Duration::from_millis(1),
+                        Ok(LiveEvent::HistoryDanmaku(Box::new(danmaku("history".into())))),
+                    )],
+                    cx,
+                );
+                assert_eq!(view.messages.rows.len(), 3);
+                assert_eq!(view.messages.rows[2].message.text, "history");
+                assert_eq!(view.messages.rows[2].position, None);
+                view.refresh_live_cues();
+                assert_eq!(view.messages.cues.len(), 1);
             });
         });
     }
@@ -762,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn expired_batch_leaves_the_next_message_queued() {
+    fn collect_message_batch_flushes_at_deadline_and_leaves_overflow_queued() {
         let (sender, events) = async_channel::bounded(1);
         let error = || Err(RequestError::Unavailable("unavailable".into()));
         sender.try_send(error()).unwrap();
@@ -773,20 +838,15 @@ mod tests {
         };
         assert_eq!(batch.len(), 1);
         assert_eq!(events.len(), 1);
-    }
 
-    #[test]
-    fn full_batch_waits_for_its_deadline() {
         let (sender, events) = async_channel::unbounded();
         let (wake, deadline) = async_channel::bounded(1);
-        let error = || Err(RequestError::Unavailable("unavailable".into()));
         for _ in 0..CHAT_ROWS {
             sender.try_send(error()).unwrap();
         }
         let mut batch = pin!(collect_message_batch(&events, error(), async {
             deadline.recv().await.unwrap()
         }));
-        let mut cx = TaskContext::from_waker(Waker::noop());
         assert!(batch.as_mut().poll(&mut cx).is_pending());
         assert_eq!(events.len(), 1);
         wake.try_send(()).unwrap();
@@ -794,5 +854,20 @@ mod tests {
             panic!("full batch must flush once its deadline elapses");
         };
         assert_eq!(batch.len(), CHAT_ROWS);
+    }
+
+    #[test]
+    fn immediate_batch_drains_queued_history_without_waiting() {
+        let (sender, events) = async_channel::unbounded();
+        sender
+            .try_send(Ok(LiveEvent::Danmaku(Box::new(danmaku("two".into())))))
+            .unwrap();
+        sender
+            .try_send(Ok(LiveEvent::Danmaku(Box::new(danmaku("three".into())))))
+            .unwrap();
+        let batch =
+            drain_immediate_batch(&events, Ok(LiveEvent::Danmaku(Box::new(danmaku("one".into())))));
+        assert_eq!(batch.len(), 3);
+        assert!(events.is_empty());
     }
 }

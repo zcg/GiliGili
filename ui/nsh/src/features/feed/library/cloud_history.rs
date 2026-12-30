@@ -254,7 +254,9 @@ impl CloudHistory {
             .gap(px(tokens::space::XS))
             .px(px(tokens::space::SM))
             .h(px(46.))
-            .bg(tokens::CHROME)
+            .when(!b.shell.policy_untracked().is_phone(), |v| {
+                v.bg(tokens::CHROME)
+            })
             .child(history::presets(b, "cloud-history", self.selected))
             .child(view().flex_1())
             .child(
@@ -322,10 +324,15 @@ impl CloudHistory {
     }
 
     pub(in crate::features::feed) fn phone_strip(self, b: Browser) -> View {
-        view().flex_none().bg(tokens::CHROME).child(
-            when(self.selecting, move || self.batch(b))
-                .otherwise(move || large_screen::filters_bar(b)),
-        )
+        view()
+            .flex_none()
+            .when(!b.shell.policy_untracked().is_phone(), |v| {
+                v.bg(tokens::CHROME)
+            })
+            .child(
+                when(self.selecting, move || self.batch(b))
+                    .otherwise(move || large_screen::filters_bar(b)),
+            )
     }
 
     pub(in crate::features::feed) fn confirm_sheet(self, b: Browser, clear_all: bool) -> View {

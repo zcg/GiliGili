@@ -1,7 +1,7 @@
 use libmpv2::{Error as MpvError, MpvInitializer, mpv_error};
 use media_core::playback::{OutputOptions, RenderPrecision, stream};
 
-pub const BACKWARD_CACHE_MIB: u16 = 8;
+pub const BACKWARD_CACHE_MIB: u16 = 32;
 pub(crate) const GAIN_FILTER_LABEL: &str = "@gili-gain";
 
 pub fn configure(
@@ -49,6 +49,18 @@ pub fn configure(
     if online {
         init.set_option("stream-lavf-o", "http_proxy=")?;
         init.set_option("demuxer-lavf-o", "http_proxy=")?;
+        if live {
+            for (name, value) in [
+                ("demuxer-lavf-probesize", "262144"),
+                ("demuxer-lavf-analyzeduration", "0.5"),
+                ("cache-pause-wait", "0.2"),
+            ] {
+                match init.set_option(name, value) {
+                    Ok(()) | Err(MpvError::Raw(mpv_error::OptionNotFound)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         match init.set_option("curl-enabled", "no") {
             Ok(()) | Err(MpvError::Raw(mpv_error::OptionNotFound)) => {}
             Err(error) => return Err(error),
@@ -57,7 +69,7 @@ pub fn configure(
     init.set_property(
         "network-timeout",
         if live {
-            8.0
+            4.0
         } else {
             stream::VOD_TIMEOUT.as_secs_f64()
         },
@@ -72,18 +84,19 @@ pub fn configure(
     init.set_option("demuxer-max-back-bytes", if live { "0" } else { backwards.as_str() })?;
     init.set_option("demuxer-donate-buffer", "no")?;
     init.set_option("cache-secs", f64::from(output.buffer.seconds))?;
-    let frames = u16::from(output.hardware_frames).to_string();
-    match init.set_option("hwdec-extra-frames", frames.as_str()) {
-        Ok(()) | Err(MpvError::Raw(mpv_error::OptionNotFound)) => {}
-        Err(error) => return Err(error),
+    if let Some(frames) = output.hardware_frames {
+        match init.set_option("hwdec-extra-frames", u16::from(frames).to_string().as_str()) {
+            Ok(()) | Err(MpvError::Raw(mpv_error::OptionNotFound)) => {}
+            Err(error) => return Err(error),
+        }
     }
-    let precision = match output.render_precision {
+    if let Some(format) = match output.render_precision {
         RenderPrecision::Auto => None,
+        RenderPrecision::TenBit if cfg!(target_os = "linux") => Some("rgb10a2"),
         RenderPrecision::TenBit => Some("rgb10_a2"),
         RenderPrecision::EightBit => Some("rgba8"),
-    };
-    if let Some(precision) = precision {
-        match init.set_option("fbo-format", precision) {
+    } {
+        match init.set_option("fbo-format", format) {
             Ok(()) | Err(MpvError::Raw(mpv_error::OptionNotFound)) => {}
             Err(error) => return Err(error),
         }

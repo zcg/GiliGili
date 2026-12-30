@@ -123,18 +123,18 @@ mod tests {
     fn only_the_current_browse_tab_scrolls_its_page_on_double_click() {
         for (tab, other, content) in [
             (
-                BrowseSubpage::Live(LiveTab::Area),
                 BrowseSubpage::Live(LiveTab::Hot),
+                BrowseSubpage::Live(LiveTab::Area),
                 PageContent::Live(Default::default()),
             ),
             (
                 BrowseSubpage::Anime(PgcMode::default()),
-                BrowseSubpage::Anime(PgcMode::Schedule),
+                BrowseSubpage::Anime(PgcMode::Cards(PgcCardList::Index)),
                 PageContent::Pgc(Default::default()),
             ),
             (
                 BrowseSubpage::Film(FilmTab::Featured),
-                BrowseSubpage::Film(FilmTab::Following),
+                BrowseSubpage::Film(FilmTab::Category(FilmTab::DEFAULT_CATEGORY)),
                 PageContent::Pgc(Default::default()),
             ),
         ] {
@@ -148,18 +148,6 @@ mod tests {
             assert!(route.scroll_reselected_browse_tab(tab, 2));
             assert_eq!(scroll.offset(), Default::default());
             assert_eq!(route.browse_subpage(), Some(tab));
-        }
-    }
-
-    #[test]
-    fn home_feeds_have_no_browse_subpage() {
-        for tab in HomeTab::ALL {
-            let route = PageState::list(
-                Page::Home(tab),
-                ScrollHandle::new(),
-                PageContent::HomeFeed(crate::content::HomeFeed::new(app_core::feed::Source::Web).into()),
-            );
-            assert_eq!(route.browse_subpage(), None);
         }
     }
 }

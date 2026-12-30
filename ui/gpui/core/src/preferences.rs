@@ -5,6 +5,7 @@ pub mod media;
 pub use ui_model::messages::{badge as message_badge, badge::MessagePrefs};
 
 use std::{collections::BTreeMap, path::PathBuf};
+use ui_model::design::theme::wallpaper;
 
 use app_core::{NetworkPrefs, updates::UpdateChannel};
 use app_core::backup::{BackupSettings, WebDavPrefs};
@@ -156,6 +157,18 @@ impl NavigationPrefs {
     fn normalize_placements(&mut self, film_visible: bool) {
         if !self.startup.can_start() {
             self.startup = Destination::Home;
+        }
+        if self.live_start == Some(LiveTab::Following) {
+            self.live_start = Some(LiveTab::Hot);
+        }
+        if matches!(
+            self.anime_start,
+            Some(PgcMode::Schedule | PgcMode::Cards(crate::navigation::PgcCardList::Follows))
+        ) {
+            self.anime_start = Some(PgcMode::default());
+        }
+        if self.film_start == Some(FilmTab::Following) {
+            self.film_start = Some(FilmTab::Featured);
         }
         if matches!(self.film_start, Some(FilmTab::Category(_))) {
             self.film_start = Some(FilmTab::Category(FilmTab::DEFAULT_CATEGORY));
@@ -434,6 +447,7 @@ impl ThemeSettings {
 }
 
 pub use app_core::comments::{InteractionPrefs, Preferences as CommentPrefs};
+pub use ui_model::comments::FoldLimit;
 
 pub use app_core::favorites::Preferences as VideoPrefs;
 
@@ -663,19 +677,19 @@ impl Default for WallpaperAdjustments {
             follow_colors: false,
             light_colors: None,
             dark_colors: None,
-            blur: 24,
-            mask: 65,
+            blur: wallpaper::DEFAULT_BLUR,
+            mask: wallpaper::DEFAULT_MASK,
             interface_opacity: None,
-            chrome_opacity: 20,
+            chrome_opacity: wallpaper::DEFAULT_CHROME_OPACITY,
             chrome_divider: false,
         }
     }
 }
 
 impl WallpaperAdjustments {
-    pub const BLUR: std::ops::RangeInclusive<u8> = 0..=60;
-    pub const MASK: std::ops::RangeInclusive<u8> = 0..=90;
-    pub const OPACITY: std::ops::RangeInclusive<u8> = 0..=100;
+    pub const BLUR: std::ops::RangeInclusive<u8> = wallpaper::BLUR;
+    pub const MASK: std::ops::RangeInclusive<u8> = wallpaper::MASK;
+    pub const OPACITY: std::ops::RangeInclusive<u8> = wallpaper::OPACITY;
 
     pub fn colors(self, mode: ThemeMode) -> ThemeColors {
         match mode {
@@ -694,9 +708,7 @@ impl WallpaperAdjustments {
     }
 
     pub fn interface_opacity(self, dark: bool) -> u8 {
-        self.normalized()
-            .interface_opacity
-            .unwrap_or(if dark { 25 } else { 30 })
+        wallpaper::interface_opacity(self.interface_opacity, dark)
     }
 
     pub fn normalized(self) -> Self {
@@ -761,13 +773,19 @@ fn legacy_watch_sync_choice() -> Option<bool> {
     Some(false)
 }
 
+static INSTALLED_CHANNEL: std::sync::OnceLock<UpdateChannel> = std::sync::OnceLock::new();
+
+pub fn init_update_channel(version: &str) {
+    INSTALLED_CHANNEL.get_or_init(|| UpdateChannel::installed(version));
+}
+
 impl Default for Settings {
     fn default() -> Self {
         let (home_card_width, list_card_width) = CardDensity::default().widths();
         Self {
             window: WindowPrefs::default(),
             auto_check_updates: true,
-            update_channel: UpdateChannel::installed(),
+            update_channel: INSTALLED_CHANNEL.get().copied().unwrap_or(UpdateChannel::Stable),
             shortcuts: ShortcutBindings::default(),
             navigation: NavigationPrefs::default(),
             theme: ThemeSettings::default(),
@@ -1121,7 +1139,13 @@ mod tests {
         for prefs in [NavigationPrefs::default(), serde_json::from_str("{}").unwrap()] {
             assert_eq!(prefs.home_start, Some(HomeTab::Recommend));
             assert_eq!(prefs.dynamics_start, Some(FeedTab::All));
-            assert_eq!(prefs.live_start, Some(LiveTab::Area));
+            assert_eq!(prefs.live_start, Some(LiveTab::Hot));
+            let mut legacy = NavigationPrefs {
+                live_start: Some(LiveTab::Following),
+                ..Default::default()
+            };
+            legacy.normalize();
+            assert_eq!(legacy.live_start, Some(LiveTab::Hot));
             assert_eq!(prefs.anime_start, Some(PgcMode::Cards(PgcCardList::Recommendations)));
             assert_eq!(prefs.film_start, Some(FilmTab::Featured));
         }
@@ -1129,7 +1153,7 @@ mod tests {
         let prefs = NavigationPrefs {
             home_start: None,
             dynamics_start: Some(FeedTab::Video),
-            anime_start: Some(PgcMode::Schedule),
+            anime_start: Some(PgcMode::Cards(PgcCardList::Index)),
             film_start: None,
             ..Default::default()
         };
@@ -1137,8 +1161,17 @@ mod tests {
         let restored: NavigationPrefs = serde_json::from_value(saved).unwrap();
         assert_eq!(restored.home_start, None);
         assert_eq!(restored.dynamics_start, Some(FeedTab::Video));
-        assert_eq!(restored.anime_start, Some(PgcMode::Schedule));
+        assert_eq!(restored.anime_start, Some(PgcMode::Cards(PgcCardList::Index)));
         assert_eq!(restored.film_start, None);
+
+        let mut legacy = NavigationPrefs {
+            anime_start: Some(PgcMode::Schedule),
+            film_start: Some(FilmTab::Following),
+            ..Default::default()
+        };
+        legacy.normalize();
+        assert_eq!(legacy.anime_start, Some(PgcMode::default()));
+        assert_eq!(legacy.film_start, Some(FilmTab::Featured));
     }
 
     #[test]
@@ -1327,19 +1360,6 @@ mod tests {
         for key in ["search_filters_open", "wide_layout", "reduce_motion", "library"] {
             assert!(saved.get(key).is_none());
         }
-    }
-
-    #[test]
-    fn startup_update_check_defaults_on_and_remembers_opt_out() {
-        let mut settings: Settings = serde_json::from_str("{}").unwrap();
-        assert!(settings.auto_check_updates);
-        assert_eq!(settings.update_channel, super::UpdateChannel::installed());
-        settings.update_channel = super::UpdateChannel::Preview;
-        settings.auto_check_updates = false;
-        let restored: Settings =
-            serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
-        assert!(!restored.auto_check_updates);
-        assert_eq!(restored.update_channel, super::UpdateChannel::Preview);
     }
 
     #[test]

@@ -14,7 +14,8 @@ use platform::desktop::WindowMaterial;
 use crate::{
     Card, InterfaceFonts, SettingsView,
     controls::{
-        disclosure_row, edit_button, edit_toggle, inset_panel, segmented, segmented_control, toggle_chip,
+        Adjustment, Unit, disclosure_row, edit_button, edit_toggle, editable_presets, inset_panel,
+        segmented, segmented_control, toggle_chip,
     },
     preferences::{AppearanceMode, CardDensity, DarkTheme, LightTheme, ThemeColors, ThemePreset},
     ui::Palette,
@@ -26,6 +27,7 @@ const MODE_LABEL: &str = "外观模式";
 const MATERIAL_LABEL: &str = "窗口材质";
 const MATERIAL_OPACITY_LABEL: &str = "面板不透明度";
 const MATERIAL_EFFECT_LABEL: &str = "背景材质浓度";
+pub(super) const FIELD_WIDTH: gpui_kit::Rems = crate::ui::rem(224.);
 const SOURCE_LABEL: &str = "配色来源";
 const DENSITY_LABEL: &str = "卡片密度";
 const CUSTOM_DENSITY: &str = "自定义卡片密度";
@@ -186,7 +188,12 @@ impl SettingsView {
                 },
                 cx,
             );
-            rows.push((Card::Theme, SettingRow::new(MODE_LABEL, control).render(cx).id(MODE_LABEL)));
+            rows.push((
+                Card::Theme,
+                SettingRow::new(MODE_LABEL, control.w(FIELD_WIDTH))
+                    .render(cx)
+                    .id(MODE_LABEL),
+            ));
         }
         if cfg!(windows) && matches(Card::Theme, MATERIAL_LABEL) {
             let material = self.settings.theme.material;
@@ -297,27 +304,36 @@ impl SettingsView {
         let width = show_width.then(|| {
             let range = CardDensity::WIDTH_RANGE;
             let limits = (*range.start(), *range.end(), 1);
-            let browse = Self::stepper(
-                "home-width",
-                "浏览卡片最小宽度",
-                |s| &mut s.home_card_width,
-                self.settings.home_card_width,
-                limits,
-                " px",
+            let (browse_default, search_default) = CardDensity::default().widths();
+            let browse = Adjustment {
+                id: "home-width",
+                label: "浏览卡片最小宽度",
+                value: self.settings.home_card_width,
+                range: limits,
+                unit: Unit::Suffix(" px"),
+            }
+            .resettable(
+                browse_default,
+                crate::controls::CONTROL_WIDTH,
+                |view, next, window, cx| view.edit_settings(window, cx, |s| s.home_card_width = next),
                 cx,
             );
-            let search = Self::stepper(
-                "list-width",
-                "搜索卡片最小宽度",
-                |s| &mut s.list_card_width,
-                self.settings.list_card_width,
-                limits,
-                " px",
+            let search = Adjustment {
+                id: "list-width",
+                label: "搜索卡片最小宽度",
+                value: self.settings.list_card_width,
+                range: limits,
+                unit: Unit::Suffix(" px"),
+            }
+            .resettable(
+                search_default,
+                crate::controls::CONTROL_WIDTH,
+                |view, next, window, cx| view.edit_settings(window, cx, |s| s.list_card_width = next),
                 cx,
             );
             let controls = action_flow().gap_4().max_w_full().justify_end().children(
-                [("浏览", browse), ("搜索", search)].map(|(name, stepper)| {
-                    div().flex().items_center().gap_2().text_sm().child(name).child(stepper)
+                [("浏览", browse), ("搜索", search)].map(|(name, slider)| {
+                    div().flex().items_center().gap_2().text_sm().child(name).child(slider)
                 }),
             );
             SettingRow::new(WIDTH_LABEL, controls).render(cx)
@@ -358,7 +374,7 @@ impl SettingsView {
                 view.custom_density = !view.custom_density;
                 cx.notify();
             }));
-        action_flow().max_w_full().justify_end().child(presets).child(custom)
+        editable_presets(presets, Some(custom)).w(FIELD_WIDTH)
     }
 
     fn source_row(&self, palette: Palette, cx: &Context<Self>) -> Div {
@@ -395,13 +411,16 @@ impl SettingsView {
                     cx,
                 )))
             })
-            .child(segmented(
-                "theme-source",
-                Source::ALL,
-                source,
-                move |view, source, window, cx| view.select_source(source, mode, window, cx),
-                cx,
-            ));
+            .child(
+                segmented(
+                    "theme-source",
+                    Source::ALL,
+                    source,
+                    move |view, source, window, cx| view.select_source(source, mode, window, cx),
+                    cx,
+                )
+                .w(FIELD_WIDTH),
+            );
         let row = div().child(SettingRow::new(SOURCE_LABEL, controls).render(cx));
         if let Some(generator) = generator {
             return row.child(inset_panel(palette).child(generator));

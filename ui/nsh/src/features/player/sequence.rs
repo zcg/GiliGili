@@ -9,15 +9,23 @@ use ui_model::playlist::{END_BEHAVIORS, ORDERS, playback_position};
 
 use super::*;
 
+#[derive(Clone, PartialEq, Eq)]
+enum CollectionKey {
+    Id(std::num::NonZeroU64),
+    First(app_core::links::VideoId),
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::features) struct Playlist {
     pub queue: Stored<Option<Queue>>,
+    reversed: Signal<Option<CollectionKey>>,
 }
 
 impl Playlist {
     pub(in crate::features) fn new() -> Self {
         Self {
             queue: stored(None),
+            reversed: signal(None),
         }
     }
 
@@ -64,12 +72,88 @@ impl Intent {
 }
 
 impl Player {
+    pub(in crate::features) fn prefetch_queue(self) {
+        let Some(cursor) = self
+            .playlist
+            .queue
+            .with(|queue| queue.as_ref()?.next_page())
+        else {
+            return;
+        };
+        let epoch = self.shell.identity_epoch.get_untracked();
+        let request = cursor.clone();
+        self.shell.load(
+            Task::new(),
+            Priority::Background,
+            move |app| request.load(app),
+            move |result| {
+                if self.shell.identity_epoch.get_untracked() != epoch {
+                    return;
+                }
+                let page = match result {
+                    Ok(page) => page,
+                    Err(error) => {
+                        log::warn!("favorite queue page: {}", error.diagnostic());
+                        return;
+                    }
+                };
+                if self
+                    .playlist
+                    .queue
+                    .with(|queue| queue.as_mut().is_some_and(|q| q.append_page(&cursor, page)))
+                {
+                    self.order_changed.set(None);
+                    self.update_media_navigation();
+                }
+            },
+        );
+    }
+
+    fn collection_key(self) -> Option<CollectionKey> {
+        let data = self.detail.get();
+        let collection = data.video.collection.as_ref()?;
+        if let Some(id) = collection.id {
+            Some(CollectionKey::Id(id))
+        } else {
+            Some(CollectionKey::First(
+                collection.episodes.first()?.link.id.clone(),
+            ))
+        }
+    }
+
+    pub(in crate::features) fn collection_order(self) -> Order {
+        if self
+            .playlist
+            .reversed
+            .with(|key| key.is_some() && *key == self.collection_key())
+        {
+            Order::Reverse
+        } else {
+            Order::Forward
+        }
+    }
+
+    pub(in crate::features) fn reverse_collection(self) {
+        let key = if self.collection_order() == Order::Forward {
+            self.collection_key()
+        } else {
+            None
+        };
+        self.playlist.reversed.set(key);
+        self.update_media_navigation();
+    }
+
     fn collection_neighbor(self, forward: bool) -> Option<Target> {
         if self.playlist.queued() {
             return None;
         }
         let data = self.detail.get();
-        let episode = data.collection_neighbor(self.part.get_untracked(), forward, false)?;
+        let episode = data.collection_neighbor(
+            self.part.get_untracked(),
+            forward,
+            false,
+            self.collection_order(),
+        )?;
         Some(Target::Online(episode.playback_link(false)))
     }
 
@@ -174,6 +258,7 @@ impl Player {
                         self.part.get_untracked(),
                         queue.as_mut(),
                         cards,
+                        self.collection_order(),
                     )
                 })
             })
@@ -267,7 +352,13 @@ impl Player {
         let mut labels: Vec<_> = self
             .policies()
             .map(|(value, title)| match value {
-                None if self.playlist.queued() => "跟随来源  ·  队列连播".to_owned(),
+                None if self
+                    .playlist
+                    .queue
+                    .with(|q| q.as_ref().is_some_and(Queue::advance_by_default)) =>
+                {
+                    "跟随来源  ·  队列连播".to_owned()
+                }
                 None => "跟随来源  ·  单集暂停".to_owned(),
                 Some(EndBehavior::Stop) => "播完暂停".to_owned(),
                 _ => title.to_owned(),
@@ -349,12 +440,16 @@ impl Player {
         }
         // Only the capabilities advertised to platform media controls change.
         // Keep the same source ID, playhead and decoder.
+        self.update_media_navigation();
+        self.message(format!("播放顺序 · {title}"));
+    }
+
+    fn update_media_navigation(self) {
         self.source.update(|source| {
             if source.is_object() {
                 self.media_navigation(source);
             }
         });
-        self.message(format!("播放顺序 · {title}"));
     }
 
     pub(in crate::features) fn select_episode(self, target: Target) {
@@ -362,6 +457,7 @@ impl Player {
     }
 
     fn transfer_to(self, target: Target, intent: Intent) {
+        self.levels.flush_volume();
         self.persist();
         let transfer = Transfer {
             state: self.checkpoint(),

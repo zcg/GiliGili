@@ -86,7 +86,7 @@ pub(super) fn hint(field: TextField) -> &'static str {
     }
 }
 
-pub(super) fn source_label(prefs: &FeedPrefs) -> &'static str {
+fn source_label(prefs: &FeedPrefs) -> &'static str {
     FeedPrefs::SOURCES
         .into_iter()
         .find(|(s, _)| *s == prefs.source)
@@ -100,7 +100,6 @@ enum Step {
     Loading(usize),
     Retry(usize),
     Hidden(usize),
-    Restore(usize, usize),
 }
 
 #[derive(Clone, Copy)]
@@ -158,7 +157,7 @@ impl Panel {
         true
     }
 
-    pub(super) fn show(self, focus: usize) {
+    fn show(self, focus: usize) {
         self.standalone.replace(None);
         self.step.replace(Step::Main);
         self.creators.with(Vec::clear);
@@ -259,7 +258,7 @@ impl Panel {
             v.iter()
                 .map(|(uid, label)| {
                     let detail = if matches!(self.scope(), Scope::Platform(_)) {
-                        format!("UID {uid}")
+                        format!("UID {uid} · 移出黑名单")
                     } else {
                         "解除屏蔽".to_owned()
                     };
@@ -341,27 +340,8 @@ impl Panel {
             Step::Loading(_) => return,
             Step::Retry(origin) => return self.load_hidden(origin, self.page.get()),
             Step::Hidden(origin) => {
-                if let Some(label) = self
-                    .creators
-                    .with(|v| v.get(index).map(|(_, label)| label.clone()))
-                {
-                    self.step.replace(Step::Restore(origin, index));
-                    self.picker.set(
-                        label,
-                        vec![
-                            Choice::new("取消", "", false),
-                            match self.scope() {
-                                Scope::Local => Choice::new("解除本机屏蔽", "恢复显示", false),
-                                Scope::Search => {
-                                    Choice::new("解除搜索屏蔽", "仅在搜索中恢复", false)
-                                }
-                                Scope::Platform(_) => {
-                                    Choice::new("移出平台黑名单", "同步到其他设备", false)
-                                }
-                            },
-                        ],
-                        Some(0),
-                    );
+                if self.creators.with(|v| index < v.len()) {
+                    self.restore(origin, index);
                 } else {
                     let page = self.page.get();
                     let count = self.creators.with(|items| items.len());
@@ -375,14 +355,6 @@ impl Panel {
                     } else {
                         self.back(close);
                     }
-                }
-                return;
-            }
-            Step::Restore(origin, row) => {
-                if index == 1 {
-                    self.restore(origin, row);
-                } else {
-                    self.hidden_list(origin, row);
                 }
                 return;
             }
@@ -429,7 +401,6 @@ impl Panel {
                         self.show(origin)
                     }
                 }
-                Step::Restore(origin, i) => self.hidden_list(origin, i),
                 Step::Main => close(),
             }
         }

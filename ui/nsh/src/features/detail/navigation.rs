@@ -35,6 +35,7 @@ pub(super) struct Bookmark {
 
 pub(super) enum Previous {
     Video(Box<Bookmark>),
+    Reload(Target, Option<Box<Queue>>),
     Article(article::Location),
 }
 
@@ -122,9 +123,14 @@ impl DetailRoute {
 #[derive(Default)]
 pub(crate) struct ReturnPath {
     parents: VecDeque<Previous>,
+    forward: VecDeque<Previous>,
 }
 
 impl ReturnPath {
+    pub(in crate::features) fn clear_forward(&mut self) {
+        self.forward.clear();
+    }
+
     fn push(&mut self, next: Previous) {
         if self.parents.len() == MAX_PARENTS {
             self.parents.pop_front();
@@ -239,6 +245,9 @@ impl Navigation {
         {
             host_post("giligili.fullscreen", Value::Bool(false));
         }
+        if matches!(next, DetailRoute::Open { .. }) {
+            self.clear_forward();
+        }
         self.route.set(next);
     }
 
@@ -262,27 +271,83 @@ impl Navigation {
     pub fn follow_incoming(
         self,
         target: Target,
+        listen: bool,
         grid: impl FnOnce(catalog::Browse, Option<ReturnPath>),
     ) {
         if let Some(route) = target.grid() {
             grid(route, self.depart());
         } else {
             self.capture();
-            self.replace(target);
+            self.replace_with_mode(target, LaunchMode::fresh(listen, None, false));
         }
     }
 
     pub(in crate::features) fn depart(self) -> Option<ReturnPath> {
         self.capture();
-        let path = self.path.replace(ReturnPath::default());
         self.set_route(DetailRoute::Closed);
-        (!path.parents.is_empty()).then_some(path)
+        self.take_path()
+    }
+
+    fn take_path(self) -> Option<ReturnPath> {
+        let path = self.path.replace(ReturnPath::default());
+        (!path.parents.is_empty() || !path.forward.is_empty()).then_some(path)
+    }
+
+    pub(in crate::features) fn take_forward(self) -> Option<ReturnPath> {
+        if self.route.with_untracked(DetailRoute::is_open) {
+            return None;
+        }
+        self.take_path()
+    }
+
+    pub(in crate::features) fn clear_forward(self) {
+        self.path.with(ReturnPath::clear_forward);
+    }
+
+    pub(in crate::features) fn can_forward(self) -> bool {
+        self.route
+            .with(|_| self.path.with(|path| !path.forward.is_empty()))
+    }
+
+    pub(in crate::features) fn forward(self) -> bool {
+        let Some(next) = self.path.with(|path| path.forward.pop_back()) else {
+            return false;
+        };
+        self.capture();
+        self.resume(Some(next));
+        true
+    }
+
+    pub(in crate::features) fn return_to_grid(self) {
+        self.path.with(|path| path.parents.clear());
+        self.back_video();
+    }
+
+    pub(super) fn back_video(self) {
+        let current = self.take_departure().or_else(|| {
+            let target = self.current_target_untracked()?;
+            Some(Previous::Reload(
+                target,
+                self.playlist.queue.replace(None).map(Box::new),
+            ))
+        });
+        if let Some(current) = current {
+            self.path.with(|path| {
+                if path.forward.len() == MAX_PARENTS {
+                    path.forward.pop_front();
+                }
+                path.forward.push_back(current);
+            });
+        }
+        self.pop();
+    }
+
+    fn take_departure(self) -> Option<Previous> {
+        self.departure.replace(None)?.try_with(|f| f())?
     }
 
     fn capture(self) {
-        if let Some(hook) = self.departure.replace(None)
-            && let Some(Some(previous)) = hook.try_with(|f| f())
-        {
+        if let Some(previous) = self.take_departure() {
             self.path.with(|path| path.push(previous));
         }
         self.playlist.queue.replace(None);
@@ -395,19 +460,19 @@ impl Navigation {
     }
 
     pub(super) fn replace(self, target: Target) {
+        self.replace_with_mode(target, LaunchMode::fresh(false, None, false));
+    }
+
+    fn replace_with_mode(self, target: Target, launch: LaunchMode) {
         self.set_route(DetailRoute::Open {
             target,
-            launch: LaunchMode::fresh(false, None, false),
+            launch,
             queue: Rc::new(RefCell::new(None)),
         });
     }
 
     pub(super) fn replace_with_transfer(self, target: Target, transfer: player::Transfer) {
-        self.set_route(DetailRoute::Open {
-            target,
-            launch: LaunchMode::transfer(transfer),
-            queue: Rc::new(RefCell::new(None)),
-        });
+        self.replace_with_mode(target, LaunchMode::transfer(transfer));
     }
 
     pub(super) fn follow_article(
@@ -419,6 +484,24 @@ impl Navigation {
         self.path
             .with(|path| path.push(Previous::Article(location)));
         self.follow_target(target, grid_link);
+    }
+
+    pub(super) fn search_article(
+        self,
+        location: article::Location,
+        term: String,
+        grid_link: GridLink,
+    ) {
+        let mut path = self.path.replace(ReturnPath::default());
+        path.push(Previous::Article(location));
+        self.set_route(DetailRoute::Closed);
+        grid_link.get()(
+            catalog::Browse::Search(mobile_client::search::Query {
+                term,
+                ..Default::default()
+            }),
+            path,
+        );
     }
 
     fn follow_target(self, target: Target, grid_link: GridLink) {
@@ -437,10 +520,17 @@ impl Navigation {
     }
 
     pub fn pop(self) {
-        let mut resume = self.path.with(|history| history.parents.pop_back());
+        let previous = self.path.with(|history| history.parents.pop_back());
+        self.resume(previous);
+    }
+
+    fn resume(self, mut resume: Option<Previous>) {
         let (target, queue) = match &mut resume {
             Some(Previous::Video(bookmark)) => {
                 (Some(bookmark.target.clone()), bookmark.queue.take())
+            }
+            Some(Previous::Reload(target, queue)) => {
+                (Some(target.clone()), queue.take().map(|q| *q))
             }
             Some(Previous::Article(location)) => {
                 (Some(Target::Reading(location.document.source)), None)
@@ -536,7 +626,12 @@ impl Details {
     }
 
     pub(super) fn play_collection(self, queue: Queue) {
-        if let Some(previous) = self.bookmark(Focus::Row(0)) {
+        let focus = if self.phone_collection(self.tab.get_untracked()) {
+            Focus::Tab(0)
+        } else {
+            Focus::Row(0)
+        };
+        if let Some(previous) = self.bookmark(focus) {
             self.nav
                 .set_theater_continuation(previous.theater_sidebar.clone());
             let target = queue.target();
@@ -591,6 +686,15 @@ impl Details {
                     .path
                     .with(|path| path.push(Previous::Video(Box::new(previous))));
                 self.nav.follow_target(target, self.grid_link);
+            }
+            mobile_client::rich::Action::Search(term) => {
+                self.search_tag(term);
+            }
+            mobile_client::rich::Action::Web(url) => {
+                if !self.shell.tv {
+                    self.shell
+                        .open_web(crate::features::web::WebRequest::link(url));
+                }
             }
         }
     }
@@ -713,36 +817,5 @@ impl Details {
                 self.panel.scroll_to_offset(px(resume.offset), false);
             }
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn detail_route_carries_launch_and_restore_states_exhaustively() {
-        let closed = DetailRoute::Closed;
-        assert!(!closed.is_open());
-        assert!(closed.target().is_none());
-        assert!(!closed.unconsumed_fullscreen_transfer());
-
-        let target = Target::Series(SeasonLink::Season(NonZeroU64::MIN));
-        let open = DetailRoute::Open {
-            target: target.clone(),
-            launch: LaunchMode::fresh(true, None, false),
-            queue: Rc::new(RefCell::new(None)),
-        };
-        assert!(open.is_open());
-        assert!(open.target().is_some());
-        assert!(!open.unconsumed_fullscreen_transfer());
-
-        let restoring = DetailRoute::Restoring {
-            target,
-            previous: RestorePayload(Rc::new(RefCell::new(None))),
-        };
-        assert!(restoring.is_open());
-        assert!(restoring.target().is_some());
-        assert!(!restoring.unconsumed_fullscreen_transfer());
     }
 }

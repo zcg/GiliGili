@@ -80,12 +80,7 @@ pub(super) fn supports_automatic_check() -> bool {
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl AppUpdate {
     pub(super) fn installing(cx: &App) -> bool {
-        match cx.global::<Self>().0 {
-            State::Installing { .. } => true,
-            #[cfg(target_os = "macos")]
-            State::Restart(_) => true,
-            _ => false,
-        }
+        matches!(cx.global::<Self>().0, State::Installing { .. } | State::Restart { .. })
     }
 }
 
@@ -119,8 +114,10 @@ enum State {
         detail: String,
         retry: Retry,
     },
-    #[cfg(target_os = "macos")]
-    Restart(std::path::PathBuf),
+    Restart {
+        version: String,
+        handoff: Handoff,
+    },
 }
 
 impl State {
@@ -309,8 +306,7 @@ impl Card {
                 ),
                 ..Self::new(format!("更新失败 · {}", detail.trim_end_matches('。')))
             },
-            #[cfg(target_os = "macos")]
-            State::Restart(_) => Self {
+            State::Restart { .. } => Self {
                 action: Some(
                     update_button()
                         .primary()
@@ -372,7 +368,7 @@ impl Card {
                             .flex_1()
                             .min_w(rems(12.))
                             .max_w_full()
-                            .child(about::logo())
+                            .child(crate::ui::icons::BrandBadge)
                             .child(div().min_w_0().child(title)),
                     )
                     .child(
@@ -421,7 +417,7 @@ impl SettingsView {
             },
             cx,
         )
-        .dropdown(super::controls::SELECT_WIDTH)
+        .dropdown(crate::WINDOW_ACTION_WIDTH)
         .disabled(busy(cx))
     }
 
@@ -606,11 +602,11 @@ fn install_update(cx: &mut App) {
             .spawn(async move { target.install(file) })
             .await;
         cx.update(|cx| match result {
-            #[cfg(any(target_os = "linux", windows))]
-            Ok(Handoff::Quit) => cx.quit(),
-            #[cfg(target_os = "macos")]
-            Ok(Handoff::Restart(path)) => {
-                cx.set_global(AppUpdate(State::Restart(path)));
+            Ok(handoff) => {
+                cx.set_global(AppUpdate(State::Restart {
+                    version: release.version.to_string(),
+                    handoff,
+                }));
                 restart(cx);
             }
             Err(error) => {
@@ -627,11 +623,25 @@ fn failure(operation: &str, detail: String, retry: Retry, cx: &App) -> State {
     State::Failed { detail, retry }
 }
 
-#[cfg(target_os = "macos")]
+pub fn restarting_version(cx: &App) -> Option<&str> {
+    match &cx.try_global::<AppUpdate>()?.0 {
+        State::Restart { version, .. } => Some(version),
+        _ => None,
+    }
+}
+
 fn restart(cx: &mut App) {
-    if let State::Restart(path) = &cx.global::<AppUpdate>().0 {
-        cx.set_restart_path(path.clone());
-        cx.restart();
+    let State::Restart { handoff, .. } = &cx.global::<AppUpdate>().0 else {
+        return;
+    };
+    match handoff {
+        #[cfg(any(target_os = "linux", windows))]
+        Handoff::Quit => cx.quit(),
+        #[cfg(target_os = "macos")]
+        Handoff::Restart(path) => {
+            cx.set_restart_path(path.clone());
+            cx.restart();
+        }
     }
 }
 

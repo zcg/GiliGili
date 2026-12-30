@@ -14,6 +14,8 @@ use gpui_kit::{
 use super::*;
 use crate::ui::{self, Palette};
 
+const COVER_CONTROLS: u32 = 0x111315d9;
+
 impl Gallery {
     pub(in crate::gallery) fn cover_panel(
         &self,
@@ -181,7 +183,7 @@ impl Gallery {
                     .flex()
                     .items_center()
                     .rounded_md()
-                    .bg(rgba(ui::theme::COVER_TIME))
+                    .bg(rgba(COVER_CONTROLS))
                     .when(showing_video, |controls| {
                         controls.child(
                             ui::page::icon_button(
@@ -302,7 +304,7 @@ impl Gallery {
                     .text_xs()
                     .line_height(ui::rem(18.))
                     .font_features(ui::tabular_numbers())
-                    .bg(rgba(ui::theme::COVER_TIME))
+                    .bg(rgba(COVER_CONTROLS))
                     .text_color(rgb(ui::theme::player::INK))
                     .child(format!("{} × {}", size.width, size.height))
             }))
@@ -581,14 +583,29 @@ impl Gallery {
                                 .when(added, |button| {
                                     button.custom(ui::page::soft_accent_colors(palette, cx))
                                 })
-                                .icon(if added { IconName::Check } else { IconName::Clock })
-                                .label(if pending {
-                                    "处理中…"
-                                } else if added {
-                                    "已加入"
-                                } else {
-                                    "稍后再看"
-                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(ui::icons::confirm_pop(
+                                            "cover-watch-later-icon",
+                                            added,
+                                            gpui_kit::component::Icon::new(if added {
+                                                IconName::Check
+                                            } else {
+                                                IconName::SquarePlay
+                                            })
+                                            .size(ui::rem(14.)),
+                                        ))
+                                        .child(if pending {
+                                            "处理中…"
+                                        } else if added {
+                                            "已加入"
+                                        } else {
+                                            "稍后再看"
+                                        }),
+                                )
                                 .tooltip(if added {
                                     "移出稍后再看 (W)"
                                 } else {

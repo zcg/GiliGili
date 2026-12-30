@@ -1,6 +1,6 @@
 use super::WestonSession;
 use crate::{
-    metrics::ProcessIdentity,
+    core::metrics::ProcessIdentity,
     platform::{Display, check_interrupted, wait_until},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};

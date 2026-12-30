@@ -503,13 +503,66 @@ impl Render for TimelinePreview {
     }
 }
 
+enum MarkerPlacement {
+    Strip(Appearance),
+    Meter(f32),
+}
+
+fn markers(
+    placement: MarkerPlacement,
+    duration: f64,
+    chapters: Arc<[Chapter]>,
+    segments: Rc<[SegmentMarker]>,
+) -> Option<impl IntoElement> {
+    if !duration.is_finite() || duration <= 0. || chapters.is_empty() && segments.is_empty() {
+        return None;
+    }
+    let marker = rgb(color::INK);
+    let layer = canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            for segment in segments.iter() {
+                let [start, end] = segment.behavior.times(duration);
+                let x = bounds.left() + bounds.size.width * (start / duration) as f32;
+                let width = (bounds.size.width * ((end - start) / duration) as f32).max(px(2.));
+                let (y, height) = match segment.behavior {
+                    Behavior::Skip(_) | Behavior::Mute(_) => (bounds.bottom() - px(3.), px(2.)),
+                    Behavior::Full => (bounds.top(), px(2.)),
+                    Behavior::Poi(_) => (bounds.bottom() - px(6.), px(6.)),
+                };
+                let left = x.min(bounds.right() - px(2.)).max(bounds.left());
+                window.paint_quad(fill(
+                    Bounds::new(point(left, y), size(width.min(bounds.right() - left), height)),
+                    segment.color,
+                ));
+            }
+            for chapter in chapters.iter().filter(|chapter| chapter.start < duration) {
+                let x = bounds.left() + bounds.size.width * (chapter.start / duration) as f32;
+                window.paint_quad(fill(
+                    Bounds::new(point(x, bounds.bottom() - px(5.)), size(px(2.), px(5.))),
+                    marker,
+                ));
+            }
+        },
+    )
+    .absolute();
+    Some(match placement {
+        MarkerPlacement::Strip(appearance) => layer
+            .top_0()
+            .left(px(STRIP_INSET))
+            .right(px(STRIP_INSET))
+            .h(px(appearance.wave_bottom())),
+        MarkerPlacement::Meter(height) => layer.bottom(px(height)).left_0().right_0().h(px(6.)),
+    })
+}
+
 impl DetailView {
-    pub(super) fn sync_timeline_preview_for_render(
+    pub(super) fn timeline_overlay(
         &self,
         status: Option<&Status>,
         fullscreen: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<impl IntoElement + use<>> {
         let duration = status.map_or(0., |status| status.duration);
         let docked = fullscreen && !self.media.audio_only;
         let visible = self.control_menu.active().is_none()
@@ -522,8 +575,14 @@ impl DetailView {
         };
         let palette = self.palette.player();
         self.timeline_preview.update(cx, |preview, _| {
-            preview.sync_context(duration, chapters, segments, visible, palette);
+            preview.sync_context(duration, chapters.clone(), segments.clone(), visible, palette);
         });
+        markers(
+            MarkerPlacement::Strip(Appearance::for_state(docked, false)),
+            duration,
+            chapters,
+            segments,
+        )
     }
 
     #[cfg(feature = "memory-soak")]
@@ -711,14 +770,11 @@ impl DetailView {
 
     pub(super) fn timeline(
         &self,
-        status: &Status,
         progress: &ProgressViews,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let duration = status.duration;
         progress.sync_watched(self, window, cx);
-        let has_duration = duration.is_finite() && duration > 0.;
         let view = cx.weak_entity();
         let cursor = canvas(
             |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
@@ -764,11 +820,6 @@ impl DetailView {
         .absolute()
         .size_full();
 
-        let chapters = self.timeline.chapters.clone();
-        let segments = self.segment_markers(duration).collect::<Vec<_>>();
-        let marker = rgb(color::INK);
-        let docked = self.is_player_fullscreen(window) && !self.media.audio_only;
-        let wave_bottom = Appearance::for_state(docked, false).wave_bottom();
         div()
             .relative()
             .w_full()
@@ -776,52 +827,20 @@ impl DetailView {
             .flex_col()
             .child(cursor)
             .child(progress.watched.clone())
-            .when(has_duration && (!chapters.is_empty() || !segments.is_empty()), move |bar| {
-                bar.child(
-                    canvas(
-                        |_, _, _| {},
-                        move |bounds, (), window, _| {
-                            for segment in &segments {
-                                let [start, end] = segment.behavior.times(duration);
-                                let x = bounds.left() + bounds.size.width * (start / duration) as f32;
-                                let width =
-                                    (bounds.size.width * ((end - start) / duration) as f32).max(px(2.));
-                                let (y, height) = match segment.behavior {
-                                    Behavior::Skip(_) | Behavior::Mute(_) => {
-                                        (bounds.bottom() - px(3.), px(2.))
-                                    }
-                                    Behavior::Full => (bounds.top(), px(2.)),
-                                    Behavior::Poi(_) => (bounds.bottom() - px(6.), px(6.)),
-                                };
-                                let left = x.min(bounds.right() - px(2.)).max(bounds.left());
-                                window.paint_quad(fill(
-                                    Bounds::new(
-                                        point(left, y),
-                                        size(width.min(bounds.right() - left), height),
-                                    ),
-                                    segment.color,
-                                ));
-                            }
-                            for chapter in chapters.iter().filter(|chapter| chapter.start < duration) {
-                                let x = bounds.left()
-                                    + bounds.size.width * (chapter.start / duration) as f32;
-                                window.paint_quad(fill(
-                                    Bounds::new(
-                                        point(x, bounds.bottom() - px(5.)),
-                                        size(px(2.), px(5.)),
-                                    ),
-                                    marker,
-                                ));
-                            }
-                        },
-                    )
-                    .absolute()
-                    .top_0()
-                    .w_full()
-                    .h(px(wave_bottom)),
-                )
-            })
             .child(progress.track.clone())
+    }
+
+    pub(super) fn meter_markers(&self, duration: f64, height: f32) -> Option<impl IntoElement + use<>> {
+        if !duration.is_finite() || duration <= 0. {
+            return None;
+        }
+        let segments = self.segment_markers(duration).collect();
+        markers(
+            MarkerPlacement::Meter(height),
+            duration,
+            self.timeline.chapters.clone(),
+            segments,
+        )
     }
 
     pub(super) fn chapter_button(
@@ -899,6 +918,43 @@ mod isolation_tests {
     use app_core::segments::Interval;
     use gpui_kit::{AppContext, Entity, TestAppContext, TestDispatcher};
     use ui_kit::ui::player::CachedPanel;
+
+    #[test]
+    fn chapter_ticks_follow_the_rail_width_and_baseline() {
+        struct Rails;
+
+        impl Render for Rails {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let chapters: Arc<[Chapter]> =
+                    Arc::from([Chapter { start: 30., end: 60., title: "正片".into() }]);
+                div().relative().w(px(400.)).h(px(80.)).children(
+                    [
+                        MarkerPlacement::Strip(Appearance::Standard),
+                        MarkerPlacement::Strip(Appearance::Dock { hovered: false }),
+                        MarkerPlacement::Meter(4.),
+                    ]
+                    .into_iter()
+                    .filter_map(|placement| markers(placement, 120., chapters.clone(), Rc::default())),
+                )
+            }
+        }
+
+        let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+        let (_, cx) = app.add_window_view(|_, _| Rails);
+        cx.update(|window, app| {
+            window.draw(app).clear(app);
+            let scale = window.scale_factor();
+            let ticks = window
+                .rendered_scene()
+                .quads
+                .iter()
+                .map(|q| (q.bounds.left().0 / scale, q.bounds.bottom().0 / scale))
+                .collect::<Vec<_>>();
+            for expected in [(106., vod::WAVE_BOTTOM), (106., vod::RAIL_TOP), (100., 76.)] {
+                assert!(ticks.contains(&expected), "{ticks:?}");
+            }
+        });
+    }
 
     struct Host {
         preview: Entity<TimelinePreview>,

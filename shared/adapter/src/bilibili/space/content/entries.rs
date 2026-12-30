@@ -168,6 +168,61 @@ pub(super) fn season(entry: VideoEntry) -> ContentItem {
     item
 }
 
+#[derive(Deserialize)]
+pub(super) struct CinemaEntry {
+    season_id: Option<NonZeroU64>,
+    title: Option<String>,
+    cover: Option<String>,
+    season_type_name: Option<String>,
+    areas: Option<Vec<CinemaArea>>,
+    new_ep: Option<CinemaEpisode>,
+    progress: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CinemaArea {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct CinemaEpisode {
+    index_show: Option<String>,
+}
+
+impl CinemaEntry {
+    pub(super) fn into_item(self) -> ContentItem {
+        let link = self.season_id.map(|id| web_page(Origin::Web, "bangumi/play/ss", id));
+        let mut parts = Vec::new();
+        if let Some(kind) = self.season_type_name.filter(|s| !s.trim().is_empty()) {
+            parts.push(kind);
+        }
+        if let Some(area) = self
+            .areas
+            .into_iter()
+            .flatten()
+            .map(|a| a.name)
+            .find(|s| !s.trim().is_empty())
+            && !parts.contains(&area)
+        {
+            parts.push(area);
+        }
+        if let Some(show) = self
+            .new_ep
+            .and_then(|ep| ep.index_show)
+            .filter(|s| !s.trim().is_empty())
+            && (!show.trim().ends_with("上映") || parts.is_empty())
+        {
+            parts.push(show);
+        }
+        if let Some(progress) = self.progress.filter(|s| !s.trim().is_empty())
+            && !parts.contains(&progress)
+        {
+            parts.push(progress);
+        }
+        item(self.title, Some(parts.join(" · ")), self.cover, target(link))
+    }
+}
+
 pub(super) fn comic(entry: VideoEntry) -> ContentItem {
     let link = entry.video_id().map(|id| web_page(Origin::Manga, "detail/mc", id));
     entry.into_item(target(link))
@@ -429,12 +484,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn season_counts_have_units_and_text_is_preserved() {
+    fn season_and_favorite_counts_format_units_and_preserve_text() {
         for (value, expected) in [("12", "共 12 集"), ("更新至第 3 话", "更新至第 3 话"), ("OVA", "OVA")]
         {
             let entry = serde_json::from_value(serde_json::json!({"newest_ep_index": value})).unwrap();
             assert_eq!(season(entry).description, expected);
         }
+        let entry = serde_json::from_value(serde_json::json!({"media_count": 43})).unwrap();
+        assert_eq!(favorite(entry).description, "43 个视频");
     }
 
     #[test]
@@ -449,11 +506,5 @@ mod tests {
         }
         let item = video(serde_json::from_value(serde_json::json!({"desc": "简介"})).unwrap());
         assert!(item.video_metadata.is_none());
-    }
-
-    #[test]
-    fn favorite_count_has_a_video_unit() {
-        let entry = serde_json::from_value(serde_json::json!({"media_count": 43})).unwrap();
-        assert_eq!(favorite(entry).description, "43 个视频");
     }
 }

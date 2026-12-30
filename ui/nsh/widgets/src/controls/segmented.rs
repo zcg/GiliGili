@@ -5,6 +5,7 @@ pub struct SegmentedItem {
     pub label: Reactive<SharedString>,
     pub accessible_label: Option<SharedString>,
     pub test_id: Option<SharedString>,
+    long_press: Option<(&'static str, Rc<dyn Fn()>)>,
 }
 
 impl SegmentedItem {
@@ -13,7 +14,13 @@ impl SegmentedItem {
             label: label.into_reactive(),
             accessible_label: None,
             test_id: None,
+            long_press: None,
         }
+    }
+
+    pub fn with_long_press(mut self, hint: &'static str, action: impl Fn() + 'static) -> Self {
+        self.long_press = Some((hint, Rc::new(action)));
+        self
     }
 
     pub fn with_test_id(mut self, id: impl Into<SharedString>) -> Self {
@@ -28,75 +35,23 @@ impl SegmentedItem {
 }
 
 pub fn segment_thumb_layer(radius: impl IntoReactive<f32> + Copy + 'static) -> View {
-    segment_thumb_inner(radius.into_reactive())
-}
-
-fn segment_thumb_inner(radius: Reactive<f32>) -> View {
+    let radius = radius.into_reactive();
     view()
         .absolute()
         .inset_0()
         .pointer_events(PointerEvents::None)
-        .child(dynamic(move || {
-            let radius = radius.clone();
-            let shadow = tokens::segment_thumb_shadow();
-            view()
-                .absolute()
-                .inset_0()
-                .rounded(move || px(radius.get()))
-                .bg(tokens::SEGMENT_THUMB)
-                .border(move || px(1. / pixel_ratio().max(1.)))
-                .border_color(tokens::SEGMENT_THUMB_BORDER)
-                .shadow([shadow])
-        }))
+        .child(dynamic(move || thumb(radius.clone()).inset_0()))
 }
 
-fn sliding_thumb(
-    ctx: Memo<impl ControlContext>,
-    count: usize,
-    selected: Reactive<Option<usize>>,
-) -> View {
-    let stride = signal(0.);
-    let offset = animated_value(0.);
-    let previous = stored(None);
-    let index = selected.clone();
-    effect(move || {
-        let width = stride.get();
-        let index = index.get();
-        let last = previous.replace(index.map(|i| (i, width)));
-        let Some(index) = index else { return };
-        let x = width * index as f32;
-        if !reduce_motion() && last.is_some_and(|(i, w)| i != index && w == width) {
-            let _ = offset.timing(x, 180., Easing::EaseOut);
-        } else {
-            offset.set(x);
-        }
-    });
+fn thumb(radius: Reactive<f32>) -> View {
     view()
         .absolute()
-        .left(px(2.))
-        .right(px(2.))
-        .top(px(3.))
-        .bottom(px(3.))
         .pointer_events(PointerEvents::None)
-        .on_layout(move |bounds: &Bounds<Points>| stride.set(bounds.size.width.0 / count as f32))
-        .child(
-            view()
-                .h_full()
-                .w(relative(1. / count as f32))
-                .bind_translate_x(&offset)
-                .opacity(move || {
-                    if selected.get().is_some() && stride.get() > 0. {
-                        1_f32
-                    } else {
-                        0_f32
-                    }
-                })
-                .child(
-                    segment_thumb_layer(move || ctx.get().controls().radii.small)
-                        .left(px(1.))
-                        .right(px(1.)),
-                ),
-        )
+        .rounded(move || px(radius.get()))
+        .bg(tokens::SEGMENT_THUMB)
+        .border(tokens::hairline_width)
+        .border_color(tokens::SEGMENT_THUMB_BORDER)
+        .shadow([tokens::segment_thumb_shadow()])
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -183,13 +138,12 @@ impl SegmentedControl {
         let equal_width = self.equal_width;
         let role = self.role;
         let max_item_width = self.max_item_width;
-        let slide = equal_width
-            && self.full_width
-            && !compact
-            && max_item_width.is_none()
-            && role == AccessibilityRole::Tab
-            && items.len() > 1
-            && ctx.get_untracked().controls().layout == ControlLayout::Phone;
+        let targets = stored((0..items.len()).map(|_| element_ref()).collect::<Vec<_>>());
+        let target = move || {
+            selected
+                .get()
+                .and_then(|i| targets.with(|refs| refs.get(i).copied()))
+        };
 
         let height = move || match ctx.get().controls().layout {
             ControlLayout::Tv => 42.,
@@ -231,7 +185,14 @@ impl SegmentedControl {
                 )
             })
             .bg(tokens::SEGMENT_TROUGH)
-            .child(slide.then(|| sliding_thumb(ctx, items.len(), selected)))
+            .child(dynamic(move || {
+                let target = target.clone();
+                thumb((move || ctx.get().controls().radii.small).into_reactive())
+                    .top(move || px(padding()))
+                    .bottom(move || px(padding()))
+                    .follow(target)
+                    .follow_transition(tokens::motion::follow_selection)
+            }))
             .children(items.into_iter().enumerate().map(move |(index, item)| {
                 let (state, press) = option(index);
                 let focused = |s: &dyn ControlState| s.enabled() && s.ring();
@@ -245,6 +206,7 @@ impl SegmentedControl {
                 let a11y_label = item.accessible_label.clone();
                 let label_for_a11y = item.label.clone();
                 let mut option = view()
+                    .element_ref(&targets.with(|refs| refs[index]))
                     .relative()
                     .flex_row()
                     .items_center()
@@ -283,11 +245,12 @@ impl SegmentedControl {
                             if s.active() {
                                 tokens::transparent()
                             } else {
-                                tokens::INK.rgba().opacity(0.04)
+                                tokens::HOVER.rgba()
                             }
                         }))
                     })
-                    .active(|s| s.opacity(0.76))
+                    .active(|s| s.bg(tokens::PRESSED))
+                    .map(crate::focus::feedback)
                     .hit_slop(move || touch_insets(ctx.get(), height() - 2. * padding(), Some(1.)))
                     .role(role)
                     .label(move || a11y_label.clone().unwrap_or_else(|| label_for_a11y.get()))
@@ -298,11 +261,6 @@ impl SegmentedControl {
                         ..selection(s.active() || focused(s))
                     }))
                     .on_press(press)
-                    .when(!slide, |v| {
-                        v.child(when(state.bind(|s| s.active()), move || {
-                            segment_thumb_layer(move || ctx.get().controls().radii.small)
-                        }))
-                    })
                     .child(dynamic(state.bind(move |s| {
                         let style = ctx.get().controls();
                         let active = s.active();
@@ -327,9 +285,7 @@ impl SegmentedControl {
                             .font_weight(weight)
                             .number_of_lines(1)
                             .text_color(move || {
-                                (if active {
-                                    tokens::ACCENT
-                                } else if focused_now {
+                                (if active || focused_now {
                                     tokens::INK
                                 } else {
                                     tokens::MUTED
@@ -337,10 +293,56 @@ impl SegmentedControl {
                                 .rgba()
                             })
                     })));
+                if let Some((hint, action)) = item.long_press {
+                    option = hold_feedback(option.hint(hint), &state, action);
+                }
                 if let Some(id) = item.test_id {
                     option = option.test_id(&id);
                 }
                 option
             }))
     }
+}
+
+pub(crate) fn hold_feedback(option: View, state: &Control, action: Rc<dyn Fn()>) -> View {
+    let hold = animated_value(0.);
+    let nudge = animated_value(0.);
+    let release = move || {
+        if reduce_motion() {
+            hold.set(0.);
+        } else {
+            let _ = hold.timing(0., 110., Easing::EaseOut);
+        }
+    };
+    option
+        .bind_scale(&hold.interpolate(&[0., 1.], &[1., 0.93]))
+        .bind_translate_x(&nudge)
+        .child(
+            view()
+                .absolute()
+                .bottom(px(2.))
+                .w(px(24.))
+                .h(px(2.))
+                .rounded(px(1.))
+                .bg(tokens::ACCENT)
+                .pointer_events(PointerEvents::None)
+                .bind_opacity(&hold.interpolate(&[0.3, 1.], &[0., 1.]))
+                .bind_scale(&hold),
+        )
+        .on_press_down(state.press(move || {
+            if !reduce_motion() {
+                let _ = hold.timing(1., 330., Easing::Linear);
+            }
+        }))
+        .on_press_up(release)
+        .on_long_press(state.press(move || {
+            release();
+            if !reduce_motion() {
+                let _ = nudge.keyframes(
+                    [0., -1.5, 1., -0.5, 0.].map(Keyframe::new),
+                    KeyframeTiming::new(145.).easing(Easing::EaseInOut),
+                );
+            }
+            action();
+        }))
 }

@@ -4,8 +4,8 @@ use super::*;
 use actions::Button;
 use nsh_core::{TouchEvent, TouchPhase};
 use ui_model::player_sidebar::{
-    COMPACT_EPISODE_ROWS, DRAG_DISTANCE, ExpandedSidebar, FULLSCREEN_SURFACE, PANE_MIN, Pane,
-    PlayerSidebar, PlayerSidebarTab, SPLIT_MIN,
+    DRAG_DISTANCE, ExpandedSidebar, FULLSCREEN_SURFACE, PANE_MIN, Pane, PlayerSidebar,
+    PlayerSidebarTab, SPLIT_MIN,
 };
 
 const INSET: f32 = 10.;
@@ -140,7 +140,6 @@ pub(super) struct TheaterSidebar {
     upper_episodes_scroll: ElementRef,
     lower_episodes_scroll: ElementRef,
     comments_panel: ElementRef,
-    compact_episodes_scroll: ElementRef,
 }
 
 impl TheaterSidebar {
@@ -157,7 +156,6 @@ impl TheaterSidebar {
             upper_episodes_scroll: element_ref(),
             lower_episodes_scroll: element_ref(),
             comments_panel: element_ref(),
-            compact_episodes_scroll: element_ref(),
         }
     }
 
@@ -195,19 +193,17 @@ impl EpisodeContext {
 }
 
 impl Details {
-    pub(super) fn theater_available(self) -> bool {
-        self.shell.policy().is_tablet() && !self.player.audio_only()
-    }
-
-    pub(super) fn theater_available_untracked(self) -> bool {
-        self.shell.policy_untracked().is_tablet() && !self.player.audio_only()
+    pub(super) fn can_toggle_theater(self) -> bool {
+        self.player.theater_toggle.get().is_some() && !self.player.audio_only()
     }
 
     pub(super) fn theater_active(self) -> bool {
-        self.theater_available()
+        self.shell.policy().is_tablet()
+            && !self.player.audio_only()
             && self.player.is_theater()
             && !self.player.is_fullscreen()
             && !self.shell.in_pip.get()
+            && !self.floating_player_only()
             && !self.player.showing_story()
             && self.player.drawer_tab().is_none()
     }
@@ -323,6 +319,7 @@ impl Details {
     }
 
     fn theater_episode_context(self) -> Option<EpisodeContext> {
+        self.player.order_changed.get();
         let tab = self.theater_primary_episode_tab()?;
         let data = self.data.get();
         match tab {
@@ -333,7 +330,12 @@ impl Details {
                 }
                 Some(EpisodeContext {
                     tab,
-                    title: "播放列表".to_owned(),
+                    title: if self.watch_later {
+                        "稍后再看"
+                    } else {
+                        "播放列表"
+                    }
+                    .to_owned(),
                     current: Some(cur),
                     total,
                 })
@@ -681,7 +683,7 @@ impl Details {
         lower: bool,
         selected: bool,
         palette: Palette,
-        tooltip: Option<String>,
+        count: Option<u64>,
     ) -> View {
         let id = match (lower, pane) {
             (false, Pane::Tab(PlayerSidebarTab::Intro)) => "theater-tab-intro",
@@ -740,7 +742,8 @@ impl Details {
                     })
                     .number_of_lines(1),
             );
-        if let Some(tip) = tooltip {
+        if let Some(count) = count {
+            let tip = format!("评论 · {} 条", ui_model::format::grouped_count(count));
             chip = chip.tooltip(kit::controls::icon_hint(tip));
         }
         chip
@@ -794,19 +797,25 @@ impl Details {
             let available = self.theater_sidebar_tabs();
             state.upper_tabs(&available)
         };
-        scroll().horizontal().flex_1().min_w_0().child(
+        let comments = Pane::Tab(PlayerSidebarTab::Comments);
+        let strip = scroll().horizontal().scrollbar(false).w_full().child(
             view()
                 .flex_row()
                 .items_center()
                 .gap(px(4.))
                 .children(tabs.into_iter().map(move |pane| {
-                    let tip = (pane == Pane::Tab(PlayerSidebarTab::Comments))
-                        .then_some(count)
-                        .flatten()
-                        .map(|n| format!("评论 · {} 条", ui_model::format::grouped_count(n)));
-                    self.chip(pane, lower, state.owner(selected) == pane, palette, tip)
+                    let badge = (pane == comments).then_some(count).flatten();
+                    self.chip(pane, lower, state.owner(selected) == pane, palette, badge)
                 })),
-        )
+        );
+        Self::tab_row(view().flex_1().child(strip)).child((selected == comments).then(|| {
+            self.discussion.tab_tools(
+                || None,
+                move |tool| {
+                    self.discussion.activate(tool, self.theater.comments_panel);
+                },
+            )
+        }))
     }
 
     fn episode_navigation(self, columns: usize, palette: Palette) -> View {
@@ -909,91 +918,6 @@ impl Details {
             }))
     }
 
-    fn episode_entry_data(
-        self,
-        tab: Tab,
-        index: usize,
-    ) -> Option<(String, String, Option<u64>, bool)> {
-        let data = self.data.get();
-        match tab {
-            Tab::Queue => {
-                let (cur, _) = self.nav.playlist.queue_position()?;
-                let title = self.nav.playlist.queue.with(|q| {
-                    let list = q.as_ref()?.list();
-                    let source = ui_model::playlist::playback_position(
-                        index,
-                        list.entries().len(),
-                        list.order(),
-                    );
-                    list.entries().get(source).map(|c| c.title().to_owned())
-                })?;
-                Some((format!("{:02}", index + 1), title, None, cur == index))
-            }
-            Tab::Collection => {
-                let ep = data.video.collection.as_ref()?.episodes.get(index)?;
-                let title =
-                    collections::watch_title(&data.collection_history, index, ep.title.clone());
-                let active = data.collection_index(self.player.part.get()) == Some(index);
-                Some((
-                    format!("{:02}", index + 1),
-                    title,
-                    ep.duration.map(|d| d.as_secs()),
-                    active,
-                ))
-            }
-            Tab::Parts => {
-                if let Some(series) = data.series() {
-                    let ep = series.episode(index)?;
-                    let number = ep
-                        .badge
-                        .clone()
-                        .or_else(|| ep.preview.as_ref().map(|_| "试看".into()))
-                        .unwrap_or_else(|| format!("{:02}", index + 1));
-                    let title = series
-                        .section_name(index)
-                        .map_or_else(|| ep.title.clone(), |name| format!("{name} · {}", ep.title));
-                    let title =
-                        collections::watch_title(&series.info.viewing.history, index, title);
-                    Some((
-                        number,
-                        title,
-                        (ep.duration_ms > 0).then_some(ep.duration_ms / 1000),
-                        series.active_index() == index,
-                    ))
-                } else {
-                    let part = data.video.parts.get(index)?;
-                    let title =
-                        collections::watch_title(&data.part_history, index, part.title.clone());
-                    let active = part.number == self.player.part.get();
-                    Some((
-                        format!("P{}", part.number),
-                        title,
-                        part.duration.map(|d| d.as_secs()),
-                        active,
-                    ))
-                }
-            }
-            Tab::Seasons => {
-                let series = data.series()?;
-                let season = series.info.seasons.get(index)?;
-                let title = season.progress_label().map_or_else(
-                    || season.title.clone(),
-                    |progress| format!("{} · {progress}", season.title),
-                );
-                let active = series.active_season() == Some(index);
-                Some((format!("{:02}", index + 1), title, None, active))
-            }
-            _ => None,
-        }
-    }
-
-    fn choose_theater_episode(self, tab: Tab, index: usize) {
-        match tab {
-            Tab::Collection => self.collection_row(index + 1),
-            _ => self.choose_in(tab, index),
-        }
-    }
-
     fn theater_episode_card(self, palette: Palette) -> Option<View> {
         if self.theater.state.with_untracked(|s| s.episodes_detached()) {
             return None;
@@ -1001,8 +925,6 @@ impl Details {
         let ctx = self.theater_episode_context()?;
         let tab = ctx.tab;
         let total = ctx.total;
-        let start = ctx.current.unwrap_or(0);
-        let visible_rows = total.min(COMPACT_EPISODE_ROWS);
         let header = view()
             .test_id("theater-episode-card-header")
             .flex_row()
@@ -1093,83 +1015,7 @@ impl Details {
                 false,
                 move || self.open_theater_episodes(),
             ));
-        let rows = list(total, move |at| {
-            let index = at.index();
-            let entry = move || self.episode_entry_data(tab, index);
-            let active = move || entry().is_some_and(|(_, _, _, playing)| playing);
-            view()
-                .bind_test_id(move || format!("theater-compact-episode-{index}"))
-                .w_full()
-                .h(px(36.))
-                .px(px(8.))
-                .rounded(px(tokens::radius::SM))
-                .flex_row()
-                .items_center()
-                .gap(px(8.))
-                .bg(move || {
-                    if active() {
-                        palette.selection()
-                    } else {
-                        transparent()
-                    }
-                })
-                .hover(move |s| s.bg(palette.hover()))
-                .role(AccessibilityRole::Button)
-                .label(move || {
-                    entry().map_or_else(String::new, |(num, title, _, _)| format!("{num} {title}"))
-                })
-                .accessibility_state(move || selection(active()))
-                .on_press(move || {
-                    self.shell.note_touch_input();
-                    self.choose_theater_episode(tab, index);
-                })
-                .child(
-                    text(move || entry().map_or_else(String::new, |(num, _, _, _)| num))
-                        .flex_none()
-                        .min_w(px(24.))
-                        .font_family("monospace")
-                        .text_size(px(12.))
-                        .text_color(move || {
-                            if active() {
-                                palette.accent()
-                            } else {
-                                palette.muted()
-                            }
-                        })
-                        .number_of_lines(1),
-                )
-                .child(
-                    text(move || entry().map_or_else(String::new, |(_, title, _, _)| title))
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(13.))
-                        .text_color(move || {
-                            if active() {
-                                palette.accent()
-                            } else {
-                                palette.ink()
-                            }
-                        })
-                        .number_of_lines(1),
-                )
-                .child(dynamic(move || {
-                    let secs = entry()?.2?;
-                    Some(
-                        text(clock(secs))
-                            .flex_none()
-                            .font_family("monospace")
-                            .text_size(px(11.5))
-                            .text_color(palette.muted())
-                            .number_of_lines(1),
-                    )
-                }))
-        })
-        .element_ref(&self.theater.compact_episodes_scroll)
-        .w_full()
-        .h(px(visible_rows as f32 * 36. + 4.))
-        .estimated_item_size(px(36.))
-        .initial_scroll_index(start);
-
+        let rows = self.compact_episodes(tab, total, ctx.current, true);
         Some(
             view()
                 .test_id("theater-episode-card")
@@ -1204,11 +1050,10 @@ impl Details {
         if columns > 1 {
             return view().flex_1().min_h_0().child(
                 list(total, move |at| {
-                    let index = at.index();
-                    let entry = move || self.episode_entry_data(tab, index);
-                    let active = move || entry().is_some_and(|(_, _, _, playing)| playing);
+                    let entry = move || self.sidebar_episode(tab, at.index());
+                    let active = move || self.active_episode(tab) == Some(at.index());
                     view()
-                        .bind_test_id(move || format!("theater-episode-grid-{index}"))
+                        .bind_test_id(move || format!("theater-episode-grid-{}", at.index()))
                         .w_full()
                         .h(px(36.))
                         .rounded(px(tokens::radius::SM))
@@ -1224,33 +1069,34 @@ impl Details {
                         .hover(move |s| s.bg(palette.hover()))
                         .role(AccessibilityRole::Button)
                         .label(move || {
-                            entry().map_or_else(String::new, |(num, title, _, _)| {
-                                format!("{num} {title}")
+                            entry().map_or_else(String::new, |ep| {
+                                format!("{} {}", ep.number, ep.title)
                             })
                         })
                         .accessibility_state(move || selection(active()))
                         .on_press(move || {
                             self.shell.note_touch_input();
-                            self.choose_theater_episode(tab, index);
+                            self.choose_preview(tab, at.index());
                         })
-                        .child(
-                            text(move || entry().map_or_else(String::new, |(num, _, _, _)| num))
-                                .font_family("monospace")
-                                .text_size(px(13.))
-                                .font_weight(if active() {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(move || {
-                                    if active() {
+                        .child(dynamic(move || {
+                            let selected = active();
+                            Some(
+                                text(entry()?.number)
+                                    .font_family("monospace")
+                                    .text_size(px(13.))
+                                    .font_weight(if selected {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if selected {
                                         palette.accent()
                                     } else {
                                         palette.ink()
-                                    }
-                                })
-                                .number_of_lines(1),
-                        )
+                                    })
+                                    .number_of_lines(1),
+                            )
+                        }))
                 })
                 .element_ref(&scroll_ref)
                 .flex_1()
@@ -1264,11 +1110,10 @@ impl Details {
         }
         view().flex_1().min_h_0().child(
             list(total, move |at| {
-                let index = at.index();
-                let entry = move || self.episode_entry_data(tab, index);
-                let active = move || entry().is_some_and(|(_, _, _, playing)| playing);
+                let entry = move || self.sidebar_episode(tab, at.index());
+                let active = move || self.active_episode(tab) == Some(at.index());
                 view()
-                    .bind_test_id(move || format!("theater-episode-row-{index}"))
+                    .bind_test_id(move || format!("theater-episode-row-{}", at.index()))
                     .w_full()
                     .min_h(px(40.))
                     .px(px(8.))
@@ -1287,16 +1132,15 @@ impl Details {
                     .hover(move |s| s.bg(palette.hover()))
                     .role(AccessibilityRole::Button)
                     .label(move || {
-                        entry()
-                            .map_or_else(String::new, |(num, title, _, _)| format!("{num} {title}"))
+                        entry().map_or_else(String::new, |ep| format!("{} {}", ep.number, ep.title))
                     })
                     .accessibility_state(move || selection(active()))
                     .on_press(move || {
                         self.shell.note_touch_input();
-                        self.choose_theater_episode(tab, index);
+                        self.choose_preview(tab, at.index());
                     })
                     .child(
-                        text(move || entry().map_or_else(String::new, |(num, _, _, _)| num))
+                        text(move || entry().map_or_else(String::new, |ep| ep.number))
                             .flex_none()
                             .min_w(px(26.))
                             .font_family("monospace")
@@ -1311,7 +1155,7 @@ impl Details {
                             .number_of_lines(1),
                     )
                     .child(
-                        text(move || entry().map_or_else(String::new, |(_, title, _, _)| title))
+                        text(move || entry().map_or_else(String::new, |ep| ep.title))
                             .flex_1()
                             .min_w_0()
                             .text_size(px(13.5))
@@ -1325,9 +1169,9 @@ impl Details {
                             .number_of_lines(1),
                     )
                     .child(dynamic(move || {
-                        let secs = entry()?.2?;
+                        let caption = entry()?.duration?;
                         Some(
-                            text(clock(secs))
+                            text(caption)
                                 .flex_none()
                                 .font_family("monospace")
                                 .text_size(px(12.))
@@ -1563,44 +1407,10 @@ impl Details {
                     .children(has_owner.then(|| {
                         dynamic(move || {
                             let following = panel.following()?;
-                            Some(
-                                view()
-                                    .test_id("detail-follow")
-                                    .h(px(28.))
-                                    .px(px(10.))
-                                    .rounded(px(tokens::radius::SM))
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(if following {
-                                        palette.surface()
-                                    } else {
-                                        palette.selection()
-                                    })
-                                    .border_1()
-                                    .border_color(if following {
-                                        palette.border()
-                                    } else {
-                                        palette.accent().opacity(0.35)
-                                    })
-                                    .role(AccessibilityRole::Button)
-                                    .label(if following { "已关注" } else { "关注" })
-                                    .accessibility_state(move || selection(following))
-                                    .on_press(move || {
-                                        self.shell.note_touch_input();
-                                        panel.tap(self, Button::Follow);
-                                    })
-                                    .child(
-                                        text(if following { "已关注" } else { "关注" })
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(if following {
-                                                palette.muted()
-                                            } else {
-                                                palette.accent()
-                                            })
-                                            .number_of_lines(1),
-                                    ),
-                            )
+                            Some(widgets::sidebar_follow(following, move || {
+                                self.shell.note_touch_input();
+                                panel.tap(self, Button::Follow);
+                            }))
                         })
                     }))
                     .children(data.is_upload().then(more_button)),
@@ -1633,10 +1443,10 @@ impl Details {
             .items_center()
             .gap(px(4.))
             .children(actions_list.into_iter().map(move |button| {
-                let (id, name, _) = button.info();
                 let selected = move || panel.active(button);
-                let caption =
-                    move || panel.adjusted_count(button, self.data.get().video.stats.as_ref());
+                let caption = move || {
+                    panel.adjusted_count(button, self.data.get().video.stats.as_ref(), true)
+                };
                 let tint = move || {
                     if selected() {
                         palette.accent()
@@ -1644,93 +1454,55 @@ impl Details {
                         palette.muted()
                     }
                 };
-                view()
-                    .test_id(id)
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(52.))
-                    .rounded(px(tokens::radius::SM))
-                    .items_center()
-                    .justify_center()
-                    .gap(px(2.))
-                    .hover(move |s| s.bg(palette.hover()))
-                    .role(AccessibilityRole::Button)
-                    .label(name)
-                    .accessibility_state(move || selection(selected()))
-                    .on_press(move || {
-                        self.shell.note_touch_input();
-                        if button == Button::Share {
-                            panel.share(self);
-                        } else {
-                            panel.tap(self, button);
-                        }
+                let content = view()
+                    .child(match button {
+                        Button::Like | Button::Coin | Button::Favorite => panel
+                            .triple_motion
+                            .icon(
+                                button,
+                                19.,
+                                selected,
+                                move || palette.muted(),
+                                move || palette.accent(),
+                            )
+                            .into_element(),
+                        _ => dynamic(move || icon(button.glyph(selected()), 19., tint))
+                            .into_element(),
                     })
-                    .when(button == Button::Like, |v| {
-                        v.on_long_press(move || panel.triple(self))
-                    })
-                    .when(button == Button::Favorite, |v| {
-                        v.on_long_press(move || panel.manage_folders(self))
-                    })
-                    .child(dynamic(move || icon(button.glyph(selected()), 19., tint)))
                     .child(
                         text(caption)
                             .text_size(px(11.5))
                             .text_color(tint)
                             .number_of_lines(1),
-                    )
-            }));
-
-        let details_toggle = view()
-            .test_id("detail-intro-toggle")
-            .flex_none()
-            .h(px(24.))
-            .px(px(6.))
-            .rounded(px(5.))
-            .flex_row()
-            .items_center()
-            .gap(px(2.))
-            .hover(move |s| s.bg(palette.hover()))
-            .role(AccessibilityRole::Button)
-            .label(move || {
-                if self.about_expanded.get() {
-                    "收起详情"
-                } else {
-                    "展开详情"
-                }
-            })
-            .accessibility_state(move || AccessibilityState {
-                expanded: Some(self.about_expanded.get()),
-                ..Default::default()
-            })
-            .on_press(move || {
-                self.shell.note_touch_input();
-                self.about_expanded.update(|v| *v = !*v);
-            })
-            .child(
-                text(move || {
-                    if self.about_expanded.get() {
-                        "收起"
+                    );
+                widgets::reaction_target(
+                    self.shell.ui_ctx,
+                    button,
+                    || false,
+                    selected,
+                    true,
+                    content,
+                )
+                .when(button == Button::Coin, |v| {
+                    v.element_ref(&panel.theater_coin_anchor())
+                })
+                .on_press(move || {
+                    self.shell.note_touch_input();
+                    if button == Button::Share {
+                        panel.share(self);
+                    } else if button == Button::Coin {
+                        panel.tap_theater_coin(self);
                     } else {
-                        "展开"
+                        panel.tap(self, button);
                     }
                 })
-                .text_size(px(12.))
-                .text_color(palette.muted())
-                .number_of_lines(1),
-            )
-            .child(dynamic(move || {
-                icon(
-                    if self.about_expanded.get() {
-                        CHEVRON_UP
-                    } else {
-                        CHEVRON_DOWN
-                    },
-                    13.,
-                    move || palette.muted(),
-                )
+                .when(button == Button::Like, |v| panel.hold_to_triple(self, v))
+                .when(button == Button::Favorite, |v| {
+                    v.on_long_press(move || panel.manage_folders(self))
+                })
             }));
 
-        let expanded_details = when(self.about_expanded, move || {
+        let expanded_details = dynamic(move || {
             let current = self.data.get();
             let v = &current.video;
             view()
@@ -1753,21 +1525,6 @@ impl Details {
                     (!v.description.trim().is_empty())
                         .then(|| self.description_body(&current.description, 13.5)),
                 )
-                .children((!current.description.choices.is_empty()).then(|| {
-                    view()
-                        .test_id("description-links")
-                        .role(AccessibilityRole::Button)
-                        .label("时间点和链接")
-                        .on_press(move || {
-                            self.shell.note_touch_input();
-                            self.about_links();
-                        })
-                        .child(
-                            text("时间点和链接")
-                                .text_size(px(13.))
-                                .text_color(palette.accent()),
-                        )
-                }))
                 .child(self.credits(&current, 13.5))
         });
 
@@ -1780,54 +1537,37 @@ impl Details {
             .pt(px(2.))
             .children(creator_or_season)
             .child(
-                view()
-                    .w_full()
-                    .flex_col()
-                    .gap(px(4.))
+                self.intro_header(move || palette.ink(), move || palette.muted())
                     .child(
-                        text(move || self.player.display_title())
-                            .test_id("detail-title")
-                            .text_size(px(15.))
-                            .line_height(px(21.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.ink())
-                            .number_of_lines(move || {
-                                if self.about_expanded.get() {
-                                    0u32
-                                } else {
-                                    2u32
-                                }
-                            }),
-                    )
-                    .child(
-                        view()
-                            .w_full()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                text(move || {
-                                    let online = self
-                                        .online_viewers
-                                        .get()
-                                        .map(|count| format!("{count} 人正在看"));
-                                    match (stats_base.is_empty(), online) {
-                                        (false, Some(o)) => format!("{stats_base} · {o}"),
-                                        (true, Some(o)) => o,
-                                        _ => stats_base.clone(),
-                                    }
-                                })
-                                .test_id("detail-stats-line")
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(12.))
-                                .text_color(palette.muted())
-                                .number_of_lines(2),
+                        view().w_full().flex_row().child(
+                            widgets::sidebar_metadata(
+                                Some(
+                                    text(move || {
+                                        let online = self
+                                            .online_viewers
+                                            .get()
+                                            .map(|count| format!("{count} 人正在看"));
+                                        match (stats_base.is_empty(), online) {
+                                            (false, Some(o)) => format!("{stats_base} · {o}"),
+                                            (true, Some(o)) => o,
+                                            _ => stats_base.clone(),
+                                        }
+                                    })
+                                    .text_color(palette.muted()),
+                                ),
+                                v.warning.clone(),
                             )
-                            .child(details_toggle),
+                            .child(self.supporter_badge())
+                            .test_id("detail-stats-line"),
+                        ),
                     ),
             )
-            .child(expanded_details)
+            .child(
+                nsh_base::collapsible()
+                    .open(self.about_expanded)
+                    .reveal(true)
+                    .content(expanded_details),
+            )
             .child(action_row)
             .children(self.theater_episode_card(palette))
             .children(has_related.then(|| {
@@ -1945,35 +1685,37 @@ impl Details {
     }
 
     fn theater_comments_pane(self) -> View {
-        let panel_ref = self.theater.comments_panel;
-        let content = self.discussion.phone_view(
-            panel_ref,
+        self.discussion.phone_view(
+            self.theater.comments_panel,
             |_| false,
             move |i| self.discussion.open(i),
             move || self.action_login(),
-        );
-        view()
-            .flex_1()
-            .min_h_0()
-            .flex_col()
-            .child(self.discussion.toolbar(
-                || None,
-                move |tool| {
-                    self.discussion.activate(tool, panel_ref);
-                },
-            ))
-            .child(content)
+        )
     }
 
     fn theater_pane_body(self, pane: Pane, lower: bool, palette: Palette) -> View {
         match pane {
-            Pane::Tab(PlayerSidebarTab::Intro) => self.theater_intro_pane(lower, palette),
-            Pane::Tab(PlayerSidebarTab::Comments) => self.theater_comments_pane(),
+            Pane::Tab(PlayerSidebarTab::Intro) => {
+                self.theater_intro_pane(lower, palette).key("theater-intro")
+            }
+            Pane::Tab(PlayerSidebarTab::Comments) => {
+                self.theater_comments_pane().key("theater-comments")
+            }
             Pane::Tab(PlayerSidebarTab::Subtitles) => {
                 self.player.ensure_sidebar_transcript();
-                self.player.sidebar_reader_view(palette.overlay)
+                self.player
+                    .sidebar_reader_view(palette.overlay)
+                    .key("theater-subtitles")
             }
-            Pane::Episodes => self.theater_episodes_pane(lower, palette),
+            Pane::Episodes => {
+                let source = self.theater_primary_episode_tab();
+                let columns = self
+                    .theater
+                    .state
+                    .with_untracked(|s| s.episode_columns.max(1));
+                self.theater_episodes_pane(lower, palette)
+                    .key(format!("theater-episodes-{source:?}-{columns}"))
+            }
         }
     }
 
@@ -2116,7 +1858,7 @@ impl Details {
                             }));
                         }
                         let palette = Palette { overlay };
-                        enter_motion()
+                        crate::kit::back::layer(enter_motion(), crate::kit::back::Layer::Drawer)
                             .test_id("player-sidebar")
                             .absolute()
                             .top(move || px(self.theater_layout().y))
@@ -2428,6 +2170,7 @@ mod tests {
             cover: None,
             published_at: Some(1_735_000_000),
             description: "这是视频简介正文内容，用于验证展开与收起。".into(),
+            supporter: Default::default(),
             warning: None,
             stats: Some(VideoStats {
                 views: Some(25_600),
@@ -2544,14 +2287,45 @@ mod tests {
         crate::with_shell(|shell| theater_fixture(shell, sample_bangumi_detail()))
     }
 
+    #[component]
+    fn OfflineFilmFixture() -> impl IntoElement {
+        use media_core::source::{LocalMedia, LocalTracks};
+        crate::with_shell(|shell| {
+            let video = sample_bangumi_detail().video.clone();
+            let key = app_core::offline::Key {
+                bvid: video.bvid.clone(),
+                cid: video.parts[0].cid,
+                kind: app_core::offline::Kind::Video,
+            };
+            let offline = mobile_client::downloads::OfflinePlayback {
+                cover: None,
+                season_kind: Some(SeasonKind::Film),
+                detail: video,
+                media: LocalMedia {
+                    tracks: LocalTracks::Video {
+                        parts: vec![("/private/film.mp4".into(), 0)],
+                        audio: None,
+                    },
+                    volume: None,
+                },
+                metadata: Default::default(),
+                position_ms: 0,
+            };
+            theater_fixture(
+                shell,
+                Arc::new(Detail::offline_fixture(key, offline).unwrap()),
+            )
+        })
+    }
+
     fn start_tablet<C: Component + 'static>(
         w: f32,
         h: f32,
-    ) -> Result<(tempfile::TempDir, Headless), String>
+    ) -> Result<(mobile_client::IsolatedProcessGuard, Headless), String>
     where
         C::Props: Default,
     {
-        let private = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let private = crate::fixture_root();
         let root = windowed_root::<C>()
             .app_id("io.github.giligili.tablet.theater")
             .capabilities_json(
@@ -2563,8 +2337,8 @@ mod tests {
             width: px(w),
             height: px(h),
         };
-        cfg.support_dir = Some(private.path().join("runtime"));
-        cfg.data_dir = Some(private.path().join("state"));
+        cfg.support_dir = Some(private.runtime());
+        cfg.data_dir = Some(private.state());
         cfg.host
             .send(
                 "giligili.environment",
@@ -2575,8 +2349,9 @@ mod tests {
                     "offline": true,
                     "clipboard": true,
                     "shortcuts": true,
-                    "files": crate::fixture_storage().join("files"),
-                    "cache": crate::fixture_storage().join("cache")
+                    "offline_replay": true,
+                    "files": private.files(),
+                    "cache": private.cache()
                 }),
             )
             .map_err(|e| e.to_string())?;
@@ -2598,10 +2373,23 @@ mod tests {
     }
 
     #[test]
-    fn tablet_bangumi_and_upload_support_push_and_overlay_theater_sidebar() -> Result<(), String> {
+    fn tablet_offline_film_returns_from_fullscreen_to_theater() -> Result<(), String> {
+        let (_tmp, mut ui) = start_tablet::<OfflineFilmFixture>(1280., 800.)?;
+        ui.wait_for("id:player-collapse")?;
+        ui.press("id:player-collapse")?;
+        ui.wait_for("id:detail-sidebar-toggle")?;
+        assert!(ui.screen().id("id:detail-theater").is_err());
+        ui.press("id:detail-sidebar-toggle")?;
+        ui.wait_for("text:离线播放")?;
+        Ok(())
+    }
+
+    #[test]
+    fn tablet_bangumi_stays_in_theater_with_push_and_overlay_sidebar() -> Result<(), String> {
         let (_tmp, mut ui) = start_tablet::<BangumiTheaterFixture>(1280., 800.)?;
-        ui.wait_for("id:detail-theater")?;
-        ui.press("id:detail-theater")?;
+        ui.wait_for("id:detail-sidebar-toggle")?;
+        assert!(ui.screen().id("id:detail-theater").is_err());
+        ui.send_host_event("giligili.shortcut", json!("t"))?;
         ui.wait_for("id:detail-sidebar-toggle")?;
         assert!(ui.screen().id("id:player-sidebar").is_err());
         assert!((bounds(&ui, "id:detail-player-surface")?.size.width.0 - 1280.).abs() < 2.);
@@ -2642,6 +2430,11 @@ mod tests {
         let restored_stage = bounds(&ui, "id:detail-player-surface")?;
         let restored_sidebar = bounds(&ui, "id:player-sidebar")?;
         assert!((restored_stage.size.width.0 + restored_sidebar.size.width.0 - 1280.).abs() < 2.);
+        ui.send_host_event("giligili.shortcut", json!("f"))?;
+        assert!(ui.screen().id("id:detail-sidebar-toggle").is_err());
+        ui.back()?;
+        ui.wait_for("id:player-sidebar")?;
+        assert!(ui.screen().id("id:detail-theater").is_err());
         Ok(())
     }
 
@@ -2688,6 +2481,10 @@ mod tests {
         ui.wait_for("id:theater-split-divider")?;
         ui.wait_for("id:theater-lower-pane")?;
         ui.wait_for("id:theater-lower-tab-comments")?;
+        let tab = bounds(&ui, "id:theater-lower-tab-comments")?;
+        let sort = bounds(&ui, "id:comment-sort-hot")?;
+        assert!(sort.origin.x.0 >= tab.origin.x.0 + tab.size.width.0);
+        assert!((sort.origin.y.0 - tab.origin.y.0).abs() <= 4.);
         assert!(ui.screen().id("id:theater-tab-comments").is_err());
 
         ui.press("id:theater-lower-toggle")?;

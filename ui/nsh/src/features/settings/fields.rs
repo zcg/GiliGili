@@ -1,13 +1,16 @@
 use super::*;
+use crate::kit::controls::ButtonVariant;
 use crate::sidebar::Sidebar;
 use app_core::dynamics::AttachmentKind;
 use app_core::feed::preferences::FilterField;
+use media_core::playback::Buffer;
 use mobile_client::preferences::appearance::{
     AccentChoice, AppearanceMode, DarkTheme, FONT_SCALES, LightTheme,
 };
 use mobile_client::preferences::feed::TextField;
 use mobile_client::preferences::navigation::MineStart;
 use mobile_client::preferences::subtitles::CaptionStyle;
+use ui_model::comments::FoldLimit;
 use ui_model::navigation::{FeedTab, FilmTab, LiveTab, PgcMode, with_last_tab};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +30,7 @@ pub(super) enum Setting {
     PauseDisconnect,
     SystemControls,
     PrivateTitle,
+    ClipboardLinks,
     TrackButtons,
     Comment(Control),
     Rate,
@@ -41,13 +45,9 @@ pub(super) enum Setting {
     CellularQuality,
     Remember,
     Proxy,
-    Http2,
-    RetryCount,
-    RetryDelay,
     CdnVideo,
     CdnStart,
     CacheUsage,
-    CacheLimit,
     ClearCache,
     OfflineMedia,
     ClearOfflineFiles,
@@ -57,8 +57,10 @@ pub(super) enum Setting {
     CopyInfo,
     ErrorLog,
     ClearErrorLog,
-    Repository,
-    Feedback,
+    AppUpdate,
+    UpdateChannel,
+    AutoCheckUpdates,
+    SupportLinks,
     Export,
     Import,
     Reset,
@@ -93,6 +95,7 @@ pub(super) enum Setting {
     CaptionPosition,
     CaptionScale,
     FullscreenScale,
+    Typography,
     CaptionWeight,
     CaptionOutline,
     CaptionOpacity,
@@ -100,7 +103,6 @@ pub(super) enum Setting {
     CaptionInset,
     DragCaptions,
     Rules,
-    Feed,
     Navigation,
     SearchStart,
     DynamicsStart,
@@ -256,27 +258,25 @@ impl Setting {
             Self::ResetBuffers => ("settings-reset-buffers", "恢复默认缓冲设置"),
             Self::PauseDisconnect => ("settings-pause-disconnect", "音频设备断开时自动暂停"),
             Self::SystemControls => ("settings-system-media", "接入系统媒体控制"),
-            Self::PrivateTitle => ("settings-private-title", "隐藏锁屏和通知中的标题"),
+            Self::PrivateTitle => ("settings-private-title", "隐藏锁屏和通知中的播放信息"),
+            Self::ClipboardLinks => ("settings-clipboard-links", "回到应用时识别 B 站链接"),
             Self::TrackButtons => ("settings-track-buttons", "媒体键「上一曲 / 下一曲」"),
+            Self::Comment(Control::Weight) => (comment_setting(Control::Weight).0, "智能云屏蔽"),
             Self::Comment(control) => (comment_setting(control).0, control.label()),
             Self::Rate => ("settings-rate", "播放倍速"),
             Self::Rates => ("settings-rates", "自定义倍速列表"),
             Self::AudioQualityChoice => ("settings-audio-quality", "默认音质"),
-            Self::LiveQualityChoice => ("settings-live-quality", "直播清晰度"),
-            Self::PreferredCodec => ("settings-codec", "首选视频编码"),
-            Self::HardwareDecode => ("settings-hardware-decode", "硬件解码"),
+            Self::LiveQualityChoice => ("settings-live-quality", "直播默认画质"),
+            Self::PreferredCodec => ("settings-codec", "首选编码"),
+            Self::HardwareDecode => ("settings-hardware-decode", "硬件解码模式"),
             Self::SuperResolution => ("settings-super-resolution", "超分辨率"),
             Self::Hold => ("settings-hold", "长按临时倍速"),
-            Self::Quality => ("settings-quality", "默认清晰度"),
-            Self::CellularQuality => ("settings-cellular-quality", "移动网络清晰度"),
-            Self::Proxy => ("settings-proxy", "代理服务器"),
-            Self::Http2 => ("settings-http2", "启用 HTTP/2"),
-            Self::RetryCount => ("settings-retry-count", "失败重试次数"),
-            Self::RetryDelay => ("settings-retry-delay", "重试间隔"),
+            Self::Quality => ("settings-quality", "默认画质"),
+            Self::CellularQuality => ("settings-cellular-quality", "移动网络画质"),
+            Self::Proxy => ("settings-proxy", "代理设置"),
             Self::CdnVideo => ("settings-cdn-video", "视频链接或 BV 号"),
             Self::CdnStart => ("settings-cdn-start", "测试播放线路"),
-            Self::CacheUsage => ("settings-cache-usage", "HTTP 缓存 / 页面缓存"),
-            Self::CacheLimit => ("settings-cache-limit", "HTTP 缓存上限"),
+            Self::CacheUsage => ("settings-cache-usage", "资源缓存 / 页面缓存"),
             Self::ClearCache => ("settings-clear-cache", "清理缓存"),
             Self::OfflineMedia => ("settings-offline-media", "离线下载"),
             Self::ClearOfflineFiles => ("settings-clear-offline-files", "清理已有离线文件"),
@@ -286,8 +286,10 @@ impl Setting {
             Self::CopyInfo => ("settings-copy-info", "复制诊断信息"),
             Self::ErrorLog => ("settings-error-log", "查看运行日志"),
             Self::ClearErrorLog => ("settings-clear-error-log", "清理运行日志"),
-            Self::Repository => ("settings-repository", "项目主页"),
-            Self::Feedback => ("settings-feedback", "问题反馈"),
+            Self::AppUpdate => ("settings-app-update", "检查更新"),
+            Self::UpdateChannel => ("settings-update-channel", "更新通道"),
+            Self::AutoCheckUpdates => ("settings-auto-check-updates", "自动检查更新"),
+            Self::SupportLinks => ("settings-support", "问题反馈与支持"),
             Self::Export => ("settings-export", "导出设置"),
             Self::Import => ("settings-import", "从文件恢复"),
             Self::Reset => ("settings-reset", "恢复默认设置"),
@@ -299,7 +301,7 @@ impl Setting {
             Self::WebUpload => ("settings-webdav-upload", "上传设置"),
             Self::WebRestore => ("settings-webdav-restore", "从 WebDAV 恢复"),
             Self::Remember => ("settings-remember", "本机观看和搜索记录"),
-            Self::WatchSync => ("settings-watch-sync", "同步观看记录到 B 站"),
+            Self::WatchSync => ("settings-watch-sync", "同步本机观看记录"),
             Self::EndBehavior => ("settings-end-behavior", "播完后"),
             Self::WatchLaterAutoRemove => {
                 ("settings-watch-later-auto-remove", "稍后再看播完自动移出")
@@ -344,6 +346,7 @@ impl Setting {
             Self::CaptionPosition => ("settings-caption-position", "字幕位置"),
             Self::CaptionScale => ("settings-caption-scale", "窗口字幕大小"),
             Self::FullscreenScale => ("settings-caption-fullscreen-scale", "全屏字幕大小"),
+            Self::Typography => ("settings-typography", "字幕精细排版"),
             Self::CaptionWeight => ("settings-caption-weight", "字幕字重"),
             Self::CaptionOutline => ("settings-caption-outline", "字幕描边"),
             Self::CaptionOpacity => ("settings-caption-opacity", "字幕背景不透明度"),
@@ -351,7 +354,6 @@ impl Setting {
             Self::CaptionInset => ("settings-caption-inset", "字幕上下留白"),
             Self::DragCaptions => ("settings-drag-captions", "允许拖动字幕"),
             Self::Rules => ("settings-comment-rules", "弹幕屏蔽规则"),
-            Self::Feed => ("settings-feed", "首页推荐与过滤"),
             Self::Navigation => ("settings-home-start", "启动时打开"),
             Self::ThemeMode => ("settings-mode", "外观模式"),
             Self::DayTheme => ("settings-light-theme", "浅色主题"),
@@ -385,7 +387,18 @@ impl Setting {
             Self::LiveDuration => {
                 "直播卡顿时可适当增加，缓冲越长直播延迟可能越大。下次进入直播间生效。"
             }
-            Self::ResetBuffers => "恢复为点播 32 MiB / 16 秒、直播 32 MiB / 5 秒。",
+            Self::ResetBuffers => {
+                static HELP: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                    format!(
+                        "恢复为点播 {} MiB / {} 秒、直播 {} MiB / {} 秒。",
+                        Buffer::VOD.mib,
+                        Buffer::VOD.seconds,
+                        Buffer::LIVE.mib,
+                        Buffer::LIVE.seconds
+                    )
+                });
+                &HELP
+            }
             Self::Blocked(kind) => kind.description(),
             Self::Visual(item) => item.description(),
             Self::QuickFavorite => {
@@ -431,14 +444,16 @@ impl Setting {
             Self::Proxy => "用于应用接口请求，不改变系统图片加载或原生播放器的网络设置。",
             Self::CdnStart => "最多测试 4 条线路，每条读取不超过 256 KiB 的视频数据。",
             Self::CacheUsage => "不含离线下载和系统图片缓存。",
-            Self::ClearCache => "清理请求与页面缓存，保留个人数据。",
+            Self::ClearCache => "清理资源与页面缓存，保留个人数据。",
             Self::ClearOfflineFiles => "删除此前已下载到本机的残留离线缓存文件。",
             Self::WifiOnlyDownload => "开启后仅在 Wi-Fi 或有线网络下下载，使用移动网络时自动暂停。",
             Self::CopyInfo => "仅复制上方环境信息，不含账号、播放记录或网络地址。",
             Self::ErrorLog => "仅记录本机运行警告、错误与异常位置，不含账号凭据或签名链接。",
             Self::ClearErrorLog => "清除本机保存的运行日志，不影响账号、观看记录或设置。",
+            Self::UpdateChannel => "正式版更稳定；预览版可提前体验新功能，可能存在尚未解决的问题。",
+            Self::AutoCheckUpdates => "启动后检查新版本，15 分钟内不重复检查。不会自动下载或安装。",
             Self::Export => {
-                "包含外观、导航、播放、空降助手、过滤和网络请求规则。文件为明文，不含账号、历史和缓存上限。"
+                "包含外观、导航、播放、空降助手、过滤和代理设置。文件为明文，不含账号和历史。"
             }
             Self::Import => "仅支持移动端导出的 JSON 文件。",
             Self::Reset => "保留账号、记录与同步偏好、收藏夹关联和离线下载。",
@@ -446,15 +461,16 @@ impl Setting {
                 "删除本机账号、观看与搜索历史、偏好设置、壁纸与字体、运行日志及离线下载，重启应用后生效。"
             }
             Self::WebAddress => "填写完整目录地址。地址和凭据只用于本次操作，离开此页后清除。",
-            Self::WebUpload => {
-                "上传明文设置、空降助手、过滤和网络请求规则，使用独立的移动端备份文件。"
-            }
-            Self::WebRestore => "从 WebDAV 拉取同步的播放、过滤、空降助手和网络请求配置。",
+            Self::WebUpload => "上传明文设置、空降助手、过滤和代理设置，使用独立的移动端备份文件。",
+            Self::WebRestore => "从 WebDAV 拉取同步的播放、过滤、空降助手和代理设置。",
             Self::Remember => "关闭后暂停保存本机观看与搜索记录，已有记录保留。",
             Self::SystemControls => {
                 "关闭后不在系统中显示播放状态。主动开启后台音频时仍保留播放通知。"
             }
-            Self::PrivateTitle => "不记进度时始终隐藏标题。下次播放生效。",
+            Self::PrivateTitle => "隐藏标题、UP 主和封面。不记进度时始终隐藏。下次播放生效。",
+            Self::ClipboardLinks => {
+                "仅在前台识别新复制的链接，系统可能询问粘贴权限。确认前不会联网，关闭后仍可分享或手动粘贴。"
+            }
             Self::TrackButtons => "没有播放队列时使用快进快退。",
             Self::EndBehavior => "「跟随来源」仅在队列中连播。",
             Self::WatchLaterAutoRemove => "视频播放完成后自动从稍后再看列表移出。",
@@ -491,6 +507,26 @@ impl Setting {
     }
 
     pub(super) fn field(self, p: &Preferences) -> Field {
+        self.field_for(p, false)
+    }
+
+    pub(super) fn field_for(self, p: &Preferences, tv: bool) -> Field {
+        if tv && self == Self::FontSize {
+            let tier = crate::theme::tv_font_tier(p.appearance.font_scale);
+            return Field::Menu {
+                selected: tier,
+                labels: crate::theme::TV_FONT_TIERS
+                    .into_iter()
+                    .map(|(label, _)| label.to_owned())
+                    .collect(),
+                write: Box::new(|p, i| {
+                    if let Some(&(_, scale)) = crate::theme::TV_FONT_TIERS.get(i) {
+                        p.appearance.font_scale = Some(scale);
+                    }
+                }),
+            };
+        }
+        use ButtonVariant::{Destructive, Outlined};
         use Field::*;
         match self {
             Self::VideoComments => toggle(p.comments.show_video, |p, v| p.comments.show_video = v),
@@ -521,10 +557,10 @@ impl Setting {
             Self::CommercialPost => toggle(p.dynamics.hide_commercial, |p, v| {
                 p.dynamics.hide_commercial = v
             }),
-            Self::FoldLines => folding(p.comments.fold_lines, "行", |p, v| {
+            Self::FoldLines => folding(p.comments.fold_lines, FoldLimit::Lines, |p, v| {
                 p.comments.fold_lines = v
             }),
-            Self::FoldDepth => folding(p.comments.fold_depth, "层", |p, v| {
+            Self::FoldDepth => folding(p.comments.fold_depth, FoldLimit::Depth, |p, v| {
                 p.comments.fold_depth = v
             }),
             Self::MentionLimit => choices(
@@ -671,13 +707,14 @@ impl Setting {
                     },
                 )
             }
-            Self::ResetBuffers => Link("恢复默认".into()),
+            Self::ResetBuffers => Action("恢复默认", Outlined),
             Self::PauseDisconnect => toggle(p.system_media.pause_on_disconnect, |p, b| {
                 p.system_media.pause_on_disconnect = b
             }),
             Self::SystemControls => {
                 toggle(p.system_media.enabled, |p, b| p.system_media.enabled = b)
             }
+            Self::ClipboardLinks => toggle(p.clipboard_links, |p, b| p.clipboard_links = b),
             Self::PrivateTitle => toggle(p.system_media.hide_metadata, |p, b| {
                 p.system_media.hide_metadata = b
             }),
@@ -722,24 +759,10 @@ impl Setting {
             Self::Message(_) | Self::Space(_) => Link(String::new()),
             Self::SponsorMinimum => Link(format!("{} 秒", p.sponsor.minimum())),
             Self::SponsorServer => Link(sponsor::address(p).into()),
-            Self::SponsorCheck => Link(String::new()),
+            Self::SponsorCheck => Action("测试", Outlined),
             Self::SponsorUserId => Link(sponsor::user_id_summary(p)),
-            Self::SponsorCopyUserId => Link(
-                if p.sponsor.has_valid_user_id() {
-                    "复制"
-                } else {
-                    "未生成"
-                }
-                .into(),
-            ),
-            Self::SponsorRegenerateUserId => Link(
-                if p.sponsor.has_valid_user_id() {
-                    "重新生成"
-                } else {
-                    "立即生成"
-                }
-                .into(),
-            ),
+            Self::SponsorCopyUserId => Copy,
+            Self::SponsorRegenerateUserId => Action("重新生成", Outlined),
             Self::Community(kind) => choices(
                 kind.visible_policy(kind.policy(&p.sponsor.categories)),
                 kind.policies()
@@ -821,76 +844,44 @@ impl Setting {
                     }),
                 }
             }
-            Self::Http2 => toggle(p.network.http2, |p, b| p.network.http2 = b),
             Self::WifiOnlyDownload => toggle(p.wifi_only_download, |p, b| p.wifi_only_download = b),
-            Self::RetryCount => choices(
-                p.network.retry_count,
-                (0..=app_core::NetworkPrefs::MAX_RETRY_COUNT).map(|v| {
-                    (
-                        v,
-                        if v == 0 {
-                            "不重试".into()
-                        } else {
-                            format!("{v} 次")
-                        },
-                    )
-                }),
-                |p, v| p.network.retry_count = v,
-            ),
-            Self::RetryDelay => {
-                let mut delays: Vec<_> = (0..=app_core::NetworkPrefs::MAX_RETRY_DELAY_MS)
-                    .step_by(100)
-                    .collect();
-                delays.push(p.network.retry_delay_ms);
-                delays.sort_unstable();
-                delays.dedup();
-                choices(
-                    p.network.retry_delay_ms,
-                    delays.into_iter().map(|v| (v, format!("{v} 毫秒"))),
-                    |p, v| p.network.retry_delay_ms = v,
-                )
-            }
-            Self::CacheLimit => {
-                let mut limits = mobile_client::maintenance::CACHE_LIMITS.to_vec();
-                limits.push(p.network.cache_max_bytes);
-                limits.sort_unstable();
-                limits.dedup();
-                choices(
-                    p.network.cache_max_bytes,
-                    limits.into_iter().map(|v| {
-                        (
-                            v,
-                            if v == 0 {
-                                "已停用".into()
-                            } else {
-                                ui_model::format::format_bytes(v)
-                            },
-                        )
-                    }),
-                    |p, v| p.network.cache_max_bytes = v,
-                )
-            }
-            Self::Export
-            | Self::Import
+            Self::Typography
             | Self::WebAddress
             | Self::WebUser
             | Self::WebPassword
-            | Self::WebCheck
-            | Self::WebUpload
-            | Self::WebRestore
-            | Self::Reset
             | Self::ErrorLog
             | Self::CdnVideo
-            | Self::CdnStart
             | Self::OfflineMedia
-            | Self::ClearOfflineFiles
             | Self::CacheUsage => Link(String::new()),
+            Self::CdnStart => Action("开始", Outlined),
+            Self::ClearOfflineFiles => Action("清理", Destructive),
             Self::LocalHistory => Link("管理".into()),
-            Self::ClearSearch => Link("清空".into()),
-            Self::ClearCache | Self::ClearErrorLog => Link("清理".into()),
-            Self::ClearAllData => Link("清除".into()),
-            Self::CopyInfo => Link("复制".into()),
-            Self::Feedback | Self::Repository => Link("GitHub".into()),
+            Self::Export => Action("导出", Outlined),
+            Self::Import => Action("选择文件", Outlined),
+            Self::WebCheck => Action("测试", Outlined),
+            Self::WebUpload => Action("上传", Outlined),
+            Self::WebRestore => Action("恢复", Outlined),
+            Self::Reset => Action("重置", Destructive),
+            Self::ClearSearch => Action("清空", Destructive),
+            Self::ClearCache | Self::ClearErrorLog => Action("清理", Destructive),
+            Self::ClearAllData => Action("清除", Destructive),
+            Self::CopyInfo => Copy,
+            Self::AppUpdate | Self::SupportLinks => Link(String::new()),
+            Self::UpdateChannel => choices(
+                p.update_channel,
+                [
+                    (
+                        app_core::updates::UpdateChannel::Stable,
+                        crate::updates::channel_label(app_core::updates::UpdateChannel::Stable),
+                    ),
+                    (
+                        app_core::updates::UpdateChannel::Preview,
+                        crate::updates::channel_label(app_core::updates::UpdateChannel::Preview),
+                    ),
+                ],
+                |p, v| p.update_channel = v,
+            ),
+            Self::AutoCheckUpdates => toggle(p.auto_check_updates, |p, b| p.auto_check_updates = b),
             Self::Remember => toggle(p.history_mode == HistoryMode::Remember, |p, remember| {
                 p.history_mode = HistoryMode::from(remember);
             }),
@@ -898,19 +889,25 @@ impl Setting {
             Self::WatchLaterAutoRemove => toggle(p.watch_later_auto_remove, |p, b| {
                 p.watch_later_auto_remove = b
             }),
-            Self::Hold => choices(
-                p.hold_rate,
-                HOLD_RATES.map(|rate| (HoldRate::Fixed(rate), format_rate(rate))),
-                |p, v| p.hold_rate = v,
-            ),
+            Self::Hold => {
+                let saved = match p.hold_rate {
+                    HoldRate::Fixed(rate) if HOLD_RATES.contains(&rate) => None,
+                    HoldRate::Fixed(rate) => Some((p.hold_rate, format_rate(rate))),
+                    HoldRate::Double => Some((p.hold_rate, "当前×2".into())),
+                };
+                let presets = HOLD_RATES.map(|rate| (HoldRate::Fixed(rate), format_rate(rate)));
+                choices(p.hold_rate, presets.into_iter().chain(saved), |p, v| {
+                    p.hold_rate = v
+                })
+            }
             Self::Rate => choices(
                 p.rate_percent,
-                mobile_rates(&p.rates, p.rate_percent)
+                p.playback_rates(tv, p.rate_percent)
                     .into_iter()
                     .map(|v| (v, format_rate(v))),
                 |p, v| p.rate_percent = v,
             ),
-            Self::Rates => Link(format!("{} 档", p.rates.len())),
+            Self::Rates => Link(format!("{} 档", p.playback_rates(tv, p.rate_percent).len())),
             Self::Quality => choices(
                 p.quality,
                 std::iter::once(VideoQualityPreference::Automatic)
@@ -1042,29 +1039,9 @@ impl Setting {
             }
             Self::ManageAccounts | Self::FavoriteFolder => Link(String::new()),
             Self::Shortcuts => Link("查看".into()),
-            Self::Feed => Link(feed::source_label(&p.feed).into()),
             Self::Navigation => Link(p.navigation.home_start.label().into()),
             Self::Rules => Link(format!("{} 条", p.danmaku.rules().len())),
         }
-    }
-
-    pub(super) fn field_for(self, p: &Preferences, tv: bool) -> Field {
-        if tv && self == Self::FontSize {
-            let tier = crate::theme::tv_font_tier(p.appearance.font_scale);
-            return Field::Menu {
-                selected: tier,
-                labels: crate::theme::TV_FONT_TIERS
-                    .into_iter()
-                    .map(|(label, _)| label.to_owned())
-                    .collect(),
-                write: Box::new(|p, i| {
-                    if let Some(&(_, scale)) = crate::theme::TV_FONT_TIERS.get(i) {
-                        p.appearance.font_scale = Some(scale);
-                    }
-                }),
-            };
-        }
-        self.field(p)
     }
 
     pub(super) fn value(self, p: &Preferences) -> String {
@@ -1105,6 +1082,8 @@ pub(super) enum Field {
         write: Write<usize>,
     },
     Link(String),
+    Action(&'static str, ButtonVariant),
+    Copy,
 }
 
 impl Field {
@@ -1112,14 +1091,14 @@ impl Field {
         match self {
             Self::Switch(b, _) => usize::from(*b),
             Self::Menu { selected, .. } => *selected,
-            Self::Link(_) => 0,
+            Self::Link(_) | Self::Action(..) | Self::Copy => 0,
         }
     }
     pub(super) fn count(&self) -> usize {
         match self {
             Self::Switch(..) => 2,
             Self::Menu { labels, .. } => labels.len(),
-            Self::Link(_) => 0,
+            Self::Link(_) | Self::Action(..) | Self::Copy => 0,
         }
     }
     pub(super) fn value(self) -> String {
@@ -1130,6 +1109,8 @@ impl Field {
                 labels, selected, ..
             } => labels.into_iter().nth(selected).unwrap_or_default(),
             Self::Link(value) => value,
+            Self::Action(label, _) => label.into(),
+            Self::Copy => String::new(),
         }
     }
 }
@@ -1138,17 +1119,10 @@ fn toggle(checked: bool, write: impl Fn(&mut Preferences, bool) + 'static) -> Fi
     Field::Switch(checked, Some(Box::new(write)))
 }
 
-fn folding(current: u16, unit: &str, write: fn(&mut Preferences, u16)) -> Field {
+fn folding(current: u16, limit: FoldLimit, write: fn(&mut Preferences, u16)) -> Field {
     choices(
         current,
-        (0..=30).map(|n| {
-            let label = if n == 0 {
-                "不折叠".into()
-            } else {
-                format!("{n} {unit}")
-            };
-            (n, label)
-        }),
+        limit.choices(current).map(|n| (n, limit.label(n))),
         write,
     )
 }
@@ -1206,6 +1180,25 @@ fn comment_setting(control: Control) -> (&'static str, &'static str) {
 }
 
 impl Setting {
+    pub(super) fn stepper(self) -> bool {
+        matches!(
+            self,
+            Self::AudioDelay
+                | Self::VodSize
+                | Self::VodDuration
+                | Self::LiveSize
+                | Self::LiveDuration
+                | Self::MentionLimit
+        )
+    }
+
+    pub(super) fn precise_caption(self) -> bool {
+        matches!(
+            self,
+            Self::CaptionWeight | Self::CaptionOutline | Self::CaptionSide | Self::CaptionInset
+        )
+    }
+
     pub(super) fn slider(self) -> bool {
         matches!(
             self,
@@ -1213,19 +1206,31 @@ impl Setting {
                 Visual::Blur | Visual::Mask | Visual::ChromeOpacity | Visual::SurfaceOpacity
             ) | Self::Comment(
                 Control::Opacity
-                    | Control::Area
+                    | Control::FontWeight
+                    | Control::Weight
                     | Control::Duration
                     | Control::FixedDuration
                     | Control::WindowSize
                     | Control::FullscreenSize
                     | Control::Outline
                     | Control::LineHeight
-            ) | Self::CaptionOpacity
+            ) | Self::FontSize
+                | Self::CaptionWeight
+                | Self::CaptionOutline
+                | Self::CaptionOpacity
                 | Self::CaptionScale
                 | Self::FullscreenScale
                 | Self::CaptionInset
                 | Self::CaptionSide
         )
+    }
+
+    pub(super) fn slider_style(self, compact: bool) -> settings::SliderStyle {
+        match self {
+            Self::Comment(Control::Weight) => settings::SliderStyle::Levels,
+            _ if compact => settings::SliderStyle::Compact,
+            _ => settings::SliderStyle::Standard,
+        }
     }
 }
 
@@ -1253,90 +1258,5 @@ impl Editor {
                 }
             },
         )
-    }
-
-    pub(super) fn range(
-        self,
-        setting: Setting,
-        field: Field,
-        stacked: bool,
-        compact: bool,
-    ) -> View {
-        let Field::Menu { labels, .. } = field else {
-            return view();
-        };
-        settings::slider(
-            setting.title(),
-            labels,
-            stacked,
-            compact,
-            move || self.shell.preferences.with(|p| setting.field(p).selected()),
-            move || self.shell.preferences.with(|p| setting.value(p)),
-            move || !self.busy.get(),
-            move |i| {
-                self.focus_item(setting);
-                if self
-                    .shell
-                    .preferences
-                    .with_untracked(|p| setting.field(p).selected())
-                    != i
-                {
-                    self.choose_option(setting, i);
-                }
-            },
-        )
-    }
-
-    pub(super) fn font_stepper(self, count: usize) -> View {
-        let item = Setting::FontSize;
-        let index = move || self.shell.preferences.with(|p| item.field(p).selected());
-        let step = move |label: &'static str, name: &'static str, delta: i32| {
-            let target = move || {
-                if delta == 0 {
-                    0
-                } else if index() == 0 {
-                    1 + FONT_SCALES
-                        .partition_point(|v| *v < 100)
-                        .saturating_add_signed(delta as isize)
-                        .min(FONT_SCALES.len() - 1)
-                } else {
-                    (index() as i32 + delta).clamp(0, count as i32 - 1) as usize
-                }
-            };
-            kit::controls::button(
-                self.shell.ui_ctx,
-                None,
-                label,
-                kit::controls::ButtonVariant::Ghost,
-                || false,
-                || false,
-                move || !self.busy.get() && target() != index(),
-                move || self.choose_option(item, target()),
-            )
-            .label(name)
-            .test_id(&format!("settings-scale-{delta}"))
-            .h(px(32.))
-        };
-        view()
-            .flex_row()
-            .items_center()
-            .gap(px(4.))
-            .child(step("↻", "跟随系统", 0))
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .rounded(px(tokens::radius::MD))
-                    .bg(tokens::SEGMENT_TROUGH)
-                    .child(step("−", "缩小文字", -1))
-                    .child(
-                        view().min_w(px(68.)).items_center().child(
-                            text(move || self.shell.preferences.with(|p| item.value(p)))
-                                .text_size(px(13.))
-                                .text_color(tokens::INK),
-                        ),
-                    )
-                    .child(step("+", "放大文字", 1)),
-            )
     }
 }

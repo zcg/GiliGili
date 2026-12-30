@@ -52,7 +52,14 @@ impl Discussion {
     }
 
     pub(in crate::features) fn activate(self, tool: Tool, panel: ElementRef) -> bool {
-        if self.phone.busy.get_untracked() || tool == untracked(|| self.selected()) {
+        if self.phone.busy.get_untracked() {
+            return false;
+        }
+        if tool == untracked(|| self.selected()) {
+            if tool == Tool::Sort(Sort::New) && !self.shell.tv {
+                panel.scroll_to_offset(px(0.), false);
+                return self.pull_refresh();
+            }
             return false;
         }
         match tool {
@@ -65,7 +72,7 @@ impl Discussion {
             Tool::Refresh => {}
         }
         panel.scroll_to_offset(px(0.), false);
-        self.load(false);
+        self.load(LoadMode::Reset);
         true
     }
 
@@ -74,7 +81,14 @@ impl Discussion {
         focus: impl Fn() -> Option<Tool> + Copy + 'static,
         press: impl Fn(Tool) + Copy + 'static,
     ) -> View {
-        self.toolbar_with_count(true, focus, press)
+        let count = move || {
+            if self.mine.get() {
+                String::new()
+            } else {
+                self.total.get().map(number).unwrap_or_default()
+            }
+        };
+        self.render_toolbar(widgets::Toolbar::Full(count.into_reactive()), focus, press)
     }
 
     pub(in crate::features) fn toolbar_without_count(
@@ -82,12 +96,20 @@ impl Discussion {
         focus: impl Fn() -> Option<Tool> + Copy + 'static,
         press: impl Fn(Tool) + Copy + 'static,
     ) -> View {
-        self.toolbar_with_count(false, focus, press)
+        self.render_toolbar(widgets::Toolbar::Inline, focus, press)
     }
 
-    fn toolbar_with_count(
+    pub(in crate::features) fn tab_tools(
         self,
-        show_count: bool,
+        focus: impl Fn() -> Option<Tool> + Copy + 'static,
+        press: impl Fn(Tool) + Copy + 'static,
+    ) -> View {
+        self.render_toolbar(widgets::Toolbar::SortOnly, focus, press)
+    }
+
+    fn render_toolbar(
+        self,
+        toolbar: widgets::Toolbar,
         focus: impl Fn() -> Option<Tool> + Copy + 'static,
         press: impl Fn(Tool) + Copy + 'static,
     ) -> View {
@@ -95,13 +117,7 @@ impl Discussion {
             self.shell.ui_ctx,
             move || self.selected().into(),
             move || self.sent.with(|s| !s.is_empty()),
-            show_count.then_some(move || {
-                if self.mine.get() {
-                    String::new()
-                } else {
-                    self.total.get().map(number).unwrap_or_default()
-                }
-            }),
+            toolbar,
             move || focus().map(Into::into),
             move || self.phone.busy.get(),
             move |tool| {

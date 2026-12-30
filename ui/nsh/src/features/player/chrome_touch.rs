@@ -1,7 +1,7 @@
 use super::*;
 use crate::kit::player_chrome::{
-    floating_back_button, floating_icon_button, floating_pill_button, hud_bar_container,
-    hud_icon_button, orientation_lock_button, status_overlay, top_scrim,
+    floating_pill_button, hud_bar_container, hud_icon_button, orientation_lock_button,
+    status_overlay, top_scrim,
 };
 use crate::tokens::TypeScale;
 
@@ -45,7 +45,7 @@ impl Player {
     pub(super) fn chrome_touch(
         self,
         height: Signal<f32>,
-        bars: impl Fn() -> [View; 2] + 'static,
+        bars: impl Fn() -> [View; 2] + Copy + 'static,
     ) -> View {
         let ctx = self.shell.ui_ctx;
         let width = self.width;
@@ -55,6 +55,7 @@ impl Player {
         let visible = move || {
             let surface = self.surface.get();
             (self.chrome.is_visible() || self.has_error())
+                && self.detail_fraction() == 0.
                 && !matches!(surface, PlayerSurface::Drawer(_))
                 && (surface != PlayerSurface::MoreTools || self.use_popover())
                 && !(inline() && keyboard_height().0 > ctx.get().safe_area.bottom)
@@ -94,18 +95,21 @@ impl Player {
                         }
                         self.shell.note_touch_input();
                         self.tool.set(None);
-                        if e.clicks == 2 {
+                        if untracked(|| self.detail_fraction()) > 0. {
+                            self.show_details(false);
+                        } else if e.clicks == 2 {
                             let fraction = e.position.x.0 / width.get_untracked().max(1.);
-                            if fraction < 0.35 {
+                            if fraction < 0.25 {
                                 self.seek_step(false)
-                            } else if fraction > 0.65 {
+                            } else if fraction > 0.75 {
                                 self.seek_step(true)
                             } else {
-                                self.command("toggle", Value::Null)
+                                self.activate(Tool::Play)
                             }
                         } else if !self.audio_only()
                             && self.chrome.is_visible_untracked()
-                            && self.is_playing_untracked()
+                            && (self.is_playing_untracked()
+                                || untracked(|| self.portrait_fullscreen()))
                         {
                             self.chrome.hide();
                         } else {
@@ -114,9 +118,11 @@ impl Player {
                     })
                     .on_touch(move |e: &TouchEvent| {
                         self.scrub_input(e, None, height.get_untracked())
-                    }),
+                    })
+                    .on_pinch_end(move |e: &GestureEvent| self.pinch_end_fallback(e.value)),
             )
             .child(self.buffering_message())
+            .child(self.partial_ending())
             .child(dynamic(move || {
                 let (message, cta) = self.error_snapshot()?.notice();
                 Some(status_overlay(
@@ -126,23 +132,59 @@ impl Player {
                     Some(Rc::new(move || self.command("play", Value::Null))),
                 ))
             }))
-            .child(when(visible, bars))
+            .child(when(visible, move || {
+                let portrait = computed(move || self.portrait_fullscreen());
+                dynamic(move || {
+                    portrait.get();
+                    let [top, bottom] = untracked(bars);
+                    [
+                        top.map(crate::kit::transition::fade(150.)),
+                        bottom.map(crate::kit::transition::fade(150.)),
+                    ]
+                })
+            }))
             .child(self.progress_meter())
             .child(self.skip_button())
-            // Fullscreen edge Lock (left) and Rotate (right) inside cutout-safe insets.
             .child(when(
-                move || visible() && self.is_fullscreen() && !self.audio_only(),
                 move || {
-                    stage_side(true).child(
-                        floating_pill_button(
+                    self.detail_fraction() == 1.
+                        && width.get() - height.get() * self.inline_aspect()
+                            >= 2. * (tokens::MIN_TOUCH_TARGET + 24.)
+                },
+                move || {
+                    [
+                        stage_side(true).child(self.play_button()),
+                        stage_side(false).child(hud_icon_button(
                             ctx,
-                            tokens::icons::LOCK,
-                            "锁定控件",
-                            move || focused(Tool::Lock),
-                            move || touch(Tool::Lock),
+                            MAXIMIZE,
+                            "收起详情",
+                            || false,
+                            || false,
+                            move || self.show_details(false),
+                        )),
+                    ]
+                },
+            ))
+            .child(when(
+                move || {
+                    visible()
+                        && self.is_fullscreen()
+                        && !self.audio_only()
+                        && !self.portrait_fullscreen()
+                },
+                move || {
+                    stage_side(true)
+                        .map(crate::kit::transition::fade(150.))
+                        .child(
+                            floating_pill_button(
+                                ctx,
+                                tokens::icons::UNLOCK,
+                                "锁定控件",
+                                move || focused(Tool::Lock),
+                                move || touch(Tool::Lock),
+                            )
+                            .test_id("lock-controls"),
                         )
-                        .test_id("lock-controls"),
-                    )
                 },
             ))
             .child(when(
@@ -150,10 +192,12 @@ impl Player {
                     visible()
                         && self.shell.can_rotate.get()
                         && self.is_fullscreen()
+                        && !self.portrait_fullscreen()
                         && !self.audio_only()
                 },
                 move || {
                     stage_side(false)
+                        .map(crate::kit::transition::fade(150.))
                         .gap(px(tokens::space::SM))
                         .child(
                             floating_pill_button(
@@ -174,7 +218,7 @@ impl Player {
                 },
             ))
             .child(self.resume_button())
-            .child(dynamic(move || self.hold.indicator()))
+            .child(dynamic(move || self.hold.indicator(false)))
             .child(dynamic(move || self.levels.indicator()))
             .child(dynamic(move || {
                 self.hint.get().map(|s| {
@@ -184,14 +228,7 @@ impl Player {
                         .items_center()
                         .justify_center()
                         .pointer_events(PointerEvents::None)
-                        .child(
-                            view()
-                                .rounded(px(tokens::radius::MD))
-                                .px(px(tokens::space::LG))
-                                .py(px(tokens::space::SM))
-                                .bg(rgb(tokens::player::SCRIM).opacity(0.84))
-                                .child(label(s, 16., tokens::player::INK)),
-                        )
+                        .child(ui_nsh_widgets::player::hud_notice(s, ctx))
                 })
             }))
             .child(when(
@@ -200,7 +237,7 @@ impl Player {
             ))
     }
 
-    pub(super) fn touch_top_bar(self, drawers: Option<AnyElement>) -> View {
+    pub(super) fn touch_top_bar(self, bar: Memo<Toolbar>, drawers: impl IntoElement) -> View {
         let ctx = self.shell.ui_ctx;
         let focused = move |t: Tool| self.tool.get() == Some(t);
         let touch = move |t: Tool| {
@@ -212,7 +249,7 @@ impl Player {
         let inset = move |left| {
             let insets = ctx.get().playback_hud_insets();
             px(if !is_full() {
-                tokens::space::SM
+                tokens::space::XS
             } else if left {
                 insets.left
             } else {
@@ -231,19 +268,17 @@ impl Player {
                 px(if is_full() {
                     ctx.get().playback_hud_insets().top
                 } else {
-                    tokens::space::XS
+                    0.
                 })
             })
             .pointer_events(PointerEvents::BoxNone)
             .child(dynamic(move || {
                 let height = if is_full() {
-                    108. + ctx.get().safe_area.top
+                    68. + ctx.get().safe_area.top
                 } else {
-                    84.
+                    68.
                 };
                 top_scrim(height)
-                    .gradient_from(rgb(tokens::player::SCRIM).opacity(0.94))
-                    .gradient_via(rgb(tokens::player::SCRIM).opacity(0.68))
             }))
             .child(
                 hud_bar_container(ctx, false)
@@ -293,7 +328,6 @@ impl Player {
                                 .min_w_0(),
                             )
                     }))
-                    // Portrait Phone Inline: Floating Back button (reclaims 54dp top Detail header!)
                     .child(when(
                         move || {
                             !is_full()
@@ -302,14 +336,18 @@ impl Player {
                                     || !ctx.get().detail_two_pane())
                         },
                         move || {
-                            floating_back_button(
+                            hud_icon_button(
                                 ctx,
+                                BACK,
+                                "返回",
+                                || false,
                                 || false,
                                 move || {
                                     self.shell.note_touch_input();
                                     self.trigger_exit_detail();
                                 },
                             )
+                            .test_id("player-floating-back")
                         },
                     ))
                     // Spacer when inline so right-cluster stays flush right
@@ -317,17 +355,7 @@ impl Player {
                         move || !is_full(),
                         || view().flex_1().pointer_events(PointerEvents::None),
                     ))
-                    .child(when(
-                        move || matches!(self.access.get(), PlaybackAccess::Preview { .. }),
-                        || {
-                            view()
-                                .px(px(tokens::space::SM))
-                                .py(px(2.))
-                                .rounded(px(tokens::radius::XS))
-                                .bg(tokens::status::WARNING_TINT)
-                                .child(label("试看", 12., tokens::status::WARNING))
-                        },
-                    ))
+                    .child(self.access_badge())
                     .child(self.shell.sleep.badge(ctx))
                     .child(when(
                         move || {
@@ -354,8 +382,30 @@ impl Player {
                     ))
                     .child(drawers)
                     .child(when(
-                        move || self.shell.background_audio && self.audio_only(),
-                        move || self.background_button(),
+                        move || {
+                            ctx.get().is_tablet()
+                                && !ctx.get().detail_two_pane()
+                                && !is_full()
+                                && !self.is_theater()
+                                && !self.audio_only()
+                                && self.theater_toggle.get().is_some()
+                        },
+                        move || {
+                            hud_icon_button(
+                                ctx,
+                                MEDIA_VIDEO,
+                                "影院模式",
+                                || false,
+                                || false,
+                                move || {
+                                    self.shell.note_touch_input();
+                                    if let Some(toggle) = self.theater_toggle.get() {
+                                        toggle();
+                                    }
+                                },
+                            )
+                            .test_id("detail-theater")
+                        },
                     ))
                     .child(when(
                         move || {
@@ -363,85 +413,21 @@ impl Player {
                                 && !self.audio_only()
                                 && (!self.shell.policy().is_tablet()
                                     || is_full()
-                                    || self.width.get() < COMPACT_WIDTH)
+                                    || bar.get().compact)
                         },
                         move || {
-                            dynamic(move || {
-                                if !is_full() && self.shell.family == UiFamily::Phone {
-                                    floating_icon_button(
-                                        ctx,
-                                        PICTURE,
-                                        "画中画",
-                                        move || focused(Tool::Picture),
-                                        || false,
-                                        move || touch(Tool::Picture),
-                                    )
-                                } else {
-                                    hud_icon_button(
-                                        ctx,
-                                        PICTURE,
-                                        "画中画",
-                                        move || focused(Tool::Picture),
-                                        || false,
-                                        move || touch(Tool::Picture),
-                                    )
-                                }
-                                .test_id("player-pip")
-                            })
+                            hud_icon_button(
+                                ctx,
+                                PICTURE,
+                                "画中画",
+                                move || focused(Tool::Picture),
+                                || false,
+                                move || touch(Tool::Picture),
+                            )
+                            .test_id("player-pip")
                         },
                     ))
-                    .child(when(
-                        move || self.width.get() < COMPACT_WIDTH,
-                        move || {
-                            dynamic(move || {
-                                if !is_full()
-                                    && self.shell.family == UiFamily::Phone
-                                    && !self.audio_only()
-                                {
-                                    floating_icon_button(
-                                        ctx,
-                                        SETTINGS,
-                                        "更多工具",
-                                        move || self.hud_focused(Tool::More),
-                                        move || self.more_open(),
-                                        move || self.hud_press(Tool::More),
-                                    )
-                                    .element_ref(&self.triggers.more)
-                                    .test_id("player-more")
-                                } else {
-                                    self.more_button()
-                                }
-                            })
-                        },
-                    )),
+                    .child(when(move || bar.get().compact, move || self.more_button())),
             )
-            .child(dynamic(move || {
-                let PlaybackAccess::Partial { available, total } = self.access.get() else {
-                    return None;
-                };
-                Some(
-                    view()
-                        .pointer_events(PointerEvents::None)
-                        .items_start()
-                        .pl(left)
-                        .pr(right)
-                        .child(
-                            view()
-                                .test_id("partial-source")
-                                .max_w_full()
-                                .bg(tokens::player::floating_btn_bg())
-                                .border_1()
-                                .border_color(tokens::hairline)
-                                .rounded(px(tokens::radius::XS))
-                                .px(px(tokens::space::SM))
-                                .py(px(tokens::space::XS))
-                                .child(label(
-                                    ui_model::format::partial_source(available, total),
-                                    13.,
-                                    tokens::player::INK,
-                                )),
-                        ),
-                )
-            }))
     }
 }

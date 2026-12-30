@@ -133,6 +133,7 @@ impl Episode {
             published_at: None,
             stats: None,
             staff: Vec::new(),
+            supporter: Default::default(),
             warning: None,
             description: String::new(),
             cover: self.cover.clone(),

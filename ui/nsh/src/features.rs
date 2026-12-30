@@ -10,13 +10,40 @@ mod live;
 mod output;
 mod player;
 mod rich;
-mod search;
+pub(super) mod search;
 mod settings;
 mod shortcuts;
 pub(super) mod sleep_timer;
 mod statistics;
+pub(crate) mod web;
 
+use crate::kit::back::on_back_press;
 use crate::*;
+
+struct Recent<T> {
+    owner: u64,
+    epoch: u64,
+    loaded: std::time::Instant,
+    value: T,
+}
+
+impl<T> Recent<T> {
+    fn new(owner: u64, epoch: u64, value: T) -> Self {
+        Self {
+            owner,
+            epoch,
+            loaded: std::time::Instant::now(),
+            value,
+        }
+    }
+
+    fn get(&self, owner: u64) -> Option<&T> {
+        (self.owner == owner
+            && self.epoch == mobile_client::snapshots::epoch()
+            && self.loaded.elapsed() < std::time::Duration::from_secs(60))
+        .then_some(&self.value)
+    }
+}
 
 fn video_item(card: &mobile_client::catalog::Card, cover: Option<String>) -> kit::media::Video {
     use kit::media::Video;
@@ -32,5 +59,24 @@ fn video_item(card: &mobile_client::catalog::Card, cover: Option<String>) -> kit
         history: card.history_key.is_some(),
         badge: card.badge.clone(),
         fallback: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Recent;
+    use std::time::Duration;
+
+    #[test]
+    fn recent_values_expire_and_stay_bound_to_the_reader_and_cache_epoch() {
+        let epoch = mobile_client::snapshots::epoch();
+        let mut entry = Recent::new(3, epoch, 42);
+        assert_eq!(entry.get(3), Some(&42));
+        assert_eq!(entry.get(4), None);
+        entry.epoch = epoch.wrapping_add(1);
+        assert_eq!(entry.get(3), None);
+        entry.epoch = epoch;
+        entry.loaded -= Duration::from_secs(60);
+        assert_eq!(entry.get(3), None);
     }
 }

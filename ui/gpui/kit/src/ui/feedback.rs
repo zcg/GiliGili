@@ -84,11 +84,25 @@ impl CopyButton {
 impl RenderOnce for CopyButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let state = Feedback::for_control(self.id.clone(), window, cx);
+        let copied = state.read(cx).active();
         let label = state.read(cx).copied_label(&self.label).to_owned();
+        let id = self.id.clone();
         (self.configure)(Button::new(self.id).accessibility_label(label.clone()))
             .map(|button| {
                 if let Some(icon) = self.icon {
-                    button.icon(icon).label(label)
+                    let glyph = if copied {
+                        Icon::new(gpui_kit::assets::IconName::Check)
+                    } else {
+                        icon
+                    };
+                    button.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(super::icons::confirm_pop(id, copied, glyph))
+                            .child(label),
+                    )
                 } else {
                     button.child(
                         div()

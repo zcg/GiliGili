@@ -98,6 +98,7 @@ impl ControlLayout {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ControlPanel {
+    Source,
     Speed,
     Tools,
     Quality,
@@ -182,7 +183,7 @@ impl ControlPanel {
     fn opens_on_hover(self) -> bool {
         matches!(
             self,
-            Self::Quality | Self::Speed | Self::Subtitles | Self::Tools | Self::Volume
+            Self::Source | Self::Quality | Self::Speed | Self::Subtitles | Self::Tools | Self::Volume
         )
     }
 }
@@ -388,11 +389,9 @@ impl DetailView {
         let progress = &controls.progress;
         let width = controls.width;
         let fullscreen = controls.fullscreen;
-        let idle = Status::default();
-        let status = active.unwrap_or(&idle);
         let (icon, label) = match active.map(|status| &status.phase) {
             Some(Phase::Loading | Phase::Playing | Phase::Buffering) => ("pause", "暂停"),
-            Some(Phase::Ended) => ("play", "重播"),
+            Some(Phase::Ended) => ("restart", "重播"),
             _ => ("play", "播放"),
         };
         let video = !self.media.audio_only;
@@ -403,8 +402,11 @@ impl DetailView {
         let picker = self.episode_picker(controls, window, cx);
         let navigation = next.is_some() || picker.is_some();
         let height = player::vod_strip_height(scale(window));
-        let layout =
-            ControlLayout::for_strip(width / scale(window), docked, next.is_some(), picker.is_some());
+        let source = active
+            .filter(|s| s.phase != Phase::Ended)
+            .and_then(|_| ui_core::format::PartialSource::from_access(self.media.access()));
+        let available = width / scale(window) - if source.is_some() { 52. } else { 0. };
+        let layout = ControlLayout::for_strip(available, docked, next.is_some(), picker.is_some());
         let compact = layout.compact();
         let compact_navigation = layout == ControlLayout::CompactMedia;
         progress.set_compact(compact, cx);
@@ -446,11 +448,7 @@ impl DetailView {
                     }
                 })
             })
-            .child(
-                div()
-                    .px(CONTENT_INSET)
-                    .child(self.timeline(status, progress, window, cx)),
-            )
+            .child(div().px(CONTENT_INSET).child(self.timeline(progress, window, cx)))
             .child(
                 player::control_row()
                     .h(rem(vod::CONTROL_SIZE))
@@ -501,6 +499,33 @@ impl DetailView {
                                 ))
                             }))
                             .child(progress.time.clone())
+                            .children(source.map(|source| {
+                                let trigger = vod::text_button("source-info", source.badge(), cx)
+                                    .accessibility_label(source.label());
+                                let panel = (self.control_menu.active() == Some(ControlPanel::Source))
+                                    .then(|| {
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2()
+                                            .p_2()
+                                            .rounded_md()
+                                            .bg(gpui_kit::rgba(player_color::OVERLAY))
+                                            .text_sm()
+                                            .child(source.label())
+                                            .child(source.duration())
+                                            .child("本次播放不会覆盖观看进度")
+                                            .child(self.partial_actions(cx))
+                                    });
+                                self.control_popover(
+                                    "source-popover",
+                                    ControlPanel::Source,
+                                    trigger,
+                                    popup_width.min(256. * scale(window)),
+                                    panel,
+                                    cx,
+                                )
+                            }))
                             .when(
                                 docked
                                     && (!compact && self.options.show_interactions
@@ -547,7 +572,7 @@ impl DetailView {
                                 row.child(
                                     self.control_icon(
                                         "enter-pip",
-                                        "window-restore",
+                                        "picture-in-picture",
                                         "小窗",
                                         Some(Shortcut::Pip),
                                         cx,
@@ -834,6 +859,9 @@ impl DetailView {
             .control_popup(id, panel, trigger, cx)
             .when(panel == ControlPanel::DanmakuStyle, |popover| {
                 Self::danmaku_popover(popover, px(width))
+            })
+            .when(panel == ControlPanel::Speed && !keyboard, |popover| {
+                popover.offset(px(vod::TIMELINE_HEIGHT - vod::RAIL_TOP + 6.))
             })
             .when(
                 panel == ControlPanel::Tools && self.control_menu.active() == Some(ControlPanel::Info),

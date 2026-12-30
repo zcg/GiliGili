@@ -3,8 +3,10 @@ use super::parse::{
     ticks_to_ns,
 };
 use crate::{
-    adapters::AppTarget,
-    metrics::{ProcessIdentity, ProcessSample},
+    core::{
+        AppTarget,
+        metrics::{ProcessIdentity, ProcessSample},
+    },
     platform::{ProcessTree, ProcessTreeSampler, descendants},
 };
 use anyhow::Result;

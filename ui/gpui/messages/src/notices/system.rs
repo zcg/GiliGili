@@ -143,7 +143,7 @@ fn system_icon(title: &str, palette: ui::Palette) -> (&'static str, u32, u32) {
     if contains(&["举报反馈", "举报结果", "举报处理", "政策", "公告"]) {
         ("iconoir/bell.svg", palette.muted, palette.hover)
     } else if contains(&["违规", "警告", "处罚", "封禁"]) {
-        ("iconoir/warning-triangle.svg", palette.warning.ink, palette.warning.tint)
+        ("iconoir/triangle-alert.svg", palette.warning.ink, palette.warning.tint)
     } else if contains(&["奖励", "邀请码"]) {
         ("iconoir/star.svg", palette.success.ink, palette.success.tint)
     } else if contains(&["通过", "成功", "试炼"]) {

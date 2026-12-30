@@ -4,13 +4,36 @@ use super::*;
 use app_core::{
     feed::WeeklyIssue,
     pgc::FollowStatus,
-    pgc_browse::{IndexCategory, IndexFilters},
+    pgc_browse::{FollowFilter, FollowSort, IndexCategory, IndexFilters},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct FollowQuery {
     pub kind: BrowseKind,
     pub status: Option<FollowStatus>,
+    pub updates_only: bool,
+    pub sort: FollowSort,
+}
+
+impl FollowQuery {
+    pub fn new(kind: BrowseKind, status: Option<FollowStatus>) -> Self {
+        Self {
+            kind,
+            status,
+            updates_only: false,
+            sort: FollowSort::LastWatched,
+        }
+    }
+
+    pub fn filter(self) -> FollowFilter {
+        match self.status {
+            None => FollowFilter::All,
+            Some(FollowStatus::Plan) => FollowFilter::Plan,
+            Some(FollowStatus::Watching) => FollowFilter::Watching,
+            Some(FollowStatus::Finished) => FollowFilter::Finished,
+            Some(FollowStatus::Unfollowed) => FollowFilter::All,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -18,8 +41,6 @@ pub enum Channel {
     Following(FollowQuery),
     Rank(RankCategory),
     Weekly(WeeklyIssue),
-    Today,
-    Schedule { day: u64, label: String },
     Index(IndexCategory, Arc<IndexFilters>),
 }
 
@@ -32,9 +53,7 @@ impl Channel {
             },
             Self::Rank(_) => Home::Ranking,
             Self::Weekly(_) => Home::Weekly,
-            Self::Today | Self::Schedule { .. } | Self::Index(IndexCategory::Anime, _) => {
-                Home::Anime
-            }
+            Self::Index(IndexCategory::Anime, _) => Home::Anime,
             Self::Index(IndexCategory::Film(_), _) => Home::Film,
         }
     }
@@ -44,51 +63,103 @@ impl Channel {
         app: &Application,
         cursor: Option<&Cursor>,
         rules: &Filters,
+        refresh: bool,
     ) -> Result<Loaded, RequestError> {
+        if let Self::Index(category, filters) = self
+            && filters.has_multiple()
+        {
+            let position = match cursor {
+                Some(Cursor::Index(position)) => Some(position.as_ref()),
+                None => None,
+                _ => return Err(RequestError::Unavailable("索引分页位置无效。".into())),
+            };
+            let cookie = app.search_cookie(false)?;
+            let (items, next) = filters.load_batch(position, |query, number| {
+                app.season_directory()
+                    .pgc_index_page(*category, query, number, cookie.as_ref())
+            })?;
+            let mut page = seasons(series::Page { items, next: None });
+            page.next = next.map(|p| Cursor::Index(Box::new(p)));
+            return Ok(page.into());
+        }
         let number = page_number(cursor)?;
-        if number != NonZeroU32::MIN && !matches!(self, Self::Index(..) | Self::Following(_)) {
+        if number != NonZeroU32::MIN && !matches!(self, Self::Index(..)) {
             return Err(RequestError::Unavailable("此列表没有下一页。".into()));
         }
-        let page = match self {
+        let (page, stale) = match self {
             Self::Following(query) => {
-                let (page, identity) = series::following(app, query.kind, query.status, number)?;
-                return Ok(Loaded::owned(seasons(page), identity));
+                let listing = series::following(
+                    app,
+                    query.kind,
+                    query.filter(),
+                    query.updates_only,
+                    query.sort,
+                    refresh,
+                )?;
+                return Ok(Loaded {
+                    follows: listing.follows,
+                    follow_total: Some(listing.total),
+                    stale: listing.stale,
+                    ..Loaded::owned(
+                        Page {
+                            items: listing.cards,
+                            next: None,
+                        },
+                        listing.identity,
+                    )
+                });
             }
             Self::Rank(category) => {
                 let reader = Reader::selected(app, Purpose::Recommendations)?;
-                feed::list(
+                let mode = if refresh {
+                    app_core::snapshots::SnapshotLoad::Refresh
+                } else {
+                    app_core::snapshots::SnapshotLoad::Open
+                };
+                feed::list_cached(
                     app,
                     Listing::Ranking(*category),
                     &reader,
-                    PageRequest::Initial,
                     rules,
-                )
+                    app_core::snapshots::ranking(*category).for_reader(reader.uid()),
+                    mode,
+                )?
             }
             Self::Weekly(issue) => {
                 let reader = Reader::selected(app, Purpose::Recommendations)?;
+                let mode = if refresh {
+                    app_core::snapshots::SnapshotLoad::Refresh
+                } else {
+                    app_core::snapshots::SnapshotLoad::Open
+                };
                 let listing = Listing::Weekly {
                     number: issue.number,
                     uid: reader.uid(),
                 };
-                feed::list(app, listing, &reader, PageRequest::Initial, rules)
+                feed::list_cached(
+                    app,
+                    listing,
+                    &reader,
+                    rules,
+                    app_core::snapshots::weekly(issue.number, reader.uid()),
+                    mode,
+                )?
             }
-            Self::Today => schedule(app)?
-                .into_iter()
-                .find(|entry| entry.today)
-                .map(|entry| entry.page)
-                .ok_or_else(|| RequestError::Unavailable("暂无今日安排，请选择其他日期。".into())),
-            Self::Schedule { day, .. } => schedule(app)?
-                .into_iter()
-                .find(|entry| entry.day == *day)
-                .map(|entry| entry.page)
-                .ok_or_else(|| {
-                    RequestError::Unavailable("该日期已离开更新表范围，请重新选择日期。".into())
-                }),
-            Self::Index(category, filters) => Ok(seasons(series::index_page(
-                app, *category, filters, number,
-            )?)),
-        }?;
-        Ok(page.into())
+            Self::Index(category, filters) => {
+                let mode = if refresh {
+                    app_core::snapshots::SnapshotLoad::Refresh
+                } else {
+                    app_core::snapshots::SnapshotLoad::Open
+                };
+                let (page, stale) =
+                    series::index_page_with_mode(app, *category, filters, number, mode)?;
+                (seasons(page), stale)
+            }
+        };
+        Ok(Loaded {
+            stale,
+            ..page.into()
+        })
     }
 }
 
@@ -121,20 +192,49 @@ impl Browse {
     }
 }
 
-pub fn issues(app: &Application) -> Result<Vec<WeeklyIssue>, RequestError> {
+pub fn issues_with_mode(
+    app: &Application,
+    mode: app_core::snapshots::SnapshotLoad,
+) -> Result<(Vec<WeeklyIssue>, bool), RequestError> {
     let reader = Reader::selected(app, Purpose::Recommendations)?;
-    issues_for(app, &reader)
+    issues_for_with_mode(app, &reader, mode)
+}
+
+pub fn issues(app: &Application) -> Result<Vec<WeeklyIssue>, RequestError> {
+    issues_with_mode(app, app_core::snapshots::SnapshotLoad::Open).map(|(issues, _)| issues)
 }
 
 pub(super) fn issues_for(
     app: &Application,
     reader: &Reader,
 ) -> Result<Vec<WeeklyIssue>, RequestError> {
+    issues_for_with_mode(app, reader, app_core::snapshots::SnapshotLoad::Open)
+        .map(|(issues, _)| issues)
+}
+
+pub(super) fn issues_for_with_mode(
+    app: &Application,
+    reader: &Reader,
+    mode: app_core::snapshots::SnapshotLoad,
+) -> Result<(Vec<WeeklyIssue>, bool), RequestError> {
+    let snapshot = app_core::snapshots::weekly_issues(reader.uid());
+    let revision = app.snapshots().revision();
+    let (cached, refresh) = mode.plan(|| snapshot.read(app.snapshots()));
+    if let Some(issues) = cached {
+        return Ok((issues, refresh));
+    }
     let mut issues = app.feeds().weekly_issues(reader.cookie().as_ref())?;
     issues.sort_by_key(|issue| std::cmp::Reverse(issue.number));
     issues.dedup_by_key(|issue| issue.number);
     issues.truncate(1024);
-    Ok(issues)
+    let identity = reader.uid().map_or(Identity::Guest, Identity::Saved);
+    if app
+        .verify_reader(Purpose::Recommendations, identity)
+        .is_ok()
+    {
+        snapshot.write_at(app.snapshots(), revision, &issues);
+    }
+    Ok((issues, false))
 }
 
 pub struct Year {
@@ -186,40 +286,4 @@ pub(super) fn seasons(page: series::Page) -> Page {
             .collect(),
         next: page.next.map(Cursor::Page),
     }
-}
-
-pub struct BroadcastDay {
-    pub day: u64,
-    pub label: String,
-    pub today: bool,
-    pub page: Page,
-}
-
-pub fn schedule(app: &Application) -> Result<Vec<BroadcastDay>, RequestError> {
-    Ok(series::schedule(app)?
-        .into_iter()
-        .take(31)
-        .map(|day| {
-            let weekday = match day.weekday {
-                1 => "周一",
-                2 => "周二",
-                3 => "周三",
-                4 => "周四",
-                5 => "周五",
-                6 => "周六",
-                7 => "周日",
-                _ => "",
-            };
-            let label = format!("{}  {}", day.date, if day.today { "今天" } else { weekday });
-            BroadcastDay {
-                day: day.timestamp,
-                label: label.trim().to_owned(),
-                today: day.today,
-                page: seasons(series::Page {
-                    items: day.cards,
-                    next: None,
-                }),
-            }
-        })
-        .collect())
 }

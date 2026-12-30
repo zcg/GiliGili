@@ -7,6 +7,7 @@ use app_core::accounts::auth::{
         Ticket,
     },
 };
+use ui_nsh_widgets::icons::Brand;
 use ui_nsh_widgets::login::{self, FieldEvent, Fields, Item, Manual, Method, Qr};
 use ui_nsh_widgets::tokens::ControlContext;
 
@@ -116,7 +117,7 @@ impl AccountPage {
                     .set(AccountMode::Login(LoginState::Native(NativeStep::Input)));
                 true
             }
-            NativeStep::Input | NativeStep::Submitting { .. } => false,
+            NativeStep::Input | NativeStep::Sending { .. } | NativeStep::Submitting { .. } => false,
         }
     }
 
@@ -190,14 +191,24 @@ impl AccountPage {
         }
         let phone_confirm = current.phone_confirm();
         self.stop_qr();
-        f.blur();
-        self.mode.set(AccountMode::Login(LoginState::Native(
+        let step = if matches!(
+            action,
+            LoginAction::Start(Attempt::Sms(_) | Attempt::Confirm(_), _)
+        ) {
+            f.secret.set(String::new());
+            self.message.set(String::new());
+            NativeStep::Sending {
+                phone_confirm: phone_confirm.clone(),
+            }
+        } else {
+            f.blur();
+            self.message.set("正在验证…".into());
             NativeStep::Submitting {
                 phone_confirm: phone_confirm.clone(),
-            },
-        )));
+            }
+        };
+        self.mode.set(AccountMode::Login(LoginState::Native(step)));
         f.reveal.set(false);
-        self.message.set("正在验证…".into());
         let client = self.shell.client.get();
         f.work.start(async move {
             let result = client
@@ -220,6 +231,7 @@ impl AccountPage {
                             .set("此设备无法显示安全验证，请改用扫码登录。".into());
                         return;
                     }
+                    f.blur();
                     f.challenge.replace(Some(Challenge { captcha, attempt }));
                     self.message.set(String::new());
                     self.mode.set(AccountMode::Login(LoginState::Native(
@@ -239,13 +251,14 @@ impl AccountPage {
                 }
                 Ok(Step::Sent(ticket)) => {
                     f.ticket.replace(Some(ticket));
-                    f.secret.set(String::new());
                     f.countdown();
-                    f.item.set(Item::Secret);
                     self.mode
                         .set(AccountMode::Login(LoginState::Native(restore_step())));
                     self.message.set("短信已发送，请输入验证码。".into());
-                    if lifecycle() == Lifecycle::Active {
+                    if !self.shell.ui_ctx.get_untracked().is_phone()
+                        && lifecycle() == Lifecycle::Active
+                    {
+                        f.item.set(Item::Secret);
                         f.secret_input.focus();
                     }
                 }
@@ -306,20 +319,26 @@ impl AccountPage {
                 }
             }
             Item::Terms | Item::Privacy => {
-                let url = if item == Item::Terms {
-                    "https://www.bilibili.com/blackboard/account-useragreement.html"
+                let (title, url) = if item == Item::Terms {
+                    (
+                        "用户协议",
+                        "https://www.bilibili.com/blackboard/account-useragreement.html",
+                    )
                 } else {
-                    "https://www.bilibili.com/blackboard/privacy-h5.html"
+                    (
+                        "隐私政策",
+                        "https://www.bilibili.com/blackboard/privacy-h5.html",
+                    )
                 };
                 if self.shell.ui_ctx.get_untracked().is_tv() {
                     self.message.set(format!("请在手机浏览器打开 {url}"));
                     return;
                 }
-                spawn(async move {
-                    if !open_url(url).await {
-                        self.message.set("无法打开浏览器。".into());
-                    }
-                });
+                self.shell.open_web(
+                    crate::features::web::WebRequest::anonymous(url)
+                        .title(title)
+                        .on_error(move |msg| self.message.set(msg.to_owned())),
+                );
             }
         }
     }
@@ -424,7 +443,7 @@ impl AccountPage {
             ctx: computed(move || self.shell.ui_ctx.get().controls()),
             form: self.form.fields,
             phone_confirm: computed(move || self.mode.with(AccountMode::phone_confirm)),
-            busy: computed(move || self.mode.with(AccountMode::is_busy)),
+            progress: computed(move || self.mode.with(AccountMode::progress)),
             message: self.message,
             keys: self.shell.keys,
             event: move |event| match event {
@@ -433,21 +452,28 @@ impl AccountPage {
                 FieldEvent::Touch => self.shell.note_touch_input(),
                 FieldEvent::InvalidateTicket => {
                     self.form.ticket.replace(None);
+                    if self.mode.with_untracked(AccountMode::progress) == Progress::Sending {
+                        self.form.work.cancel();
+                        self.mode
+                            .set(AccountMode::Login(LoginState::Native(NativeStep::Input)));
+                    }
                 }
             },
         }
         .fields()
     }
-    fn login_header(self) -> View {
+    fn login_header(self, brand: Brand) -> View {
         let ctx = self.shell.ui_ctx;
         view().items_center().child(dynamic(move || {
             let ctx = ctx.get();
-            let size = if ctx.content_height() >= 630. && !ctx.is_tv() {
-                84.
-            } else {
+            let size = if ctx.content_height() < 630. {
                 40.
+            } else if ctx.is_tv() {
+                48.
+            } else {
+                80.
             };
-            icon(BRAND_MARK, size, || tokens::INK.rgba())
+            brand.login(size)
         }))
     }
 
@@ -484,6 +510,7 @@ impl AccountPage {
     }
 
     pub(super) fn login_view(self) -> impl IntoElement {
+        let brand = Brand::refract();
         let f = self.form;
         let ctx = self.shell.ui_ctx;
         let in_captcha = move || self.mode.with(AccountMode::is_captcha);
@@ -499,8 +526,13 @@ impl AccountPage {
                 ((h - 632.) * 0.32).clamp(8., 120.)
             }
         };
-        view()
-            .flex_1()
+        let body = crate::kit::tabs::phone_swipe_tabs(self.shell, move |swipe| {
+            if let Some(method) = swipe.neighbor(self.methods(), f.method.get_untracked()) {
+                self.activate_login(method.item());
+            }
+        });
+        body.flex_1()
+            .pan_enabled(move || !self.mode.with(AccountMode::is_busy))
             .min_h_0()
             .pb(move || px(ctx.get().overscan_padding().bottom + keyboard_height().0))
             .pr(move || px(ctx.get().overscan_padding().right))
@@ -533,7 +565,7 @@ impl AccountPage {
                                 .pb(px(20.))
                                 .child(when(
                                     move || keyboard_height().0 == 0.,
-                                    move || self.login_header(),
+                                    move || self.login_header(brand),
                                 ))
                                 .child((!self.shell.tv).then(|| self.tabs()))
                                 .child(

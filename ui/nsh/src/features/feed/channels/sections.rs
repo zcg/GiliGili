@@ -5,6 +5,7 @@ use crate::kit::{
     sheet::{Popover, option_row, sheet_key},
 };
 use app_core::{feed::WeeklyIssue, pgc_browse::IndexField};
+use mobile_client::catalog::channels::FollowQuery;
 use mobile_client::live::{self, LiveArea};
 use ui_model::navigation::AreaSelection;
 use ui_nsh_widgets::browse;
@@ -13,7 +14,6 @@ use ui_nsh_widgets::browse;
 pub(in crate::features::feed) struct Sections {
     request: Task,
     areas: Stored<Vec<LiveArea>>,
-    days: Stored<Vec<BroadcastDay>>,
     issues: Stored<Vec<WeeklyIssue>>,
     filters: Stored<Option<(IndexCategory, IndexFilters)>>,
     version: Signal<u64>,
@@ -23,14 +23,21 @@ pub(in crate::features::feed) struct Sections {
 }
 
 const FILMS: [FilmCategory; 4] = FilmTab::CATEGORIES;
+pub(in crate::features::feed) const FOLLOW_STATUSES: [Option<FollowStatus>; 4] = [
+    None,
+    Some(FollowStatus::Plan),
+    Some(FollowStatus::Watching),
+    Some(FollowStatus::Finished),
+];
 
 #[derive(Clone, Copy)]
 enum Entry {
     Area(usize),
     Subarea(usize),
     Rank(RankCategory),
-    Day(usize),
     Follow(FollowQuery),
+    FollowUpdates,
+    FollowSort,
     Film(FilmCategory),
     Select(usize),
     Reset,
@@ -45,7 +52,6 @@ impl Sections {
         Self {
             request: Task::new(),
             areas: stored(Vec::new()),
-            days: stored(Vec::new()),
             issues: stored(Vec::new()),
             filters: stored(None),
             version: signal(0),
@@ -58,7 +64,6 @@ impl Sections {
     pub(in crate::features::feed) fn clear(self) {
         self.request.cancel();
         self.areas.replace(vec![]);
-        self.days.replace(vec![]);
         self.issues.replace(vec![]);
         self.filters.replace(None);
         self.version.update(|n| *n += 1);
@@ -78,36 +83,77 @@ impl Sections {
                 {
                     return;
                 }
-                b.shell.load(
-                    self.request,
-                    Priority::Interactive,
-                    move |app| series::index_filters(app, category),
-                    move |response| {
-                        if let Ok(filters) = response {
+                let mode = if refresh {
+                    app_core::snapshots::SnapshotLoad::Refresh
+                } else {
+                    app_core::snapshots::SnapshotLoad::Open
+                };
+                let client = b.shell.client.get();
+                self.request.start(async move {
+                    match client
+                        .read(Priority::Interactive, move |app| {
+                            series::index_filters_with_mode(app, category, mode)
+                        })
+                        .await
+                    {
+                        Ok((filters, stale)) => {
                             self.filters.replace(Some((category, filters)));
                             self.version.update(|n| *n += 1);
-                        } else {
-                            self.failed.set(true);
+                            if stale
+                                && let Ok((fresh, _)) = client
+                                    .read(Priority::Background, move |app| {
+                                        series::index_filters_with_mode(
+                                            app,
+                                            category,
+                                            app_core::snapshots::SnapshotLoad::Refresh,
+                                        )
+                                    })
+                                    .await
+                            {
+                                self.filters.replace(Some((category, fresh)));
+                                self.version.update(|n| *n += 1);
+                            }
                         }
-                    },
-                );
+                        Err(_) => self.failed.set(true),
+                    }
+                });
             }
             Browse::Channel(Channel::Weekly(_))
                 if refresh || self.issues.with(|v| v.is_empty()) =>
             {
-                b.shell.load(
-                    self.request,
-                    Priority::Interactive,
-                    directory::issues,
-                    move |response| {
-                        if let Ok(issues) = response {
+                let mode = if refresh {
+                    app_core::snapshots::SnapshotLoad::Refresh
+                } else {
+                    app_core::snapshots::SnapshotLoad::Open
+                };
+                let client = b.shell.client.get();
+                self.request.start(async move {
+                    match client
+                        .read(Priority::Interactive, move |app| {
+                            directory::issues_with_mode(app, mode)
+                        })
+                        .await
+                    {
+                        Ok((issues, stale)) => {
                             self.issues.replace(issues);
                             self.version.update(|n| *n += 1);
-                        } else {
-                            self.failed.set(true);
+                            if stale
+                                && let Ok((fresh, _)) = client
+                                    .read(Priority::Background, move |app| {
+                                        directory::issues_with_mode(
+                                            app,
+                                            app_core::snapshots::SnapshotLoad::Refresh,
+                                        )
+                                    })
+                                    .await
+                            {
+                                self.issues.replace(fresh);
+                                self.version.update(|n| *n += 1);
+                            }
                         }
-                    },
-                );
+                        Err(_) => self.failed.set(true),
+                    }
+                });
             }
             _ => {}
         }
@@ -124,32 +170,6 @@ impl Sections {
         self.version.update(|n| *n += 1);
     }
 
-    pub(in crate::features::feed) async fn schedule(
-        self,
-        client: &Client,
-        day: Option<u64>,
-        refresh: bool,
-    ) -> Result<Option<catalog::Loaded>, RequestError> {
-        let page = || {
-            self.days.with(|days| {
-                days.iter()
-                    .find(|entry| day.map_or(entry.today, |d| d == entry.day))
-                    .map(|entry| entry.page.clone())
-            })
-        };
-        if !refresh && let Some(found) = page() {
-            return Ok(Some(found.into()));
-        }
-        let days = client
-            .read(Priority::Interactive, directory::schedule)
-            .await?;
-        self.days.replace(days);
-        self.version.update(|n| *n += 1);
-        page()
-            .map(|page| Some(page.into()))
-            .ok_or_else(|| RequestError::Unavailable("该日期暂无更新安排，请选择其他日期。".into()))
-    }
-
     pub(in crate::features::feed) async fn live_area(
         self,
         b: Browser,
@@ -158,9 +178,32 @@ impl Sections {
         refresh: bool,
     ) -> Result<Browse, RequestError> {
         if refresh || self.areas.with(|areas| areas.is_empty()) {
-            let areas = client.read(Priority::Interactive, live::areas).await?;
+            let mode = if refresh {
+                app_core::snapshots::SnapshotLoad::Refresh
+            } else {
+                app_core::snapshots::SnapshotLoad::Open
+            };
+            let (areas, stale) = client
+                .read(Priority::Interactive, move |app| {
+                    live::areas_with_mode(app, mode)
+                })
+                .await?;
             self.areas.replace(areas);
             self.version.update(|n| *n += 1);
+            if stale {
+                let bg_client = client.clone();
+                self.request.start(async move {
+                    if let Ok((fresh, _)) = bg_client
+                        .read(Priority::Background, |app| {
+                            live::areas_with_mode(app, app_core::snapshots::SnapshotLoad::Refresh)
+                        })
+                        .await
+                    {
+                        self.areas.replace(fresh);
+                        self.version.update(|n| *n += 1);
+                    }
+                });
+            }
         }
         let previous = match section {
             LiveSection::Area { parent, child } => Some(AreaSelection { parent, child }),
@@ -249,13 +292,15 @@ impl Sections {
                 }
                 entries
             }),
-            Browse::Channel(Channel::Following(query)) => std::iter::once(None)
-                .chain(FollowStatus::FOLLOWING.into_iter().map(Some))
-                .map(|status| Entry::Follow(FollowQuery { status, ..*query }))
-                .collect(),
-            Browse::Channel(Channel::Today | Channel::Schedule { .. }) => self
-                .days
-                .with(|days| (0..days.len()).map(Entry::Day).collect()),
+            Browse::Channel(Channel::Following(query)) => {
+                let mut entries: Vec<_> = FOLLOW_STATUSES
+                    .into_iter()
+                    .map(|status| Entry::Follow(FollowQuery { status, ..*query }))
+                    .collect();
+                entries.push(Entry::FollowUpdates);
+                entries.push(Entry::FollowSort);
+                entries
+            }
             Browse::Channel(Channel::Index(category, _)) => {
                 let mut entries = Vec::new();
                 if matches!(category, IndexCategory::Film(_)) {
@@ -294,21 +339,19 @@ impl Sections {
 
     fn active(self, entry: Entry, route: &Browse) -> bool {
         match (entry, route) {
-            (Entry::Rank(rank), Browse::Home(Home::Ranking)) => rank == RankCategory::All,
-            (Entry::Rank(rank), Browse::Channel(Channel::Rank(current))) => rank == *current,
+            (Entry::Rank(rank), _) => ranking::category(route) == Some(rank),
             (Entry::Follow(query), Browse::Channel(Channel::Following(current))) => {
                 query == *current
+            }
+            (Entry::FollowUpdates, Browse::Channel(Channel::Following(current))) => {
+                current.updates_only
+            }
+            (Entry::FollowSort, Browse::Channel(Channel::Following(current))) => {
+                current.sort != app_core::pgc_browse::FollowSort::default()
             }
             (Entry::Film(kind), Browse::Channel(Channel::Index(category, _))) => {
                 *category == IndexCategory::Film(kind)
             }
-            (Entry::Day(i), Browse::Channel(channel)) => self.days.with(|days| {
-                days.get(i).is_some_and(|day| match channel {
-                    Channel::Today => day.today,
-                    Channel::Schedule { day: d, .. } => day.day == *d,
-                    _ => false,
-                })
-            }),
             (Entry::Area(i), Browse::Live(LiveSection::Area { parent, .. }, _)) => {
                 self.areas.with(|areas| areas[i].id == *parent)
             }
@@ -347,27 +390,20 @@ impl Sections {
             return;
         };
         match entry {
-            Entry::Rank(rank) => self.go(
-                b,
-                if rank == RankCategory::All {
-                    Browse::Home(Home::Ranking)
-                } else {
-                    Browse::Channel(Channel::Rank(rank))
-                },
-            ),
-            Entry::Day(index) => {
-                if !self.active(entry, &route)
-                    && let Some(channel) = self.days.with(|days| {
-                        days.get(index).map(|day| Channel::Schedule {
-                            day: day.day,
-                            label: day.label.clone(),
-                        })
-                    })
-                {
-                    self.go(b, Browse::Channel(channel));
+            Entry::Rank(rank) => ranking::visit(b, rank),
+            Entry::Follow(query) => self.go(b, Browse::Channel(Channel::Following(query))),
+            Entry::FollowUpdates => {
+                if let Browse::Channel(Channel::Following(query)) = route {
+                    self.go(
+                        b,
+                        Browse::Channel(Channel::Following(FollowQuery {
+                            updates_only: !query.updates_only,
+                            ..query
+                        })),
+                    );
                 }
             }
-            Entry::Follow(query) => self.go(b, Browse::Channel(Channel::Following(query))),
+            Entry::FollowSort => b.sheet.set(Some(Sheet::FollowSort)),
             Entry::Film(kind) => {
                 if !self.active(entry, &route) {
                     let category = IndexCategory::Film(kind);
@@ -426,38 +462,91 @@ impl Sections {
             let count = self.issues.with(|v| v.len());
             let week = self.week(b);
             let mut row = bar.line();
-            if entries
-                .iter()
-                .all(|entry| matches!(entry, Entry::Follow(_)))
+            if !ctx.get().is_phone()
+                && let Browse::Channel(Channel::Following(query)) = route
             {
-                let active_index = entries.iter().position(|entry| self.active(*entry, &route));
-                let items = entries
+                let status_entries: Vec<_> = entries
+                    .iter()
+                    .copied()
+                    .filter(|entry| matches!(entry, Entry::Follow(_)))
+                    .collect();
+                let active_index = status_entries
+                    .iter()
+                    .position(|entry| self.active(*entry, &route));
+                let items = status_entries
                     .into_iter()
                     .enumerate()
                     .map(|(i, entry)| {
-                        let Entry::Follow(query) = entry else {
+                        let Entry::Follow(q) = entry else {
                             unreachable!();
                         };
-                        SegmentedItem::new(query.status.map_or("全部", FollowStatus::label))
+                        SegmentedItem::new(q.status.map_or("全部", FollowStatus::label))
                             .with_test_id(format!("follow-{i}"))
                     })
                     .collect();
-                row = row.child(
-                    SegmentedControl::new()
-                        .compact(ctx.get().is_phone())
-                        .role(AccessibilityRole::Tab)
-                        .view(
+                let updates_idx = 4;
+                row = row
+                    .child(
+                        SegmentedControl::new()
+                            .compact(ctx.get().is_phone())
+                            .role(AccessibilityRole::Tab)
+                            .view(
+                                ctx,
+                                items,
+                                move || active_index,
+                                move |i| b.focused(Focus::Section(i)),
+                                || true,
+                                move |i| {
+                                    b.shell.note_touch_input();
+                                    self.activate(b, i);
+                                },
+                            ),
+                    )
+                    .child(view().flex_1())
+                    .child(FilterStrip::chip(
+                        ctx,
+                        FilterItem::new("仅看更新").with_test_id("follow-updates"),
+                        AccessibilityRole::Button,
+                        move || query.updates_only,
+                        move || b.focused(Focus::Section(updates_idx)),
+                        move || {
+                            b.shell.note_touch_input();
+                            self.activate(b, updates_idx);
+                        },
+                    ))
+                    .child(
+                        pill_button(
                             ctx,
-                            items,
-                            move || active_index,
-                            move |i| b.focused(Focus::Section(i)),
-                            || true,
-                            move |i| {
+                            None,
+                            query.sort.label(query.kind),
+                            move || b.focused(Focus::Section(5)),
+                            move || query.sort != app_core::pgc_browse::FollowSort::default(),
+                            move || {
                                 b.shell.note_touch_input();
-                                self.activate(b, i);
+                                b.sheet.set(Some(Sheet::FollowSort));
                             },
-                        ),
-                );
+                        )
+                        .child(icon(CHEVRON_DOWN, 13., || tokens::MUTED.rgba()))
+                        .test_id("follow-sort"),
+                    );
+                if !ctx.get().is_tv() {
+                    let list = b.anime.list_mode.get();
+                    row = row.child(
+                        crate::kit::controls::sized_icon_button(
+                            ctx,
+                            if list { MEDIA_IMAGE } else { LIST },
+                            if list { "网格视图" } else { "列表视图" },
+                            34.,
+                            || false,
+                            || false,
+                            move || {
+                                b.shell.note_touch_input();
+                                b.anime.list_mode.update(|v| *v = !*v);
+                            },
+                        )
+                        .test_id("follow-layout"),
+                    );
+                }
             } else {
                 let mut filter_index = 0;
                 for (i, entry) in entries.into_iter().enumerate() {
@@ -501,11 +590,19 @@ impl Sections {
                             query.status.map_or("全部", FollowStatus::label).into(),
                             format!("follow-{i}"),
                         ),
+                        Entry::FollowUpdates => {
+                            row = row.child(view().flex_1());
+                            FilterStrip::chip(
+                                ctx,
+                                FilterItem::new("仅看更新").with_test_id("follow-updates"),
+                                AccessibilityRole::Button,
+                                move || active,
+                                focused,
+                                press,
+                            )
+                        }
+                        Entry::FollowSort => continue,
                         Entry::Film(kind) => chip(kind.label().into(), format!("film-{i}")),
-                        Entry::Day(index) => chip(
-                            self.days.with(|v| v[index].label.clone()),
-                            format!("schedule-{i}"),
-                        ),
                         Entry::Queue => {
                             row = row.child(view().flex_1());
                             pill_button(ctx, Some(PLAY), "播放全部", focused, || true, press)

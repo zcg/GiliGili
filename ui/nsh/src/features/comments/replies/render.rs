@@ -97,9 +97,13 @@ impl Panel {
             .flex_none()
             .flex_row()
             .items_center()
-            .pl(px(12.))
-            .pr(px(4.))
-            .py(px(2.))
+            .pl(px(14.))
+            .pr(px(6.))
+            .py(px(if self.shell.policy_untracked().is_tablet() {
+                6.
+            } else {
+                4.
+            }))
             .border_b_1()
             .border_color(tokens::hairline)
             .child(
@@ -136,28 +140,37 @@ impl Panel {
                             .flex_row()
                             .items_center()
                             .gap(px(2.))
-                            .child(SegmentedControl::new().compact(true).view(
-                                ctx,
-                                vec![
+                            .child(dynamic(move || {
+                                let tree = self.supports_tree();
+                                let mut items = vec![
                                     SegmentedItem::new("时间").with_test_id("reply-time"),
                                     SegmentedItem::new("热度").with_test_id("reply-hot"),
-                                    SegmentedItem::new("树形").with_test_id("reply-tree"),
-                                ],
-                                move || match self.order.get() {
-                                    Order::Time => Some(0),
-                                    Order::Hot => Some(1),
-                                    Order::Tree => Some(2),
-                                },
-                                move |index| {
-                                    let order = [Order::Time, Order::Hot, Order::Tree][index];
-                                    self.focused(Focus::Order(order))
-                                },
-                                || true,
-                                move |index| {
-                                    let order = [Order::Time, Order::Hot, Order::Tree][index];
-                                    self.press(Focus::Order(order))
-                                },
-                            ))
+                                ];
+                                if tree {
+                                    items.push(
+                                        SegmentedItem::new("树形").with_test_id("reply-tree"),
+                                    );
+                                }
+                                let order_for = move |index| match index {
+                                    0 => Order::Time,
+                                    1 => Order::Hot,
+                                    _ if tree => Order::Tree,
+                                    _ => Order::Hot,
+                                };
+                                SegmentedControl::new().compact(true).view(
+                                    ctx,
+                                    items,
+                                    move || match self.order.get() {
+                                        Order::Time => Some(0),
+                                        Order::Hot => Some(1),
+                                        Order::Tree if tree => Some(2),
+                                        Order::Tree => Some(0),
+                                    },
+                                    move |index| self.focused(Focus::Order(order_for(index))),
+                                    || true,
+                                    move |index| self.press(Focus::Order(order_for(index))),
+                                )
+                            }))
                             .child(self.show_refresh().then(|| {
                                 sized_icon_button(
                                     ctx,
@@ -201,12 +214,29 @@ impl Panel {
             ))
     }
 
+    fn tree_indent(self, depth: usize) -> f32 {
+        let level = depth.saturating_sub(1).min(3) as f32;
+        if self.shell.tv {
+            level * 18.
+        } else if self.shell.policy_untracked().is_tablet() {
+            level * 26.
+        } else {
+            0.
+        }
+    }
+
     fn card(self, row: &Comment, depth: usize) -> View {
         let id = row.id;
         let focus = Focus::Row(id);
         let root = id == self.root_id;
         let pinned = self.location.get_untracked() == Location::Found(id);
-        let indent = depth.saturating_sub(1).min(3) as f32 * if self.shell.tv { 18. } else { 6. };
+        let tablet = self.shell.policy_untracked().is_tablet();
+        let indent = self.tree_indent(depth);
+        let nested_levels = if tablet && !self.shell.tv {
+            depth.saturating_sub(1).min(3)
+        } else {
+            0
+        };
         let ctx = self.shell.ui_ctx;
         let item = self.discussion.flat_row(
             row,
@@ -216,7 +246,15 @@ impl Panel {
             move || self.press(focus),
             move || self.login(),
         );
+        let card_body = kit::focus::focus_chrome(
+            item,
+            ctx,
+            move || self.focused(focus),
+            move || pinned || self.context.get() == Some(id),
+            tokens::radius::SM,
+        );
         view()
+            .relative()
             .w_full()
             .pl(px(indent))
             .accessibility_state(move || selection(self.focused(focus) || pinned))
@@ -225,18 +263,30 @@ impl Panel {
                     .border_b_1()
                     .border_color(tokens::hairline)
             })
+            .children((0..nested_levels).map(move |level| {
+                let x = level as f32 * 26. + 22.;
+                let active_branch = level + 1 == nested_levels;
+                view()
+                    .absolute()
+                    .left(px(x))
+                    .top_0()
+                    .bottom_0()
+                    .w(px(if active_branch { 1.5 } else { 1. }))
+                    .bg(move || {
+                        if active_branch {
+                            ACCENT.rgba().opacity(0.32)
+                        } else {
+                            tokens::BORDER.rgba().opacity(0.55)
+                        }
+                    })
+                    .pointer_events(PointerEvents::None)
+            }))
             .child(
                 view()
-                    .when(indent > 0., |v| {
+                    .when(self.shell.tv && indent > 0., |v| {
                         v.border_l_1().border_color(ACCENT.rgba().opacity(0.32))
                     })
-                    .child(kit::focus::focus_chrome(
-                        item,
-                        ctx,
-                        move || self.focused(focus),
-                        move || pinned || self.context.get() == Some(id),
-                        tokens::radius::SM,
-                    )),
+                    .child(card_body),
             )
     }
 
@@ -293,6 +343,8 @@ impl Panel {
             .thread
             .with(|thread| thread.as_ref()?.items().get(item.index).cloned())?;
         let id = item.id;
+        let tablet = self.shell.policy_untracked().is_tablet();
+        let indent = self.tree_indent(item.depth);
         Some(
             view()
                 .test_id(&format!("reply-{index}"))
@@ -301,24 +353,67 @@ impl Panel {
                         self.focused(Focus::Row(id)) || self.location.get() == Location::Found(id),
                     )
                 })
-                .ml(px(if self.shell.tv { 10. } else { 6. }))
-                .border_l_1()
-                .border_color(tokens::hairline)
+                .when(self.shell.tv, |v| {
+                    v.ml(px(10.)).border_l_1().border_color(tokens::hairline)
+                })
                 .child(self.card(&row, item.depth))
                 .child(item.branch.then(|| {
                     let expanded = self
                         .thread
                         .with(|thread| thread.as_ref().is_some_and(|thread| thread.is_open(id)));
                     let focus = Focus::Action(id, Action::Branch);
-                    view().flex_row().pl(px(52.)).child(
+                    let caption = if expanded {
+                        "收起子线程"
+                    } else {
+                        "展开子线程"
+                    };
+                    let glyph = if expanded { CHEVRON_UP } else { CHEVRON_DOWN };
+                    if tablet && !self.shell.tv {
+                        let btn = view()
+                            .test_id(&format!("reply-branch-{id}"))
+                            .role(AccessibilityRole::Button)
+                            .label(caption)
+                            .accessibility_state(move || AccessibilityState {
+                                expanded: Some(expanded),
+                                ..selection(self.focused(focus))
+                            })
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .h(px(26.))
+                            .px(px(8.))
+                            .rounded(px(tokens::radius::SM))
+                            .bg(move || {
+                                if self.focused(focus) {
+                                    tokens::SELECTION.rgba()
+                                } else {
+                                    tokens::SURFACE.rgba()
+                                }
+                            })
+                            .border(move || px(1. / pixel_ratio().max(1.)))
+                            .border_color(tokens::BORDER)
+                            .hover(|v| v.bg(tokens::HOVER))
+                            .active(|v| v.opacity(0.78))
+                            .on_press(move || self.press(focus))
+                            .child(icon(glyph, 12., || ACCENT.rgba()))
+                            .child(label(caption, 12., ACCENT).font_weight(FontWeight::MEDIUM));
+                        return view()
+                            .flex_row()
+                            .pl(px(indent + 50.))
+                            .pb(px(8.))
+                            .pt(px(2.))
+                            .child(kit::focus::focus_ring_only(
+                                btn,
+                                self.shell.ui_ctx,
+                                move || self.focused(focus),
+                                tokens::radius::SM,
+                            ));
+                    }
+                    view().flex_row().pl(px(indent + 52.)).child(
                         pill_button(
                             self.shell.ui_ctx,
-                            Some(if expanded { CHEVRON_UP } else { CHEVRON_DOWN }),
-                            if expanded {
-                                "收起子线程"
-                            } else {
-                                "展开子线程"
-                            },
+                            Some(glyph),
+                            caption,
                             move || self.focused(focus),
                             || false,
                             move || self.press(focus),
@@ -348,7 +443,10 @@ impl Panel {
                     return None;
                 }
                 match self.phase.get() {
-                    PanelPhase::Loading(_) => {
+                    PanelPhase::Loading { pull: true, .. } => {
+                        return None;
+                    }
+                    PanelPhase::Loading { pull: false, .. } => {
                         return Some(Notice::Loading.inline(ctx, "正在加载回复…"));
                     }
                     PanelPhase::Failed { message, .. } => {
@@ -426,6 +524,10 @@ impl Panel {
         if !self.overlay {
             return reader.into_element();
         }
+        let pull = animated_value(0.0);
+        let dismiss = signal(false);
+        let dismiss_task = Task::new();
+        let refreshing = move || self.is_refreshing() || dismiss.get();
         ui_nsh_widgets::comments::drawer(
             view()
                 .flex_none()
@@ -453,10 +555,47 @@ impl Panel {
             self.discussion
                 .discussion_list(self.list, |_, _, _| view())
                 .element_ref(&self.list)
+                .refreshing(refreshing)
+                .pull_value(&pull)
+                .refresh_indicator(Some(px(ui_nsh_widgets::status::pull_refresh_height())))
+                .on_refresh(move || {
+                    if !self.pull_refresh() && !self.is_refreshing_untracked() {
+                        dismiss.set(true);
+                        dismiss_task.start(async move {
+                            next_frame().await;
+                            dismiss.set(false);
+                        });
+                    }
+                })
                 .estimated_item_size(px(158.)),
             self.discussion.reply_editor(self.list),
-            reader,
+            view()
+                .absolute()
+                .inset_0()
+                .pointer_events(PointerEvents::BoxNone)
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(46.))
+                        .left_0()
+                        .right_0()
+                        .pointer_events(PointerEvents::None)
+                        .child(ui_nsh_widgets::status::pull_refresh_indicator(
+                            pull, refreshing,
+                        )),
+                )
+                .child(reader),
         )
+        .map(|v| {
+            crate::kit::back::layer(
+                v,
+                if self.shell.policy_untracked().is_phone() {
+                    crate::kit::back::Layer::Bottom
+                } else {
+                    crate::kit::back::Layer::Drawer
+                },
+            )
+        })
         .into_element()
     }
 
@@ -589,6 +728,9 @@ impl Discussion {
                 }
             },
         )
+        .when(self.shell.policy_untracked().is_tablet(), |list| {
+            list.scrollbar(false)
+        })
         .map(crate::kit::transition::changes(
             self.shell.ui_ctx,
             move || self.inline(target).is_some_and(|p| p.overlay),

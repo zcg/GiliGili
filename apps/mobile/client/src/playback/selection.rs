@@ -54,7 +54,7 @@ impl Choices {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Choice {
     Automatic,
-    Video(usize),
+    Video(u32),
     Audio(usize),
     AudioOnly(bool),
 }
@@ -146,9 +146,13 @@ impl Plan {
     pub fn choose(self, catalog: &StreamCatalog, codecs: &[Codec], choice: Choice) -> Option<Self> {
         let video = match choice {
             Choice::Automatic => catalog.highest_video(codecs)?,
-            Choice::Video(video) => {
-                catalog.video.get(video)?;
-                video
+            Choice::Video(quality) => {
+                let current = catalog.video.get(self.tracks.video)?;
+                if current.quality == quality {
+                    self.tracks.video
+                } else {
+                    catalog.video_for_quality(quality, current.codec, codecs)?
+                }
             }
             Choice::AudioOnly(enabled) => {
                 if enabled && !self.independent_audio(catalog) {
@@ -304,10 +308,34 @@ mod tests {
     }
 
     #[test]
+    fn quality_switch_keeps_the_current_codec_when_available() {
+        let mut cat = catalog();
+        let hevc = Plan::start(INITIAL, true)
+            .recover(&cat, CODECS, Recovery::Decoder)
+            .unwrap();
+        let pinned = hevc.choose(&cat, CODECS, Choice::Video(80)).unwrap();
+        assert_eq!(pinned.tracks, hevc.tracks);
+        assert!(!pinned.automatic);
+        let lower = pinned.choose(&cat, CODECS, Choice::Video(64)).unwrap();
+        assert_eq!(
+            lower.tracks,
+            Selection {
+                video: 3,
+                ..INITIAL
+            }
+        );
+        cat.video
+            .retain(|t| t.quality != 32 || t.codec == Some(Codec::Avc));
+        let fallback = lower.choose(&cat, CODECS, Choice::Video(32)).unwrap();
+        let track = &cat.video[fallback.tracks.video];
+        assert_eq!((track.quality, track.codec), (32, Some(Codec::Avc)));
+    }
+
+    #[test]
     fn explicit_pin_even_on_current_track_and_preview_exclude_recovery() {
         let mut cat = catalog();
         let initial = Plan::start(INITIAL, true);
-        let mut pinned = initial.choose(&cat, CODECS, Choice::Video(0)).unwrap();
+        let mut pinned = initial.choose(&cat, CODECS, Choice::Video(80)).unwrap();
         assert!(pinned.grace(&cat, Instant::now()).is_none());
         assert!(pinned.recover(&cat, CODECS, Recovery::Routes).is_none());
         assert!(pinned.choose(&cat, CODECS, Choice::Video(20)).is_none());
@@ -395,8 +423,12 @@ mod tests {
     #[test]
     fn changed_order_and_missing_quality_use_stable_track_identity() {
         let mut cat = catalog();
-        let fixed = Plan::start(INITIAL, true)
-            .choose(&cat, CODECS, Choice::Video(3))
+        let hevc = Selection {
+            video: 1,
+            ..INITIAL
+        };
+        let fixed = Plan::start(hevc, true)
+            .choose(&cat, CODECS, Choice::Video(64))
             .unwrap()
             .choose(&cat, CODECS, Choice::Audio(0))
             .unwrap()

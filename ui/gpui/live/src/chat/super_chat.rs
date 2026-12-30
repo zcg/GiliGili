@@ -165,10 +165,16 @@ impl LiveView {
                     .child(chat.message.clone()),
             )
             .child(
-                ui::page::icon_button("live-super-chat-save", IconName::Download, "保存留言图片")
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.export_chat(save.clone(), window, cx)
-                    })),
+                ui::page::icon_button(
+                    "live-super-chat-save",
+                    IconName::Download,
+                    "保存留言图片 · 按住 Shift 另存为",
+                )
+                .on_click(cx.listener(
+                    move |view, event: &gpui_kit::ClickEvent, window, cx| {
+                        view.export_chat(save.clone(), event.modifiers().shift, window, cx)
+                    },
+                )),
             )
     }
 }

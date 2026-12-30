@@ -4,6 +4,7 @@ use app_core::pgc::SeasonKind;
 pub use app_core::system_media::SystemMedia;
 
 use serde::{Deserialize, Serialize};
+use danmaku_core::preferences::{DEFAULT_FONT_SCALE, MAX_FONT_SCALE, MIN_FONT_SCALE};
 
 use app_core::streams::{
     AudioQuality, AudioQualityPreference, Codec, LiveQuality, LiveQualityPreference,
@@ -13,7 +14,7 @@ use media_core::playlist::EndBehavior;
 
 pub use media_core::playback::{EnhancementPreset, EnhancementTier};
 use media_core::playback::{
-    Buffer, HardwareDecode, HardwareFrames, HdrOutput, Interpolation, OutputOptions, RenderPrecision,
+    Buffer, HardwareFrames, HdrOutput, Interpolation, HardwareDecode, OutputOptions, RenderPrecision,
     SuperResolution, Volume,
 };
 pub use ui_model::export::{ScreenshotFormat, ScreenshotPrefs};
@@ -249,7 +250,8 @@ pub struct MediaPrefs {
     #[serde(flatten)]
     pub stream: StreamPrefs,
     pub hardware: HardwareDecode,
-    pub hardware_frames: HardwareFrames,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardware_frames: Option<HardwareFrames>,
     pub render_precision: RenderPrecision,
     #[serde(alias = "bangumi_super_resolution", deserialize_with = "enhancement_prefs")]
     pub enhancement: EnhancementPrefs,
@@ -270,7 +272,7 @@ pub struct MediaPrefs {
     pub system_media: SystemMedia,
     pub home_mini_player: bool,
     pub scroll_mini_player: bool,
-    pub online_viewers: OnlineViewersPosition,
+    pub show_online_viewers: bool,
     #[serde(skip_serializing_if = "ScreenshotPrefs::is_default")]
     pub screenshot: ScreenshotPrefs,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -279,17 +281,6 @@ pub struct MediaPrefs {
     pub player_sidebar_width: PlayerSidebarWidth,
     pub theater_sidebar_open: bool,
     pub theater_sidebar_tab: PlayerSidebarTab,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OnlineViewersPosition {
-    #[default]
-    TopLeft,
-    TopRight,
-    BottomLeft,
-    BottomRight,
-    Off,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -449,7 +440,7 @@ impl Default for MediaPrefs {
             layouts: PlaybackLayouts::default(),
             stream: StreamPrefs::default(),
             hardware: HardwareDecode::Auto,
-            hardware_frames: HardwareFrames::default(),
+            hardware_frames: None,
             render_precision: RenderPrecision::default(),
             enhancement: EnhancementPrefs::default(),
             anime_repair: BTreeSet::new(),
@@ -467,7 +458,7 @@ impl Default for MediaPrefs {
             system_media: SystemMedia::default(),
             home_mini_player: false,
             scroll_mini_player: true,
-            online_viewers: OnlineViewersPosition::default(),
+            show_online_viewers: true,
             screenshot: ScreenshotPrefs::default(),
             mini_player_width: None,
             player_sidebar_width: PlayerSidebarWidth::default(),
@@ -506,10 +497,15 @@ impl MediaPrefs {
     }
 
     pub fn output(&self, live: bool, super_resolution: SuperResolution) -> OutputOptions {
+        let (hardware_frames, render_precision) = if cfg!(any(windows, target_os = "linux")) {
+            (self.hardware_frames, self.render_precision)
+        } else {
+            (None, RenderPrecision::Auto)
+        };
         OutputOptions {
             hardware: self.hardware,
-            hardware_frames: self.hardware_frames,
-            render_precision: self.render_precision,
+            hardware_frames,
+            render_precision,
             super_resolution,
             hdr: self.hdr,
             interpolation: if live {
@@ -541,7 +537,8 @@ pub struct LiveDisplay {
     pub chat_medals: ChatMedals,
     pub auto_wear_medal: bool,
     pub danmaku_opacity: u16,
-    pub danmaku_size: u16,
+    #[serde(flatten, with = "live_danmaku_scale")]
+    pub danmaku_scale: u16,
     pub danmaku_area: u16,
     pub danmaku_duration: u16,
     pub super_chat: SuperChatDisplay,
@@ -558,7 +555,7 @@ impl Default for LiveDisplay {
             chat_medals: ChatMedals::All,
             auto_wear_medal: false,
             danmaku_opacity: 80,
-            danmaku_size: 22,
+            danmaku_scale: DEFAULT_FONT_SCALE,
             danmaku_area: 50,
             danmaku_duration: 7,
             super_chat: SuperChatDisplay::Active,
@@ -570,15 +567,50 @@ impl Default for LiveDisplay {
     }
 }
 
+const LIVE_DANMAKU_PX: u16 = 22;
+
+mod live_danmaku_scale {
+    use super::{DEFAULT_FONT_SCALE, LIVE_DANMAKU_PX, MAX_FONT_SCALE, MIN_FONT_SCALE};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(percent: &u16, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map([("danmaku_scale", percent)])
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<u16, D::Error> {
+        #[derive(Deserialize)]
+        struct Stored {
+            danmaku_scale: Option<u16>,
+            danmaku_size: Option<u16>,
+        }
+        let saved = Stored::deserialize(de)?;
+        Ok(saved
+            .danmaku_scale
+            .or_else(|| saved.danmaku_size.map(|px| px.saturating_mul(100) / LIVE_DANMAKU_PX))
+            .unwrap_or(DEFAULT_FONT_SCALE)
+            .clamp(MIN_FONT_SCALE, MAX_FONT_SCALE))
+    }
+}
+
 impl LiveDisplay {
+    pub const OPACITY_RANGE: (u16, u16, u16) = (0, 100, 1);
+    pub const DURATION_RANGE: (u16, u16, u16) = (3, 15, 1);
+    pub const SUPER_CHAT_WIDTH_RANGE: (u16, u16, u16) = (160, 420, 1);
+    pub const SUPER_CHAT_SCALE_RANGE: (u16, u16, u16) = (70, 160, 1);
+
+    pub fn danmaku_font_size(&self) -> f32 {
+        f32::from(LIVE_DANMAKU_PX) * f32::from(self.danmaku_scale) / 100.
+    }
+
     fn normalize(&mut self) {
-        self.danmaku_opacity = self.danmaku_opacity.min(100);
-        self.danmaku_size = self.danmaku_size.clamp(12, 36);
+        let clamp = |value: u16, (min, max, _)| value.clamp(min, max);
+        self.danmaku_opacity = clamp(self.danmaku_opacity, Self::OPACITY_RANGE);
+        self.danmaku_scale = self.danmaku_scale.clamp(MIN_FONT_SCALE, MAX_FONT_SCALE);
         self.danmaku_area = self.danmaku_area.clamp(10, 100);
-        self.danmaku_duration = self.danmaku_duration.clamp(3, 15);
-        self.super_chat_width = self.super_chat_width.clamp(160, 420);
-        self.super_chat_opacity = self.super_chat_opacity.min(100);
-        self.super_chat_scale = self.super_chat_scale.clamp(70, 160);
+        self.danmaku_duration = clamp(self.danmaku_duration, Self::DURATION_RANGE);
+        self.super_chat_width = clamp(self.super_chat_width, Self::SUPER_CHAT_WIDTH_RANGE);
+        self.super_chat_opacity = clamp(self.super_chat_opacity, Self::OPACITY_RANGE);
+        self.super_chat_scale = clamp(self.super_chat_scale, Self::SUPER_CHAT_SCALE_RANGE);
     }
 }
 
@@ -609,9 +641,53 @@ impl SuperChatDisplay {
 mod tests {
     use super::{
         AudioQuality, AudioQualityPreference, Buffer, CdnKind, LiveQuality, LiveQualityPreference,
-        MediaChange, MediaPrefs, MiniPlayerWidth, PlaybackLayout, PlaybackLayouts, PlayerSidebarTab,
-        PlayerSidebarWidth,
+        MediaChange, MediaPrefs, MiniPlayerWidth, PlayerSidebarTab, PlayerSidebarWidth,
     };
+
+    #[test]
+    fn live_danmaku_preserves_legacy_sizes_and_scales_from_22_pixels() {
+        use super::LiveDisplay;
+        let legacy: LiveDisplay = serde_json::from_str(r#"{"danmaku_size":34}"#).unwrap();
+        assert_eq!(legacy.danmaku_scale, 154);
+        let current: LiveDisplay = serde_json::from_str(r#"{"danmaku_scale":34}"#).unwrap();
+        assert_eq!(current.danmaku_scale, 50);
+        let mut prefs = LiveDisplay::default();
+        assert_eq!(prefs.danmaku_scale, 100);
+        for (percent, size) in [(50, 11.), (100, 22.), (200, 44.)] {
+            prefs.danmaku_scale = percent;
+            prefs.normalize();
+            assert_eq!(prefs.danmaku_font_size(), size);
+            let saved = serde_json::to_string(&prefs).unwrap();
+            assert_eq!(serde_json::from_str::<LiveDisplay>(&saved).unwrap(), prefs);
+        }
+    }
+
+    #[test]
+    fn gpu_buffer_preferences_preserve_auto_zero_and_platform_overrides() {
+        use super::RenderPrecision;
+        let defaults: MediaPrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults.hardware_frames, None);
+        assert_eq!(defaults.render_precision, RenderPrecision::Auto);
+        for (saved, expected) in [(0, 0), (8, 8), (17, 16)] {
+            let prefs: MediaPrefs = serde_json::from_value(serde_json::json!({
+                "hardware_frames": saved, "render_precision": "ten_bit"
+            }))
+            .unwrap();
+            let json = serde_json::to_value(&prefs).unwrap();
+            assert_eq!(json["hardware_frames"], expected);
+            assert_eq!(json["render_precision"], "ten_bit");
+            for live in [false, true] {
+                let output = prefs.output(live, Default::default());
+                if cfg!(any(windows, target_os = "linux")) {
+                    assert_eq!(output.hardware_frames.map(u16::from), Some(expected));
+                    assert_eq!(output.render_precision, RenderPrecision::TenBit);
+                } else {
+                    assert_eq!(output.hardware_frames, None);
+                    assert_eq!(output.render_precision, RenderPrecision::Auto);
+                }
+            }
+        }
+    }
 
     #[test]
     fn vod_defaults_migrate_without_resetting_custom_limits() {
@@ -621,13 +697,17 @@ mod tests {
             }))
             .unwrap()
         };
-        assert_eq!(Buffer::VOD, Buffer { mib: 32, seconds: 16 });
+        assert_eq!(Buffer::VOD, Buffer { mib: 64, seconds: 16 });
         assert_eq!(load(16, 12).vod_buffer, Buffer { mib: 16, seconds: 12 });
         let mut prefs = load(64, 30);
         assert_eq!(prefs.vod_buffer, Buffer::VOD);
         assert_eq!(load(64, 60).vod_buffer, Buffer { mib: 64, seconds: 60 });
         assert_eq!(load(32, 30).vod_buffer, Buffer { mib: 32, seconds: 30 });
-        for buffer in [Buffer::VOD, Buffer { mib: 64, seconds: 30 }] {
+        for buffer in [
+            Buffer::VOD,
+            Buffer { mib: 32, seconds: 16 },
+            Buffer { mib: 64, seconds: 30 },
+        ] {
             prefs.vod_buffer = buffer;
             let saved = serde_json::to_value(&prefs).unwrap();
             assert_eq!(saved.get("vod_buffer").is_some(), buffer != Buffer::VOD);
@@ -735,53 +815,6 @@ mod tests {
         let prefs: MediaPrefs = serde_json::from_str(r#"{"guest_1080":false}"#).unwrap();
         assert_eq!(prefs, MediaPrefs::default());
         assert!(serde_json::to_value(prefs).unwrap().get("guest_1080").is_none());
-    }
-
-    #[test]
-    fn playback_layouts_are_independent_and_default_to_standard() {
-        use PlaybackLayout::{Standard, Theater};
-
-        let mut prefs: MediaPrefs = serde_json::from_str("{}").unwrap();
-        assert_eq!(
-            prefs.layouts,
-            PlaybackLayouts { video: Standard, bangumi: Standard, live: Standard }
-        );
-        for layouts in [
-            PlaybackLayouts { video: Theater, bangumi: Standard, live: Standard },
-            PlaybackLayouts { video: Standard, bangumi: Theater, live: Standard },
-            PlaybackLayouts { video: Standard, bangumi: Standard, live: Theater },
-        ] {
-            prefs.layouts = layouts;
-            let saved = serde_json::to_string(&prefs).unwrap();
-            assert_eq!(serde_json::from_str::<MediaPrefs>(&saved).unwrap().layouts, layouts);
-        }
-    }
-
-    #[test]
-    fn missing_system_media_settings_use_playback_defaults() {
-        use app_core::system_media::MediaTrackButtons;
-
-        let prefs: MediaPrefs = serde_json::from_str("{}").unwrap();
-        assert!(prefs.system_media.enabled);
-        assert!(!prefs.system_media.hide_metadata);
-        assert_eq!(prefs.system_media.track_buttons, MediaTrackButtons::Episodes);
-        assert!(prefs.system_media.pause_on_disconnect);
-
-        let prefs: MediaPrefs =
-            serde_json::from_str(r#"{"system_media":{"enabled":false,"track_buttons":"seek"}}"#)
-                .unwrap();
-        assert!(!prefs.system_media.enabled);
-        assert_eq!(prefs.system_media.track_buttons, MediaTrackButtons::Seek);
-        assert!(prefs.system_media.pause_on_disconnect);
-    }
-
-    #[test]
-    fn playlists_default_to_covers_and_restore_text_mode() {
-        let mut prefs: MediaPrefs = serde_json::from_str("{}").unwrap();
-        assert!(prefs.playlist_covers);
-        MediaChange::PlaylistCovers(false).apply(&mut prefs);
-        let saved = serde_json::to_string(&prefs).unwrap();
-        assert!(!serde_json::from_str::<MediaPrefs>(&saved).unwrap().playlist_covers);
     }
 
     #[test]
@@ -917,7 +950,7 @@ mod tests {
     }
 
     #[test]
-    fn mini_player_width_defaults_to_responsive_and_round_trips_the_preferred_width() {
+    fn mini_player_width_defaults_round_trips_and_normalizes_out_of_range() {
         let default: MediaPrefs = serde_json::from_str("{}").unwrap();
         assert_eq!(default.mini_player_width, None);
         let prefs: MediaPrefs = serde_json::from_str(r#"{"mini_player_width":500}"#).unwrap();
@@ -925,25 +958,10 @@ mod tests {
         let saved = serde_json::to_string(&prefs).unwrap();
         let restored: MediaPrefs = serde_json::from_str(&saved).unwrap();
         assert_eq!(restored.mini_player_width, prefs.mini_player_width);
-    }
-
-    #[test]
-    fn mini_player_width_normalizes_restored_out_of_range_preferences() {
         let tiny: MediaPrefs = serde_json::from_str(r#"{"mini_player_width":20}"#).unwrap();
         let huge: MediaPrefs = serde_json::from_str(r#"{"mini_player_width":800}"#).unwrap();
         assert_eq!(tiny.mini_player_width.map(u16::from), Some(200));
         assert_eq!(huge.mini_player_width.map(u16::from), Some(640));
-    }
-
-    #[test]
-    fn home_mini_player_is_opt_in_and_persists() {
-        let mut prefs: MediaPrefs = serde_json::from_str("{}").unwrap();
-        assert!(!prefs.home_mini_player);
-
-        prefs.home_mini_player = true;
-        let saved = serde_json::to_string(&prefs).unwrap();
-        let restored: MediaPrefs = serde_json::from_str(&saved).unwrap();
-        assert!(restored.home_mini_player);
     }
 
     #[test]

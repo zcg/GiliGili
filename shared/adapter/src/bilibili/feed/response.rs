@@ -242,6 +242,7 @@ fn reason_and_following(reason: Option<&str>, followed: bool) -> (Option<String>
 
 fn target_badge(target: &CardTarget, badge: Option<&str>) -> Option<String> {
     badge
+        .filter(|text| !matches!(*text, "充电专属" | "充电专享"))
         .or(match target {
             CardTarget::Video(_) => None,
             CardTarget::Season(_) => Some("番剧"),

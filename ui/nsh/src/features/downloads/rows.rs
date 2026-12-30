@@ -14,7 +14,7 @@ pub(super) fn phase(state: &State) -> Phase {
     }
 }
 
-fn transfer(row: &Row, remember: bool, waiting_for_wifi: bool) -> Transfer {
+pub(super) fn transfer(row: &Row, remember: bool, waiting_for_wifi: bool) -> Transfer {
     Transfer {
         phase: phase(&row.state),
         bytes: row.progress.bytes,
@@ -94,7 +94,7 @@ impl Manager {
     pub(super) fn queue_action(self, action: QueueAction) {
         let confirmation = match action {
             QueueAction::Pause => return self.operate(Operation::SetPaused(true)),
-            QueueAction::Resume => Confirmation::Resume,
+            QueueAction::Resume => return self.operate(Operation::SetPaused(false)),
             QueueAction::ClearCompleted => {
                 let keys: Vec<_> = self.rows.with_untracked(|rows| {
                     rows.iter()

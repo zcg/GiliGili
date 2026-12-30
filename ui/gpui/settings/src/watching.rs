@@ -59,18 +59,6 @@ pub(super) fn matches_setting(card: Card, title: &str, query: &str) -> bool {
                 || title == "播完后" && any(&["跟随来源", "按播放入口"])
                 || title == playback::SPEED
                     && any(&["默认倍速", "长按倍速", Detail::Rates.label(), "恢复默认倍速列表"])
-                || title == playback::ONLINE_VIEWERS
-                    && any(&[
-                        "在看人数",
-                        "同时观看",
-                        "在线人数",
-                        "同时在线",
-                        "左上角",
-                        "右上角",
-                        "左下角",
-                        "右下角",
-                        "角标",
-                    ])
                 || title == playback::AUDIO_DELAY_TITLE
                     && any(&[
                         "音频延迟",
@@ -83,6 +71,16 @@ pub(super) fn matches_setting(card: Card, title: &str, query: &str) -> bool {
                         "audio delay",
                         "sync",
                         "ms",
+                    ])
+                || title == playback::ONLINE_VIEWERS
+                    && any(&[
+                        "在看人数",
+                        "正在看",
+                        "同时观看",
+                        "在线人数",
+                        "同时在线",
+                        "左上角",
+                        "角标",
                     ])
         }
         Card::AutoSkip => title == segments::SPONSOR_BLOCK_TITLE && segments::matches(query),
@@ -136,7 +134,8 @@ pub(super) struct WatchRows<'a> {
     pub(super) query: &'a str,
     selected: Section,
     matches: &'a dyn Fn(Card, &str) -> bool,
-    rows: Vec<(Card, Stateful<Div>)>,
+    pub(super) rows: Vec<(Card, Stateful<Div>)>,
+    pub(super) resets: Vec<(Card, Button)>,
 }
 
 impl<'a> WatchRows<'a> {
@@ -153,6 +152,7 @@ impl<'a> WatchRows<'a> {
             selected: visit.section.get(),
             matches,
             rows: Vec::new(),
+            resets: Vec::new(),
         }
     }
 
@@ -161,7 +161,7 @@ impl<'a> WatchRows<'a> {
         view: &SettingsView,
         palette: Palette,
         cx: &Context<SettingsView>,
-    ) -> Vec<(Card, Stateful<Div>)> {
+    ) -> Self {
         let playback = self.shows(Section::Playback);
         if playback {
             view.quality_rows(&mut self, cx);
@@ -190,7 +190,7 @@ impl<'a> WatchRows<'a> {
         if self.shows(Section::Danmaku) {
             view.danmaku_rows(&mut self, palette, cx);
         }
-        self.rows
+        self
     }
 
     pub(super) fn shows(&self, section: Section) -> bool {
@@ -273,17 +273,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn details_start_collapsed_and_toggle_independently() {
-        let mut panel = PlaybackPanel::default();
-        assert!(panel.expanded.is_empty());
-        assert!(panel.toggle(Detail::Rates));
-        assert!(panel.toggle(Detail::Danmaku));
-        assert!(!panel.toggle(Detail::Rates));
-        assert_eq!(panel.expanded.len(), 1);
-        assert!(panel.expanded.contains(&Detail::Danmaku));
-    }
-
-    #[test]
     fn search_can_find_merged_and_conditional_controls() {
         for (card, row, query) in [
             (Card::PlaybackBehavior, playback::MINI_PLAYER, "迷你播放器"),
@@ -294,11 +283,11 @@ mod tests {
             (Card::PlaybackBehavior, playback::SPEED, "长按倍速"),
             (Card::PlaybackBehavior, playback::SPEED, "恢复默认倍速列表"),
             (Card::PlaybackBehavior, playback::SPEED, "自定义倍速"),
-            (Card::PlaybackBehavior, playback::ONLINE_VIEWERS, "在看人数"),
-            (Card::PlaybackBehavior, playback::ONLINE_VIEWERS, "右上角"),
             (Card::PlaybackBehavior, playback::AUDIO_DELAY_TITLE, "音频延迟"),
             (Card::PlaybackBehavior, playback::AUDIO_DELAY_TITLE, "回音壁"),
             (Card::PlaybackBehavior, playback::AUDIO_DELAY_TITLE, "audio delay"),
+            (Card::PlaybackBehavior, playback::ONLINE_VIEWERS, "在看人数"),
+            (Card::PlaybackBehavior, playback::ONLINE_VIEWERS, "正在看"),
             (Card::DanmakuDefaults, danmaku::STYLE, "自定义弹幕样式"),
             (Card::DanmakuDefaults, danmaku::SCROLL_SPEED, "滚动弹幕时长"),
             (Card::DanmakuDefaults, danmaku::SCROLL_SPEED, "倍速"),

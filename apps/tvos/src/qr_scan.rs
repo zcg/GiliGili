@@ -34,6 +34,7 @@ pub unsafe extern "C" fn giligili_scan_qr_result(status: i32, bytes: *const u8, 
                 _ => call.resolve(Value::Null),
             }
         }
+        2 => call.resolve(serde_json::json!({ "paste": true })),
         0 | 1 => call.resolve(Value::Null),
         _ => call.reject("Cannot open QR scanner"),
     }

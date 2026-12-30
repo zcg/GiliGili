@@ -424,7 +424,7 @@ impl DetailView {
                     .on_click(move |_, _, cx| cx.open_url(url.as_str()))
             });
         }
-        window.push_notification(toast, cx);
+        window.push_notification(toast.autohide(true), cx);
         cx.notify();
     }
 
@@ -641,19 +641,28 @@ impl DetailView {
         let busy = self.video_busy();
         let label = if disliked { "取消点踩" } else { "点踩" };
         Some(
-            self.tool_button("video-dislike", "thumbs-down", label, disliked)
-                .when(show_label, |button| button.label(label))
-                .disabled(busy)
-                .when(busy && !disliked, |button| button.text_color(cx.theme().secondary_foreground))
-                .toggled(disliked)
-                .on_click(cx.listener(|view, event, window, cx| {
-                    ui_kit::ui::player::input::focus_after_pointer(event, &view.focus, window, cx);
-                    view.run_video_change(Change::ToggleDislike, window, cx);
-                })),
+            self.tool_button(
+                "video-dislike",
+                if disliked {
+                    "thumbs-down-solid"
+                } else {
+                    "thumbs-down"
+                },
+                label,
+                disliked,
+            )
+            .when(show_label, |button| button.label(label))
+            .disabled(busy)
+            .when(busy && !disliked, |button| button.text_color(cx.theme().secondary_foreground))
+            .toggled(disliked)
+            .on_click(cx.listener(|view, event, window, cx| {
+                ui_kit::ui::player::input::focus_after_pointer(event, &view.focus, window, cx);
+                view.run_video_change(Change::ToggleDislike, window, cx);
+            })),
         )
     }
 
-    pub(super) fn collection_subscription_option(&self) -> Option<(NonZeroU64, bool, &'static str)> {
+    pub(crate) fn collection_subscription_option(&self) -> Option<(NonZeroU64, bool, &'static str)> {
         let season = self.collection_id()?;
         let subscribed = self.relation().and_then(|relation| relation.season_favored);
         let label = match subscribed {
@@ -853,24 +862,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reading_the_author_relationship_prevents_a_premature_toggle() {
-        let actions = ActionState {
+    fn owner_follow_pending_tracks_relationship_reads_not_in_flight_likes() {
+        let reading = ActionState {
             owner_follow: Read::Loading { _task: Task::ready(()) },
             ..ActionState::default()
         };
-        assert!(actions.owner_follow_pending());
-    }
-
-    #[test]
-    fn an_in_flight_like_keeps_the_author_follow_available() {
-        let actions = ActionState {
+        assert!(reading.owner_follow_pending());
+        let liking = ActionState {
             change_request: Some(PendingChange {
                 reaction: Some(PendingReaction::Like(Vote::Like)),
                 _task: Task::ready(()),
             }),
             ..ActionState::default()
         };
-        assert!(!actions.owner_follow_pending(), "点赞请求不应禁用关注");
+        assert!(!liking.owner_follow_pending(), "点赞请求不应禁用关注");
     }
 
     #[test]

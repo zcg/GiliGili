@@ -1,32 +1,48 @@
+[workspace]
+
 [package]
 name = "bench"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-publish.workspace = true
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+publish = false
 
-[lints]
-workspace = true
+[lints.clippy]
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+
+[profile.ci]
+inherits = "dev"
+debug = false
+incremental = false
+lto = "off"
 
 [dependencies]
 anyhow = "1"
-base64.workspace = true
-chrono.workspace = true
+base64 = "0.22.1"
+chrono = "0.4.45"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "env"] }
-regex.workspace = true
-roxmltree.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-sha2.workspace = true
+crc32fast = "1.5"
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
+regex = "1.13"
+roxmltree = "0.21"
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "fallible_uint"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
 shlex = "2"
-tempfile.workspace = true
-uuid.workspace = true
+tempfile = "3.27"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = [
+windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
@@ -35,16 +51,16 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
-winreg.workspace = true
+winreg = "0.56"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 libc = "0.2"
 mach2 = "0.6"
 objc2 = "0.6.4"
-objc2-app-kit = { workspace = true, features = [
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSRunningApplication", "NSApplication", "NSResponder", "NSScreen", "NSGraphics",
-    "objc2-core-foundation", "libc",
+    "NSWindow", "objc2-core-foundation", "libc",
 ] }
 objc2-application-services = { version = "0.3.2", default-features = false, features = [
     "HIServices", "AXError", "AXUIElement", "AXValue", "libc",
@@ -66,8 +82,4 @@ objc2-vision = { version = "0.3.2", default-features = false, features = [
     "VNRequest", "VNRequestHandler", "VNRecognizeTextRequest", "VNObservation",
     "objc2-core-graphics", "objc2-core-foundation",
 ] }
-reqwest = { workspace = true, features = ["native-tls"] }
-url.workspace = true
-
-[dev-dependencies]
-rusqlite.workspace = true
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "gzip", "http2", "json", "native-tls", "query"] }

@@ -57,7 +57,7 @@ pub(super) fn rows<V: EventEmitter<SettingsEvent> + 'static>(
             let copy = ui::feedback::copy_button(
                 "copy-environment",
                 "复制信息",
-                platform::diagnostic_environment().to_owned(),
+                platform::diagnostic_environment(env!("CARGO_PKG_VERSION")).to_owned(),
                 |button| ui::action_style(button).secondary().outline(),
             );
             (

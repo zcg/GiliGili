@@ -1,3 +1,5 @@
+pub mod discovery;
+pub use app_core::live_browse::LiveSort;
 use std::{
     collections::HashSet,
     num::{NonZeroU32, NonZeroU64},
@@ -7,10 +9,12 @@ use std::{
 
 use app_core::{
     Application, RequestError,
-    accounts::Purpose,
+    accounts::{Identity, PlaybackAccount, Purpose},
+    live_browse::LiveRoomPage,
     live_interaction::{
         FanMedal, LiveInteraction, MedalDisplay, MedalDisplayOption, MedalPage, TraceSession,
     },
+    snapshots::{self, SnapshotLoad},
     streams::{
         Codec, LiveArea as StreamArea, LiveContainer, LiveQuality, LiveRoomInfo, LiveStream,
         quality_distance,
@@ -38,6 +42,13 @@ pub enum Browse {
     All,
     Following,
     Hot,
+    Ranking,
+    History,
+    Channel {
+        area: ui_model::navigation::AreaSelection,
+        sort: LiveSort,
+        detail: bool,
+    },
     Area {
         parent: NonZeroU32,
         child: Option<NonZeroU32>,
@@ -48,9 +59,9 @@ impl Browse {
     pub fn tab(self) -> ui_model::navigation::LiveTab {
         use ui_model::navigation::LiveTab;
         match self {
-            Self::All | Self::Area { .. } => LiveTab::Area,
-            Self::Hot => LiveTab::Hot,
-            Self::Following => LiveTab::Following,
+            Self::All | Self::Area { .. } | Self::Channel { .. } => LiveTab::Area,
+            Self::Hot | Self::Ranking => LiveTab::Hot,
+            Self::Following | Self::History => LiveTab::Following,
         }
     }
 }
@@ -69,12 +80,111 @@ pub struct Page {
     pub next: Option<NonZeroU32>,
 }
 
+fn live_reader(app: &Application) -> Option<NonZeroU64> {
+    match app
+        .accounts()
+        .ok()?
+        .selected(Purpose::Recommendations)
+        .ok()?
+    {
+        Identity::Saved(uid) => Some(uid),
+        Identity::Guest => None,
+    }
+}
+
 pub fn areas(app: &Application) -> Result<Vec<LiveArea>, RequestError> {
-    app.live_directory()
-        .live_areas(app.search_cookie(false)?.as_ref())
+    areas_with_mode(app, SnapshotLoad::Open).map(|(areas, _)| areas)
+}
+
+pub fn areas_with_mode(
+    app: &Application,
+    mode: SnapshotLoad,
+) -> Result<(Vec<LiveArea>, bool), RequestError> {
+    let uid = live_reader(app);
+    let snapshot = snapshots::LIVE_AREAS.for_reader(uid);
+    let revision = app.snapshots().revision();
+    let (cached, refresh) = mode.plan(|| snapshot.read(app.snapshots()));
+    if let Some(areas) = cached {
+        return Ok((areas, refresh));
+    }
+    let areas = app
+        .live_directory()
+        .live_areas(app.search_cookie(false)?.as_ref())?;
+    if live_reader(app) == uid {
+        snapshot.write_at(app.snapshots(), revision, &areas);
+    }
+    Ok((areas, false))
+}
+
+fn first_rooms(
+    app: &Application,
+    key: snapshots::Snapshot<LiveRoomPage>,
+    mode: SnapshotLoad,
+    fetch: impl FnOnce() -> Result<LiveRoomPage, RequestError>,
+) -> Result<LiveRoomPage, RequestError> {
+    let store = app.snapshots();
+    let revision = store.revision();
+    if let (Some(page), false) = mode.plan(|| key.read(store)) {
+        return Ok(page);
+    }
+    let page = fetch()?;
+    if page.rooms.len() <= 100 && !app_core::network::ReadContext::current().cancelled() {
+        let mut rooms = page.rooms.clone();
+        for room in &mut rooms {
+            for url in [&mut room.cover, &mut room.first_frame] {
+                *url = url
+                    .as_deref()
+                    .and_then(app_core::image_url)
+                    .filter(app_core::bili_image_host)
+                    .map(|mut image| {
+                        image.set_query(None);
+                        image.into()
+                    });
+            }
+        }
+        key.write_at(
+            store,
+            revision,
+            &LiveRoomPage {
+                rooms,
+                has_next: page.has_next,
+            },
+        );
+    }
+    Ok(page)
+}
+
+pub(crate) fn followed_page(
+    app: &Application,
+    account: &PlaybackAccount,
+    number: NonZeroU32,
+    mode: SnapshotLoad,
+) -> Result<LiveRoomPage, RequestError> {
+    let (Some(uid), Some(cookie)) = (account.uid, account.cookie.as_ref()) else {
+        return Err(RequestError::SignIn(
+            "登录主账号后可查看关注的直播。".into(),
+        ));
+    };
+    let fetch = || app.live_directory().live_following(number, cookie);
+    let page = if number == NonZeroU32::MIN {
+        first_rooms(app, snapshots::live_following(uid), mode, fetch)?
+    } else {
+        fetch()?
+    };
+    app.verify_reader(Purpose::Main, Identity::Saved(uid))?;
+    Ok(page)
 }
 
 pub fn page(app: &Application, browse: Browse, number: NonZeroU32) -> Result<Page, RequestError> {
+    page_with_mode(app, browse, number, SnapshotLoad::Refresh)
+}
+
+pub fn page_with_mode(
+    app: &Application,
+    browse: Browse,
+    number: NonZeroU32,
+    mode: SnapshotLoad,
+) -> Result<Page, RequestError> {
     let page = match browse {
         Browse::All => {
             let areas = areas(app)?;
@@ -93,23 +203,47 @@ pub fn page(app: &Application, browse: Browse, number: NonZeroU32) -> Result<Pag
         }
         Browse::Following => {
             let account = app.playback_account_for(Purpose::Main)?;
-            let cookie = account
-                .cookie
-                .as_ref()
-                .ok_or_else(|| RequestError::SignIn("登录主账号后可查看关注的直播。".into()))?;
-            app.live_directory().live_following(number, cookie)?
+            followed_page(app, &account, number, mode)?
         }
         Browse::Hot => {
             let (session, buvid) = app.selected_session(Purpose::Recommendations)?;
             app.live_directory()
                 .live_hot(number, session.as_ref(), buvid.as_ref())?
         }
-        Browse::Area { parent, child } => app.live_directory().live_area_rooms(
-            parent,
-            child,
+        Browse::Ranking | Browse::History => {
+            return Err(RequestError::Unavailable(
+                "此页面需要独立的直播列表来源".into(),
+            ));
+        }
+        Browse::Channel { area, sort, .. } => app.live_directory().live_area_sorted(
+            area.parent,
+            area.child,
+            sort,
             number,
             app.search_cookie(false)?.as_ref(),
         )?,
+        Browse::Area { parent, child } => {
+            let reader = app.playback_account_for(Purpose::Recommendations)?;
+            let fetch = || {
+                app.live_directory()
+                    .live_area_rooms(parent, child, number, reader.cookie.as_ref())
+            };
+            let page = if number == NonZeroU32::MIN {
+                first_rooms(
+                    app,
+                    snapshots::live_area(reader.uid, parent, child),
+                    mode,
+                    fetch,
+                )?
+            } else {
+                fetch()?
+            };
+            app.verify_reader(
+                Purpose::Recommendations,
+                reader.uid.map_or(Identity::Guest, Identity::Saved),
+            )?;
+            page
+        }
     };
     let next = if page.has_next && !page.rooms.is_empty() {
         Some(
@@ -175,6 +309,22 @@ pub fn room(
     room_with_mode(app, id, policy, codecs, flv, false)
 }
 
+pub fn room_info(app: &Application, id: NonZeroU64) -> Result<LiveRoomInfo, RequestError> {
+    let account = app.playback_account()?;
+    app.streams().live_room_info(id, account.cookie.as_ref())
+}
+
+pub fn preview(
+    app: &Application,
+    id: NonZeroU64,
+    codecs: &[Codec],
+    flv: bool,
+) -> Result<Option<Source>, RequestError> {
+    let quality = Quality::fixed(LiveQuality::Fluent.code());
+    let room = room_with_mode(app, id, quality, codecs, flv, false)?;
+    Ok(room.playback.and_then(|playback| playback.preview(flv)))
+}
+
 pub fn room_with_mode(
     app: &Application,
     id: NonZeroU64,
@@ -186,9 +336,9 @@ pub fn room_with_mode(
     let account = app.playback_account()?;
     loop {
         let requested = (!audio_only).then(|| policy.requested()).flatten();
-        let room = app
-            .streams()
-            .live_room(id, requested, audio_only, account.cookie.as_ref())?;
+        let room =
+            app.streams()
+                .live_room_play(id, requested, audio_only, account.cookie.as_ref())?;
         let playback = room
             .stream
             .map(|stream| Playback::from_stream(stream, codecs));
@@ -910,9 +1060,20 @@ impl Playback {
     }
 
     pub fn preferred(&self, flv: bool) -> Option<Transport> {
-        self.transports()
-            .into_iter()
-            .find(|format| *format == Transport::Hls || flv)
+        if flv && !self.flv.is_empty() {
+            return Some(Transport::Flv);
+        }
+        (!self.hls.is_empty()).then_some(Transport::Hls)
+    }
+
+    fn preview(self, flv: bool) -> Option<Source> {
+        if self.quality >= LiveQuality::Original.code() {
+            return None;
+        }
+        let transport = self.preferred(flv)?;
+        let mut source = self.source(transport).ok()?;
+        source.urls.truncate(1);
+        Some(source)
     }
 
     pub fn source(&self, transport: Transport) -> Result<Source, RequestError> {
@@ -922,11 +1083,7 @@ impl Playback {
         };
         if urls.is_empty() {
             return Err(RequestError::Unavailable(
-                match transport {
-                    Transport::Hls => "当前画质没有可识别的 HTTPS HLS 来源，可尝试其他画质。",
-                    Transport::Flv => "当前画质没有可识别的 HTTPS FLV 来源，可尝试其他画质。",
-                }
-                .into(),
+                "当前画质暂无可用直播线路，可尝试其他画质。".into(),
             ));
         }
         Ok(Source {
@@ -964,6 +1121,17 @@ mod tests {
             ),
             &[Codec::Avc, Codec::Hevc, Codec::Av1],
         )
+    }
+
+    #[test]
+    fn preview_skips_original_and_uses_one_compatible_line() {
+        let urls = ["https://a.example/live.m3u8", "https://b.example/live.m3u8"];
+        assert!(playback(&urls).preview(false).is_none());
+        let mut stream = playback(&urls);
+        stream.quality = LiveQuality::Fluent.code();
+        let source = stream.preview(true).unwrap();
+        assert_eq!(source.transport, Transport::Hls);
+        assert_eq!(source.urls, [urls[0]]);
     }
 
     fn described(sources: &[(&str, Option<LiveContainer>, Option<Codec>)]) -> Playback {
@@ -1070,51 +1238,21 @@ mod tests {
     }
 
     #[test]
-    fn fragmented_mp4_avc_precedes_ts_without_rewriting_signed_sources() {
-        let playback = described(&[
-            (
-                "https://first.invalid/ts.m3u8?sign=one",
-                Some(LiveContainer::Ts),
-                Some(Codec::Avc),
-            ),
-            (
-                "https://second.invalid/ts.m3u8?sign=two",
-                Some(LiveContainer::Ts),
-                Some(Codec::Avc),
-            ),
-            (
-                "https://third.invalid/fmp4.m3u8?sign=three%2Ffour",
-                Some(LiveContainer::Fmp4),
-                Some(Codec::Avc),
-            ),
-        ]);
-        assert_eq!(
-            playback.source(Transport::Hls).unwrap().urls,
-            [
-                "https://third.invalid/fmp4.m3u8?sign=three%2Ffour",
-                "https://first.invalid/ts.m3u8?sign=one",
-                "https://second.invalid/ts.m3u8?sign=two",
-            ]
-        );
-        assert_eq!(playback.quality(), 400);
-    }
-
-    #[test]
     fn declared_codecs_and_containers_rank_without_mime_guessing() {
         let playback = described(&[
             (
-                "https://a.invalid/ts_avc.m3u8",
+                "https://a.invalid/ts_avc.m3u8?sign=one",
                 Some(LiveContainer::Ts),
                 Some(Codec::Hevc),
             ),
             ("https://b.invalid/unknown.m3u8?codec=avc", None, None),
             (
-                "https://c.invalid/fragmented",
+                "https://c.invalid/fragmented?sign=two",
                 Some(LiveContainer::Fmp4),
                 Some(Codec::Hevc),
             ),
             (
-                "https://d.invalid/fragmented",
+                "https://d.invalid/fragmented?sign=three%2Ffour",
                 Some(LiveContainer::Fmp4),
                 Some(Codec::Avc),
             ),
@@ -1122,12 +1260,13 @@ mod tests {
         assert_eq!(
             playback.source(Transport::Hls).unwrap().urls,
             [
-                "https://d.invalid/fragmented",
-                "https://c.invalid/fragmented",
+                "https://d.invalid/fragmented?sign=three%2Ffour",
+                "https://c.invalid/fragmented?sign=two",
                 "https://b.invalid/unknown.m3u8?codec=avc",
-                "https://a.invalid/ts_avc.m3u8",
+                "https://a.invalid/ts_avc.m3u8?sign=one",
             ]
         );
+        assert_eq!(playback.quality(), 400);
         assert!(playback.source(Transport::Flv).is_err());
     }
 
@@ -1238,7 +1377,7 @@ mod tests {
     }
 
     #[test]
-    fn room_field_accepts_positive_numbers_and_live_links_only() {
+    fn explicit_live_links_do_not_capture_numeric_searches_or_video_links() {
         assert_eq!(room_input(" 234 "), NonZeroU64::new(234));
         assert_eq!(
             room_input("https://live.bilibili.com/blanc/234?from=app"),
@@ -1253,10 +1392,6 @@ mod tests {
         ] {
             assert_eq!(room_input(invalid), None);
         }
-    }
-
-    #[test]
-    fn explicit_live_links_do_not_capture_numeric_searches_or_video_links() {
         assert_eq!(direct("live:42").unwrap().get(), 42);
         assert_eq!(
             direct(" https://live.bilibili.com/blanc/42?from=share ")
@@ -1283,22 +1418,36 @@ mod tests {
 
     #[test]
     fn hls_and_flv_are_not_interchangeable_and_signed_addresses_are_preserved() {
-        let playback = playback(&[
+        let both = playback(&[
             "https://cdn.invalid/live.flv?sign=a%2Fb",
             "https://cdn.invalid/live.m3u8?sign=x%2By",
             "https://cdn.invalid/live.m3u8?sign=x%2By",
         ]);
-        assert_eq!(playback.transports(), [Transport::Hls, Transport::Flv]);
-        assert_eq!(playback.quality(), 10000);
-        assert_eq!(playback.qualities().len(), 2);
-        let hls = playback.source(Transport::Hls).unwrap();
+        assert_eq!(both.transports(), [Transport::Hls, Transport::Flv]);
+        assert_eq!(both.preferred(true), Some(Transport::Flv));
+        assert_eq!(both.preferred(false), Some(Transport::Hls));
+        assert_eq!(both.quality(), 10000);
+        assert_eq!(both.qualities().len(), 2);
+        let hls = both.source(Transport::Hls).unwrap();
         assert_eq!(hls.urls, ["https://cdn.invalid/live.m3u8?sign=x%2By"]);
         assert_eq!(hls.mime, "application/vnd.apple.mpegurl");
         assert_eq!(hls.referer, "https://live.bilibili.com/42");
         assert_eq!(
-            playback.source(Transport::Flv).unwrap().urls,
+            both.source(Transport::Flv).unwrap().urls,
             ["https://cdn.invalid/live.flv?sign=a%2Fb"]
         );
+        let flv = playback(&["https://cdn.invalid/live.flv"]);
+        assert!(flv.source(Transport::Hls).is_err());
+        assert_eq!(flv.preferred(false), None);
+        assert_eq!(flv.preferred(true), Some(Transport::Flv));
+        let unsupported = playback(&[
+            "http://cdn.invalid/live.m3u8",
+            "https://cdn.invalid/play?format=hls",
+            "https://user:password@cdn.invalid/live.m3u8",
+        ]);
+        assert!(unsupported.transports().is_empty());
+        assert!(unsupported.source(Transport::Hls).is_err());
+        assert!(unsupported.source(Transport::Flv).is_err());
     }
 
     #[test]
@@ -1314,22 +1463,6 @@ mod tests {
         assert_eq!(urls[1], "https://cdn.invalid/fourth.m3u8?codec=avc1.640028");
         assert_eq!(urls[2], "https://cdn.invalid/first.m3u8?codec=hevc");
         assert_eq!(urls[3], "https://cdn.invalid/second.m3u8");
-    }
-
-    #[test]
-    fn unsupported_or_cleartext_sources_do_not_silently_change_transport_policy() {
-        let flv = playback(&["https://cdn.invalid/live.flv"]);
-        assert!(flv.source(Transport::Hls).is_err());
-        assert_eq!(flv.preferred(false), None);
-        assert_eq!(flv.preferred(true), Some(Transport::Flv));
-        let unsupported = playback(&[
-            "http://cdn.invalid/live.m3u8",
-            "https://cdn.invalid/play?format=hls",
-            "https://user:password@cdn.invalid/live.m3u8",
-        ]);
-        assert!(unsupported.transports().is_empty());
-        assert!(unsupported.source(Transport::Hls).is_err());
-        assert!(unsupported.source(Transport::Flv).is_err());
     }
 
     struct MockLive {
@@ -1606,6 +1739,7 @@ mod tests {
 
     #[test]
     fn watch_trace_respects_incognito_pause_and_privacy_revocation() {
+        let _guard = crate::IsolatedProcessGuard::new().unwrap();
         let target = TraceTarget {
             room: NonZeroU64::new(42).unwrap(),
             anchor: NonZeroU64::new(88).unwrap(),

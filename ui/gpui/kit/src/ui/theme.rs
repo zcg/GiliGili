@@ -299,21 +299,24 @@ fn apply_colors(theme: &mut Theme, palette: Palette) {
     colors.ring = rgb(palette.focus_ring()).into();
     colors.caret = accent;
     colors.primary = rgb(palette.primary_fill()).into();
-    if palette.has_wallpaper() {
-        colors.switch = rgb(palette.ink)
+    colors.switch = if palette.has_wallpaper() {
+        rgb(palette.ink)
             .opacity(if palette.is_dark() { 0.26 } else { 0.38 })
-            .into();
-        colors.switch_thumb = rgb(palette.background).into();
+            .into()
+    } else if palette.has_generated_colors() {
+        rgb(palette.input).into()
     } else {
-        colors.switch = colors.background.blend(colors.foreground.alpha(0.24));
-        colors.switch_thumb = if palette.follows_wallpaper() {
-            rgb(palette.on_accent()).into()
-        } else if palette.is_dark() {
-            ink
-        } else {
-            background
-        };
-    }
+        colors.background.blend(colors.foreground.alpha(0.24))
+    };
+    colors.switch_thumb = if palette.has_wallpaper() {
+        rgb(palette.background).into()
+    } else if palette.has_generated_colors() {
+        rgb(palette.on_accent()).into()
+    } else if palette.is_dark() {
+        ink
+    } else {
+        background
+    };
     colors.primary_hover = rgb(palette.primary_hover).into();
     colors.primary_active = rgb(palette.primary_active).into();
     colors.primary_foreground = rgb(palette.on_accent()).into();
@@ -366,6 +369,38 @@ pub use ui_core::design::{COVER_TIME, player};
 mod tests {
     use super::*;
     use ui_core::preferences::WallpaperAdjustments;
+
+    #[test]
+    fn notification_timeout_resumes_when_pointer_leaves_the_window() {
+        use gpui_kit::{
+            AppContext, Empty, MouseExitEvent, TestAppContext, TestDispatcher,
+            component::{Root, WindowExt},
+            point,
+        };
+
+        let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+        app.update(gpui_kit::init);
+        let (_, cx) = app.add_window_view(|window, cx| {
+            apply(&Default::default(), window, "System", cx);
+            Root::new(cx.new(|_| Empty), window, cx)
+        });
+        cx.update(|window, cx| window.push_notification("已保存", cx));
+        cx.dispatcher.advance_clock(Duration::from_millis(500));
+        let inside = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let settings = &Theme::global(cx).notification;
+            point(
+                window.viewport_size().width - settings.margins.right - settings.width / 2.,
+                settings.margins.top + px(20.),
+            )
+        });
+        cx.simulate_mouse_move(inside, None, Default::default());
+        cx.dispatcher.advance_clock(Duration::from_secs(3));
+        cx.update(|window, cx| assert_eq!(window.notifications(cx).len(), 1));
+        cx.simulate_event(MouseExitEvent::default());
+        cx.dispatcher.advance_clock(Duration::from_secs(3));
+        cx.update(|window, cx| assert!(window.notifications(cx).is_empty()));
+    }
 
     #[test]
     fn component_surfaces_follow_the_window_and_reset_without_wallpaper() {

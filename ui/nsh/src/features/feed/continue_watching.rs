@@ -48,6 +48,13 @@ impl ContinueWatching {
         self.items.set(Rc::default());
     }
 
+    pub(super) fn invalidate(self, b: Browser) {
+        self.remote_loaded.replace(None);
+        if b.route.get_untracked() == Browse::Home(Home::Recommended) {
+            self.load(b, true);
+        }
+    }
+
     pub(super) fn len(self) -> usize {
         self.items.with_untracked(|items| items.len())
     }
@@ -314,7 +321,7 @@ impl ContinueWatching {
                             .scrollbar(false)
                             .test_id("continue-watching")
                             .w_full()
-                            .h(move || px(geo.get().estimated - geo.get().metrics.title_line()))
+                            .h(move || px(geo.get().estimated - geo.get().metrics.title_line))
                             .on_scroll_drag_start(move |_: &Point<Points>| {
                                 b.shell.note_touch_input()
                             })
@@ -383,7 +390,7 @@ mod tests {
                         account: NonZeroU64::MIN,
                         watch: None,
                         position: Some(FollowPosition {
-                            episode: NonZeroU32::new(5).unwrap(),
+                            episode: Some(NonZeroU32::new(5).unwrap()),
                             elapsed: Some(Duration::from_secs(300)),
                         }),
                     },
@@ -406,7 +413,7 @@ mod tests {
                         account: NonZeroU64::MIN,
                         watch: None,
                         position: Some(FollowPosition {
-                            episode: NonZeroU32::new(3).unwrap(),
+                            episode: Some(NonZeroU32::new(3).unwrap()),
                             elapsed: None,
                         }),
                     },
@@ -472,9 +479,11 @@ mod tests {
         })
     }
 
-    fn start_tv(device_kind: &str, os: Os) -> Result<(tempfile::TempDir, Headless), String> {
-        let private = tempfile::tempdir().unwrap();
-        let dir = private.path();
+    fn start_tv(
+        device_kind: &str,
+        os: Os,
+    ) -> Result<(mobile_client::IsolatedProcessGuard, Headless), String> {
+        let private = crate::fixture_root();
         let root = windowed_root::<TvHomePage>()
             .app_id("io.github.giligili.tvhome")
             .capabilities_json(
@@ -486,15 +495,16 @@ mod tests {
             width: px(960.),
             height: px(540.),
         };
-        cfg.support_dir = Some(dir.join("runtime"));
-        cfg.data_dir = Some(dir.join("state"));
+        cfg.support_dir = Some(private.runtime());
+        cfg.data_dir = Some(private.state());
         let launch = json!({
             "tv": true,
             "device_kind": device_kind,
             "smallest_width_dp": 540,
             "secure_storage": false,
-            "files": crate::fixture_storage().join("files"),
-            "cache": crate::fixture_storage().join("cache")
+            "offline_replay": true,
+            "files": private.files(),
+            "cache": private.cache()
         });
         cfg.host.send("giligili.environment", launch).unwrap();
         cfg.host

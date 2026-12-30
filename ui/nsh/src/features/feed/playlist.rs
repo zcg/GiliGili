@@ -7,6 +7,43 @@ use crate::{
 use mobile_client::playlist::{Entries, Start};
 
 impl Browser {
+    pub(super) fn phone_collection(self) -> bool {
+        self.shell.family == UiFamily::Phone
+            && self.route.with_untracked(|route| {
+                (chart(route) && !route.portrait())
+                    || matches!(
+                        route,
+                        Browse::Library(mobile_client::library::Query::Collection(_), _)
+                    )
+            })
+    }
+
+    pub(super) fn feed_queue(self, index: usize) -> Option<mobile_client::playlist::Queue> {
+        if self.phone_collection() {
+            let next = self.rows.with(|rows| match rows.tail.cursor() {
+                Some(Cursor::Library(cursor)) => Some(cursor.clone()),
+                _ => None,
+            });
+            return self.playlist_entries(Some(index)).collection(next);
+        }
+        if !self.shell.policy_untracked().is_tablet()
+            || !self.route.with_untracked(|route| {
+                matches!(
+                    route,
+                    Browse::Home(_) | Browse::Channel(_) | Browse::Creator(_) | Browse::Library(..)
+                ) && !library::history(route)
+            })
+        {
+            return None;
+        }
+        self.playlist_entries(Some(index)).feed()
+    }
+
+    pub(super) fn playlist_entries(self, anchor: Option<usize>) -> Entries {
+        self.rows
+            .with(|rows| Entries::capture(rows.items.iter().map(Rc::as_ref), anchor))
+    }
+
     pub(super) fn offer_queue(self, index: Option<usize>) {
         if self.history.queuing(index) {
             return;
@@ -52,9 +89,7 @@ pub(super) fn button(b: Browser, index: usize) -> View {
 
 pub(super) fn page(b: Browser, anchor: Option<usize>) -> View {
     let picker = Picker::for_shell(b.shell);
-    let entries = b
-        .rows
-        .with(|rows| Entries::capture(rows.items.iter().map(Rc::as_ref), anchor));
+    let entries = b.playlist_entries(anchor);
     let remember = b.shell.preferences.with_untracked(|p| p.remember());
     let sync = b.shell.preferences.with_untracked(|p| p.watch_sync);
     let from_watch_later = b.route.with_untracked(library::watch_later);
@@ -87,7 +122,7 @@ pub(super) fn page(b: Browser, anchor: Option<usize>) -> View {
     if b.shell.online_audio {
         options.push((
             Start::Audio,
-            Choice::new("听视频", "从第一条开始", false).icon(icons::SOUND),
+            Choice::new("听视频", "从第一条开始", false).icon(icons::HEADSET),
         ));
     }
     let title = format!(

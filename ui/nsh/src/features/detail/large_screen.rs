@@ -70,8 +70,9 @@ impl Details {
     }
 
     pub(super) fn toggle_theater(self) {
-        self.player
-            .toggle_theater(self.theater_available_untracked());
+        self.player.set_theater(
+            self.player.is_fullscreen_untracked() || !self.player.is_theater_untracked(),
+        );
         self.focus.set(Focus::Player);
     }
 
@@ -87,12 +88,13 @@ impl Details {
                     self.player.is_theater()
                         && !self.player.is_fullscreen()
                         && !self.shell.in_pip.get()
+                        && !self.floating_player_only()
                 },
                 move || self.titlebar(),
             ))
             .child(when(
                 move || {
-                    !self.player.fills_window()
+                    !self.player_fills_window()
                         && !self.player.showing_story()
                         && (frame.get().two_pane || !self.tablet_upload())
                 },
@@ -167,7 +169,7 @@ impl Details {
             .child(when(
                 move || {
                     self.split_recommendations()
-                        && !self.player.fills_window()
+                        && !self.player_fills_window()
                         && self.discussion.in_replies()
                 },
                 move || {
@@ -374,6 +376,7 @@ impl Details {
                     .items_center()
                     .gap(px(tokens::space::XS))
                     .child(author)
+                    .child(self.supporter_badge())
                     .child(actions),
             )
             .child(when(
@@ -470,23 +473,26 @@ impl Details {
                 let items = self.workspace_actions();
                 untracked(|| self.action_bar(items, width))
             }))
-            .child(widgets::metadata(
-                move || {
-                    let mut parts = Vec::with_capacity(3);
-                    if !metadata.is_empty() {
-                        parts.push(metadata.clone());
-                    }
-                    if let Some(count) = self.online_viewers.get() {
-                        parts.push(format!("{count} 人正在看"));
-                    }
-                    if multi {
-                        parts.push(format!("第 {} P", self.player.part.get()));
-                    }
-                    parts.join("  ·  ")
-                },
-                warning,
-                scale.meta,
-            ))
+            .child(
+                widgets::metadata(
+                    move || {
+                        let mut parts = Vec::with_capacity(3);
+                        if !metadata.is_empty() {
+                            parts.push(metadata.clone());
+                        }
+                        if let Some(count) = self.online_viewers.get() {
+                            parts.push(format!("{count} 人正在看"));
+                        }
+                        if multi {
+                            parts.push(format!("第 {} P", self.player.part.get()));
+                        }
+                        parts.join("  ·  ")
+                    },
+                    warning,
+                    scale.meta,
+                )
+                .child(self.supporter_badge()),
+            )
     }
 
     fn stacked_summary(self) -> View {
@@ -567,13 +573,13 @@ impl Details {
                     },
                 ))
                 .child(when(
-                    move || self.theater_available(),
+                    move || self.can_toggle_theater(),
                     move || {
                         dynamic(move || {
                             let active = self.player.is_theater();
                             chrome::toolbar_button(
                                 ctx,
-                                if active { SMALL } else { FRAME },
+                                MEDIA_VIDEO,
                                 if active {
                                     "退出影院模式"
                                 } else {
@@ -762,11 +768,12 @@ impl Details {
         };
         let control = |&item| self.action_control(item, width, compact);
         if self.shell.tv {
-            return base
-                .flex_row()
-                .gap(px(2.))
-                .items_center()
-                .children(items.iter().map(control));
+            return base.flex_row().gap(px(2.)).items_center().children(
+                items
+                    .iter()
+                    .filter(|item| **item != Focus::Supporter)
+                    .map(control),
+            );
         }
         let tools = &items[leading..];
         let reactions = tools.partition_point(|item| {
@@ -843,7 +850,13 @@ impl Details {
             {
                 let count = panel.map_or_else(
                     || name.to_owned(),
-                    |p| p.adjusted_count(button, video.stats.as_ref()),
+                    |p| {
+                        p.adjusted_count(
+                            button,
+                            video.stats.as_ref(),
+                            self.shell.policy_untracked().is_tablet(),
+                        )
+                    },
                 );
                 Some(if show_name && count != name {
                     format!("{name} {count}")
@@ -859,9 +872,12 @@ impl Details {
             Focus::Description if tv && !compact => Some(name.to_owned()),
             _ => None,
         };
+        let highlighted = move || subscribe || (!is_follow && active());
         let tint = move || {
-            (if active() || is_follow {
+            (if highlighted() {
                 tokens::ACCENT
+            } else if item == Focus::Action(Button::Follow) && active() {
+                tokens::MUTED
             } else {
                 tokens::INK
             })
@@ -869,15 +885,23 @@ impl Details {
         };
         let row = view()
             .test_id(id)
+            .when(item == Focus::Action(Button::Coin), |v| {
+                if let Some(panel) = panel {
+                    v.element_ref(&panel.coin_anchor())
+                } else {
+                    v
+                }
+            })
             .role(AccessibilityRole::Button)
             .label(name)
             .on_press(press)
             .when(item == Focus::Action(Button::Like), |v| {
-                v.on_long_press(move || {
-                    if let Some(panel) = panel {
-                        panel.triple(self)
-                    }
-                })
+                let Some(panel) = panel else { return v };
+                if tv {
+                    v.on_long_press(move || panel.triple(self))
+                } else {
+                    panel.hold_to_triple(self, v)
+                }
             })
             .when(item == Focus::Action(Button::Favorite), |v| {
                 v.on_long_press(move || {
@@ -901,14 +925,32 @@ impl Details {
                 (!tv && item == Focus::Description).then(|| label(name, scale.meta, tokens::INK)),
             )
             .child((!is_follow).then(|| {
+                let size = if tv { 20. } else { 16. };
+                if let (
+                    Some(panel),
+                    Focus::Action(button @ (Button::Coin | Button::Like | Button::Favorite)),
+                ) = (panel, item)
+                {
+                    return panel
+                        .triple_motion
+                        .icon(
+                            button,
+                            size,
+                            active,
+                            || tokens::INK.rgba(),
+                            || tokens::ACCENT.rgba(),
+                        )
+                        .into_element();
+                }
                 dynamic(move || {
                     let source = match item {
                         Focus::Description if active() => CHEVRON_UP,
                         Focus::Action(button) => button.glyph(active()),
                         _ => glyph,
                     };
-                    icon(source, if tv { 20. } else { 16. }, tint)
+                    icon(source, size, tint)
                 })
+                .into_element()
             }))
             .child(is_follow.then(|| {
                 text(move || {
@@ -919,10 +961,8 @@ impl Details {
                             }
                             _ => season_name.into(),
                         }
-                    } else if active() {
-                        "已关注".to_owned()
                     } else {
-                        "关注".to_owned()
+                        ui_model::space::follow_label(active()).to_owned()
                     }
                 })
                 .text_size(px(scale.meta))
@@ -935,11 +975,15 @@ impl Details {
                     .text_size(px(scale.meta))
                     .number_of_lines(1)
             }));
+        let reaction = matches!(
+            item,
+            Focus::Action(Button::Like | Button::Coin | Button::Favorite)
+        );
         focus_chrome(
             row,
             ctx,
             focused,
-            move || active() || is_follow,
+            move || !reaction && highlighted(),
             tokens::radius::SM,
         )
     }

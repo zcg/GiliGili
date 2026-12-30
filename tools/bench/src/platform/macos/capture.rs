@@ -4,7 +4,8 @@ mod piliplus;
 mod vision;
 
 use super::{commands::bounded, windows::visible_windows};
-use crate::{adapters::TargetName, local::WindowBounds};
+use super::geometry::WindowBounds;
+use crate::core::TargetName;
 use anyhow::{Context, Result, ensure};
 use ax::{App, wait, sleep};
 use objc2_core_foundation::{CGRect, CGPoint, CGSize};

@@ -234,10 +234,10 @@ async fn search(main: &WeakEntity<MainView>, cx: &mut AsyncWindowContext) -> gpu
     } else {
         "ctrl-f"
     };
-    let back = if cfg!(target_os = "macos") {
-        "cmd-["
+    let (back, forward) = if cfg!(target_os = "macos") {
+        ("cmd-[", "cmd-]")
     } else {
-        "alt-left"
+        ("alt-left", "alt-right")
     };
     let (visit, offset, focus) = main.update_in(cx, |main, window, cx| {
         let page = main.current_page().ok_or_else(|| io::Error::other("搜索前未在首页"))?;
@@ -293,10 +293,13 @@ async fn search(main: &WeakEntity<MainView>, cx: &mut AsyncWindowContext) -> gpu
             .cloned()
             .ok_or_else(|| io::Error::other("回车提交 alpha 后未关闭浮层并进入搜索结果页"))
     })??;
-    let input = main.update_in(cx, |main, window, _| {
-        gpui::point(window.viewport_size().width / 2., gpui::px(main.toolbar_height() / 2.))
-    })?;
-    super::click(input, cx)?;
+    let input = main
+        .read_with(cx, |main, cx| {
+            Some(main.search_bar.as_ref()?.prompt.read(cx).input_bounds(cx))
+        })?
+        .filter(|bounds| !bounds.is_empty())
+        .ok_or_else(|| io::Error::other("搜索结果页未显示搜索框"))?;
+    super::click(input.center(), cx)?;
     draw_frame(cx).await?;
     if !main.read_with(cx, |main, _| main.active_prompt().is_some())? {
         return Err(io::Error::other("点击结果页搜索框未打开浮层").into());
@@ -335,7 +338,7 @@ async fn search(main: &WeakEntity<MainView>, cx: &mut AsyncWindowContext) -> gpu
                 part: None,
                 start: None,
             }),
-            title: term,
+            title: format!("{term} 视频"),
             kind: SearchKind::Video(app_core::search::SearchVideo {
                 author: None,
                 duration: None,
@@ -352,7 +355,7 @@ async fn search(main: &WeakEntity<MainView>, cx: &mut AsyncWindowContext) -> gpu
     reply.try_send(page).map_err(|_| latest())?;
     let valid = |cx: &mut AsyncWindowContext| {
         cx.update(|_, cx| {
-            matches!(search.read(cx).completed_search(), Some(("gamma", [item])) if item.title == "gamma")
+            matches!(search.read(cx).completed_search(), Some(("gamma", [item])) if item.title == "gamma 视频")
         })
     };
     let start = Instant::now();
@@ -370,6 +373,29 @@ async fn search(main: &WeakEntity<MainView>, cx: &mut AsyncWindowContext) -> gpu
         }
     }
     cx.update(|_, cx| cx.remove_global::<ui_search::SearchFixture>())?;
+    for shortcut in ["enter", forward] {
+        key(shortcut, cx)?;
+        draw_frame(cx).await?;
+        if !main.read_with(cx, |main, cx| {
+            let Route::Detail { view, .. } = main.history.current() else {
+                return false;
+            };
+            main.search_bar.is_none() && view.read(cx).playback_title() == "gamma 视频"
+        })? {
+            return Err(io::Error::other(format!("{shortcut} 打开搜索结果后未显示视频标题")).into());
+        }
+        key(back, cx)?;
+        draw_frame(cx).await?;
+        if !main.read_with(cx, |main, cx| {
+            main.search_bar.is_some()
+                && main.active_prompt().is_none()
+                && main
+                    .current_search()
+                    .is_some_and(|view| matches!(view.read(cx).completed_search(), Some(("gamma", [_]))))
+        })? {
+            return Err(io::Error::other("从视频返回后未恢复搜索框和搜索结果").into());
+        }
+    }
     key(back, cx)?;
     draw_frame(cx).await?;
     if !main.read_with(cx, |main, _| at_origin(main) && main.active_prompt().is_none())? {

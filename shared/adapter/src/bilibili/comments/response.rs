@@ -4,7 +4,8 @@ use std::{
 };
 
 use app_core::{
-    comments::{CommentLink, CommentLinkKind, ReplyPreview},
+    comments::{CommentLink, CommentLinkKind, FanMedal, ReplyPreview},
+    space::UserLevel,
     links::{LinkTarget, PageLink, SHOP_SHORT_LINK_PREFIX, VideoLink},
 };
 use serde::Deserialize;
@@ -16,7 +17,7 @@ use super::{
     RequestError, Subject, SubjectKind, Vote, subject_kind,
 };
 pub(super) use crate::bilibili::dynamics::read::response::{array as list, number};
-use crate::bilibili::dynamics::read::response::text;
+use crate::bilibili::dynamics::read::response::{flag, text};
 
 pub(super) fn page(value: &Value, prior_offset: Option<&str>) -> Page {
     let mut seen = BTreeSet::new();
@@ -70,12 +71,15 @@ fn previews(value: &Value, root: NonZeroU64) -> Vec<ReplyPreview> {
             }
             Some(ReplyPreview {
                 id,
+                author_id: field_id(&child["member"], "mid", "mid_str")
+                    .or_else(|| field_id(child, "mid", "mid_str")),
                 author: text(&child["member"]["uname"])
                     .unwrap_or("用户")
                     .chars()
                     .take(64)
                     .collect(),
                 message: message.chars().take(160).collect(),
+                likes: number(&child["like"]).unwrap_or_default(),
                 emotes: content_emotes(&child["content"]),
             })
         })
@@ -145,9 +149,12 @@ pub(super) fn reply(value: &Value) -> Option<Comment> {
             id: field_id(member, "mid", "mid_str").or_else(|| field_id(value, "mid", "mid_str")),
             name: text(&member["uname"]).unwrap_or("用户").into(),
             avatar: asset(&member["avatar"]),
-            level: small_number(&member["level_info"]["current_level"]),
+            level: number(&member["level_info"]["current_level"])
+                .and_then(|level| u8::try_from(level).ok())
+                .map(|level| UserLevel::new(level, flag(&member["is_senior_member"]))),
             vip: number(&member["vip"]["vipStatus"]) == Some(1),
             verified: number(&member["official_verify"]["type"]).is_some(),
+            medal: fan_medal(&member["fans_detail"]),
         },
         message,
         posted_at: number(&value["ctime"]).unwrap_or_default(),
@@ -183,6 +190,7 @@ pub(super) fn reply(value: &Value) -> Option<Comment> {
             || value["reply_control"]["is_folded_reply"] == true,
         pin: (value["reply_control"]["is_up_top"] == true).then_some(Pin::Owner),
         author_liked: value["up_action"]["like"] == true,
+        author_replied: value["up_action"]["reply"] == true,
         commercial,
     })
 }
@@ -333,7 +341,10 @@ fn package_items(package: &Value, entries: &[Value]) -> Vec<EmoteChoice> {
                 EmoteChoice::Text(token.to_owned())
             } else {
                 let mut image = emote(entry, token)?;
-                if number(&entry["meta"]["size"]).is_none() {
+                if number(&entry["meta"]["size"])
+                    .or_else(|| number(&entry["size"]))
+                    .is_none()
+                {
                     image.size = emote_size(package);
                 }
                 EmoteChoice::Image(image)
@@ -363,13 +374,17 @@ fn content_emotes(content: &Value) -> BTreeMap<String, Emote> {
         .collect()
 }
 
-fn emote(value: &Value, token: &str) -> Option<Emote> {
+pub(in crate::bilibili) fn emote_sources(value: &Value) -> impl Iterator<Item = &str> {
+    ["webp_url", "gif_url", "url", "icon_url", "uri"]
+        .into_iter()
+        .filter_map(|key| text(&value[key]))
+}
+
+pub(in crate::bilibili) fn emote(value: &Value, token: &str) -> Option<Emote> {
     if token.trim().is_empty() {
         return None;
     }
-    let url = ["webp_url", "gif_url", "url", "icon_url"]
-        .into_iter()
-        .find_map(|key| asset(&value[key]))?;
+    let url = emote_sources(value).find_map(crate::bilibili::image_url)?.into();
     Some(Emote {
         token: token.into(),
         url,
@@ -384,8 +399,8 @@ fn emote(value: &Value, token: &str) -> Option<Emote> {
     })
 }
 
-fn emote_size(value: &Value) -> EmoteSize {
-    match number(&value["meta"]["size"]) {
+pub(in crate::bilibili) fn emote_size(value: &Value) -> EmoteSize {
+    match number(&value["meta"]["size"]).or_else(|| number(&value["size"])) {
         Some(2) => EmoteSize::Large,
         _ => EmoteSize::Small,
     }
@@ -401,6 +416,12 @@ fn emote_label(token: &str) -> String {
 
 fn small_number(value: &Value) -> Option<u32> {
     number(value)?.try_into().ok()
+}
+
+fn fan_medal(value: &Value) -> Option<FanMedal> {
+    let name = text(&value["medal_name"])?.trim();
+    let level = small_number(&value["level"]).filter(|&level| level > 0)?;
+    (!name.is_empty()).then(|| FanMedal { name: name.chars().take(16).collect(), level })
 }
 
 pub(super) fn field_id(value: &Value, number_field: &str, string_field: &str) -> Option<NonZeroU64> {
@@ -521,11 +542,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn senior_badge_requires_level_six_and_a_positive_member_flag() {
+        let level = |current, senior| {
+            reply(&json!({"rpid":1,"member":{
+                "level_info":{"current_level":current}, "is_senior_member":senior
+            }}))
+            .unwrap()
+            .author
+            .level
+        };
+        assert_eq!(level(6, Some(1)), Some(UserLevel::Senior));
+        assert_eq!(level(6, Some(0)), Some(UserLevel::Regular(6)));
+        assert_eq!(level(6, None), level(6, Some(0)));
+        assert_eq!(level(5, Some(1)), level(5, Some(0)));
+    }
+
+    #[test]
     fn previews_keep_two_visible_replies_for_the_same_root() {
-        let data = json!({"replies":[{"rpid":10,"rcount":6,"replies":[
+        let data = json!({"replies":[{"rpid":10,"rcount":6,"up_action":{"reply":true},"member":{"fans_detail":{"medal_name":"辞九門","level":13}},"replies":[
             {"rpid":11,"root":99,"content":{"message":"wrong root"}},
             {"rpid":12,"folder":{"is_folded":true},"content":{"message":"folded"}},
-            {"rpid":13,"root":10,"member":{"uname":"甲"},"content":{"message":"首条&#33;"}},
+            {"rpid":13,"root":10,"like":58,"member":{"mid":77,"uname":"甲"},"content":{"message":"首条&#33;"}},
             {"rpid":13,"content":{"message":"duplicate"}},
             {"rpid":14,"content":{"message":"第二条[赞]","emote":{
                 "[赞]":{"url":"//i0.hdslb.com/bfs/emote/test.png","meta":{"size":2}}
@@ -533,9 +570,16 @@ mod tests {
             {"rpid":15,"content":{"message":"第三条"}}
         ]}]});
         let page = page(&data, None);
+        assert!(page.items[0].author_replied);
+        assert_eq!(
+            page.items[0].author.medal,
+            Some(FanMedal { name: "辞九門".into(), level: 13 })
+        );
         let previews = &page.items[0].previews;
         assert_eq!(previews.len(), 2);
+        assert_eq!(previews[0].author_id, NonZeroU64::new(77));
         assert_eq!(previews[0].author, "甲");
+        assert_eq!(previews[0].likes, 58);
         assert_eq!(previews[0].message, "首条!");
         assert_eq!(previews[1].id.get(), 14);
         assert_eq!(previews[1].emotes["[赞]"].size, EmoteSize::Large);

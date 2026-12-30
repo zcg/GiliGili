@@ -1,5 +1,4 @@
 use super::*;
-use app_core::network::ProxyMode;
 use mobile_client::maintenance;
 use ui_model::format::format_bytes;
 
@@ -21,10 +20,11 @@ impl Panel {
         }
     }
 
-    pub(super) fn summary(self) -> String {
+    pub(super) fn summary(self, details: bool) -> String {
         match self.usage.get() {
             None => "正在统计".into(),
             Some(Err(())) => "重新统计".into(),
+            Some(Ok(stats)) if !details => format_bytes(stats.http.saturating_add(stats.pages)),
             Some(Ok(stats)) => format!(
                 "{} / {}",
                 format_bytes(stats.http),
@@ -34,14 +34,15 @@ impl Panel {
     }
 
     pub(super) fn media_summary(self) -> String {
-        self.media.get().map_or_else(
-            || "管理".into(),
-            |bytes| format!("{} · 管理", format_bytes(bytes)),
-        )
+        self.media.get().map_or_else(|| "管理".into(), format_bytes)
     }
 
     pub(super) fn has_residual_offline(self) -> bool {
         self.residual_offline.get().is_some()
+    }
+
+    pub(super) fn residual_offline_bytes(self) -> Option<u64> {
+        self.residual_offline.get()
     }
 
     pub(super) fn residual_offline_summary(self) -> String {
@@ -53,40 +54,37 @@ impl Panel {
 
     pub(super) fn enter(self, shell: Shell, page: Category) {
         self.query.cancel();
-        if page == Category::Detail(Detail::Cache) {
-            self.usage.set(None);
-            self.media.set(None);
-            self.residual_offline.set(None);
-            let downloads = shell.client.get().downloads();
-            let offline = shell.offline;
-            shell.load(
+        if matches!(page, Category::System | Category::Detail(Detail::Cache)) {
+            let system = page == Category::System;
+            let client = shell.client.get();
+            let check_residual = system && !shell.offline;
+            shell.load_local(
                 self.query,
-                Priority::Interactive,
                 move |app| {
-                    let bytes = downloads.and_then(|queue| queue.media_bytes().ok());
-                    let residual = (!offline)
+                    let bytes = system
+                        .then(|| {
+                            client
+                                .downloads()
+                                .and_then(|queue| queue.media_bytes().ok())
+                        })
+                        .flatten();
+                    let residual = check_residual
                         .then(maintenance::residual_offline_bytes)
                         .flatten();
                     Ok((maintenance::usage(app)?, bytes, residual))
                 },
                 move |result| {
                     let stats = result.map(|(usage, bytes, residual)| {
-                        self.media.set(bytes);
-                        self.residual_offline.set(residual);
+                        if system {
+                            self.media.set(bytes);
+                            self.residual_offline.set(residual);
+                        }
                         usage
                     });
                     self.usage.set(Some(stats.map_err(|_| ())));
                 },
             );
         }
-    }
-}
-
-pub(super) fn proxy_name(mode: &ProxyMode) -> &'static str {
-    match mode {
-        ProxyMode::System => "跟随系统",
-        ProxyMode::Direct => "直连",
-        ProxyMode::Manual(_) => "手动代理",
     }
 }
 
@@ -154,6 +152,7 @@ impl Editor {
             match result {
                 Ok(()) => {
                     self.network.residual_offline.set(None);
+                    self.focus_item(Setting::More(Detail::Cache));
                     self.message.set("已清理已有离线文件".into());
                 }
                 Err(_) => self.message.set("清理失败，请重试".into()),

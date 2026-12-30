@@ -1,13 +1,14 @@
 //! A locator refers to *display* rows. It never reorders a playlist or
 //! copies playback links into the UI. Only queue titles need a snapshot.
 use super::{Detail, Queue};
+use media_core::playlist::Order;
 use std::{ops::Range, sync::Arc};
-use ui_model::playlist::playback_positions;
+use ui_model::playlist::{playback_position, playback_positions};
 
 pub enum Index {
     Queue(Vec<String>),
     Parts(Arc<Detail>),
-    Collection(Arc<Detail>),
+    Collection(Arc<Detail>, Order),
     Seasons(Arc<Detail>),
 }
 
@@ -31,7 +32,7 @@ impl Index {
         match self {
             Self::Queue(v) => v.len(),
             Self::Parts(d) => d.series().map_or(d.video.parts.len(), |s| s.len()),
-            Self::Collection(d) => d.video.collection.as_ref().map_or(0, |c| c.episodes.len()),
+            Self::Collection(d, _) => d.video.collection.as_ref().map_or(0, |c| c.episodes.len()),
             Self::Seasons(d) => d.series().map_or(0, |s| s.info.seasons.len()),
         }
     }
@@ -43,7 +44,14 @@ impl Index {
     pub fn entry(&self, row: usize) -> Option<Entry<'_>> {
         let title = match self {
             Self::Queue(v) => v.get(row)?,
-            Self::Collection(d) => &d.video.collection.as_ref()?.episodes.get(row)?.title,
+            Self::Collection(d, order) => {
+                let items = &d.video.collection.as_ref()?.episodes;
+                let index = playback_position(row, items.len(), *order);
+                return Some(Entry {
+                    number: index + 1,
+                    title: &items.get(index)?.title,
+                });
+            }
             Self::Seasons(d) => &d.series()?.info.seasons.get(row)?.title,
             Self::Parts(d) => {
                 if let Some(series) = d.series() {
@@ -88,7 +96,12 @@ impl Index {
             let Some(entry) = self.entry(row) else {
                 continue;
             };
-            if Some(row + 1) == row_number || Some(entry.number) == number {
+            let numbered = if matches!(self, Self::Collection(..)) {
+                entry.number
+            } else {
+                row + 1
+            };
+            if Some(numbered) == row_number || Some(entry.number) == number {
                 exact.push(row);
             } else if part.is_none() && row_number.is_none() {
                 let title = normalized(entry.title);

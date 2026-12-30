@@ -2,7 +2,8 @@ use ui_core::network::ReadExecutor;
 mod authorize;
 mod login;
 mod switcher;
-pub use switcher::switcher;
+pub use authorize::QrSource;
+pub use switcher::{AccountMenuAction, switcher};
 pub mod privacy;
 
 use std::{
@@ -15,7 +16,7 @@ use app_core::{
     Application, RequestError,
     accounts::{Account, Accounts, Buvid, Identity, LoginTarget, Purpose},
     snapshots,
-    space::account::{Membership, MembershipTier, ProfileSummary},
+    space::account::{Membership, ProfileSummary},
 };
 use gpui_kit::{
     Anchor, AnyElement, App, Context, Div, ElementId, Entity, EntityId, FontWeight, Hsla, Pixels,
@@ -74,6 +75,17 @@ impl SavedAccounts {
 
     pub fn selected(&self, purpose: Purpose) -> Identity {
         self.assignments[purpose.index()]
+    }
+
+    pub fn switch_choices(&self) -> Vec<(Identity, String, bool)> {
+        let main = self.selected(Purpose::Main);
+        let unified = self.assignments().all(|(_, identity)| identity == main);
+        self.accounts
+            .iter()
+            .map(|account| (Identity::Saved(account.mid), account.name.clone()))
+            .chain([(Identity::Guest, GUEST_MODE.to_owned())])
+            .map(|(id, name)| (id, name, unified && main == id))
+            .collect()
     }
 
     pub fn selected_account(&self, purpose: Purpose) -> Option<&Account> {
@@ -174,40 +186,49 @@ impl SearchableListItem for AccountOption {
     }
 }
 
-pub fn membership_status(summary: Option<&ProfileSummary>) -> Membership {
-    summary.map_or(Membership::Unknown, |profile| profile.membership.at(chrono::Utc::now()))
+fn membership_status_at(
+    summary: Option<&ProfileSummary>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Membership {
+    summary.map_or(Membership::Unknown, |profile| profile.membership.at(now))
 }
 
-pub fn membership_label(summary: Option<&ProfileSummary>) -> Option<String> {
-    let Membership::Active { tier, expires_at } = membership_status(summary) else {
+pub fn membership_status(summary: Option<&ProfileSummary>) -> Membership {
+    membership_status_at(summary, chrono::Utc::now())
+}
+
+fn membership_label_at(
+    summary: Option<&ProfileSummary>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<&'static str> {
+    matches!(membership_status_at(summary, now), Membership::Active { .. }).then_some("大会员")
+}
+
+pub fn membership_label(summary: Option<&ProfileSummary>) -> Option<&'static str> {
+    membership_label_at(summary, chrono::Utc::now())
+}
+
+fn account_status_at<Tz: chrono::TimeZone>(
+    summary: Option<&ProfileSummary>,
+    now: chrono::DateTime<chrono::Utc>,
+    tz: &Tz,
+) -> Option<String>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let Membership::Active { expires_at, .. } = membership_status_at(summary, now) else {
         return None;
     };
-    let label = match tier {
-        MembershipTier::Monthly => "月度大会员",
-        MembershipTier::Annual => "年度大会员",
-        MembershipTier::Other => "大会员",
-    };
-    Some(membership_with_expiry(label, expires_at))
-}
-
-fn membership_with_expiry(label: &str, expires_at: Option<chrono::DateTime<chrono::Utc>>) -> String {
-    match expires_at {
+    Some(match expires_at {
         Some(date) => {
-            format!("{label}（{} 到期）", date.with_timezone(&chrono::Local).format("%Y-%m-%d"))
+            format!("大会员（{} 到期）", date.with_timezone(tz).format("%Y-%m-%d"))
         }
-        None => label.to_owned(),
-    }
+        None => "大会员".to_owned(),
+    })
 }
 
-fn account_status(summary: Option<&ProfileSummary>) -> String {
-    let mut parts = Vec::with_capacity(2);
-    if let Some(level) = summary.and_then(|profile| profile.level) {
-        parts.push(format!("Lv.{level}"));
-    }
-    if let Membership::Active { expires_at, .. } = membership_status(summary) {
-        parts.push(membership_with_expiry("大会员", expires_at));
-    }
-    parts.join(" · ")
+fn account_status(summary: Option<&ProfileSummary>) -> Option<String> {
+    account_status_at(summary, chrono::Utc::now(), &chrono::Local)
 }
 
 fn account_identity(
@@ -246,7 +267,12 @@ fn account_identity(
         .items_center()
         .min_w_0()
         .gap_1()
-        .when(!status.is_empty(), |line| {
+        .children(
+            summary
+                .and_then(|profile| profile.level)
+                .and_then(|level| ui::level_badge(palette, level)),
+        )
+        .when_some(status, |line, status| {
             line.child(hint(status, cx).min_w_0().truncate())
                 .child(hint("·", cx).flex_none())
         })
@@ -271,7 +297,7 @@ fn account_identity(
                 .child(name.to_owned()),
         )
         .children(main.then(|| {
-            ui::badge(palette, "主账号", Some(palette.info), true)
+            ui::badge(palette, "主账号", Some(palette.author_badge), true)
                 .debug_selector(|| "main-account-badge".into())
         }));
     div()
@@ -956,6 +982,37 @@ impl AccountView {
             })
     }
 
+    fn authorize_device(&self, source: Option<QrSource>, window: &mut Window, cx: &mut App) {
+        if self.pending.is_some() {
+            return;
+        }
+        let Ok(saved) = self.snapshot() else {
+            window.push_notification("无法读取已保存账号", cx);
+            return;
+        };
+        let main = saved.selected(Purpose::Main);
+        let Some(mid) = ui_core::device_login::default_account(&saved.accounts, main) else {
+            window.push_notification("请先添加账号", cx);
+            return;
+        };
+        authorize::open(self.account_options(&saved.accounts), main, mid, source, window, cx);
+    }
+
+    fn account_options(&self, accounts: &[Account]) -> Vec<AccountOption> {
+        accounts
+            .iter()
+            .map(|account| {
+                let identity = Identity::Saved(account.mid);
+                AccountOption {
+                    identity,
+                    name: account.name.clone().into(),
+                    avatar_url: self.summary(identity).and_then(|profile| profile.avatar.clone()),
+                    palette: self.palette,
+                }
+            })
+            .collect()
+    }
+
     fn purpose_picker(
         &self,
         purpose: Purpose,
@@ -1030,19 +1087,9 @@ impl Render for AccountView {
                     cx.notify();
                 }));
                 let scenarios = div().child(entry).when(self.scenarios_open, |group| {
-                    let options = accounts
-                        .iter()
-                        .map(|account| {
-                            let identity = Identity::Saved(account.mid);
-                            AccountOption {
-                                identity,
-                                name: account.name.clone().into(),
-                                avatar_url: self
-                                    .summary(identity)
-                                    .and_then(|profile| profile.avatar.clone()),
-                                palette,
-                            }
-                        })
+                    let options = self
+                        .account_options(accounts)
+                        .into_iter()
                         .chain([AccountOption {
                             identity: Identity::Guest,
                             name: GUEST_MODE.into(),
@@ -1081,12 +1128,14 @@ impl Render for AccountView {
                 let authorize_device = Button::new("open-device-authorize")
                     .ghost()
                     .small()
+                    .map(|button| ui::icons::motion::button(button, IconName::ScanLine))
                     .h(rems(26. / 14.))
-                    .accessibility_label("授权其他设备")
-                    .tooltip("使用本机账号扫码或识别图片，为桌面端、TV 或网页端授权登录")
-                    .child(div().text_size(rems(12. / 14.)).child("授权设备"))
+                    .accessibility_label(ui_core::device_login::TITLE)
+                    .child(div().text_size(rems(12. / 14.)).child(ui_core::device_login::TITLE))
                     .disabled(self.pending.is_some())
-                    .on_click(|_, window, cx| authorize::open(window, cx));
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.authorize_device(None, window, cx);
+                    }));
                 let actions = div()
                     .flex()
                     .items_center()
@@ -1124,7 +1173,7 @@ fn button(id: impl Into<ElementId>, text: &str, selected: bool, disabled: bool) 
 
 #[cfg(test)]
 mod tests {
-    use app_core::space::account::CoinBalance;
+    use app_core::space::account::{CoinBalance, MembershipTier};
 
     use ui_core::snapshot::fixtures::Snapshots;
 
@@ -1199,15 +1248,26 @@ mod tests {
 
     #[test]
     fn secondary_line_only_includes_active_membership() {
+        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let tz = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
         let mut profile = summary();
-        assert_eq!(account_status(None), "");
+        assert_eq!(account_status_at(None, now, &tz), None);
+        assert_eq!(membership_label_at(None, now), None);
+        for tier in [MembershipTier::Monthly, MembershipTier::Annual, MembershipTier::Other] {
+            profile.membership = Membership::Active {
+                tier,
+                expires_at: Some(now + chrono::Duration::days(1)),
+            };
+            assert_eq!(membership_label_at(Some(&profile), now), Some("大会员"));
+            assert!(account_status_at(Some(&profile), now, &tz).is_some_and(|s| s.contains("到期")));
+        }
         for membership in [Membership::Expired, Membership::Inactive, Membership::Unknown] {
             profile.membership = membership;
-            assert_eq!(account_status(Some(&profile)), "Lv.5");
-            assert_eq!(membership_label(Some(&profile)), None);
+            assert_eq!(account_status_at(Some(&profile), now, &tz), None);
+            assert_eq!(membership_label_at(Some(&profile), now), None);
         }
         profile.membership = Membership::Active { tier: MembershipTier::Annual, expires_at: None };
-        assert_eq!(account_status(Some(&profile)), "Lv.5 · 大会员");
+        assert_eq!(account_status_at(Some(&profile), now, &tz).as_deref(), Some("大会员"));
     }
 
     #[test]
@@ -1234,7 +1294,7 @@ mod tests {
                 expires_at: chrono::DateTime::from_timestamp(1_900_000_000, 0),
             },
             avatar: Some("https://i0.hdslb.com/avatar.jpg".into()),
-            level: Some(5),
+            level: Some(app_core::space::UserLevel::Regular(5)),
             coin_balance: CoinBalance::new(4.5),
             bcoin_balance: None,
         }

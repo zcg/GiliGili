@@ -10,16 +10,11 @@ use std::{
 
 use gpui_kit::{
     AnyWindowHandle, App, BackgroundExecutor, Context, Div, Entity, EntityId, ObjectFit, Pixels,
-    RenderImage, Size, Subscription, Task, Window,
-    base::ElementExt,
-    canvas,
-    component::{WindowExt, button::Button, notification::Notification},
-    div, img,
-    prelude::*,
-    px, size,
+    RenderImage, Size, Subscription, Task, Window, base::ElementExt, canvas, div, img, prelude::*, px,
+    size,
 };
 use media_core::playback::{DisplayTiming, PictureFit, StartupStage, StartupTrace, VideoCommand};
-use media_output::{BgraImage, Command, Frame, OutputGate, Player, SharedFrame};
+use media_output::{BgraImage, Command, Frame, FrameRelease, OutputGate, Player, SharedFrame};
 use smallvec::smallvec;
 use ui_core::{
     export::{
@@ -36,17 +31,20 @@ use crate::ui::export;
 pub struct RenderedFrame {
     pub image: Arc<RenderImage>,
     shared: Option<SharedFrame>,
+    _release: Option<FrameRelease>,
 }
 
 impl RenderedFrame {
     fn new(frame: Frame) -> Self {
-        let (image, shared) = match frame {
+        let (image, shared, release) = match frame {
             Frame::Pixels(pixels) => {
-                (RenderImage::new(smallvec![image::Frame::new(pixels.into_bgra())]), None)
+                (RenderImage::new(smallvec![image::Frame::new(pixels.into_bgra())]), None, None)
             }
-            Frame::Shared(frame) => (RenderImage::from_video_frame(frame.clone()), Some(frame)),
+            Frame::Shared(frame, release) => {
+                (RenderImage::from_video_frame(frame.clone()), Some(frame), release)
+            }
         };
-        Self { image: Arc::new(image), shared }
+        Self { image: Arc::new(image), shared, _release: release }
     }
 
     fn atlas_image(self) -> Option<Arc<RenderImage>> {
@@ -539,21 +537,8 @@ impl ScreenshotCapture {
     }
 }
 
-struct ScreenshotSaved;
-
 pub fn notify_screenshot_saved(path: PathBuf, window: &mut Window, cx: &mut App) {
-    let message = format!("截图已保存到 {}", export::display_path(&path));
-    let directory = path.parent().map(Path::to_path_buf);
-    let mut notice = Notification::success(message).id::<ScreenshotSaved>().autohide(true);
-    if let Some(directory) = directory {
-        notice = notice.action(move |_, _, _| {
-            let directory = directory.clone();
-            Button::new("open-screenshot-dir")
-                .label("打开目录")
-                .on_click(move |_, _, cx| cx.open_with_system(&directory))
-        });
-    }
-    window.push_notification(notice, cx);
+    export::notify_saved("截图", &path, window, cx);
 }
 
 pub fn save_screenshot(
@@ -846,6 +831,27 @@ mod tests {
             player.intervals.take(),
             [Some(Duration::from_secs(1) / 60), Some(interval), None]
         );
+    }
+
+    #[test]
+    fn screenshot_notice_with_directory_action_expires() {
+        use gpui_kit::{
+            Empty,
+            component::{Root, WindowExt},
+        };
+
+        let mut app = TestAppContext::build(TestDispatcher::new(0), None);
+        app.update(gpui_kit::init);
+        let (_, cx) = app.add_window_view(|window, cx| {
+            crate::ui::theme::apply(&Default::default(), window, "System", cx);
+            Root::new(cx.new(|_| Empty), window, cx)
+        });
+        cx.update(|window, cx| {
+            notify_screenshot_saved("Pictures/frame.png".into(), window, cx);
+            assert_eq!(window.notifications(cx).len(), 1);
+        });
+        cx.dispatcher.advance_clock(Duration::from_secs(3));
+        cx.update(|window, cx| assert!(window.notifications(cx).is_empty()));
     }
 
     #[test]

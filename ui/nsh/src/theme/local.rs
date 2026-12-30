@@ -22,6 +22,7 @@ struct Personal {
     pending: Stored<Option<ImageSrc>>,
     image: Signal<Option<ImageSrc>>,
     backdrop: Memo<Backdrop>,
+    preview: Signal<Option<Backdrop>>,
     failed: Signal<bool>,
 }
 
@@ -49,6 +50,7 @@ impl Personal {
 }
 
 pub(crate) fn install(client: Client, prefs: Signal<Preferences>) {
+    let preview = signal(None);
     let personal = Personal {
         font: signal("系统默认".into()),
         original: stored((*nsh_core::element::tokens()).clone()),
@@ -56,7 +58,12 @@ pub(crate) fn install(client: Client, prefs: Signal<Preferences>) {
         font_bytes: stored(0),
         pending: stored(None),
         image: signal(None),
-        backdrop: computed(move || prefs.with(|p| p.appearance.backdrop)),
+        preview,
+        backdrop: computed(move || {
+            preview
+                .get()
+                .unwrap_or_else(|| prefs.with(|p| p.appearance.backdrop))
+        }),
         failed: signal(false),
     };
     provide_context(personal);
@@ -142,6 +149,13 @@ pub(crate) fn wallpaper_error() -> bool {
     use_context::<Personal>().is_some_and(|p| p.failed.get())
 }
 
+pub(crate) fn preview_backdrop(value: Backdrop) {
+    if let Some(p) = use_context::<Personal>() {
+        p.preview.set(Some(value));
+        cleanup(move || p.preview.set(None));
+    }
+}
+
 pub(crate) fn backdrop() -> Option<Backdrop> {
     let p = use_context::<Personal>()?;
     p.image.with(Option::is_some).then(|| p.backdrop.get())
@@ -192,11 +206,17 @@ pub(crate) fn wallpaper_hidden(hidden: impl Fn() -> bool + Copy + 'static) -> im
                         .blur_radius(px(f32::from(blur)))
                         .fade_duration(0.),
                 )
-                .child(view().absolute().inset_0().bg(move || {
-                    tokens::BG
-                        .rgba()
-                        .opacity(f32::from(p.backdrop.get().mask) / 100.)
-                })),
+                .child(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .bg(move || {
+                            tokens::BG
+                                .rgba()
+                                .opacity(f32::from(p.backdrop.get().mask) / 100.)
+                        })
+                        .test_id("wallpaper-mask"),
+                ),
         )
     })
 }
