@@ -21,6 +21,8 @@
 
 本仓库是独立维护的 GiliGili 版本，不是官方仓库的 GitHub Fork，也不使用官方仓库的 Issue 和发布流程。代码基于官方开源的 MIT 许可版本，感谢原作者与所有贡献者。
 
+本仓库专注于 Windows 平台相关的功能与修复，不会向上游原项目回馈代码或 PR。
+
 与官方版本的主要区别：
 
 - **Windows「轻薄亚克力」窗口背景**：本项目的 Windows 窗口背景在官方 #107 的「云母 / 深云母 / 亚克力」之外，额外保留了**轻薄亚克力**（`BackdropStyle::Thin`，中文标签「轻薄亚克力」）。它使用 `SetWindowCompositionAttribute` 的 Accent Acrylic（先设置 `DWMSBT_NONE` 再启用 `ACCENT_ENABLE_ACRYLICBLURBEHIND`），与标准亚克力（`DWMSBT_TRANSIENTWINDOW`）视觉可明显区分，并支持原有的默认不透明度/浓度与设置页预览。官方在 #107 重构跨平台窗口背景时去掉了该样式，官方版本暂未提供愿意添加的计划；我们已提交 issue 请求补回：<https://github.com/mengdehong/GiliGili/issues/113> 。在官方补回前，本项目继续保留并维护该样式。
