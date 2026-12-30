@@ -17,6 +17,18 @@
 
 [![GiliGili home screen, appearance settings, standard playback, and theater mode](docs/screenshot/overview.webp)](docs/screenshot/overview.webp)
 
+## A note on stability and change
+
+In software engineering, there is really no such thing as a "stable API" or an "unstable API".
+
+The world is in constant motion: what is stable today may become unstable tomorrow; what is stable or unstable today may disappear tomorrow; and what is unstable today may one day become the de facto standard. Everything is transforming — code decays, tools become obsolete, systems migrate, and even every line we write grows old. Something dies every day, and something new is born every day.
+
+Yet that is how the world works: a seemingly makeshift patchwork of compromises somehow comes together into a machine of astonishing intricacy.
+
+Since change is the only constant, I care only about the enjoyment of the present: whether it feels comfortable, smooth, and pleasing right now. As for one, two, three, five, ten, or even a hundred years from now — I do not care, and I make no promises on the future's behalf.
+
+That is the philosophy behind this software: I do not chase eternal stability; I take the experience of the present seriously.
+
 ## Differences from the official build
 
 This repository is an independently maintained build of GiliGili. It is not a GitHub fork of the official repository and does not use the official issue tracker or release pipeline. The code is based on the official open-source MIT-licensed version; thanks to the original author and all contributors. This repository focuses only on Windows-related features and fixes and will not contribute code or pull requests back to the upstream project.
