@@ -28,7 +28,7 @@ android {
         } else {
             versionCode = defaultVersionCode
         }
-        versionName = '0.2.0-dev'
+        versionName = '0.2.0'
         buildConfigField 'boolean', 'TABLET_PREVIEW', (System.getenv('GILIGILI_TABLET_PREVIEW') == '1').toString()
     }
     sourceSets.androidTest.assets.srcDir '../../../outputs/mobile/build/fixtures'

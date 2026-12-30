@@ -1305,7 +1305,7 @@ dependencies = [
 
 [[package]]
 name = "giligili-android"
-version = "0.2.0-dev"
+version = "0.2.0"
 dependencies = [
  "mobile-client",
  "native-overlay",
@@ -1318,7 +1318,7 @@ dependencies = [
 
 [[package]]
 name = "giligili-tvos"
-version = "0.2.0-dev"
+version = "0.2.0"
 dependencies = [
  "log",
  "native-overlay",
@@ -2392,7 +2392,7 @@ dependencies = [
 
 [[package]]
 name = "mobile-client"
-version = "0.2.0-dev"
+version = "0.2.0"
 dependencies = [
  "adapter",
  "app-core",
@@ -4907,7 +4907,7 @@ dependencies = [
 
 [[package]]
 name = "ui-nsh"
-version = "0.2.0-dev"
+version = "0.2.0"
 dependencies = [
  "app-core",
  "chrono",

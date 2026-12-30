@@ -316,7 +316,7 @@ dependencies = [
 
 [[package]]
 name = "app-ui"
-version = "0.1.25"
+version = "0.2.0"
 dependencies = [
  "app-core",
  "async-channel",
@@ -2478,7 +2478,7 @@ dependencies = [
 
 [[package]]
 name = "giligili"
-version = "0.1.25"
+version = "0.2.0"
 dependencies = [
  "adapter",
  "anyhow",
@@ -9056,7 +9056,7 @@ dependencies = [
 
 [[package]]
 name = "ui-settings"
-version = "0.1.25"
+version = "0.2.0"
 dependencies = [
  "app-core",
  "async-channel",
@@ -10303,7 +10303,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.1.25"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
